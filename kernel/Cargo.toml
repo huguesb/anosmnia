@@ -1,0 +1,20 @@
+[package]
+name = "kernel"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Exactly one platform must be selected.
+omnia = []
+virt = []
+
+[dependencies]
+fdt = { path = "../crates/fdt" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "kernel"
+test = false
+bench = false

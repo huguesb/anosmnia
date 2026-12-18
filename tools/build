@@ -1,0 +1,11 @@
+#!/usr/bin/env bash
+# Build the kernel for one platform: tools/build omnia|virt
+# Produces target/kernel-<platform>.{elf,bin}
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+p="${1:?usage: tools/build omnia|virt}"
+cargo build --release -p kernel --target armv7a-none-eabi --features "$p"
+cp target/armv7a-none-eabi/release/kernel "target/kernel-$p.elf"
+host=$(rustc -vV | sed -n 's/^host: //p')
+"$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy" -O binary "target/kernel-$p.elf" "target/kernel-$p.bin"
+stat -c '%n %s bytes' "target/kernel-$p.bin"

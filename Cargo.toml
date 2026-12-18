@@ -1,0 +1,21 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "kernel"]
+# The kernel only builds for the bare-metal target; see tools/build.
+default-members = ["crates/fdt"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
+debug = true
+overflow-checks = true

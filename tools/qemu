@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# Build and boot the kernel in QEMU.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+tools/build virt
+exec qemu-system-arm -M virt -cpu cortex-a15 -m 256M -nographic -no-reboot \
+  -kernel target/kernel-virt.bin "$@"
