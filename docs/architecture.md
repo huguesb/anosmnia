@@ -1,0 +1,448 @@
+# Omnia router OS: architecture
+
+Status: accepted as the working design. The firewall section is provisional until sample configs arrive.
+
+Claims about hardware and U-Boot link to source or documentation, or come from the hardware inventory and boot experiments. Anything else is marked **[assumption]** and is assigned to a milestone that checks it.
+
+## 1. Summary of recommendations
+
+| Topic | Recommendation |
+|---|---|
+| Structure | One signed image: a small kernel plus a fixed set of processes. Protocols are pure `no_std` crates tested on the host; platform code is small and separate |
+| Failure domains | Each service is an isolated user-mode process, restarted on its own. The kernel holds only drivers and the packet path |
+| Hardening | `unsafe` confined to a few crates, W^X, restricted DMA windows, default deny |
+| Cores | Core 1 forwards packets. Core 0 runs control protocols and WireGuard. Fixed-size queues between them |
+| Memory | All pools sized at boot; no heap in the kernel |
+| WireGuard | One identity and one UDP port per router, two peers (hub and other site) |
+| Peer lookup | Each router registers its own WAN endpoint with an unprivileged responder on the hub, inside the hub tunnel |
+| DNS | Hub resolver first, public resolvers only when the hub is down, never the ISP. Private names never go to public resolvers |
+| Admin | Noise_IK over TCP, public-key authentication, on LAN and hub tunnel only |
+| Config | TOML on the admin host, typed binary on the router, trial apply held in RAM until confirmed |
+| Updates | Signed A/B slots, chosen by a small Rust loader started by U-Boot; trial boot until confirmed |
+
+Not in v1: IPv6 forwarding, Wi-Fi, USB, SFP, SSH, a shell, a web interface.
+
+## 2. Threat model and hardening
+
+### 2.1 What we defend against
+
+| Attacker | Capability assumed | Goal |
+|---|---|---|
+| Internet or ISP | Sends any packet to the WAN port; answers or intercepts our DHCP and DNS | No code execution, no access to LAN or admin, no remote crash |
+| LAN client | Sends any packet to the LAN; may spoof addresses | Cannot change config; cannot crash the router |
+| Compromised hub | Holds the hub's keys, answers DNS, supplies peer endpoints | Cannot log in as admin, install firmware, or impersonate the other site |
+| Bad update or config | Mistake by the admin | Automatic return to the last working state |
+
+Physical access is out of scope for v1. The board will boot whatever is in its flash, so someone holding the router can read its keys or replace its software. Image signing protects the update path, not the hardware.
+
+### 2.2 A boot weakness to close first
+
+Both routers' saved U-Boot environments try, in order, eMMC, other disks, USB, then **PXE and DHCP network boot**. U-Boot's preferred network interface is `eth2`, the WAN port ([defconfig](https://github.com/u-boot/u-boot/blob/v2026.10/configs/turris_omnia_defconfig), [boot targets](https://github.com/u-boot/u-boot/blob/v2026.10/include/configs/turris_omnia.h)). If eMMC boot ever fails, the router asks the ISP side for software and runs it without any check. OpenWrt has the same exposure today.
+
+Two measures, both recommended:
+
+1. Our `boot.scr` never returns to U-Boot's search. Its last commands are the rescue system, then `reset`.
+2. Set `boot_targets=mmc0` in the saved environment of both routers. This covers a missing or corrupt `boot.scr`. It is one write to SPI NOR, and needs the owner's approval.
+
+### 2.3 Failure domains
+
+Owner requirement: trouble in one service must not take down another. A panic, a hang or exhausted memory in DNS must leave DHCP, routing and updates working, and vice versa. Panics cannot be caught inside a single `no_std` image, so each domain is a user-mode process with its own address space.
+
+| Domain | Contains | If it fails |
+|---|---|---|
+| Kernel | Scheduler, memory, IPC, drivers, packet path (filter, NAT, routing, WireGuard data path) | Watchdog or panic reset, then slot fallback |
+| `dhcpc` | WAN lease | Current lease stays programmed until expiry; restarted |
+| `dhcpd` | LAN leases | Clients keep their leases; restarted |
+| `dns` | LAN resolver | Names fail briefly; restarted |
+| `tunnel` | WireGuard handshakes, peer lookup | Established sessions keep passing traffic until they expire; restarted |
+| `admin` | Status, config, updates | Routing unaffected; restarted |
+
+- The process set is fixed at build time. There is no dynamic loading.
+- Each process has a fixed memory budget, fixed-size message queues and a CPU budget enforced by a timer interrupt. A full queue drops messages from its sender only.
+- A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` sees WireGuard keys, apart from the session keys it hands to the kernel.
+- The kernel restarts a failed process with increasing delays and never gives up. A process that keeps failing does **not** reset the router.
+- Services must rebuild their state from storage or the kernel after a restart.
+
+### 2.4 Memory protection
+
+- **W^X.** Text is read-only and executable, rodata read-only, everything else non-executable. Mappings are fixed at boot and the kernel has no path to change them afterwards.
+- **Limits of the CPU.** The Cortex-A9 has no privileged-execute-never bit: Linux enables it only when `ID_MMFR0` reports 4 or more ([mmu.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mm/mmu.c)), and QEMU's A9 model reports 3 ([cpu32.c](https://github.com/qemu/qemu/blob/v9.2.0/target/arm/tcg/cpu32.c)). This matters only once user mode exists. Ordinary execute-never is available.
+- **Guard pages** below each stack, and address zero left unmapped.
+- **DMA.** There is no general IOMMU **[assumption]**, but each Ethernet controller has its own address windows with base, size and access protection ([mvneta.c](https://github.com/torvalds/linux/blob/v6.12/drivers/net/ethernet/marvell/mvneta.c)), as does the eMMC controller ([sdhci-pxav3.c](https://github.com/torvalds/linux/blob/v6.12/drivers/mmc/host/sdhci-pxav3.c)). Linux opens them to all of RAM. We open them only to the packet pool and the storage buffers, in 64 KiB units, so a wrong descriptor cannot overwrite the kernel.
+- **Devices.** Only the registers of drivers we use are mapped. PCIe and USB stay unconfigured.
+
+### 2.5 Parser safety
+
+A panic restarts a service, or resets the router if it is in the kernel, so a packet that causes a panic is a denial of service. Every parser therefore:
+
+- uses checked reads and returns an error or `None`, as `crates/fdt` already does;
+- denies the clippy lints for indexing, `unwrap`, `expect`, `panic` and unchecked arithmetic;
+- allocates nothing and has a fixed bound on loops, including DNS name compression;
+- has a fuzz target before it is connected to a network interface.
+
+Overflow checks stay on in release builds, as in the current `Cargo.toml`.
+
+### 2.6 Default deny
+
+With no valid config, the router offers only LAN addressing and the admin port. WAN accepts only replies to our own traffic, DHCP client packets and the WireGuard port. All IPv6 is dropped, so that it cannot bypass IPv4 rules.
+
+### 2.7 Secrets and randomness
+
+- The WireGuard and admin identity keys are generated on the router and never leave it. The config refers to them as `device`; reading the config returns public keys only.
+- Secrets live in a separate store on eMMC, in plain text. Encrypting them would need a key held on the same board, which gives little against the only attacker it concerns.
+- Key types erase themselves on drop (`zeroize`) and compare in constant time (`subtle`).
+- Randomness comes from the board microcontroller's hardware generator, which both routers expose and Linux reads over I2C ([driver](https://github.com/torvalds/linux/blob/v6.12/drivers/platform/cznic/turris-omnia-mcu-trng.c)). It seeds a ChaCha generator, mixed with a seed file rewritten at each boot. Key generation and handshakes wait until the generator is seeded.
+
+## 3. Execution and concurrency
+
+| | Core 0 | Core 1 |
+|---|---|---|
+| Runs | DHCP, DNS, admin, WireGuard handshakes and encryption, storage, supervisor | Receive, filter, NAT, route, transmit |
+| Style | One loop over fixed tasks, each with a work limit | Run to completion on batches of packets |
+| Interrupts | Timer, eMMC, I2C, console | Ethernet: interrupt when idle, polling under load |
+
+- **No async runtime and no dynamic tasks.** Each protocol is a state machine with the shape `(state, now, input) -> outputs`. It never reads a clock or touches a device itself, which is what makes it testable on the host.
+- **No shared locks on the packet path.** The cores exchange packet handles over fixed-size single-producer, single-consumer queues. When a queue is full the packet is dropped and counted.
+- **Config changes** reach core 1 as a new immutable table set. Core 1 switches between batches and acknowledges, after which core 0 may reuse the old one.
+- **WireGuard data encryption is in the kernel** and may use both cores, because site-to-site speed is a priority. Handshakes run in the `tunnel` process. The split across cores is set by the measurements in section 6.
+- **Supervisor.** Core 0 services the watchdog only if the scheduler and core 1 have made progress. A failing service is restarted and never withholds the watchdog.
+
+Starting the second core means writing its entry address to the power management unit and releasing its reset ([platsmp-a9.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mach-mvebu/platsmp-a9.c)). Until that works, both loops can alternate on core 0.
+
+## 4. Crates and platform boundary
+
+```text
+   host tools                     router
+   ----------                     ------
+   omniactl (CLI)        kernel (router)      loader (A/B boot)
+   hubd (responder)           |                     |
+        |                     |                     |
+        |        +------------+----------+          |
+        |        |                       |          |
+        |   control logic           packet path     |
+        |   dhcp  dns  wg           fw (filter,     |
+        |   admin peerlookup        NAT, shaping)   |
+        |        |                  route           |
+        |        |                       |          |
+        +--------+-----------+-----------+----------+
+                             |
+              shared: wire, config, noise, image, store
+                             |
+                       hal (traits only)
+                             ^
+                 implements  |
+            +----------------+----------------+
+            |                                 |
+       plat-omnia                         plat-virt
+       mvneta, mv88e6xxx, sdhci,          virtio-net, virtio-blk,
+       mcu, rtc, wdt, pl310               pl011, generic timer
+            |                                 |
+            +------- arch-armv7 (MMU, GIC, caches, SMP)
+```
+
+The kernel and loader each choose one platform crate at build time, as the current feature flags do. Control and packet crates never depend on a platform crate.
+
+| Crate | Contents | `unsafe` |
+|---|---|---|
+| `wire` | Ethernet, ARP, IPv4, UDP, TCP header and ICMP views | forbidden |
+| `dhcp`, `dns`, `peerlookup`, `admin` | Protocol state machines | forbidden |
+| `noise`, `wg` | Shared handshake code; WireGuard sessions and timers | forbidden |
+| `fw`, `route` | Rules, connection tracking, NAT, shaping, route lookup | forbidden |
+| `config`, `image`, `store` | Schema and validation; image format and slot logic; power-safe records | forbidden |
+| `hal` | Traits and the packet buffer handle | small, reviewed |
+| `arch-armv7`, `plat-*` | Registers, page tables, DMA rings | allowed, documented |
+
+The traits stay small: `NetDev` (receive batch, transmit batch, link state), `BlockDev` (read, write, flush), `Clock` (monotonic), `WallClock`, `Watchdog`, `Entropy`, `Console` and `Reset`. A new platform supplies these, a memory map and start-up code. The existing `kernel/src/platform` modules become the `plat-*` crates.
+
+**Device tree.** Hardware addresses are compiled into the platform crate. From the device tree we take only the memory size and the MAC addresses, checked as untrusted input. This avoids a general driver-binding layer that two platforms do not justify.
+
+**Dependencies.** RustCrypto (`chacha20poly1305`, `blake2`, `sha2`), dalek (`x25519`, `ed25519`), `subtle`, `zeroize`, `heapless`, `postcard`, and [`smoltcp`](https://github.com/smoltcp-rs/smoltcp) for one job: terminating TCP on the router itself, for DNS over TCP and admin sessions. Forwarded traffic never enters it. Versions are pinned and reviewed on update.
+
+## 5. Packet path
+
+### 5.1 Flow
+
+```text
+ rx ring -> parse -> conntrack lookup -> hit:  apply stored verdict and NAT -> tx
+                                      -> miss: rules -> route -> create entry -> tx
+ to router itself      -> queue to core 0
+ to a tunnel           -> queue to core 0 -> encrypt -> queue to core 1 -> tx
+ from a tunnel         -> decrypt on core 0 -> queue to core 1 -> parse as above
+```
+
+Decrypted packets go through the same rules as any others, with the tunnel peer as their incoming zone. A gigabit link carries about 81,000 full-size (1500-byte) packets per second in each direction, so one 1.6 GHz core has roughly 9,800 cycles per packet with both directions full. Small packets are far tighter: 1.49 million per second per direction is the theoretical maximum. The design goal is full-size gigabit; the small-packet rate will be measured and reported.
+
+### 5.2 Buffer ownership
+
+- One pool of fixed 2 KiB buffers, allocated at boot, with headroom for WireGuard encapsulation in place.
+- A buffer is represented by a handle that cannot be copied. Giving it to a ring gives up access; the driver returns it on completion. The type system enforces that software and hardware never both own a buffer.
+- When the pool is empty, receive drops packets. Core 0 has a reserved share so that a flood cannot starve admin traffic.
+
+### 5.3 Cache coherency
+
+The Armada 385 supports hardware-coherent DMA, and Linux uses it on this chip. It requires shareable write-allocate memory, the CPU's SMP bit set, device registers mapped as strongly ordered instead of device memory to avoid a deadlock, and the L2 cache's outer sync disabled ([coherency.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mach-mvebu/coherency.c)). It also needs a coherency attribute in each device's address window ([mvebu-mbus.c](https://github.com/torvalds/linux/blob/v6.12/drivers/bus/mvebu-mbus.c)).
+
+Recommendation: bring the driver up with descriptors and buffers in non-cacheable memory, which is slow but simple. Then enable hardware coherency as a separate, measured step. Explicit cache maintenance is the fallback. QEMU does not model any of this, so only hardware tests count here.
+
+### 5.4 Hardware offload
+
+| Feature | v1 | Reason |
+|---|---|---|
+| LAN to LAN switching | Yes | The 88E6176 switches between its ports without the CPU |
+| Receive checksum check | Yes | Supported by the Ethernet controller |
+| Transmit checksum | Local traffic only | NAT adjusts existing checksums incrementally |
+| Second CPU-to-switch link | No | One gigabit link is enough for a gigabit WAN; useful later for VLANs |
+| Hardware buffer manager | No | Adds shared state for an unproven gain |
+| Crypto engine | No | Linux's driver offers AES, DES and hashes, not ChaCha20-Poly1305 ([cesa.c](https://github.com/torvalds/linux/blob/v6.12/drivers/crypto/marvell/cesa/cesa.c)) |
+
+### 5.5 Firewall, NAT and traffic management (provisional)
+
+**This section will change once the owner supplies sample configs.** The starting point is:
+
+- Zones: `wan`, `lan`, `hub`, `site` and `self` (the router).
+- Ordered rules matching zone, address set, protocol, port set and connection state, with verdicts accept, drop and reject, plus counters and rate limits.
+- Source NAT to the WAN address, and port forwards. No NAT between the two sites.
+- Stateful tracking with a fixed table, timeouts, and a per-source limit on new entries.
+- TCP segment size clamping for tunnels.
+- Shaping: one egress rate limit on WAN with a few priority classes and fair queueing.
+- Anti-spoofing: a packet must arrive on the interface its source address is routed to.
+
+Rules are written as typed config, not in nftables syntax. A converter is worth considering only if the sample configs are large.
+
+## 6. Tunnels
+
+### 6.1 Shape
+
+Each router has one key pair and one UDP port, with two peers. This keeps the endpoint simple: the address and port used with the hub are the same ones the other site should use. Each peer has its own allowed addresses and firewall zone, so the policy is as separate as with two interfaces. The other site's LAN is routed only through the site peer. If that tunnel is down, its traffic is dropped, never sent out of the WAN.
+
+### 6.1.1 NAS replication
+
+Backup replication between the two sites already runs in its own WireGuard tunnel between the NAS devices. Sending it through the site tunnel would encrypt it twice and reduce its packet size. Instead, a config rule names that one UDP flow (NAS address and port at each end). The router sends it directly to the other site's current WAN address, and the other router restores the original addresses, so neither NAS changes its configuration. Only packets from the other site's current WAN address match. If the direct path is not available, the flow uses the site tunnel.
+
+This makes replication plain packet forwarding for the routers. The site tunnel's own speed is still a priority for all other traffic.
+
+### 6.2 Measuring throughput early
+
+No throughput figure is assumed here. What we know is that the RustCrypto ChaCha20 and Poly1305 crates have fast code for x86 and 64-bit ARM but fall back to portable code on 32-bit ARM ([chacha20](https://github.com/RustCrypto/stream-ciphers/blob/master/chacha20/src/backends.rs), [poly1305](https://github.com/RustCrypto/universal-hashes/blob/master/poly1305/src/lib.rs)). Linux has NEON versions of both for 32-bit ARM ([Kconfig](https://github.com/torvalds/linux/blob/v6.12/arch/arm/crypto/Kconfig)). The crypto code is therefore the main risk.
+
+1. **Reference.** Before OpenWrt is replaced, measure its WireGuard throughput on these routers. This shows what the hardware can do with tuned code.
+2. **Micro-benchmark.** As soon as the MMU and caches work, time encryption and decryption of 64, 512 and 1420-byte packets in cycles per byte, on one core. Repeat on both once the second core runs.
+3. **Decision.** The owner wants the site tunnel as fast as this CPU allows, so add a NEON implementation behind the same trait, checked against the portable one.
+4. **End to end.** Repeat over real Ethernet once both the driver and the tunnel exist.
+
+### 6.3 Finding the other site
+
+WireGuard updates a peer's endpoint when an authenticated packet arrives from a new address ([roaming](https://www.wireguard.com/#built-in-roaming)). Both routers send keepalives, so:
+
+| Event | Hub up | Hub down |
+|---|---|---|
+| One site's address changes | Repairs itself: the changed site contacts the other | Same, the hub is not needed |
+| Both change at about the same time | Each learns the new address from the hub | Site tunnel stays down until the hub returns |
+| Hub address changes | Resolve its name again (section 8.2) | Not applicable |
+
+The hub matters only for the double change and for first contact. In the failing case the routers keep retrying the last known endpoint, stored on eMMC, and report the state in `status`. Internet access, local DNS and DHCP are unaffected. This assumes WAN addresses are public; the router warns if its lease is in a private or carrier-NAT range.
+
+### 6.4 Hub responder
+
+`hubd` is a small Rust daemon on the hub, listening on UDP on the hub's tunnel address only.
+
+- **Request**, sent every 30 seconds and whenever the WAN lease changes: version, random nonce, the sender's WAN address and port, and the name of the peer it wants.
+- **Reply:** the nonce, the peer's last registered address and port, and the age of that entry.
+- **Authentication** is by tunnel source address, which WireGuard ties to the sender's key. A table on the hub states which address may register and look up which name.
+- **State** is in memory only. After a restart it refills within one interval.
+
+Because routers report their own address, `hubd` does not read WireGuard's state and needs no privileges. Requests and replies have fixed, equal sizes. A lying hub can break the site tunnel but cannot impersonate a site, because the peer's key is in the router config.
+
+## 7. Configuration
+
+**Format.** The admin edits TOML. `omniactl` validates it and sends a typed binary form (`postcard`) together with the original text. The router repeats all validation and stores both, so `config get` returns the file as written, comments included. There is no text parser on the router. If text and binary ever disagree, the binary is what runs. `omniactl` compares them when it reads the config, and warns.
+
+**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. Firmware reads its own schema version and the previous one.
+
+**Apply, then confirm or revert:**
+
+1. Upload and validate. Any error stops here with nothing changed.
+2. Record a health baseline: WAN lease, hub tunnel, site tunnel.
+3. Apply to the running system. The new config is held **in RAM only**; eMMC still holds the old one.
+4. A timer starts, 120 seconds by default.
+5. `omniactl` opens a **new** connection, checks that everything healthy in the baseline is healthy again, and sends a confirm. Only then is the config written to eMMC.
+6. If the apply fails, or no confirm arrives in time, the router restores the old config.
+
+A crash or power cut during the trial also returns to the old config, because the new one was never stored. An existing connection cannot confirm, since it may survive a change that blocks new ones. An admin who expects a tunnel to stay down can override the health check explicitly.
+
+**Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read. After a schema change, the last config in the old schema is also kept, so that a later fall back to the older slot still finds one it can use.
+
+**First setup.** A factory image contains the admin's public key and a default LAN address. The router generates its keys and then waits for a config over the LAN.
+
+## 8. DHCP, DNS and time
+
+### 8.1 DHCP
+
+The WAN client requests address, mask, router and lease time. It does not request DNS servers, and ignores any it is sent. The LAN server is authoritative: it refuses requests for wrong addresses, supports fixed leases, and stores leases on eMMC with batched writes. Client names are reduced to valid DNS labels; fixed names in the config always win over names claimed by clients.
+
+### 8.2 DNS
+
+Queries are routed by the most specific matching suffix:
+
+| Name | Goes to | If unavailable |
+|---|---|---|
+| Local suffix and local reverse zone | Answered here, authoritatively | Not applicable |
+| Peer suffix and its reverse zone | Peer router, over the site tunnel | Server failure, never forwarded elsewhere |
+| Suffixes marked hub-only | Hub DNS, over the hub tunnel | Server failure, never forwarded elsewhere |
+| Everything else | Hub DNS, over the hub tunnel | Public resolvers, only while the hub is down |
+
+The peer answers forwarded queries only for its own names, which prevents forwarding loops. The server listens on LAN and the site tunnel, never on WAN. It supports TCP as well as UDP, which [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) requires. The cache has a fixed size, and queries use random ports and IDs. DNSSEC data is passed through but not validated in v1.
+
+**Detecting that the hub is down.** The hub is *up* when its DNS server answers through the tunnel. A recent handshake alone is not enough, since the DNS service may have failed. Three consecutive failures of queries or probes, each with a 2-second limit, mark it down. Two successful probes mark it up again. Probes run every 10 seconds when there is no traffic. On recovery, answers cached from public resolvers are discarded.
+
+**Bootstrap.** The hub's name must be resolved before its tunnel exists:
+
+1. Obtain the WAN lease.
+2. Try the last working hub address from eMMC, if there is one.
+3. At the same time, ask 1.1.1.1, 8.8.8.8 and 9.9.9.9 directly for the hub's name. This internal lookup is the only query that goes to them regardless of hub state.
+4. If both fail, use the optional static address from the config.
+5. After the handshake succeeds, store the address that worked.
+
+A forged answer cannot impersonate the hub, because the tunnel checks its key. It can only delay the connection. The name is resolved again whenever handshakes keep failing.
+
+**Limit of "never use ISP DNS".** Queries to public resolvers are unencrypted, so the ISP can see or intercept them while the hub is down. Preventing that needs DNS over TLS, which is left for later.
+
+### 8.3 Time
+
+WireGuard rejects a handshake whose timestamp is not greater than the last one from that peer ([noise.c](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireguard/noise.c)). If our clock goes backwards across a reboot, the hub ignores us until it passes the old value. The timestamp needs to increase, not to be correct.
+
+- Store a high-water mark on eMMC, always ahead of any timestamp already used.
+- At boot, start from the high-water mark, then store a new mark one hour ahead. Move it forward before it is reached. The first mark is set from the admin host at first setup.
+- Within a boot, advance from the monotonic timer only. No time source may move it back.
+
+The hardware clock is not used for this. If it once jumped far ahead, the other end would remember that timestamp and reject every later, correct one. The two routers' clocks appeared to differ by about two hours in the inventory, and the chip has a documented fault where register writes can fail ([rtc-armada38x.c](https://github.com/torvalds/linux/blob/v6.12/drivers/rtc/rtc-armada38x.c)). Whether it keeps time without power is unverified **[assumption]**.
+
+Readable time for logs comes from SNTP through the hub tunnel. It is kept separate and never affects WireGuard. If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
+
+## 9. Admin protocol
+
+- **Transport.** TCP with a Noise_IK handshake, using the same primitives as WireGuard. There are no passwords, no certificates and no algorithm negotiation.
+- **Authentication.** The config lists admin public keys, each with role `read` or `admin`. The client pins the router's key, recorded at first setup. Unknown keys get no reply.
+- **Listening.** LAN and the hub tunnel. Never WAN. The site tunnel is off by default, so that one compromised site does not expose the other's admin port.
+- **Messages.** Length-prefixed `postcard` with a protocol version and a fixed maximum size.
+- **Limits.** A small fixed number of sessions, idle timeouts and rate-limited handshakes.
+
+| Command | Role | Effect |
+|---|---|---|
+| `status` | read | Version, slot, uptime, last reset reason, links, leases, tunnels, DNS state, counters |
+| `logs` | read | Recent entries from the memory log |
+| `config get` | read | Config text, generation and hash; no secrets |
+| `config apply`, `confirm`, `revert` | admin | Section 7 |
+| `flash`, `flash confirm` | admin | Section 10 |
+| `reboot` | admin | Clean restart |
+
+The serial console prints logs and accepts no commands.
+
+## 10. Storage, boot and rollback
+
+### 10.1 eMMC layout
+
+OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them alone during development. One new partition after them holds everything of ours:
+
+| Area | Size | Contents |
+|---|---|---|
+| FAT partition (existing) | 16 MB | `boot.scr`, loader, device tree; OpenWrt's files while it is still in use |
+| OpenWrt root (existing) | about 104 MB | Kept as a fallback until the last milestone |
+| Boot state | 1 MB | Two alternating records of slot status and attempts left; separately, a one-block rescue flag simple enough for a script to read |
+| Secrets | 1 MB | Two alternating records |
+| Config | 4 MB | Two alternating records |
+| Runtime state | 16 MB | Leases, endpoints, time mark, random seed, last panic |
+| Slot A, slot B | 32 MB each | Signed images |
+
+Records carry a sequence number and checksum. The highest valid one wins, so an interrupted write leaves the previous record intact. SPI NOR is not written after the one environment change in section 2.2.
+
+### 10.2 Why a loader
+
+U-Boot could choose the slot in a script, but this build has neither signature checking nor boot counting enabled ([defconfig](https://github.com/u-boot/u-boot/blob/v2026.10/configs/turris_omnia_defconfig)). Shell logic for either would be fragile and hard to test. We recommend a small loader in Rust that shares the `image`, `store` and eMMC code with the kernel. U-Boot starts it with `bootz`, as it started our test kernel. It has no network code and should rarely change.
+
+### 10.3 Images
+
+An image is a header (platform, version, length, hash) with an Ed25519 signature, then the kernel. The signing key stays on the admin's machine. The loader and kernel contain two public keys, so one can be replaced. The signature is checked twice: before a slot is marked bootable, and by the loader on every boot. Installing an older version needs an explicit flag.
+
+### 10.4 Boot sequence
+
+1. U-Boot starts the watchdog with a 60-second limit and runs `boot.scr`.
+2. `boot.scr` reads the rescue flag from eMMC. If set, it clears the flag and starts the rescue system. Otherwise it loads and starts the loader. Clearing it from the script is untested **[assumption]**.
+3. The loader picks a slot, reduces its attempt count **on eMMC first**, verifies the signature and starts the kernel. It leaves the watchdog running.
+4. The kernel starts, services the watchdog, and reports health.
+
+| Slot state | Attempts | Leaves this state when |
+|---|---|---|
+| Trial (new image) | 1 | The admin confirms, or any reset occurs: then the old slot boots |
+| Confirmed | 3, restored once the system is healthy | Attempts run out: the other slot is tried if valid. If neither becomes healthy, the loader keeps alternating between them |
+| Bad | 0 | The signature check failed. A new image is written |
+
+*Healthy*, for the purpose of attempt counts, means that all tasks run, the LAN link works and config is loaded. It does not require WAN, so an ISP outage never causes a rollback. Repeated power cuts within seconds of start-up do count as failures; the loader cannot tell them from crashes. For that reason, running out of attempts never leads to rescue by itself: a router at a remote site must come back after unstable power.
+
+**Updating.** `flash` writes the unused slot, verifies it by reading it back, marks it trial and reboots. `omniactl` reconnects, compares health with the state before the update and confirms. Without a confirm in 10 minutes, the kernel resets and the old slot returns. A kernel that hangs is reset by the watchdog, which was demonstrated on this hardware.
+
+### 10.5 When both slots fail
+
+This applies only when neither slot holds a correctly signed image. The loader sets the rescue flag and resets, and `boot.scr` starts the rescue system from SPI NOR. U-Boot restores the stock rescue command on every boot ([turris_omnia.c](https://github.com/u-boot/u-boot/blob/v2026.10/board/CZ.NIC/turris_omnia/turris_omnia.c)). Independently of our software, holding the reset button makes U-Boot ignore the saved boot order and start rescue.
+
+- Rescue has modes for reflashing from USB, a shell, and SSH without a password on one LAN port ([Turris documentation](https://docs.turris.cz/hw/omnia/rescue-modes/)). Our script must select the shell mode explicitly.
+- The behaviour of the rescue version now on these routers is unverified **[assumption]**. It must be tested before OpenWrt is removed.
+- If the loader itself hangs, the board resets every 60 seconds until someone uses the reset button. The loader is therefore not updated by the normal `flash` command.
+- A router in rescue does not route. Recovery needs someone on site.
+
+## 11. Test strategy
+
+| Level | What it covers |
+|---|---|
+| Host unit tests | Every protocol crate, with simulated time. Power loss simulated at each write in `store` |
+| Known vectors | Crypto and handshakes; interoperability with an independent WireGuard implementation |
+| Fuzzing | Every parser, plus stateful targets for connection tracking, DNS and the admin session |
+| QEMU, single router | Boot, W^X faults, storage, A/B logic, panic and reset paths |
+| QEMU network | Two routers, a hub and LAN clients, joined by QEMU [socket networking](https://www.qemu.org/docs/master/system/invocation.html), which needs no host privileges |
+| Hardware | Drivers, coherency, second core, watchdog, throughput, long runs |
+
+The network test harness must be able to drop, delay and reorder packets, change either site's WAN address, stop the hub and forge DNS answers. Each failure row in sections 6.3 and 8.2 becomes a test.
+
+QEMU limits: the `virt` machine offers the Cortex-A15 but not the A9 ([virt.c](https://github.com/qemu/qemu/blob/v9.2.0/hw/arm/virt.c)), and it does not model our Ethernet, switch, L2 cache or coherency. Timing in QEMU says nothing about performance. The boot script can be tested with U-Boot's own QEMU build. Hardware tests load kernels into RAM over the serial or network path, so that eMMC stays untouched until milestone 9.
+
+## 12. Milestones
+
+| # | Milestone | Done when | Needs |
+|---|---|---|---|
+| 1 | CPU foundation | On both platforms: MMU and caches on, interrupts work, and writing to text or executing data faults as expected | none |
+| 2 | Crypto measurement | Cycles per byte recorded on hardware for three packet sizes, next to the OpenWrt reference | 1 |
+| 3 | Protocol crates | `wire`, `dhcp`, `dns`, `wg`, `fw`, `config`, `store`, `image` pass unit tests and fuzz without a crash | none |
+| 4 | QEMU router | A LAN client gets a lease, resolves a name and reaches the simulated internet through NAT | 1, 3 |
+| 5 | Omnia networking | The same test passes on hardware; full-size gigabit routing measured and any shortfall explained | 1, 4 |
+| 6 | Tunnels and lookup | In QEMU, both tunnels come up, every row in 6.3 behaves as stated, and DNS fallback works | 4 |
+| 7 | Admin and config | `omniactl` works; a config that cuts off the admin is reverted automatically | 4 |
+| 8 | A/B boot in QEMU | Good, hanging, panicking and badly signed images each end in the right slot, with power cut at every step | 1, 3 |
+| 9 | A/B boot on hardware | The same on one router, two badly signed slots lead to rescue, and rescue restores the router | 5, 7, 8 |
+| 10 | Second core | Packet path on core 1; throughput and latency compared with one core | 5, 6 |
+| 11 | Two-site trial | Both routers on a bench with a test hub run for an agreed period with no resets or leaks | 6, 7, 9, 10 |
+| 12 | Production | One site is moved, then the other, with an OpenWrt router ready as a spare | 11 |
+
+**In parallel.** Milestones 1 and 3 can start together, and the crates in 3 are independent of each other. After 4, milestones 5, 6 and 7 can proceed separately. Milestone 8 needs only 1 and 3. The Omnia eMMC driver, needed for 9, can be written alongside 5. `hubd` and `omniactl` are ordinary host programs and depend only on the shared crates.
+
+## 13. Main risks and unverified assumptions
+
+The largest risk is that portable crypto is too slow on this CPU, which milestone 2 settles before other work depends on it. The next is rare corruption from a coherency mistake, which milestone 5 looks for with long checksum-verified transfers in each cache mode.
+
+Assumptions, with the milestone that checks each:
+
+| Assumption | Checked in |
+|---|---|
+| The chip has no general IOMMU; NEON is present and usable | 1 |
+| Both WAN addresses are public | Before 6 |
+| The kernel can record a panic to eMMC | 8 |
+| Rescue works as documented, and the script can clear the rescue flag | 9 |
+
+## 14. Owner decisions (2026-12-18)
+
+- Services need distinct failure domains (section 2.3).
+- Hub tunnel speed is not critical. Site tunnel speed is, for NAS replication.
+- WAN addresses are dynamic, but each site can reach the other directly.
+- Wi-Fi and SFP are unused.
+- The hub is an ansible-provisioned Arch Linux server. A small Rust service there is acceptable.
+
+Defaults in use unless the owner objects: explicit firmware confirm; admin on LAN and hub tunnel only; the site tunnel may stay down if both addresses change while the hub is down; keys can be extracted by someone with physical access.
