@@ -1,0 +1,65 @@
+#!/usr/bin/env bash
+# Persistent, logged serial consoles for the two Omnias, one tmux window each.
+#
+#   tools/console start        start any console that is not running
+#   tools/console attach [a|b] attach interactively (detach: C-b d)
+#   tools/console status       show ports, log files and sizes
+#   tools/console run a|b      internal: the loop that runs inside tmux
+#
+# Routers are identified by FTDI serial number, never by ttyUSBn (which can swap).
+# Logs live outside the repo so that jj does not snapshot them.
+set -euo pipefail
+
+SESSION=omnia
+BAUD=115200
+LOGDIR="${XDG_STATE_HOME:-$HOME/.local/state}/omnia/console"
+SELF="$(readlink -f "$0")"
+
+port() {
+  case "$1" in
+    a) echo /dev/serial/by-id/usb-FTDI_TTL232R-3V3_FTBUVT1D-if00-port0 ;;
+    b) echo /dev/serial/by-id/usb-FTDI_TTL232R-3V3_FTBUVSLD-if00-port0 ;;
+    *) echo "unknown router '$1' (want a or b)" >&2; return 1 ;;
+  esac
+}
+
+case "${1:-}" in
+  start)
+    mkdir -p "$LOGDIR"
+    for r in a b; do
+      if ! tmux has-session -t "=$SESSION" 2>/dev/null; then
+        tmux new-session -d -s "$SESSION" -n "$r" -x 200 -y 50 "$SELF" run "$r"
+      elif ! tmux list-windows -t "=$SESSION" -F '#W' | grep -qx "$r"; then
+        tmux new-window -d -t "=$SESSION:" -n "$r" "$SELF" run "$r"
+      fi
+      tmux set-option -w -t "=$SESSION:$r" automatic-rename off
+      tmux set-option -w -t "=$SESSION:$r" history-limit 50000
+    done
+    ;;
+  attach)
+    [ -n "${2:-}" ] && tmux select-window -t "=$SESSION:$2"
+    exec tmux attach-session -t "=$SESSION"
+    ;;
+  status)
+    for r in a b; do
+      p=$(port "$r")
+      printf '%s  %s  log=%s (%s bytes)\n' "$r" "$(readlink -f "$p")" \
+        "$LOGDIR/$r.log" "$(stat -c %s "$LOGDIR/$r.log" 2>/dev/null || echo 0)"
+    done
+    tmux list-panes -s -t "=$SESSION" -F '#W pid=#{pane_pid} cmd=#{pane_current_command}'
+    ;;
+  run)
+    p=$(port "$2")
+    # Reopen after a cable replug instead of dying.
+    while :; do
+      if [ -r "$p" ] && [ -w "$p" ]; then
+        picocom --baud "$BAUD" --databits 8 --parity n --stopbits 1 --flow n \
+          --logfile "$LOGDIR/$2.log" "$p" || true
+      else
+        echo "[$2] waiting for access to $p"
+      fi
+      sleep 1
+    done
+    ;;
+  *) sed -n '2,11s/^# \{0,1\}//p' "$SELF"; exit 2 ;;
+esac
