@@ -1,0 +1,18 @@
+[package]
+name = "mkdisk"
+version.workspace = true
+edition.workspace = true
+description = "Builds the contents of a router's disk"
+
+[lints]
+workspace = true
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+fatfs = { version = "0.3", default-features = false, features = ["std", "alloc"] }
+image = { path = "../../crates/image" }
+layout = { path = "../../crates/layout" }
+store = { path = "../../crates/store" }
+
+[dev-dependencies]
+tempfile = "3"
