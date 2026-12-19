@@ -465,7 +465,10 @@ impl<H: Host> Emmc<H> {
         }
     }
 
+    /// The only place that hands data to the controller. tools/check looks for
+    /// this function in finished programs, so it must not be inlined.
     #[cfg(feature = "emmc-write")]
+    #[inline(never)]
     fn put_block(&mut self, block: &Block) {
         for word in block.as_chunks::<4>().0 {
             self.host.write(DATA, u32::from_le_bytes(*word));

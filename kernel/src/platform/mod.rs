@@ -15,6 +15,8 @@
 //! - `read_device_tree`: take what the drivers need, while it is mapped
 //! - `Entropy`, `entropy`: a source of seeds that are fit for keys, `SEED_LEN`
 //!   bytes each. `poll` does not wait. Once ready, it says if there was a seed
+//! - `NOTE`: a page of memory that keeps its contents over a reset
+//! - `Disk`, `disk`, `CAN_WRITE`: the disk, and whether this build can write to it
 //! - `NetDevice`, `net_device`: the Ethernet driver and its instances, 0 for
 //!   the WAN and 1 for the LAN, with an interrupt number unless it is polled
 

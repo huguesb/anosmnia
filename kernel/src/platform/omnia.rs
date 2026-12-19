@@ -8,6 +8,7 @@ use arch_armv7::gic::Gic;
 use arch_armv7::{cpu, read, write};
 use core::mem::MaybeUninit;
 use hal::{Buf, NetDev};
+use plat_omnia::emmc::{self, Emmc};
 use plat_omnia::i2c::I2c;
 use plat_omnia::link::Link;
 use plat_omnia::mbus::{self, DmaWindows};
@@ -27,6 +28,7 @@ const TIMERS: usize = 0xf102_0000; // also watchdog and CPU reset
 const PMSU: usize = 0xf102_2000; // power management unit
 const ETHERNET: usize = 0xf103_0000; // eth1 (LAN) and eth2 (WAN)
 const MDIO: usize = 0xf107_2000;
+const EMMC: usize = 0xf10d_8000;
 
 pub const DEVICES: &[(usize, usize)] = &[
     (L2_CACHE, 0x1000),
@@ -38,7 +40,12 @@ pub const DEVICES: &[(usize, usize)] = &[
     (PMSU, 0x1000),
     (ETHERNET, 0x8000),
     (MDIO, 0x1000),
+    (EMMC, 0x5000),
 ];
+
+/// Next to the loader's message to the boot script. The boot loaders leave this
+/// memory alone.
+pub const NOTE: usize = 0x0010_1000;
 
 // SAFETY: the A9's own GIC and timers; mapped as part of DEVICES.
 pub static GIC: Gic = unsafe { Gic::new(PERIPH + a9::GIC_DIST, PERIPH + a9::GIC_CPU) };
@@ -174,6 +181,20 @@ unsafe fn map_boot_rom() {
         write(control(i), CONTROL);
         read(control(i));
     }
+}
+
+pub type Disk = Emmc<emmc::Omnia>;
+pub const CAN_WRITE: bool = cfg!(feature = "disk-write");
+
+/// Set up the eMMC.
+///
+/// # Safety
+/// Must be called once, with the final page tables.
+pub unsafe fn disk() -> Option<Disk> {
+    // SAFETY: the registers are mapped strongly ordered, the counter runs, and
+    // the caller promises the rest.
+    let disk = Emmc::new(unsafe { emmc::Omnia::new() });
+    disk.inspect_err(|e| crate::log!("eMMC: {e:?}")).ok()
 }
 
 /// Station addresses of the WAN and the LAN port, set by U-Boot.

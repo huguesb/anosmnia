@@ -1,10 +1,12 @@
 //! QEMU `virt` machine with a Cortex-A15.
 
-use crate::sync::Lock;
+use crate::mem::phys;
+use crate::sync::{Lock, Once};
 use arch_armv7::gic::Gic;
 use arch_armv7::{read, write};
 use core::arch::asm;
 use core::task::Poll;
+use plat_virt::blk::{self, VirtioBlk};
 use zeroize::Zeroizing;
 
 pub use super::virtio::NetDevice;
@@ -25,6 +27,9 @@ pub const DEVICES: &[(usize, usize)] = &[
     (UART0, 0x1000),
     (VIRTIO, VIRTIO_SLOTS * VIRTIO_STRIDE),
 ];
+
+/// Next to the loader's message to a boot script.
+pub const NOTE: usize = 0x43f0_1000;
 
 // SAFETY: where the machine has its GICv2; mapped as part of DEVICES.
 pub static GIC: Gic = unsafe { Gic::new(GIC_DIST, GIC_CPU) };
@@ -141,6 +146,23 @@ pub fn reset() -> ! {
 /// Must be called once, when everything the second core uses is ready.
 pub unsafe fn start_second_core() {
     firmware(0x8400_0003, [1, super::second_core_entry(), 0]);
+}
+
+pub type Disk = VirtioBlk;
+pub const CAN_WRITE: bool = cfg!(feature = "disk-write");
+static DISK: Once<blk::Memory> = Once::new(blk::Memory::new());
+
+/// Set up the first virtio disk, if there is one.
+///
+/// # Safety
+/// Must be called once.
+pub unsafe fn disk() -> Option<Disk> {
+    // SAFETY: promised by the caller.
+    let memory = unsafe { DISK.take() };
+    let address = core::ptr::from_ref(memory).addr();
+    // SAFETY: the slots are mapped as part of DEVICES, and all memory of the
+    // kernel at the same distance.
+    unsafe { VirtioBlk::new(0, memory, address - phys(address)) }
 }
 
 /// Set up the network device of the `index`th `-device` option of QEMU.

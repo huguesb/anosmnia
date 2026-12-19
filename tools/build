@@ -2,6 +2,10 @@
 # Build the services and the kernel for one platform:
 #   tools/build omnia|virt [selftest]
 # RELEASE=1 leaves out development aids (restart on console input).
+# DISK_WRITE=1 lets an omnia kernel write to the eMMC. Without it there is no code
+# for that in the image, which must stay so for a router with a system we keep.
+# IMAGE_KEYS holds the keys that may sign updates; see tools/build-loader. For virt
+# the default is the output of tools/test-keys.
 # For now the image contains the configuration. Set these, or the router stays
 # idle; they do not apply to selftest:
 #   CONFIG=FILE.toml    see crates/config
@@ -9,7 +13,7 @@
 #   ADMIN_KEY=FILE      the same for the admin protocol
 # BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
-# Produces target/kernel-<platform>[-selftest].{elf,bin}, or the same in BUILD_DIR.
+# Produces target/kernel-<platform>[-write][-selftest].{elf,bin}, or the same in BUILD_DIR.
 # Every variant has a folder of its own there: different ones can be built at the
 # same time, and one that has not changed takes no time.
 set -euo pipefail
@@ -20,6 +24,10 @@ target=armv7a-none-eabi
 features="$p"
 [ -n "${RELEASE:-}" ] || features+=",dev"
 name="kernel-$p"
+case "$p" in
+  virt) features+=",disk-write"; export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}" ;;
+  omnia) [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;
+esac
 packages=(admind dhcpc dhcpd dnsd tunnel) # add the packages of real services here
 case "${2:-}" in
   "") ;;

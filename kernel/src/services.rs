@@ -2,6 +2,7 @@
 //! checked by the compiler.
 
 use crate::queue;
+use storage::Area;
 
 #[cfg(not(feature = "selftest"))]
 #[path = "table.rs"]
@@ -36,6 +37,9 @@ pub struct Service {
     pub configured: bool,
     /// Most bytes it may have the kernel keep across its own restarts.
     pub saved: usize,
+    /// Where that is stored on the disk, if it should outlive the router's
+    /// restarts too.
+    pub stored: Option<Area>,
     /// Queue ends it may use. It refers to them by position in this list.
     pub ports: &'static [Port],
 }

@@ -2,6 +2,7 @@
 
 use super::{Endpoint, Filter, Net, Port, QueueSpec, Service, service_image};
 use abi::Interface;
+use storage::Area;
 
 const TUNNEL_REPORTS: usize = 0;
 const HANDSHAKES_IN: usize = 1;
@@ -134,6 +135,7 @@ pub const SERVICES: &[Service] = &[
         admin: false,
         configured: false,
         saved: dhcp::client::SAVED_LEN,
+        stored: None,
         ports: &[
             Port::Recv(WAN_DHCP_IN),
             Port::Recv(WAN_PROBE_ANSWERS),
@@ -154,6 +156,7 @@ pub const SERVICES: &[Service] = &[
         admin: false,
         configured: true,
         saved: SAVED_LEASES,
+        stored: Some(Area::Leases),
         ports: &[
             Port::Recv(LAN_DHCP_IN),
             Port::Recv(LAN_PROBE_ANSWERS),
@@ -178,6 +181,7 @@ pub const SERVICES: &[Service] = &[
         admin: false,
         configured: true,
         saved: 0,
+        stored: None,
         ports: &[
             Port::Recv(DNS_IN),
             Port::Recv(DNS_TCP_IN),
@@ -203,7 +207,8 @@ pub const SERVICES: &[Service] = &[
         tunnel: true,
         admin: false,
         configured: true,
-        saved: 0,
+        saved: 8,
+        stored: Some(Area::TimeMark),
         ports: &[
             Port::Recv(TUNNEL_REPORTS),
             Port::Recv(HANDSHAKES_IN),
@@ -228,6 +233,7 @@ pub const SERVICES: &[Service] = &[
         admin: true,
         configured: false,
         saved: 0,
+        stored: None,
         ports: &[
             Port::Recv(ADMIN_IN),
             Port::Recv(LEASES),
@@ -238,3 +244,4 @@ pub const SERVICES: &[Service] = &[
 ];
 
 const SAVED_LEASES: usize = 1 + config::MAX_POOL * dhcp::server::SAVED_LEASE_MAX;
+const _: () = assert!(SAVED_LEASES <= storage::LEASES_SIZE);

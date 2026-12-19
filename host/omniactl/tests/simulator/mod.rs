@@ -96,7 +96,7 @@ impl Simulator {
         let slot = region(Slot::A);
         let mut update = Update::begin(&mut disk, slot, header, &trust, None).unwrap();
         update.write(&mut disk, payload).unwrap();
-        update.finish(&mut disk, &trust).unwrap();
+        update.finish().unwrap();
 
         let shared = Arc::new(Mutex::new(Shared {
             disk,
@@ -332,10 +332,7 @@ impl Router for Kernel {
         })
     }
     fn flash_finish(&mut self) -> Result<(), Refusal> {
-        self.update(|shared, update| {
-            let trust = shared.trust;
-            update.finish(&mut shared.disk, &trust).map(|()| None)
-        })?;
+        self.update(|_, update| Ok(update.finish().map(|()| None)?))?;
         let slot = self.slot;
         let mut shared = self.shared();
         let state = shared.state().unwrap().finish_update(slot);

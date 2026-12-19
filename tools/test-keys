@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Print the two public keys that virtual routers accept, separated by a comma.
+# The first call makes them, and another key that is not accepted. The private
+# keys stay in target/test-keys and must never sign anything for a real router.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+dir="$PWD/target/test-keys"
+mkdir -p "$dir"
+exec 9>"$dir/lock"
+flock 9
+for name in one two wrong; do
+  [ -f "$dir/$name.pub" ] && continue
+  rm -f "$dir/$name.key"
+  # Without the caller's IMAGE_KEYS or SERVICE_DIR, which do not matter here.
+  cargo run -q -p omniactl -- keygen signing "$dir/$name.key" >"$dir/$name.new"
+  mv "$dir/$name.new" "$dir/$name.pub"
+done
+echo "$(cat "$dir/one.pub"),$(cat "$dir/two.pub")"

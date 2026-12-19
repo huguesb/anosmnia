@@ -46,7 +46,7 @@ const AREAS: usize = 4;
 /// Most bytes in each of them.
 const SIZES: [usize; AREAS] = [BootState::SIZE, 64, CONFIG_SIZE, LEASES_SIZE];
 pub const CONFIG_SIZE: usize = 64 << 10;
-pub const LEASES_SIZE: usize = 32 << 10;
+pub const LEASES_SIZE: usize = 96 << 10;
 /// Shortest time between two writes in microseconds. Leases change often, and
 /// writes wear out the card.
 const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 300_000_000];

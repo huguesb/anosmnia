@@ -1,11 +1,9 @@
 //! WireGuard handshakes, and the search for the other site through the hub. Data
 //! packets go through the kernel; see crate `wg` for the split.
 //!
-//! Until there is storage, the image contains the key, and the
-//! time of its build stands in for the stored handshake timestamp. A router that
-//! restarts with the same image therefore starts below timestamps it has used,
-//! and peers that remember them ignore it until they start a handshake
-//! themselves or the router has been up longer than before.
+//! For now the image contains the key. The kernel stores the mark
+//! above which no handshake timestamp has been used. Before there is one, the
+//! timestamps start at the time of the build.
 #![no_std]
 #![no_main]
 
@@ -43,10 +41,13 @@ const HUB_LOOKUP_MS: u64 = 30_000;
 
 static KEY: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/tunnel.key"));
 const BUILD_TIME: &str = env!("BUILD_TIME");
-const TEN_YEARS_S: u64 = 10 * 365 * 86_400;
+/// While a new mark is on its way to the disk, look this often.
+const MARK_MS: u64 = 5;
 
 struct Tunnel {
     handshaker: Handshaker<2>,
+    /// A mark for the handshake timestamps that is not on the disk yet.
+    new_mark: Option<u64>,
     port: u16,
     hub_port: u16,
     hub_fallback: Option<Ipv4Addr>,
@@ -69,9 +70,11 @@ fn main(mut env: Env) -> ! {
         let next = [
             tunnel.handshaker.next_deadline(),
             tunnel.lookup.as_ref().and_then(|(_, c)| c.next_poll()),
+            tunnel.new_mark.map(|_| now + MARK_MS),
         ];
         let next = next.into_iter().flatten().fold(now + CHECK_MS, u64::min);
         abi::wait(INPUTS, next);
+        tunnel.store_mark();
         tunnel.receive();
         tunnel.poll();
     }
@@ -99,8 +102,10 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         return None;
     };
     let built = BUILD_TIME.parse().expect("build time");
-    let mut timestamps = Timestamps::new(0, built);
-    timestamps.mark_stored(built + TEN_YEARS_S);
+    let stored = abi::saved(&mut [0; 8])
+        .as_array()
+        .map(|b| u64::from_le_bytes(*b));
+    let timestamps = Timestamps::new(abi::now_ms(), stored.unwrap_or(0).max(built));
 
     let hub = config
         .hub
@@ -121,6 +126,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         Handshaker::new(secret, timestamps, peers.into_iter().flatten()).expect("peers");
     let mut tunnel = Tunnel {
         handshaker,
+        new_mark: None,
         port: config.port,
         hub_port: config.hub.port,
         hub_fallback: config.hub.fallback,
@@ -141,6 +147,20 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
 }
 
 impl Tunnel {
+    /// Handshakes wait until a mark ahead of their timestamps is on the disk.
+    fn store_mark(&mut self) {
+        let timestamps = self.handshaker.timestamps();
+        if self.new_mark.is_none() {
+            self.new_mark = timestamps.mark_due(abi::now_ms());
+        }
+        if let Some(mark) = self.new_mark
+            && abi::save(&mark.to_le_bytes())
+        {
+            timestamps.mark_stored(mark);
+            self.new_mark = None;
+        }
+    }
+
     fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
         self.handshaker.set_endpoint(peer, endpoint);
         command(&Command::SetEndpoint { peer, endpoint });

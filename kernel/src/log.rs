@@ -125,14 +125,16 @@ pub fn flush() -> bool {
     ring.len > 0
 }
 
-/// Act on lines typed on the console: "reboot", "stop SERVICE", for which it
-/// calls `stop`, and in selftest builds "fault=NAME".
+/// Act on lines typed on the console: "reboot", in selftest builds "fault=NAME",
+/// and whatever `act` knows. Returns whether something was typed.
 #[cfg(feature = "dev")]
-pub fn watch_console(mut stop: impl FnMut(&[u8])) {
+pub fn watch_console(mut act: impl FnMut(&str)) -> bool {
     static LINE: Lock<([u8; 32], usize)> = Lock::new(([0; 32], 0));
     let mut guard = LINE.lock();
     let (line, len) = &mut *guard;
+    let mut typed = false;
     while let Some(b) = platform::uart_read() {
+        typed = true;
         // Anything else that is not text starts a new line, such as ^C.
         if matches!(b, b' '..=b'~') && *len < line.len() {
             line[*len] = b;
@@ -140,16 +142,15 @@ pub fn watch_console(mut stop: impl FnMut(&[u8])) {
             continue;
         }
         let text = &line[..core::mem::take(len)];
-        if text == b"reboot" {
-            emergency(format_args!("restart requested on the console"));
-            platform::reset();
+        let text = str::from_utf8(text).unwrap_or("");
+        if text == "reboot" {
+            crate::restart::restart(format_args!("requested on the console"));
         }
-        if let Some(name) = text.strip_prefix(b"stop ") {
-            stop(name);
-        }
+        act(text);
         #[cfg(feature = "selftest")]
-        crate::selftest::configure(str::from_utf8(text).unwrap_or(""));
+        crate::selftest::configure(text);
     }
+    typed
 }
 
 /// For fatal errors: print everything and then `args`, waiting for the UART.

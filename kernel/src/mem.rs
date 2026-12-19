@@ -151,8 +151,11 @@ pub unsafe fn map_devices_for_boot() {
     cpu::dsb();
 }
 
+/// Where the note for the next start is visible, uncached; see `restart`.
+pub const NOTE_WINDOW: usize = 0xe010_0000;
+
 /// Where the device tree is visible until `build`.
-const DTB_WINDOW: usize = 0xe000_0000;
+const DTB_WINDOW: usize = 0xe020_0000;
 
 /// Make the device tree readable. The result is valid until [`activate`].
 ///
@@ -221,6 +224,15 @@ pub unsafe fn build() -> [Result<Space, &'static str>; SERVICES.len()] {
     for &(addr, len) in platform::DEVICES {
         map(&mut l1.0, &mut pool, addr, addr, len, Kind::Registers);
     }
+    let note = platform::NOTE;
+    map(
+        &mut l1.0,
+        &mut pool,
+        NOTE_WINDOW,
+        note,
+        PAGE,
+        Kind::Registers,
+    );
 
     let mut pool = TablePool::new(user_l2, phys((&raw const USER_L2).addr()));
     // SAFETY: any bytes are valid. Processes only get to see them once

@@ -13,6 +13,7 @@ longer than usual is pointed out: the edit and test cycle must stay fast.
 """
 import argparse
 import concurrent.futures
+import glob
 import json
 import os
 import statistics
@@ -92,6 +93,19 @@ def host_tests(packages):
     return not failed
 
 
+def cannot_write():
+    """The kernel for a router has no code to write to its eMMC, unless built for that."""
+    tools = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
+    [nm] = glob.glob(f"{tools}/lib/rustlib/*/bin/llvm-nm")
+    found = {}
+    # The second is made for writing. It shows that the function can be found.
+    for name in ("kernel-omnia", "kernel-omnia-write"):
+        listing = subprocess.run([nm, f"{ROOT}/target/{name}.elf"], check=True, capture_output=True, text=True).stdout
+        found[name] = [s.split()[-1] for s in listing.splitlines() if "emmc" in s and "put_block" in s]
+    print(found)
+    return not found["kernel-omnia"] and bool(found["kernel-omnia-write"])
+
+
 class Run:
     """Runs steps, some at the same time, and records how long they take."""
 
@@ -139,7 +153,10 @@ def main():
     parser.add_argument("--router", choices=["a", "b"])
     parser.add_argument("--times", action="store_true")
     parser.add_argument("--host-tests", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--cannot-write", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.cannot_write:
+        sys.exit(not cannot_write())
     if args.host_tests:
         sys.exit(not host_tests(host_packages()))
     usual = history()
@@ -153,13 +170,16 @@ def main():
     # The time of the build is part of the image, so with the real one nothing would stay as it is.
     built = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
 
-    def build(name):
-        return f"build {name}", ["tools/build", *name.split()], {"BUILD_TIME": built}
+    # The same as in the builds, for the same reason.
+    keys = {"IMAGE_KEYS": subprocess.run([f"{ROOT}/tools/test-keys"], check=True, capture_output=True, text=True).stdout.strip()}
 
-    def lint(name, platform, *options):
+    def build(name, **env):
+        return f"build {name}{', writing' if env else ''}", ["tools/build", *name.split()], {"BUILD_TIME": built, **env}
+
+    def lint(name, platform, *options, **more):
         """In the folder of a build, whose lock it would only wait for elsewhere."""
         folder = f"{ROOT}/target/{platform}"
-        env = {"CARGO_TARGET_DIR": folder, "SERVICE_DIR": f"{folder}/services", "BUILD_TIME": built}
+        env = {"CARGO_TARGET_DIR": folder, "SERVICE_DIR": f"{folder}/services", "BUILD_TIME": built, **more}
         return f"lint {name}", ["cargo", "clippy", *options, *ARM, *STRICT], env
 
     programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")]
@@ -171,12 +191,15 @@ def main():
          ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
         [lint("loader omnia", "loader", "-p", "loader", "--features", "omnia"),
          lint("loader omnia, writing", "loader", "-p", "loader", "--features", "omnia,write"),
-         lint("loader virt", "loader", "-p", "loader", "--features", "virt,write")],
-        [build("omnia"),
-         lint("kernel omnia", "omnia", "-p", "kernel", "--features", "omnia"),
-         lint("services", "omnia", *programs)],
+         lint("loader virt", "loader", "-p", "loader", "--features", "virt,write", **keys)],
+        [[[build("omnia"),
+           lint("kernel omnia", "omnia", "-p", "kernel", "--features", "omnia"),
+           lint("services", "omnia", *programs)],
+          [build("omnia", DISK_WRITE="1"),
+           lint("kernel omnia, writing", "omnia-write", "-p", "kernel", "--features", "omnia,disk-write,dev")]],
+         ("kernel omnia cannot write", ["tools/check", "--cannot-write"])],
         [build("virt"),
-         [[lint("kernel virt", "virt", "-p", "kernel", "--features", "virt")],
+         [[lint("kernel virt", "virt", "-p", "kernel", "--features", "virt,disk-write,dev", **keys)],
           [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]]],
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],

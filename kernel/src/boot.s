@@ -24,6 +24,7 @@ _start:
     .word   __image_size        @ end
 1:
     mov     r4, r2              @ r4 = DTB
+    mov     r11, r1             @ r11 = what the loader says about this start
     mov     r6, #0              @ r6 = core number
     b       2f
 
@@ -172,6 +173,7 @@ high:
 
     ldr     sp, =__stack0_top
     mov     r0, r4
+    mov     r1, r11
     bl      kmain
     @ Build the frame of the first process where an exception would put it.
     ldr     sp, =__stack0_top - 72

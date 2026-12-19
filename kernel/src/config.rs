@@ -2,22 +2,14 @@
 //! They differ while a new one is on trial.
 
 use crate::net::Host;
+use crate::storage::Keeper;
 use crate::sync::Once;
 use abi::Error;
 use config::{Document, MAX_DOCUMENT};
 use router::Settings;
 
-/// Where the confirmed config is kept. For now that is only the image, so a
-/// change lasts until the router restarts.
-mod storage {
-    pub fn read() -> &'static [u8] {
-        include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"))
-    }
-
-    pub fn write(_document: &[u8]) -> Result<(), abi::Error> {
-        Ok(())
-    }
-}
+/// The document in the image, for a router that has none stored. May be empty.
+pub static IN_IMAGE: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"));
 
 type Documents = [[u8; MAX_DOCUMENT]; 3];
 
@@ -38,37 +30,47 @@ pub struct Store {
 }
 
 impl Store {
-    /// Read the stored config.
+    /// Read the stored config, or else the one in the image.
     ///
     /// # Safety
     /// Must be called once.
-    pub unsafe fn load() -> Self {
+    pub unsafe fn load(keeper: &mut Keeper) -> Self {
         // SAFETY: promised by the caller.
         let (documents, settings) = unsafe { (DOCUMENTS.take(), SETTINGS.take()) };
-        let mut lengths = [0; 3];
-        let stored = storage::read();
-        if let Some(place) = documents[0].get_mut(..stored.len()) {
-            place.copy_from_slice(stored);
-            lengths[0] = stored.len();
-        }
-        Self {
+        let mut store = Self {
             documents,
-            lengths,
+            lengths: [0; 3],
             running: 0,
             stored: 0,
             changed: false,
             settings,
+        };
+        if let Some(stored) = keeper.config() {
+            if store.begin(stored, " stored") {
+                return store;
+            }
+            keeper.refuse_config();
         }
+        if !store.begin(IN_IMAGE, " from the image") {
+            store.lengths[0] = 0;
+            log!("config: none");
+        }
+        store
+    }
+
+    /// Use this document at the start. Returns false if that is impossible.
+    fn begin(&mut self, document: &[u8], origin: &str) -> bool {
+        let Some(place) = self.documents[0].get_mut(..document.len()) else {
+            return false;
+        };
+        place.copy_from_slice(document);
+        self.lengths[0] = document.len();
+        !document.is_empty() && self.translate(0, origin).is_some()
     }
 
     /// The settings of the packet path at start.
-    pub fn settings(&mut self) -> Option<&Settings> {
-        if self.running().is_empty() {
-            log!("config: none");
-            return None;
-        }
-        self.translate(self.running)?;
-        Some(self.settings)
+    pub fn settings(&self) -> Option<&Settings> {
+        (!self.running().is_empty()).then_some(self.settings)
     }
 
     /// The document that is running. Empty if there is none.
@@ -113,7 +115,6 @@ impl Store {
 
     /// Store the document that is running.
     pub fn keep(&mut self) -> Result<(), Error> {
-        storage::write(self.running())?;
         self.stored = self.running;
         Ok(())
     }
@@ -128,11 +129,11 @@ impl Store {
     }
 
     fn switch(&mut self, to: usize, net: &mut Host) -> Result<(), Error> {
-        let same_tunnels = self.translate(to).ok_or(Error::Refused)?;
+        let same_tunnels = self.translate(to, "").ok_or(Error::Refused)?;
         if let Err(e) = net.configure(self.settings, same_tunnels) {
             log!("config: the packet path refused it: {e:?}");
             // It may have taken parts of it.
-            if self.translate(self.running).is_some() {
+            if self.translate(self.running, "").is_some() {
                 let _ = net.configure(self.settings, true);
             }
             return Err(e);
@@ -145,15 +146,17 @@ impl Store {
     /// Read a document's settings. Returns whether its tunnels are the same as
     /// in the one that is running.
     #[inline(never)] // these are large
-    fn translate(&mut self, which: usize) -> Option<bool> {
+    fn translate(&mut self, which: usize, origin: &str) -> Option<bool> {
         let read = |i: usize| Document::parse(&self.documents[i][..self.lengths[i]]);
-        let document = read(which).inspect_err(|e| log!("config: {e}")).ok()?;
+        let document = read(which)
+            .inspect_err(|e| log!("config{origin}: {e}"))
+            .ok()?;
         self.settings
             .translate(&document.config)
-            .inspect_err(|e| log!("config: {e:?}"))
+            .inspect_err(|e| log!("config{origin}: {e:?}"))
             .ok()?;
         log!(
-            "config: router {}, generation {}",
+            "config{origin}: router {}, generation {}",
             document.config.hostname,
             document.generation
         );

@@ -1,4 +1,5 @@
-use base64ct::{Base64, Encoding};
+#[path = "../crates/image/build_keys.rs"]
+mod keys;
 
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
@@ -24,17 +25,7 @@ fn main() {
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=src/boot.s");
 
-    // The public keys of those who may sign images: two, separated by a comma.
-    println!("cargo:rerun-if-env-changed=IMAGE_KEYS");
-    let keys = std::env::var("IMAGE_KEYS").ok().map(|text| {
-        let keys = text.split(',').map(|key| {
-            let bytes = Base64::decode_vec(key.trim()).expect("IMAGE_KEYS is not base64");
-            <[u8; 32]>::try_from(bytes).expect("a key has 32 bytes")
-        });
-        <[[u8; 32]; 2]>::try_from(keys.collect::<Vec<_>>()).expect("IMAGE_KEYS needs two keys")
-    });
-    let out = std::env::var("OUT_DIR").unwrap();
-    std::fs::write(format!("{out}/keys.rs"), format!("{keys:?}")).unwrap();
+    keys::write();
 
     // The absolute path of a signed image for ramboot.
     println!("cargo:rerun-if-env-changed=RAM_IMAGE");
@@ -45,5 +36,6 @@ fn main() {
         }
         Err(_) => "&[]".into(),
     };
+    let out = std::env::var("OUT_DIR").unwrap();
     std::fs::write(format!("{out}/image.rs"), image).unwrap();
 }

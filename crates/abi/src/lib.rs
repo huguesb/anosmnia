@@ -106,7 +106,7 @@
 //! | [`sys::TUNNEL_COMMAND`] | encoded `wg::Command`, length | 0, `Refused` or `Unavailable`; needs permission |
 //! | [`sys::TUNNEL_REPORT`] | peer, buffer, length | 0, `Empty` if there is no such peer; needs permission |
 //! | [`sys::PUBLISH`] | number | 0 |
-//! | [`sys::SAVE`] | state, length | 0 |
+//! | [`sys::SAVE`] | state, length | 1 if it would survive losing power as far as possible, else 0 |
 //! | [`sys::SAVED`] | buffer, capacity | length, `Empty` or `TooLong` |
 //! | [`sys::CONFIG`] | buffer, capacity | length, `Empty` or `TooLong` |
 //! | [`sys::STAGE_CONFIG`] | offset, part, length | 0 or `TooLong`; needs permission |

@@ -57,7 +57,8 @@ pub fn enable_sync_barrier() {
 pub fn stop_unused_devices() {
     const CLOCK_GATES: usize = 0x1_8220;
     // Audio, PCIe 1-3 and 0, USB 3 (two hosts, device), buffer manager, crypto,
-    // SATA 0, SD/eMMC, USB 2, XOR 0, TDM, XOR 1, SATA 1.
+    // SATA 0, USB 2, XOR 0, TDM, XOR 1, SATA 1. The eMMC controller stays on; its
+    // driver has closed its way to the memory.
     const UNUSED: u32 = 1
         | 0xf << 5
         | 7 << 9
@@ -65,7 +66,6 @@ pub fn stop_unused_devices() {
         | 1 << 14
         | 1 << 15
         | 1 << 16
-        | 1 << 17
         | 1 << 18
         | 1 << 21
         | 1 << 22

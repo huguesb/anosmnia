@@ -3,12 +3,17 @@
 
   tools/test-loader [CASE...] [--points N] [--no-build]
 
-Builds the loader with signing keys made by the first run, a small test system in
-several versions, and complete disks with host/mkdisk. The cases:
+Builds the loader, a small test system in several versions, and complete disks
+with host/mkdisk, signed with the keys of tools/test-keys. The cases:
 
   drivers     disktest writes to and reads from a virtio disk and an eMMC card
   normal      the confirmed image starts, also with the second key
   kernel      the loader starts the real kernel
+  k-update    the kernel installs an update, which is confirmed and stays
+  k-trial     the kernel ends the trial of an update that nobody confirms
+  k-config    a confirmed config is stored, and damage to it is survived
+  k-broken    the kernel runs without a disk, and with one that fails
+  k-cut       power is cut after every write of an update by the kernel
   confirm     an update is installed, confirmed, and stays after a restart
   emmc        the same on an emulated eMMC card with the router's driver
   hang        an update that hangs is ended by the watchdog and rolled back
@@ -32,15 +37,19 @@ Logs and disks of failed runs stay in target/test-loader.
 import argparse
 import base64
 import concurrent.futures
+import contextlib
+import hashlib
 import itertools
 import os
 import random
 import re
 import shutil
+import socket
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -53,6 +62,10 @@ BLOCK = 512
 # As in crates/layout and host/mkdisk.
 AREA = 262144
 STATE = AREA
+CONFIG = AREA + 4096
+# Space behind all partitions, for updates.
+SPARE = 440000
+SPARE_STEP = 8192
 # As in loader/src/platform: where the loader leaves its message, from the start of
 # the memory, and what it says to ask for rescue.
 MESSAGE = 0x3f00000
@@ -78,27 +91,22 @@ def run(*command, env=None):
 
 
 class Images:
-    """Signing keys, and signed images made for one run of the tests."""
+    """Signed images, made for one run of the tests."""
 
     def __init__(self, build):
         self.dir = f"{WORK}/images"
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         run("cargo", "build", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "omniactl", "-p", "mkdisk")
-        # The loader contains them: with others it would have to be built again.
-        os.makedirs(KEYS, exist_ok=True)
-        self.keys = {}
-        for name in ("one", "two", "wrong"):
-            path = f"{KEYS}/{name}.key"
-            make = ("pubkey",) if os.path.exists(path) else ("keygen", "signing")
-            self.keys[name] = run(f"{ROOT}/target/debug/omniactl", *make, path)
-        trusted = f"{self.keys['one']},{self.keys['two']}"
-        run(f"{ROOT}/tools/build-loader", "virt", env={"IMAGE_KEYS": trusted})
+        self.keys = f"{ROOT}/target/test-keys"
+        run(f"{ROOT}/tools/build-loader", "virt")
         if build:
             run(f"{ROOT}/tools/build", "virt")
         with open(f"{ROOT}/target/testsystem-virt.bin", "rb") as f:
             self.system = f.read()
         check(self.system.count(b"TRIAL-ACTION-IS:") >= 1, "no place for the action")
+        with open(f"{ROOT}/target/kernel-virt.bin", "rb") as f:
+            self.kernel = f.read()
 
     def sign(self, payload, version, key="one", platform="virt"):
         fd, source = tempfile.mkstemp(dir=self.dir)
@@ -106,7 +114,7 @@ class Images:
             f.write(payload)
         out = source + ".img"
         run(f"{ROOT}/target/debug/omniactl", "image", "sign", "--platform", platform,
-            "--version", version, "--signing-key", f"{KEYS}/{key}.key", source, out)
+            "--version", version, "--signing-key", f"{self.keys}/{key}.key", source, out)
         os.unlink(source)
         return out
 
@@ -144,18 +152,26 @@ class Machine:
     """QEMU, starting the loader as U-Boot would after each reset."""
 
     def __init__(self, log, disk, update=None, card=False, program="loader-virt.bin",
-                 watchdog=True, cores=1, node=None, extra=()):
+                 watchdog=True, cores=1, node=None, extra=(), console=False):
         self.log_path = log
         open(log, "w").close()
+        self.console = socket.socket(socket.AF_UNIX) if console else None
+        path = f"/tmp/test-loader-{os.getpid()}-{id(self)}"  # short enough for a socket
+        serial = ["-serial", f"file:{log}"]
+        if console:
+            serial = ["-chardev", f"socket,id=c,path={path},server=on,wait=off,logfile={log}", "-serial", "chardev:c"]
         command = [
             "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256M",
-            "-smp", str(cores), "-display", "none", "-monitor", "none", "-serial", f"file:{log}",
+            "-smp", str(cores), "-display", "none", "-monitor", "none", *serial,
             "-global", "virtio-mmio.force-legacy=false", "-kernel", f"{ROOT}/target/{program}", *extra,
         ]
         if watchdog:
             command += ["-device", "i6300esb", "-action", "watchdog=reset"]
-        command += ["-blockdev", node or f"driver=raw,node-name=disk,file.driver=file,file.filename={disk}"]
-        if card:
+        if disk or node:
+            command += ["-blockdev", node or f"driver=raw,node-name=disk,file.driver=file,file.filename={disk}"]
+        if not disk and not node:
+            pass
+        elif card:
             command += ["-device", "sdhci-pci,sd-spec-version=3", "-device", "emmc,drive=disk"]
         else:
             command += ["-device", "virtio-blk-device,drive=disk"]
@@ -163,6 +179,24 @@ class Machine:
             command += ["-blockdev", f"driver=raw,node-name=update,read-only=on,file.driver=file,file.filename={update}",
                         "-device", "virtio-blk-device,drive=update"]
         self.process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+        while console:
+            try:
+                self.console.connect(path)
+                os.unlink(path)
+                # Few unread bytes are enough to stop the machine.
+                threading.Thread(target=self.drain, daemon=True).start()
+                break
+            except (FileNotFoundError, ConnectionRefusedError):
+                check(self.process.poll() is None, "QEMU did not start")
+                time.sleep(0.01)
+
+    def drain(self):
+        with contextlib.suppress(OSError):
+            while self.console.recv(4096):
+                pass
+
+    def type(self, line):
+        self.console.sendall(line.encode() + b"\n")
 
     def __enter__(self):
         return self
@@ -240,15 +274,147 @@ def normal(t):
     return re.search(r"starting slot A.*", log)[0]
 
 
+def kernel_disk(t, *versions, config=False):
+    """A disk with the kernel in slot A, and more versions of it behind all partitions."""
+    signed = [t.images.sign(t.images.kernel, v) for v in ("1.0.0", *versions)]
+    disk = t.disk(signed[0])
+    for i, path in enumerate(signed[1:]):
+        with open(path, "rb") as f:
+            patch(disk, SPARE + i * SPARE_STEP, f.read())
+    return disk
+
+
+def boot_kernel(t, disk, name, options="healthy=1", **more):
+    # Two disks would confuse nobody, but the loader takes the first.
+    return t.boot(disk, name, watchdog=False, cores=2, console=True, extra=("-append", options), **more)
+
+
+def healthy(log):
+    check("PANIC" not in log and "FAULT" not in log, "the kernel failed")
+    check(not re.search(r"service \S+ failed", log), "a service failed")
+
+
 def kernel(t):
-    with open(f"{ROOT}/target/kernel-virt.bin", "rb") as f:
-        image = t.images.sign(f.read(), "0.1.0")
-    with t.boot(t.disk(image), watchdog=False, cores=2) as m:
+    with boot_kernel(t, kernel_disk(t), "log") as m:
+        log = m.wait("all is well")
+        healthy(log)
+        check(starts(log) == "A" and "version 1.0.0 in slot A\n" in log, "wrong version or slot")
+        check("last start: power on" in log, "no reason for the start")
+        m.type("reboot")
+        log = m.wait("all is well.*(\n.*)*all is well")
+        check(re.search(r"last start: a restart after \d+ s: requested on the console", log), "wrong reason")
+    return re.search(r"kernel 0.*", log)[0]
+
+
+def k_update(t):
+    disk = kernel_disk(t, "2.0.0", "0.9.0")
+    with boot_kernel(t, disk, "update") as m:
+        m.wait("all is well")
+        m.type(f"update {SPARE + SPARE_STEP}")
+        m.wait("update: Older")
+        m.type(f"update {SPARE + SPARE_STEP + 1}")
+        m.wait(r"update: Image\(NotAnImage\)")
+        m.type(f"update {SPARE}")
+        took = re.search(r"update: Ready after .*", m.wait("update: Ready"))[0]
+        m.type("reboot")
+        m.wait("version 2.0.0 in slot B, on trial")
+        m.type("storage")
+        check("trial true" in m.wait("trial (true|false)"), "not on trial")
+        m.type(f"update {SPARE}")
+        m.wait("update: OnTrial")
+        m.type("confirm")
+        m.wait(r"confirm: Ok")
+        time.sleep(0.3)
+        healthy(m.log())
+    with boot_kernel(t, disk, "after") as m:
+        log = m.wait("all is well")
+        check("version 2.0.0 in slot B\n" in log and starts(log) == "B", "not kept")
+        healthy(log)
+    return took
+
+
+def k_trial(t):
+    disk = kernel_disk(t, "2.0.0")
+    with boot_kernel(t, disk, "trial", "healthy=1 trial=3") as m:
+        m.wait("packets are handled by")
+        m.type(f"update {SPARE}")
+        m.wait("update: Ready")
+        m.type("reboot")
+        m.wait("version 2.0.0 in slot B, on trial")
+        log = m.wait("version 1.0.0 in slot A(\n.*)*version 1.0.0 in slot A")
+        check(starts(log) == "ABA", f"started {starts(log)}")
+        check("nobody has confirmed this system" in log.split("starting slot A")[-1], "no reason")
+    return "back to the old version"
+
+
+def config_file(t, name):
+    """A config with this host name, as the image contains it."""
+    source = open(f"{ROOT}/crates/config/example.toml").read()
+    path = f"{t.dir}/config.toml"
+    with open(path, "w") as f:
+        f.write(re.sub(r'(?m)^hostname = .*', f'hostname = "{name}"', source, count=1))
+    run("cargo", "run", "-q", "--release", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "config",
+        "--example", "pack", "--", path, path + ".bin")
+    with open(path + ".bin", "rb") as f:
+        return f.read()
+
+
+def record(sequence, data):
+    """As in crates/store."""
+    prefix = b"OREC" + struct.pack("<IQ", len(data), sequence)
+    return (prefix + hashlib.sha256(prefix + data).digest()).ljust(BLOCK, b"\0") + data
+
+
+def k_config(t):
+    disk = kernel_disk(t)
+    old, new = config_file(t, "older"), config_file(t, "newer")
+    patch(disk, CONFIG, record(1, old))
+    patch(disk, CONFIG + 4096, record(2, new))
+    def router(name):
+        with boot_kernel(t, disk, name) as m:
+            log = m.wait("packets are handled by")
+        healthy(log)
+        return re.search(r"config.*", log)[0]
+    check(router("both") == "config stored: router newer", "not the latest")
+    patch(disk, CONFIG + 4096 + 1, b"x")
+    check(router("one") == "config stored: router older", "not the older one")
+    patch(disk, CONFIG, b"x")
+    check(router("none") == "config: none", "not the one from the image")
+    # One that is intact, but no use to this version.
+    patch(disk, CONFIG, record(3, b"from the future"))
+    with boot_kernel(t, disk, "future") as m:
+        m.wait("config stored: ")
+        time.sleep(2)
+        check("all is well" not in m.log(), "a system that cannot read its config is not healthy")
+    patch(disk, CONFIG, bytes(BLOCK))
+    return "latest, older, none"
+
+
+def k_broken(t):
+    disk = kernel_disk(t, "2.0.0")
+    with t.boot(None, "without", watchdog=False, cores=2, console=True, program="kernel-virt.bin",
+                extra=("-append", "healthy=1")) as m:
         log = m.wait("packets are handled by")
         time.sleep(1)
-        log = m.log()
-        check(starts(log) == "A" and "PANIC" not in log and "FAULT" not in log, "the kernel failed")
-    return re.search(r"kernel 0.*", log)[0]
+        healthy(log)
+
+    def node(kind, *blocks):
+        text = f"driver=blkdebug,node-name=disk,image.driver=file,image.filename={disk}"
+        for i, block in enumerate(blocks):
+            text += (f",inject-error.{i}.event=none,inject-error.{i}.iotype={kind},"
+                     f"inject-error.{i}.errno=5" + (f",inject-error.{i}.sector={block}" if block else ""))
+        return text
+    # Every write fails, or those to the new image.
+    for name, blocks in (("all", [None]), ("one", [SLOTS["B"] + 100])):
+        with boot_kernel(t, disk, name, node=node("write", *blocks)) as m:
+            m.wait("packets are handled by")
+            m.type(f"update {SPARE}")
+            m.wait(r"update: Failed\(Disk\)")
+            m.type("storage")
+            log = m.wait("failures: ")
+            healthy(m.wait("all is well"))
+            check(re.search(r"failures: [1-9]", log), "the status does not show it")
+    return "routes without a disk and with a broken one"
 
 
 def confirm(t, card=False):
@@ -449,24 +615,28 @@ def recorded_writes(path):
     return out
 
 
-def cut(t, action, points):
-    base = t.disk(t.images.test_system("1.0.0"))
-    update = t.images.test_system("2.0.0", action)
-    end = "system 2.0.0 idle" if action == "confirm" else "system 1.0.0 idle"
+def record_writes(t, base, boot, until):
+    """All writes and flushes from the start of a machine to its end."""
     disk = copy(base, f"{t.dir}/recorded")
     log_file = f"{t.dir}/writes"
     open(log_file, "w").close()
     node = (f"driver=blklogwrites,node-name=disk,file.driver=file,file.filename={disk},"
             f"log.driver=file,log.filename={log_file}")
-    with t.boot(disk, "recording", update=update, node=node) as m:
-        m.wait(end)
+    with boot(disk, "recording", node=node) as m:
+        until(m)
         time.sleep(0.3)
     writes = recorded_writes(log_file)
     replay = copy(base, f"{t.dir}/replayed")
     for write in filter(None, writes):
         patch(replay, *write)
     check(run("cmp", disk, replay) == "", "the recording is not complete")
+    os.unlink(disk)
+    os.unlink(replay)
+    return writes
 
+
+def cut_everywhere(writes, points, after):
+    """The results of after(steps, lost) for a cut after every step, or some of them."""
     chosen = range(len(writes) + 1)
     if points and points < len(chosen):
         # Always near the ends, where the boot state changes.
@@ -475,23 +645,12 @@ def cut(t, action, points):
     # Right after a flush there is nothing to lose.
     jobs = [(n, lost) for n in chosen for lost in (False, True)
             if not lost or (n > 0 and writes[n - 1] is not None)]
-    kept = []
     with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() // 2)) as pool:
-        for result in pool.map(lambda job: after_cut(t, base, update, action, writes, *job), jobs):
-            kept.append(result)
-    os.unlink(disk)
-    os.unlink(replay)
-    new = kept.count("2.0.0")
-    if action == "confirm":
-        check(0 < new, "the update never survived")
-    else:
-        check(new == 0, "a bad update was kept")
-    return (f"{len(jobs)} cuts in {len(writes)} writes and flushes: ended with the new version "
-            f"{new} times, with the old one {len(kept) - new} times, always booted")
+        return list(pool.map(lambda job: after(*job), jobs))
 
 
-def after_cut(t, base, update, action, writes, n, lost):
-    """Boot what is on the disk if power is cut after n steps."""
+def cut_disk(t, base, writes, n, lost):
+    """What is on the disk if power is cut after n steps."""
     name = f"cut{n}{'-lost' if lost else ''}"
     disk = copy(base, f"{t.dir}/{name}.disk")
     done = writes[:n]
@@ -511,6 +670,27 @@ def after_cut(t, base, update, action, writes, n, lost):
                     data = data[:choice.randrange(len(data))]
             f.seek(block * BLOCK)
             f.write(data)
+    return name, disk
+
+
+def cut(t, action, points):
+    base = t.disk(t.images.test_system("1.0.0"))
+    update = t.images.test_system("2.0.0", action)
+    end = "system 2.0.0 idle" if action == "confirm" else "system 1.0.0 idle"
+    writes = record_writes(t, base, lambda *a, **o: t.boot(*a, update=update, **o), lambda m: m.wait(end))
+    kept = cut_everywhere(writes, points, lambda *at: after_cut(t, base, update, action, writes, *at))
+    new = kept.count("2.0.0")
+    if action == "confirm":
+        check(0 < new, "the update never survived")
+    else:
+        check(new == 0, "a bad update was kept")
+    return (f"{len(kept)} cuts in {len(writes)} writes and flushes: ended with the new version "
+            f"{new} times, with the old one {len(kept) - new} times, always booted")
+
+
+def after_cut(t, base, update, action, writes, n, lost):
+    """Boot what is on the disk if power is cut after n steps."""
+    name, disk = cut_disk(t, base, writes, n, lost)
     try:
         with t.boot(disk, name, update=update) as m:
             log = m.wait("idle")
@@ -531,6 +711,56 @@ def after_cut(t, base, update, action, writes, n, lost):
     os.unlink(disk)
     os.unlink(f"{t.dir}/{name}")
     return version
+
+
+def k_cut(t, points):
+    """The kernel stores its config, installs an update and is confirmed."""
+    config = f"{ROOT}/crates/config/example.toml"
+    before = f"{t.dir}/kernel-virt.bin"
+    shutil.copy(f"{ROOT}/target/kernel-virt.bin", before)
+    try:
+        run(f"{ROOT}/tools/build", "virt", env={"CONFIG": config})
+        with open(f"{ROOT}/target/kernel-virt.bin", "rb") as f:
+            t.images.kernel = f.read()
+    finally:
+        shutil.copy(before, f"{ROOT}/target/kernel-virt.bin")
+    base = kernel_disk(t, "2.0.0")
+
+    def use(m):
+        m.wait("all is well")
+        m.type("keep")
+        m.wait("keep: Ok")
+        m.type(f"update {SPARE}")
+        m.wait("update: Ready")
+        m.type("reboot")
+        m.wait("version 2.0.0 in slot B, on trial")
+        m.type("confirm")
+        m.wait("confirm: Ok")
+
+    writes = record_writes(t, base, lambda *a, **o: boot_kernel(t, *a, **o), use)
+
+    def after(n, lost):
+        name, disk = cut_disk(t, base, writes, n, lost)
+        where = f"after {n} steps{', some lost' if lost else ''}"
+        with boot_kernel(t, disk, name, "") as m:
+            log = m.wait("packets are handled by")
+        healthy(log)
+        check(len(starts(log)) == 1 and "rescue" not in log, f"{where}: did not boot at once")
+        version = re.search(r"version (\S+) in slot", log)
+        origin = re.search(r"config (stored|from the image): router", log)
+        check(version and origin, f"{where}: no version or no config")
+        os.unlink(disk)
+        os.unlink(f"{t.dir}/{name}")
+        return n, version[1], origin[1], "on trial" in log
+
+    results = cut_everywhere(writes, points or 150, after)
+    check(results[0][1:] == ("1.0.0", "from the image", False), f"at first {results[0]}")
+    check(results[-1][1:] == ("2.0.0", "stored", False), f"in the end {results[-1]}")
+    stored = [r[2] == "stored" for r in results]
+    check(stored == sorted(stored), "a stored config was lost")
+    new = [r for r in results if r[1] == "2.0.0"]
+    return (f"{len(results)} cuts in {len(writes)} writes and flushes: {len(new)} times the new version, "
+            f"{sum(r[3] for r in new)} of them on trial; always booted, with a config")
 
 
 def kill(t, disks=10, rounds=6):
@@ -561,6 +791,11 @@ CASES = {
     "drivers": drivers,
     "normal": normal,
     "kernel": kernel,
+    "k-update": k_update,
+    "k-trial": k_trial,
+    "k-config": k_config,
+    "k-broken": k_broken,
+    "k-cut": None,
     "confirm": confirm,
     "emmc": lambda t: confirm(t, card=True),
     "hang": lambda t: rollback(t, "hang"),
@@ -578,7 +813,7 @@ CASES = {
 }
 
 
-LONG = ("hang", "slow", "cut", "cut-panic", "kill")
+LONG = ("hang", "slow", "cut", "cut-panic", "kill", "k-cut")
 
 
 def main():
@@ -593,6 +828,7 @@ def main():
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
     CASES["cut"] = lambda t: cut(t, "confirm", args.points)
+    CASES["k-cut"] = lambda t: k_cut(t, args.points)
     CASES["cut-panic"] = lambda t: cut(t, "panic", args.points)
     os.makedirs(WORK, exist_ok=True)
     images = Images(not args.no_build)
@@ -609,14 +845,14 @@ def main():
 
     names = args.cases or [n for n in CASES if not (args.short and n in LONG)]
     # These use many processes.
-    alone = [n for n in names if n in ("cut", "cut-panic", "kill")]
+    alone = [n for n in names if n in ("cut", "cut-panic", "kill", "k-cut")]
     failed = 0
 
     def report(name, result):
         nonlocal failed
         ok, text, seconds = result
         failed += not ok
-        if ok:
+        if ok and not os.environ.get("KEEP"):
             shutil.rmtree(f"{WORK}/{name}", ignore_errors=True)
         print(f"{'ok    ' if ok else 'FAILED'} {seconds:6.1f} s  {name}: {text}", flush=True)
 

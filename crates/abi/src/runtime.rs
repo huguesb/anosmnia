@@ -224,9 +224,14 @@ pub fn publish(number: u32) {
 /// Have the kernel keep `state` for this service when it is restarted. It
 /// replaces what was saved before, and may not exceed the size in the service
 /// table.
-pub fn save(state: &[u8]) {
+///
+/// For some services the state is also written to the disk, after a while. Returns
+/// whether that is done; to ask again, save the same state again. A disk that does
+/// not work also counts as done, because waiting would not help.
+pub fn save(state: &[u8]) -> bool {
+    let args = [state.as_ptr() as u32, state.len() as u32, 0, 0];
     // SAFETY: the kernel only reads the bytes.
-    unsafe { call(sys::SAVE, [state.as_ptr() as u32, state.len() as u32, 0, 0]) };
+    unsafe { call(sys::SAVE, args) }.0 != 0
 }
 
 /// Read back what an earlier life of this service has saved. Empty if there is

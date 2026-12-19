@@ -11,13 +11,16 @@ use crate::net::Host;
 use crate::platform;
 use crate::queue::Queue;
 use crate::random::{self, Seeder};
+use crate::restart;
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
+use crate::storage::Keeper;
 use abi::image::STACK_TOP;
 use abi::{
     ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, REASON_LEN, ServiceState, ServiceStatus, sys,
 };
 use arch_armv7::{cpu, mmu};
 use core::fmt::Write;
+use storage::Area;
 
 /// The most CPU time between two waits. The tests have services that hang, and
 /// use much less so that they can run often.
@@ -145,11 +148,24 @@ struct Process {
     reason: Reason,
     /// What the service wants to find after a restart, and its length.
     saved: (&'static mut [u8], usize),
+    /// Whether that still has to be handed to the storage.
+    unstored: bool,
 }
 
 impl Process {
-    fn new(index: usize, space: Result<Space, &'static str>, saved: &'static mut [u8]) -> Self {
+    fn new(
+        index: usize,
+        space: Result<Space, &'static str>,
+        saved: &'static mut [u8],
+        keeper: &Keeper,
+    ) -> Self {
         let service = &SERVICES[index];
+        // From before the router was restarted.
+        let stored = service.stored.map_or(&[][..], |area| keeper.saved(area));
+        let len = saved.get_mut(..stored.len()).map_or(0, |to| {
+            to.copy_from_slice(stored);
+            stored.len()
+        });
         if let Err(reason) = space {
             log!("service {} cannot run: {reason}", service.name);
         }
@@ -176,7 +192,8 @@ impl Process {
             log_dropped: 0,
             published: 0,
             reason: Reason([0; REASON_LEN], 0),
-            saved: (saved, 0),
+            saved: (saved, len),
+            unstored: false,
         }
     }
 
@@ -242,7 +259,9 @@ impl Process {
         self.failures += 1;
         self.failures_ever = self.failures_ever.wrapping_add(1);
         self.published = 0;
-        if self.failures >= DISCARD_AFTER {
+        // The state may be the reason. The time mark cannot be, and without it
+        // the tunnels would not come up.
+        if self.failures >= DISCARD_AFTER && self.service.stored != Some(Area::TimeMark) {
             self.saved.1 = 0;
         }
         self.state = State::Failed(now + delay * 1000);
@@ -332,6 +351,7 @@ pub struct Kernel {
     net: Host,
     store: Store,
     seeder: Seeder,
+    keeper: Keeper,
     /// The process whose registers are in the CPU.
     current: Option<usize>,
     /// Whether that process entered the kernel by a system call.
@@ -352,6 +372,7 @@ impl Kernel {
         net: Host,
         store: Store,
         seeder: Seeder,
+        keeper: Keeper,
     ) -> Self {
         let mut i = 0;
         let now = platform::now_us();
@@ -359,12 +380,18 @@ impl Kernel {
             processes: spaces.map(|space| {
                 i += 1;
                 let saved = saved.split_off_mut(..SERVICES[i - 1].saved);
-                Process::new(i - 1, space, saved.expect("sized for all services"))
+                Process::new(
+                    i - 1,
+                    space,
+                    saved.expect("sized for all services"),
+                    &keeper,
+                )
             }),
             queues,
             net,
             store,
             seeder,
+            keeper,
             current: None,
             called: false,
             uncharged: now,
@@ -546,6 +573,14 @@ impl Kernel {
             }
             event = now;
         }
+        for p in &mut self.processes {
+            if p.unstored
+                && let Some(area) = p.service.stored
+            {
+                p.unstored = !self.keeper.save(area, &p.saved.0[..p.saved.1]);
+            }
+        }
+        event = event.min(self.keeper.poll(now));
 
         if now >= self.next_check {
             self.next_check = now + 1_000_000;
@@ -554,12 +589,16 @@ impl Kernel {
         event = event.min(self.next_check);
 
         #[cfg(feature = "dev")]
-        crate::log::watch_console(|name| {
-            let found = |p: &&mut Process| p.service.name.as_bytes() == name;
+        if crate::log::watch_console(|line| {
+            let name = line.strip_prefix("stop ");
+            let found = |p: &&mut Process| Some(p.service.name) == name;
             if let Some(p) = self.processes.iter_mut().find(found) {
                 p.fail(Failure::Exit(b"stopped on the console"), now);
             }
-        });
+            self.keeper.command(line);
+        }) {
+            event = event.min(now + 1_000); // there may be more
+        }
         if crate::log::flush() {
             event = event.min(now + 1_000);
         }
@@ -568,6 +607,8 @@ impl Kernel {
 
     /// Once a second: report drops, and service the watchdog if all is well.
     fn check(&mut self, now: u64) {
+        let fails = |p: &Process| matches!(p.state, State::Failed(_) | State::Unusable);
+        self.keeper.check(now, !self.processes.iter().any(fails));
         for p in &mut self.processes {
             let dropped = core::mem::take(&mut p.log_dropped);
             if dropped > 0 {
@@ -624,6 +665,7 @@ impl Kernel {
             &mut self.queues,
             &mut self.net,
             &mut self.store,
+            &self.keeper,
             status,
             now,
         ) {
@@ -641,6 +683,7 @@ fn system_call(
     queues: &mut [Queue; QUEUES.len()],
     net: &mut Host,
     store: &mut Store,
+    keeper: &Keeper,
     status: Option<ServiceStatus>,
     now: u64,
 ) -> Result<Outcome, &'static str> {
@@ -725,8 +768,7 @@ fn system_call(
             Ok(Outcome::Done)
         }
         sys::REBOOT if p.service.reboot => {
-            crate::log::emergency(format_args!("restart requested by {}", p.service.name));
-            platform::reset()
+            restart::restart(format_args!("requested by {}", p.service.name))
         }
         sys::RANDOM => {
             if a1 > MAX_RANDOM as u32 {
@@ -765,10 +807,13 @@ fn system_call(
         sys::SAVE => {
             let state = space.readable(a0, a1).ok_or(BAD_POINTER)?;
             let (room, len) = &mut p.saved;
+            let is_new = *state != room[..*len];
             let to = room.get_mut(..state.len()).ok_or("length")?;
             to.copy_from_slice(state);
             *len = state.len();
-            Ok(Outcome::Return(0))
+            p.unstored |= is_new;
+            let safe = p.service.stored.is_none_or(|a| keeper.is_safe(a, state));
+            Ok(Outcome::Return(safe.into()))
         }
         sys::SAVED => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;

@@ -14,9 +14,11 @@ mod platform;
 mod process;
 mod queue;
 mod random;
+mod restart;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod services;
+mod storage;
 mod sync;
 
 use arch_armv7::cpu;
@@ -85,12 +87,14 @@ fn read_device_tree(phys: usize) {
     selftest::check_lock();
     #[cfg(feature = "selftest")]
     selftest::configure(tree.prop_str("chosen", "bootargs").unwrap_or(""));
+    #[cfg(feature = "dev")]
+    storage::configure(tree.prop_str("chosen", "bootargs").unwrap_or(""));
 }
 
 /// Set everything up. Runs on the boot page table until the final ones are
-/// ready. `dtb` is a physical address.
+/// ready. `dtb` is a physical address, and `started` comes from our loader.
 #[unsafe(no_mangle)]
-extern "C" fn kmain(dtb: usize) {
+extern "C" fn kmain(dtb: usize, started: usize) {
     // SAFETY: this is the start of the first core; each step is done once and
     // in the order the functions ask for.
     let kernel = unsafe {
@@ -124,9 +128,10 @@ extern "C" fn kmain(dtb: usize) {
         });
         let mut seeder = random::Seeder::new(platform::entropy());
         seeder.poll(platform::now_us());
-        let mut store = config::Store::load();
+        let mut keeper = storage::Keeper::open(started);
+        let store = config::Store::load(&mut keeper);
         let net = net::Host::start(store.settings());
-        Kernel::new(spaces, SAVED.take(), queues, net, store, seeder)
+        Kernel::new(spaces, SAVED.take(), queues, net, store, seeder, keeper)
     };
     // SAFETY: nothing uses the cell before this returns.
     unsafe { *KERNEL.0.get() = Some(kernel) };
@@ -166,6 +171,10 @@ extern "C" fn kernel_fault(frame: &Frame, kind: u32) -> ! {
     } else {
         ""
     };
+    restart::note(
+        restart::Kind::Failed,
+        format_args!("{what}{fault}, pc={:#010x}", frame.pc),
+    );
     // They may hold parts of keys, so only development builds show them.
     let registers = cfg!(feature = "dev").then_some(frame.r);
     log::emergency(format_args!(
@@ -183,6 +192,7 @@ extern "C" fn kernel_fault(frame: &Frame, kind: u32) -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
+    restart::note(restart::Kind::Failed, format_args!("{info}"));
     log::emergency(format_args!(
         "KERNEL PANIC on core {}: {info}",
         cpu::core_id()

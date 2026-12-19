@@ -1,4 +1,8 @@
+#[path = "../crates/image/build_keys.rs"]
+mod keys;
+
 fn main() {
+    keys::write();
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     // Physical load address, its distance to the virtual address, and the
     // Cortex-A9 private peripheral base (0 on other cores).
