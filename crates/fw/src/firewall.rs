@@ -1005,7 +1005,9 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         let (peer, own) = (self.direct.peer?, self.port(d.wan)?.addr?.0);
         let hop = |a: Ipv4Addr| self.routes.lookup(a)?.hop(a);
         let (out, back) = (hop(peer)?, hop(d.local.0)?);
-        if out.iface != d.wan || back.iface == d.wan {
+        // The hub tells us where the peer is. Packets of this flow do not go
+        // through `plan`, so what holds there has to be checked here.
+        if out.iface != d.wan || back.iface == d.wan || self.is_foreign(d.wan, peer) {
             return None;
         }
         let key = |src: Ipv4Addr, sport, dst: Ipv4Addr, dport| Key {

@@ -221,7 +221,7 @@ Each router has one key pair and one UDP port, with two peers. This keeps the en
 
 ### 6.1.1 NAS replication
 
-Backup replication between the two sites already runs in its own WireGuard tunnel between the NAS devices. Sending it through the site tunnel would encrypt it twice and reduce its packet size. Instead, a config rule names that one UDP flow (NAS address and port at each end). The router sends it directly to the other site's current WAN address, and the other router restores the original addresses, so neither NAS changes its configuration. Only packets from the other site's current WAN address match. If the direct path is not available, the flow uses the site tunnel.
+Backup replication between the two sites already runs in its own WireGuard tunnel between the NAS devices. Sending it through the site tunnel would encrypt it twice and reduce its packet size. Instead, a config rule names that one UDP flow (NAS address and port at each end). The router sends it directly to the other site's current WAN address, and the other router restores the original addresses, so neither NAS changes its configuration. Only packets from the other site's current WAN address match. If the direct path is not available, the flow uses the site tunnel. That is also so if the hub names a private address for the other site which is not in `private.wan`.
 
 This makes replication plain packet forwarding for the routers. The site tunnel's own speed is still a priority for all other traffic.
 

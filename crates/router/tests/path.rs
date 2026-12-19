@@ -1061,3 +1061,24 @@ fn a_lease_does_not_open_the_wan_for_the_other_site() {
         assert!(a.io.sent.is_empty(), "sent with a lease of /{prefix}");
     }
 }
+
+/// The direct path does not go through the rules, but private addresses need
+/// the same permission there.
+#[test]
+fn the_direct_path_does_not_go_to_private_addresses() {
+    let mut config = config(1);
+    for allowed in [false, true] {
+        if allowed {
+            config.private.wan = Some([net("10.200.0.0/24")].into_iter().collect());
+        }
+        let mut a = site_with(1, &config);
+        a.install(SITE_PEER, Role::Initiator, [1, 2], "10.200.0.1:51900");
+        for _ in 0..20 {
+            a.now += 100;
+            a.poll();
+            a.answer_arp();
+        }
+        let to: Vec<_> = a.io.sent.iter().map(|(_, f)| describe(&f[14..])).collect();
+        assert_eq!(!to.is_empty(), allowed, "sent {to:?}");
+    }
+}
