@@ -76,7 +76,7 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 
 ## The first start
 
-`FIRST.toml` is the router's config with the admin's SSH key: the line from `~/.ssh/id_ed25519.pub`. Ed25519 and ECDSA P-256 work, RSA and keys on security keys do not. Without it nobody can log in. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
+`FIRST.toml` is the router's config with the admin's SSH key: the line from `~/.ssh/id_ed25519.pub`. Ed25519 and ECDSA P-256 work, RSA and keys on security keys do not. Without it nobody can log in. Give each computer a key of its own and a name in `[[admin.key]]`; the log and `omniactl status` show it. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
 
 At its first start the router makes its own keys and prints the public ones on the serial console:
 

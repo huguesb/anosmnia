@@ -427,9 +427,9 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 
 | Request | Role | |
 |---|---|---|
-| `GET /status`, `/leases`, `/keys` | read | JSON. The status has version, slot, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state and services |
+| `GET /status`, `/leases`, `/keys` | read | JSON. The status has version, slot, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state, services, who is connected and who applied the config |
 | `GET /logs`, `/config` | read | Text. The config as it was written, with its generation in a header; it has no secrets |
-| `PUT /config?seconds=N` | admin | Starts a trial (section 7). The body is what `omniactl config pack --generation N FILE` prints |
+| `PUT /config?seconds=N`, `&without_me=1` | admin | Starts a trial (section 7). Without the second field, a config is refused in which the client's key is no administrator any more (section 9.2). The body is what `omniactl config pack --generation N FILE` prints |
 | `POST /config/confirm?hash=H`, `&force=1` | admin | Over a new connection. curl makes one each time |
 | `POST /config/revert` | admin | |
 | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2) |
@@ -450,9 +450,17 @@ The HTTP parser is our own, small and without allocation. It takes at most 4 KiB
 
 ```toml
 [[admin.key]]
+name = "laptop"
 ssh = "ssh-ed25519 AAAA... me@laptop"
 role = "admin"
 ```
+
+There is room for eight keys, one for each computer, so one that is lost can be removed without the others. The names appear in two places:
+
+- **The log** says who is there, from which address, and who asks for which change. curl makes a connection for each request, so whoever comes back within ten minutes gets no new line.
+- **The status** lists who is connected, and who applied the config that runs or is on trial. The router remembers that for a trial even if the admin service fails, but for a stored config only until that service starts again. The log has it too, also only in memory.
+
+**Removing a key** ends its connections as soon as the config runs, once the answer has been sent. A config in which the key that sends it is no administrator is refused, so that nobody locks himself out by mistake. Whoever wants that says `omniactl config apply FILE --confirm-with OTHER-KEY`. The router then takes the config, and `omniactl` confirms it with the other key, which shows that somebody can still get in. If that fails, the old config returns. With curl it is `?without_me=1`, and the confirm needs the other key in any case.
 
 The client shows a self-signed certificate. The router looks only at its public key and refuses keys that are not in the list, before it checks the signature that TLS demands. Name, validity, issuer and extensions are ignored, so there is no CA and no clock.
 
@@ -460,10 +468,19 @@ The client shows a self-signed certificate. The router looks only at its public 
 |---|---|
 | Ed25519, ECDSA P-256 | Yes |
 | RSA | No, for 101 KB of code. It worked in the prototype and can be added in `crates/tls` and `SshKey` |
+| Post-quantum keys (`ssh-mldsa44-ed25519`) | Not yet, see below |
 | Keys on a security key (`sk-...`) | No. They sign in a format of their own, which TLS does not have |
 | Keys only in an agent, or on a smart card | No. `omniactl` could ask the agent to sign; not done |
 
 A signature for TLS cannot be used for an SSH login, or the other way round: what is signed begins with different fixed text.
+
+**Other kinds of keys.** The router's form of the config has the SHA-256 of each public key, in the form that certificates have, and not the key. That has the same size for every kind. So a new kind needs a case where the line is read (`config::SshKey`) and one where signatures are checked (`tls::PublicKey`), but no new format of the config.
+
+The next kind is probably a post-quantum signature. As of December 2026:
+
+- OpenSSH 10.6 has `ssh-mldsa44-ed25519`: ML-DSA-44 and Ed25519 in one key. OpenSSL 4.1 signs TLS with ML-DSA alone and has no such pair. So an SSH key of this kind cannot be used in TLS as it is. Either its ML-DSA half counts alone, or there is a separate ML-DSA key for the routers.
+- A login with an ML-DSA-44 certificate works between OpenSSL and curl of this version.
+- rustls knows the names of these signatures but leaves the check to the provider, which is ours. The crate `ml-dsa` could do it, and is young. Key and signatures make the client's message 6 to 7 KB, so `FIRST_INPUT` has to grow from 4 KB. Code size and time are not measured.
 
 **With curl.** `omniactl` reads the OpenSSH key directly. curl cannot. `omniactl --key KEY curl-key FOLDER` makes what it needs, the certificate and the key in PEM: new files only, readable by the owner only. If the SSH key has a passphrase, the copy is encrypted with it too. It is still a second copy of the SSH key, which the command says. Whoever does not want that makes another SSH key for the router. The command also says so if the curl on this computer is too old.
 
@@ -497,6 +514,7 @@ Signatures stay classical, because SSH keys are. That matters only once an attac
 - **Time.** A handshake with a stranger costs milliseconds, and the service does one thing at a time. So it serves all known clients first, and then does one step of one stranger before it looks again. The directions take turns. Whoever is logged in thus waits for one stranger at most, and whoever comes through the hub for one or two.
 - **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is his plus a hash of who he is, with a secret that changes every minute (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
 - **Memory.** The admin service has a heap of 1280 KiB in its own memory; no other service has one. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
+- **Stack.** 1 MB. A config takes 37 KB in memory, and reading one some 300 KB of stack. The connections take 213 KB, for as long as the service runs.
 - **Failures.** If the heap is full or anything panics, only this service starts again, which takes 0.1 s. A config on trial goes on: the kernel keeps its deadline and restores the old one when that has passed. The service does not confirm it either; that takes an administrator with a new connection. If the service fails three times in a row, the kernel restores the old config at once, as it may be the reason.
 
 Measured in QEMU, which says little about the CPU of the Omnia. A LAN host with 20 addresses attacks, and an administrator logs in ten times with `omniactl status`, a new connection each time:

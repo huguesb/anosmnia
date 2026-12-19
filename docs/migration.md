@@ -44,7 +44,7 @@ One for each site, kept outside the repository. **Owner** provides all of it, mo
 | Public names that point to devices in the LAN | `private.names` |
 | The NAS boxes' own tunnel, both ends. Leave it out until both sites have moved | `[nas]` |
 | Names for the preshared keys, such as `hub-1` and `site-1`. Not the keys themselves | `tunnel.hub.preshared_key`, `tunnel.site.preshared_key` |
-| Public keys of the administrators, two at least | `[[admin.key]]` |
+| Public keys of the administrators, two at least, each with the name of its computer | `[[admin.key]]` |
 
 Also note for each site:
 
