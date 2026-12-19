@@ -611,6 +611,21 @@ fn spoofed_sources() {
 }
 
 #[test]
+fn nobody_is_a_liar_before_the_wan_has_an_address() {
+    let mut f = router(1);
+    f.set_addr(WAN, None).unwrap();
+    f.update_routes(|r| r.remove(Prefix::ALL));
+    let mut why = |from, src| match receive(&mut f, from, &udp(src, "100.64.0.11:51820", b""), 0) {
+        Out::Dropped(reason) => reason,
+        _ => panic!("{src} passes"),
+    };
+    assert_eq!(why(WAN, "8.8.8.8:51820"), Reason::NoAddress);
+    // These lie all the same.
+    assert_eq!(why(WAN, "192.168.1.20:1"), Reason::Spoofed);
+    assert_eq!(why(LAN, "8.8.8.8:1"), Reason::Spoofed);
+}
+
+#[test]
 fn source_routes_and_bad_headers() {
     let mut f = router(1);
     let good = udp(CLIENT, SERVER, b"");

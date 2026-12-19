@@ -698,7 +698,15 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         let (len, ttl) = (ip.view().total_len(), ip.view().ttl());
         let foreign = self.is_foreign(from, Ipv4Addr::from_bits(key.src));
         if from != SELF && (foreign || !self.source_ok(from, key)) {
-            return Err(Stop::Drop(Reason::Spoofed));
+            // Until the ISP has given us an address, no route leads back to anyone, and
+            // it would look as if everyone lied.
+            let early = !foreign
+                && self.port(from).is_some_and(|p| p.addr.is_none())
+                && self.routes.lookup(Ipv4Addr::from_bits(key.src)).is_none();
+            return Err(Stop::Drop(match early {
+                true => Reason::NoAddress,
+                false => Reason::Spoofed,
+            }));
         }
         let state = match kind {
             Kind::Tcp { flags, .. }
