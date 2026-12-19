@@ -1,0 +1,14 @@
+[package]
+name = "noise"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aead = { package = "omnia-aead", path = "../aead" }
+blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+subtle = { version = "2.6", default-features = false }
+x25519-dalek = { version = "3.0", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.9", default-features = false, features = ["derive"] }
+
+[lints]
+workspace = true
