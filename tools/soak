@@ -27,7 +27,8 @@ bench. TCP and UDP run between the sites, between the NAS devices, to the intern
 from the hub, with every byte compared. Meanwhile the hub monitors the routers, hosts ask
 their own router and the other site's, and addresses on LAN and WAN are renewed all the
 time. In turn come: a config that is kept, one that locks the administrator out, new WAN
-addresses, an outage of the hub, an update to the other version, a restart, and power cuts.
+addresses, an outage of the hub, an update to the other version, a restart, one of both
+routers while the hub is down, and power cuts.
 
 It gets a hundred times the CPU weight of other programs, stays off the CPUs that a unit
 omnia-fuzz* is pinned to when it starts, and records how busy the machine is. If its hosts still could not run for a second, a silence then is not blamed on a router.
@@ -358,6 +359,7 @@ class Soak:
         self.book, self.out, self.rounds = load(name), folder(name), rounds
         self.bench, self.routers = self.book["bench"], self.book["routers"]
         self.nodes, self.held, self.boots, self.logs, self.leases = {}, None, {}, {}, {}
+        self.moved = time.monotonic()  # when somebody last got a new address
         self.excused, self.waited = 0, (cpu_waits(), time.monotonic())
         self.base = self.book["jobs"]
         self.start, self.before = time.monotonic(), self.book["ran"]
@@ -562,20 +564,24 @@ class Soak:
         """What has not come back, by job. Packets that are underway count too."""
         return {name: job["lost"] if "lost" in job else job["udp_sent"] - job["udp_received"] for name, job in self.all_jobs()}
 
+    def late(self):
+        """Packets that another one has overtaken."""
+        return {name: job["udp_late"] for name, job in self.all_jobs() if "udp_late" in job}
+
     def quiet(self, seconds, samples=1):
         """Nothing may go wrong for some time, and there is at least one sample."""
-        end, broken, missing = time.monotonic() + seconds, self.broken(), self.missing()
+        end, broken, missing, late = time.monotonic() + seconds, self.broken(), self.missing(), self.late()
         while time.monotonic() < end or samples > 0:
             if slept() - self.asleep > 1:
                 self.say(f"this machine was asleep for {duration(slept() - self.asleep)}")
                 self.asleep, self.boots = slept(), dict.fromkeys(SITES)
                 self.settle()
-                broken, missing = self.broken(), self.missing()
+                broken, missing, late = self.broken(), self.missing(), self.late()
             if self.stalled() > self.excused:
                 self.say("this machine had no CPU time for the test, so what was silent or broke does not count")
                 self.book["stalls"] = self.book.get("stalls", 0) + 1
                 self.settle()
-                self.excused, broken, missing = time.monotonic(), self.broken(), self.missing()
+                self.excused, broken, missing, late = time.monotonic(), self.broken(), self.missing(), self.late()
             self.look(SILENT)
             if self.broken() != broken:
                 raise Fault(f"connections broke: {self.broken()}, before: {broken}")
@@ -589,6 +595,8 @@ class Soak:
             time.sleep(0.5)
         for name, n in self.missing().items():
             self.book["quiet"][name] = self.book["quiet"].get(name, 0) + n - missing.get(name, 0)
+        for name, n in self.late().items():
+            self.book.setdefault("quiet_late", {})[name] = self.book.get("quiet_late", {}).get(name, 0) + n - late.get(name, 0)
 
     def stalled(self):
         """When a host of the test last got no CPU time."""
@@ -727,6 +735,7 @@ class Soak:
         """The ISP hands out other addresses."""
         page = lambda s: self.nodes[f"{s}-pc"].ask("web", test.WEB)
         before = {s: page(s) for s in sites}
+        self.moved = time.monotonic()
         sh(*test.LAB, "fault", "address", "both" if len(sites) == 2 else sites[0])
         with open(f"/run/omnia-lab/{self.book['name']}/state.json") as f:
             new = json.load(f)["address"]
@@ -742,6 +751,21 @@ class Soak:
             while time.monotonic() < end:
                 self.look(SILENT, ignore="hub")
                 time.sleep(0.5)
+        finally:
+            sh(*test.LAB, "fault", "hub", "up")
+
+    def alone(self):
+        """Both restart while the hub is down, and each knows only where the other was last."""
+        # A new address is stored half a minute after a handshake from there.
+        self.quiet(max(0, self.moved + 75 - time.monotonic()), samples=0)
+        sh(*test.LAB, "fault", "hub", "down")
+        try:
+            for s in SITES:
+                self.must(s, "reboot")
+            time.sleep(1)
+            for s in SITES:
+                self.restarted(s, "requested by admin")
+            self.settle(ignore="hub")
         finally:
             sh(*test.LAB, "fault", "hub", "up")
 
@@ -817,6 +841,7 @@ class Soak:
         if not self.book["paired"]:
             self.adopt()
         self.up()
+        self.moved = time.monotonic()
         self.begin(jobs(self.book["mbit"], 1 if self.rounds else 5))
         self.settle()
         self.say("everything works")
@@ -872,7 +897,7 @@ def version(status):
 
 
 LIGHT = (("config", "a"), ("config", "b"), ("rollback", "a"), ("rollback", "b"), ("address", "a"), ("address", "b"), ("address", "a", "b"), ("hub",))
-HEAVY = (("update", "a"), ("update", "b"), ("restart", "a"), ("restart", "b"))
+HEAVY = (("update", "a"), ("update", "b"), ("restart", "a"), ("restart", "b"), ("alone",))
 POWER = (("power", "a"), ("power", "b"))
 
 
@@ -980,7 +1005,9 @@ def start(args):
 def stop(args):
     if not is_running(args.name):
         print("it does not run")
-    sh("systemctl", "--user", "stop", unit(args.name))
+    test.sh("systemctl", "--user", "stop", unit(args.name))
+    if is_running(args.name):
+        sys.exit(f"{unit(args.name)} does not stop")
     clean(args.name)
 
 
@@ -992,13 +1019,13 @@ def status(args):
     print(f"{unit(args.name)} {'runs' if is_running(args.name) else 'does NOT run'}: {duration(book['ran'])} since "
           f"{time.strftime('%F %T', time.localtime(book['began']))}{parts}")
     print(f"FAULT: {book['fault']}\n  see {folder(args.name)}/fault" if book["fault"] else f"no fault, now: {book['now']}")
-    print("\ntraffic, with every byte compared; in brackets, how much was lost while nothing was disturbed:")
+    print("\ntraffic, with every byte compared; in brackets, how much of that was while nothing was disturbed:")
     quiet = lambda name: max(0, book["quiet"].get(name, 0))
     for name, j in book["jobs"].items():
         if "tcp_received" in j:
             lost = j["udp_sent"] - j["udp_received"]
             print(f"  {name:28} {j['tcp_received'] / 1e9:8.2f} GB over TCP in {j['connections']} connections, {j['broken']} broken; "
-                  f"{j['udp_received']} packets over UDP, {lost} lost ({quiet(name)}), {j['udp_late']} late")
+                  f"{j['udp_received']} packets over UDP, {lost} lost ({quiet(name)}), {j['udp_late']} late ({book.get('quiet_late', {}).get(name, 0)})")
     print("\nquestions:")
     for name, j in book["jobs"].items():
         if "good" in j:
