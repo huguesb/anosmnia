@@ -50,10 +50,11 @@ impl<L: Listener, const N: usize> Connections<L, N> {
     /// [`DIRECTIONS`]: crate::DIRECTIONS
     pub fn receive(&mut self, now_ms: u64, packet: &[u8], direction: Option<u8>, io: &mut impl Io) {
         if let Some(direction) = direction
-            && let Some(remote) = self.tcp.wants_to_connect(packet)
+            && let Some(remote) = self.tcp.proven(now_ms, packet, direction, io)
         {
             let address = *remote.ip();
-            // Whoever comes too often gets no answer, and will try again.
+            // Whoever comes too often gets no answer. He has a connection from his
+            // point of view, and sends this again until we accept it.
             if !self.limits.allow(now_ms, Origin { direction, address }) {
                 return;
             }

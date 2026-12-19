@@ -2,7 +2,6 @@
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
-use config::Role;
 use wire::checksum::transport;
 use wire::ipv4::{self, Header, Ipv4};
 use wire::proto;
@@ -140,6 +139,7 @@ fn silent_connections_do_not_keep_the_administrator_out() {
     assert!(gets_in(&mut s, 0, 1));
     let mut ports = 1024..;
     let mut held: Vec<Option<SocketAddrV4>> = vec![None; CLIENTS];
+    let mut known = std::collections::HashMap::new();
     let (mut tries, mut good, mut sent) = (0, 0, 0);
     for now in SECOND..120 * SECOND {
         for (i, place) in held.iter_mut().enumerate() {
@@ -164,10 +164,18 @@ fn silent_connections_do_not_keep_the_administrator_out() {
                 }
                 if kind & flags::SYN != 0 {
                     sent += 1;
-                    let ok = segment(place.unwrap(), 2, ack, flags::ACK, &[]);
+                    known.insert(from, ack);
+                    let ok = segment(from, 2, ack, flags::ACK, &[]);
                     let more = s.tcp_in(now, &ok);
                     s.line.out.extend(more);
                 }
+            }
+        }
+        // He repeats what may have been dropped, in case that was the reason.
+        for from in held.iter().flatten().filter(|_| now % 10 == 0) {
+            if let Some(ack) = known.get(from) {
+                let more = s.tcp_in(now, &segment(*from, 2, *ack, flags::ACK, &[]));
+                s.line.out.extend(more);
             }
         }
         // Not always at the same point of the second.
@@ -234,48 +242,211 @@ fn the_lan_does_not_keep_out_the_hub() {
     }
 }
 
-/// Who makes room when there are too many connections.
+/// What happens to those who are there when someone else comes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Then {
+    /// There is a place for him.
+    Free,
+    /// This one of them makes room.
+    Leaves(usize),
+    Refused,
+}
+
+/// The rules of [`tcp::Stack::ranked`], each with a case where the others say
+/// something else.
 #[test]
-fn the_busiest_makes_room() {
+fn the_right_one_makes_room() {
+    use Then::{Free, Leaves, Refused};
+    use tcp::Rank::{Answered, Essential, New, Useful};
+    let [a, b, c, d] = [66, 67, 68, 69].map(|host| at(LAN, host));
+    let (hub, hub2, site) = (at(HUB, 66), at(HUB, 67), at(SITE, 66));
+    let groups = |groups: &[(usize, Origin, tcp::Rank)]| -> Vec<_> {
+        let each = groups.iter();
+        each.flat_map(|(n, from, rank)| vec![(*from, *rank); *n])
+            .collect()
+    };
+    let cases = [
+        ("a free place", vec![(2, a, New), (3, hub, New)], a, Free),
+        (
+            "a direction may not have the last two places",
+            vec![(3, a, New), (3, b, New)],
+            c,
+            Leaves(0),
+        ),
+        (
+            "then one of its own leaves, not a weaker one from elsewhere",
+            vec![(2, hub, New), (3, a, Useful), (3, b, Useful)],
+            c,
+            Leaves(2),
+        ),
+        (
+            "or nobody",
+            vec![(2, hub, New), (3, a, Essential), (3, b, Essential)],
+            c,
+            Refused,
+        ),
+        (
+            "an address may have half of the places",
+            vec![(1, b, New), (4, a, New)],
+            a,
+            Leaves(1),
+        ),
+        (
+            "then one of its own leaves, not a weaker one of another",
+            vec![(1, b, New), (4, a, Useful)],
+            a,
+            Leaves(1),
+        ),
+        (
+            "or nobody",
+            vec![(1, b, New), (4, a, Essential)],
+            a,
+            Refused,
+        ),
+        (
+            "who is in use leaves last, even from the largest direction",
+            vec![(3, a, Useful), (2, b, Useful), (3, hub, New)],
+            site,
+            Leaves(5),
+        ),
+        (
+            "the largest direction comes first, even if others are weaker",
+            vec![(3, hub, New), (3, a, Answered), (2, b, Answered)],
+            site,
+            Leaves(3),
+        ),
+        (
+            "which includes the new one",
+            vec![(4, a, New), (4, hub, New)],
+            hub2,
+            Leaves(4),
+        ),
+        (
+            "the weakest there, even if another address has more",
+            vec![(3, a, Answered), (2, b, New), (3, hub, New)],
+            site,
+            Leaves(3),
+        ),
+        (
+            "the address with the most, even if others are older",
+            vec![(1, b, New), (3, a, New), (1, c, New), (3, hub, New)],
+            site,
+            Leaves(1),
+        ),
+        (
+            "which includes the new one too",
+            vec![(2, b, New), (2, a, New), (4, hub, New)],
+            a,
+            Leaves(2),
+        ),
+        (
+            "the oldest",
+            vec![
+                (1, a, New),
+                (1, b, New),
+                (1, c, New),
+                (1, d, New),
+                (3, hub, New),
+                (1, site, New),
+            ],
+            site,
+            Leaves(0),
+        ),
+        (
+            "nobody who is essential",
+            vec![(4, a, Essential), (4, hub, Essential)],
+            site,
+            Refused,
+        ),
+    ];
+    for (rule, there, new, then) in cases {
+        assert_eq!(who_leaves(&groups(&there), new), then, "{rule}");
+    }
+}
+
+fn who_leaves(there: &[(Origin, tcp::Rank)], new: Origin) -> Then {
     type Tcp = tcp::Stack<CLIENTS, 100, 100>;
     let mut s = Tcp::ranked();
     let mut line = Line::default();
     let mut port = 0;
     let mut open = |s: &mut Tcp, from: Origin| {
         port += 1;
-        let from = (SocketAddrV4::new(from.address, port), from.direction);
-        let syn = segment(from.0, 1, 0, flags::SYN, &[]);
-        s.receive(0, &syn, Some(from.1), &mut line);
-        let out = std::mem::take(&mut line.out);
-        let &(kind, ack) = answers(&out, from.0).first().unwrap();
-        s.receive(
-            0,
-            &segment(from.0, 2, ack, flags::ACK, &[]),
-            None,
-            &mut line,
-        );
+        let (from, tag) = (SocketAddrV4::new(from.address, port), Some(from.direction));
+        s.receive(0, &segment(from, 1, 0, flags::SYN, &[]), tag, &mut line);
+        let (_, ack) = answers(&std::mem::take(&mut line.out), from)[0];
+        s.receive(0, &segment(from, 2, ack, flags::ACK, &[]), tag, &mut line);
         line.out.clear();
-        kind & flags::SYN != 0
+        let mut all = (0..CLIENTS).filter_map(|i| s.at(i));
+        all.find(|id| s.remote(*id) == Some(from))
     };
-    let all = |s: &Tcp| -> Vec<_> { (0..CLIENTS).filter_map(|i| s.at(i)).collect() };
-    let count = |s: &Tcp, from: Origin| {
-        let of = |id: &tcp::Id| (s.remote(*id).map(|r| *r.ip()), s.tag(*id));
-        let of_him = |id: &tcp::Id| of(id) == (Some(from.address), Some(from.direction));
-        all(s).iter().filter(|id| of_him(id)).count()
-    };
-    let (a, b, c, hub) = (at(LAN, 66), at(LAN, 67), at(LAN, 68), at(HUB, 66));
-    assert!((0..9).all(|_| open(&mut s, a)));
-    assert_eq!(count(&s, a), 4);
-    assert!((0..2).all(|_| open(&mut s, b)));
-    // The last two places are not for the LAN.
-    assert!(open(&mut s, c));
-    assert_eq!([a, b, c].map(|x| count(&s, x)), [3, 2, 1]);
-    assert!((0..4).all(|_| open(&mut s, hub)));
-    assert_eq!([a, b, c, hub].map(|x| count(&s, x)), [1, 2, 1, 4]);
-    for id in all(&s) {
-        s.set_rank(id, tcp::Rank::Essential);
+    let mut ids = vec![];
+    for (from, _) in there {
+        let id = open(&mut s, *from).unwrap();
+        s.set_rank(id, tcp::Rank::Essential); // until all are there
+        ids.push(id);
     }
-    assert!(!open(&mut s, c) && !open(&mut s, hub));
+    for (id, (_, rank)) in ids.iter().zip(there) {
+        s.set_rank(*id, *rank);
+    }
+    let is_in = open(&mut s, new).is_some();
+    let gone: Vec<_> = (0..ids.len()).filter(|i| !s.exists(ids[*i])).collect();
+    match gone[..] {
+        [] if is_in => Then::Free,
+        [] => Then::Refused,
+        [one] if is_in => Then::Leaves(one),
+        _ => panic!("{gone:?} left, and the new one is in: {is_in}"),
+    }
+}
+
+/// A handshake costs time, so one address does not get more of them than it needs.
+/// It has to prove that it is there before anything counts.
+#[test]
+fn an_address_gets_a_limited_number_of_connections() {
+    let mut s = Service::new();
+    let now = 100 * SECOND;
+    // Whoever gets a connection loses it for this, and the others hear nothing.
+    let junk = frame(&[0; 50]);
+    let mut accepted = |now, host, direction, ports: std::ops::Range<u16>| {
+        let mut count = 0;
+        for port in ports {
+            let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, host), port);
+            let got = s.round(now, direction, &[segment(me, 1, 0, flags::SYN, &[])]);
+            let (kind, ack) = answers(&got, me)[0];
+            assert_eq!(kind, flags::SYN | flags::ACK);
+            let hello = segment(me, 2, ack, flags::ACK | flags::PSH, &junk);
+            let got = answers(&s.round(now, direction, &[hello]), me);
+            count += u32::from(got.iter().any(|(kind, _)| kind & flags::RST != 0));
+        }
+        count
+    };
+    assert_eq!(accepted(now, 66, LAN, 1..50), 10);
+    assert_eq!(accepted(now, 67, LAN, 1..50), 10);
+    assert_eq!(accepted(now, 66, HUB, 1..50), 10);
+    assert_eq!(accepted(now + 5 * SECOND, 66, LAN, 100..150), 10);
+}
+
+/// An answer to someone who has not asked opens nothing.
+#[test]
+fn a_connection_needs_our_number() {
+    let mut s = Service::new();
+    let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 9);
+    let got = s.round(0, LAN, &[segment(me, 1, 0, flags::SYN, &[])]);
+    let (_, ack) = answers(&got, me)[0];
+    let junk = frame(&[0; 50]);
+    let mut opens = |seq, ack, direction| {
+        let hello = segment(me, seq, ack, flags::ACK, &junk);
+        s.connections
+            .receive(1, &hello, Some(direction), &mut s.line);
+        // Unknown ones are refused at once, others only after a look.
+        let out = std::mem::take(&mut s.line.out);
+        let refused = answers(&out, me).iter().any(|(k, _)| k & flags::RST != 0);
+        s.round(1, direction, &[]);
+        !refused
+    };
+    assert!(!opens(2, ack.wrapping_add(1), LAN));
+    assert!(!opens(3, ack, LAN));
+    assert!(!opens(2, ack, HUB));
+    assert!(opens(2, ack, LAN));
 }
 
 /// How many of the administrator's 50 attempts to connect are accepted while others
@@ -319,51 +490,286 @@ fn connections_are_limited() {
     assert_eq!(crowd, 40);
 }
 
-/// Someone who may only look uses all places. He keeps half of them.
+/// Someone who may only look uses all places. He keeps half of them, against
+/// strangers too, but not against administrators.
 #[test]
 fn readers_do_not_keep_the_administrator_out() {
-    let mut server: Box<Server<_, CLIENTS>> = Box::new(Server::new(0, listener(), false));
-    let mut router = Fake::default();
-    assert_eq!(router.role(&secret(READER).public().0), Some(Role::Read));
-    let mut out = [0; MAX_FRAME];
-    let to = secret(ROUTER).public().0;
-    let mut enter = |server: &mut Server<_, CLIENTS>, who: u8, now: u64| {
-        let id = server.connect(now).expect("a place");
-        let own = secret(who);
-        let (caller, hello) = NoiseCaller::start(&own, &to, &mut random(now as u8)).unwrap();
-        let step = server.receive(id, now, &frame(&hello), &mut router, &mut out);
-        let mut channel = caller.finish(&out[2..step.reply]).unwrap();
-        let mut request = [0; MAX_FRAME];
-        let request = seal(&mut channel, Request::Logs { offset: 0 }, &mut request);
-        let step = server.receive(id, now, &request, &mut router, &mut out);
-        assert!(step.reply > 0 && !step.close);
-        id
-    };
-    let open = |server: &Server<_, CLIENTS>, ids: &[u32]| {
-        ids.iter().filter(|id| server.is_open(**id)).count()
+    let mut s = Service::new();
+    let mut now = SECOND;
+    let end = |host, port| SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, host), port);
+    let count = |s: &mut Service, now: &mut u64, peers: &mut Vec<Peer>| {
+        *now += 1;
+        peers.retain_mut(|p| p.asks(s, *now));
+        peers.len()
     };
     let mut readers = vec![];
-    for i in 0..CLIENTS as u64 {
-        readers.push(enter(&mut server, READER, i * SECOND));
+    for i in 0..CLIENTS as u8 {
+        now += SECOND;
+        let direction = if i < 5 { LAN } else { HUB };
+        let from = end(66 + i, 1);
+        readers.push(Peer::enter(&mut s, &mut now, READER, from, direction).unwrap());
     }
-    assert_eq!(open(&server, &readers), CLIENTS / 2);
-    // Administrators take even those, and strangers no more than one.
+    assert_eq!(count(&mut s, &mut now, &mut readers), CLIENTS / 2);
+    for i in 0..100 {
+        now += 300;
+        let direction = [LAN, HUB, SITE][usize::from(i % 3)];
+        let from = end(100 + i, 1);
+        let got = s.round(now, direction, &[segment(from, 1, 0, flags::SYN, &[])]);
+        let (_, ack) = answers(&got, from)[0];
+        s.round(now, direction, &[segment(from, 2, ack, flags::ACK, &[])]);
+    }
+    assert_eq!(count(&mut s, &mut now, &mut readers), CLIENTS / 2);
     let mut admins = vec![];
-    for i in 0..CLIENTS as u64 {
-        let now = (10 + i) * SECOND;
-        let before = open(&server, &readers);
-        for _ in 0..5 {
-            server.connect(now);
-        }
-        assert!(open(&server, &readers) + 1 >= before);
-        admins.push(enter(&mut server, ADMIN, now));
+    for i in 0..CLIENTS as u8 {
+        now += SECOND;
+        let direction = if i < 6 { LAN } else { HUB };
+        let from = end(20 + i, 1);
+        admins.push(Peer::enter(&mut s, &mut now, ADMIN, from, direction).unwrap());
     }
-    assert_eq!(open(&server, &admins), CLIENTS);
-    assert_eq!(server.connect(20 * SECOND), None);
+    assert_eq!(count(&mut s, &mut now, &mut admins), CLIENTS);
+    assert_eq!(count(&mut s, &mut now, &mut readers), 0);
+    assert!(Peer::enter(&mut s, &mut now, ADMIN, end(30, 1), SITE).is_none());
 }
 
 fn seal(channel: &mut impl secure::Channel, request: Request, out: &mut [u8]) -> Vec<u8> {
     let len = postcard::to_slice(&request, out).unwrap().len();
     let len = channel.seal(out, len).unwrap();
     frame(&out[..len])
+}
+
+/// Someone with a connection.
+struct Peer {
+    from: SocketAddrV4,
+    direction: u8,
+    seq: u32,
+    ack: u32,
+    channel: Option<crate::secure::NoiseChannel>,
+}
+
+impl Peer {
+    /// Connects and logs in, one packet in each millisecond.
+    fn enter(
+        s: &mut Service,
+        now: &mut u64,
+        who: u8,
+        from: SocketAddrV4,
+        direction: u8,
+    ) -> Option<Self> {
+        let got = s.round(*now, direction, &[segment(from, 1, 0, flags::SYN, &[])]);
+        let &(kind, ack) = answers(&got, from).first()?;
+        (kind & flags::SYN != 0).then_some(())?;
+        let mut peer = Self {
+            from,
+            direction,
+            seq: 2,
+            ack,
+            channel: None,
+        };
+        let (own, to) = (secret(who), secret(ROUTER).public().0);
+        let (caller, hello) = NoiseCaller::start(&own, &to, &mut random(*now as u8)).unwrap();
+        *now += 1;
+        let answer = peer.exchange(s, *now, &frame(&hello))?;
+        peer.channel = Some(caller.finish(&answer[2..]).unwrap());
+        *now += 1;
+        peer.asks(s, *now).then_some(peer)
+    }
+
+    /// Sends data and returns what the router answers.
+    fn exchange(&mut self, s: &mut Service, now: u64, data: &[u8]) -> Option<Vec<u8>> {
+        let kind = flags::ACK | flags::PSH;
+        let got = s.round(
+            now,
+            self.direction,
+            &[segment(self.from, self.seq, self.ack, kind, data)],
+        );
+        self.seq += data.len() as u32;
+        let mut answer = vec![];
+        for p in &got {
+            let ip = Ipv4::parse(p).unwrap();
+            let t = Tcp::parse(ip.payload()).unwrap();
+            if (ip.dst(), t.dst_port()) == (*self.from.ip(), self.from.port()) {
+                answer.extend_from_slice(t.payload());
+            }
+        }
+        self.ack = self.ack.wrapping_add(answer.len() as u32);
+        let ok = segment(self.from, self.seq, self.ack, flags::ACK, &[]);
+        s.round(now, self.direction, &[ok]);
+        (!answer.is_empty()).then_some(answer)
+    }
+
+    /// Whether the router answers a request.
+    fn asks(&mut self, s: &mut Service, now: u64) -> bool {
+        let mut out = [0; MAX_FRAME];
+        let channel = self.channel.as_mut().unwrap();
+        let request = seal(channel, Request::Logs { offset: 0 }, &mut out);
+        let Some(mut answer) = self.exchange(s, now, &request) else {
+            return false;
+        };
+        let channel = self.channel.as_mut().unwrap();
+        channel.open(&mut answer[2..]).is_some()
+    }
+}
+
+/// Readers and strangers fill all places of the LAN and of the other site. An
+/// administrator who is logged in stays, and others still get in.
+#[test]
+fn nobody_throws_out_an_administrator_who_is_logged_in() {
+    let mut s = Service::new();
+    let mut now = SECOND;
+    let end = |host, port| SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, host), port);
+    let mut admins = vec![
+        Peer::enter(&mut s, &mut now, ADMIN, end(20, 1), LAN).unwrap(),
+        Peer::enter(&mut s, &mut now, ADMIN, end(22, 1), HUB).unwrap(),
+    ];
+    let (mut readers, mut late) = (0, 0);
+    for n in 0..600u16 {
+        now += 100;
+        let (host, port) = (100 + (n % 100) as u8, 2000 + n);
+        let direction = if n % 3 == 0 { SITE } else { LAN };
+        if n % 4 == 0 {
+            readers += u32::from(
+                Peer::enter(&mut s, &mut now, READER, end(host, port), direction).is_some(),
+            );
+        } else {
+            let from = end(host, port);
+            let got = s.round(now, direction, &[segment(from, 1, 0, flags::SYN, &[])]);
+            if let Some(&(kind, ack)) = answers(&got, from).first()
+                && kind & flags::SYN != 0
+            {
+                s.round(now, direction, &[segment(from, 2, ack, flags::ACK, &[])]);
+            }
+        }
+        if n % 50 == 49 {
+            now += 1;
+            for admin in &mut admins {
+                assert!(
+                    admin.asks(&mut s, now),
+                    "{:?} after {now} ms",
+                    admin.direction
+                );
+            }
+            // He leaves without a word, and does not come back.
+            now += 1;
+            late +=
+                u32::from(Peer::enter(&mut s, &mut now, ADMIN, end(21, 100 + n), HUB).is_some());
+        }
+    }
+    assert!(readers > 20, "{readers}");
+    assert!(late >= 3, "{late}");
+}
+
+/// Packets with invented sources, whose answers go nowhere, use up what there is
+/// for all: no more than 300 a second, which is far from a flood. omniactl waits
+/// three seconds for a connection, in which Linux asks twice.
+#[test]
+fn invented_addresses_do_not_keep_the_administrator_out() {
+    let mut s = Service::new();
+    let (mut now, mut tries, mut good, mut sent) = (0, 0, 0, 0u32);
+    let mut wait = |s: &mut Service, now: &mut u64, ms: u64| {
+        for _ in 0..ms {
+            *now += 1;
+            if now.is_multiple_of(10) {
+                for _ in 0..3 {
+                    sent += 1;
+                    let address =
+                        Ipv4Addr::new(10, 1, 0, 30 + (sent.wrapping_mul(7919) % 200) as u8);
+                    let from = SocketAddrV4::new(address, 1024 + (sent % 60_000) as u16);
+                    s.tcp_in(*now, &segment(from, 1, 0, flags::SYN, &[]));
+                }
+                s.round(*now, LAN, &[]);
+            }
+        }
+    };
+    wait(&mut s, &mut now, 10 * SECOND);
+    for attempt in 0..50u16 {
+        tries += 1;
+        for pause in [1000, 2000] {
+            if gets_in(&mut s, now, 5000 + attempt) {
+                good += 1;
+                break;
+            }
+            wait(&mut s, &mut now, pause);
+        }
+        wait(&mut s, &mut now, 507);
+    }
+    println!("{good} of {tries} attempts");
+    assert!(good * 2 > tries, "{good} of {tries} attempts got in");
+}
+
+/// A host that really has 20 addresses connects from all of them as fast as it can,
+/// and repeats what is not answered. An administrator beside it gets in, with what
+/// Linux repeats in the three seconds that omniactl waits.
+#[test]
+fn a_crowd_does_not_keep_the_administrator_out() {
+    let mut s = Service::new();
+    let (mut now, mut good, mut longest) = (0, 0, 0);
+    let mut held: Vec<(SocketAddrV4, u32)> = vec![];
+    let mut port = 1024;
+    let junk = frame(&[0; crate::secure::MESSAGE1]);
+    let mut wait = |s: &mut Service, now: &mut u64, ms: u64| {
+        for _ in 0..ms {
+            *now += 1;
+            if held.len() < 60 {
+                port = if port == u16::MAX { 1024 } else { port + 1 };
+                let host = 200 + (port % 20) as u8;
+                let from = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, host), port);
+                let got = s.tcp_in(*now, &segment(from, 1, 0, flags::SYN, &[]));
+                held.extend(answers(&got, from).first().map(|(_, ack)| (from, *ack)));
+            }
+            if now.is_multiple_of(100) {
+                for (from, ack) in &held {
+                    // Half of them say something.
+                    let data = if from.port() % 2 == 0 { &junk[..] } else { &[] };
+                    s.connections.receive(
+                        *now,
+                        &segment(*from, 2, *ack, flags::ACK, data),
+                        Some(LAN),
+                        &mut s.line,
+                    );
+                }
+            }
+            let got = s.round(*now, LAN, &[]);
+            held.retain(|(from, _)| {
+                let ends = |(kind, _): &(u8, u32)| kind & flags::RST != 0;
+                !answers(&got, *from).iter().any(ends)
+            });
+        }
+    };
+    wait(&mut s, &mut now, 10 * SECOND);
+    for attempt in 0..50 {
+        let start = now;
+        let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 5000 + attempt);
+        let got = s.round(now, LAN, &[segment(me, 1, 0, flags::SYN, &[])]);
+        let (_, ack) = answers(&got, me)[0];
+        let (own, to) = (secret(ADMIN), secret(ROUTER).public().0);
+        let (_, message) = NoiseCaller::start(&own, &to, &mut random(4)).unwrap();
+        let hello = segment(me, 2, ack, flags::ACK | flags::PSH, &frame(&message));
+        s.round(now, LAN, &[segment(me, 2, ack, flags::ACK, &[])]);
+        for pause in [200, 400, 800, 1600, 0] {
+            let got = s.round(now, LAN, std::slice::from_ref(&hello));
+            if got
+                .iter()
+                .any(|p| p.len() > 60 && p[16..20] == me.ip().octets())
+            {
+                good += 1;
+                longest = longest.max(now - start);
+                break;
+            }
+            wait(&mut s, &mut now, pause);
+        }
+        s.round(
+            now,
+            LAN,
+            &[segment(
+                me,
+                2 + hello.len() as u32 - 40,
+                ack,
+                flags::RST,
+                &[],
+            )],
+        );
+        wait(&mut s, &mut now, 1507);
+    }
+    println!("{good} of 50 attempts, {longest} ms at most");
+    assert!(good >= 40, "{good} of 50 attempts got in");
 }

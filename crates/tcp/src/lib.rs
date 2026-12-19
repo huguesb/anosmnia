@@ -20,12 +20,14 @@
     )
 )]
 
+mod cookie;
 mod socket;
 
+use cookie::{Cookies, Request};
 use core::cmp::Reverse;
 use core::net::{Ipv4Addr, SocketAddrV4};
 pub use socket::MSS;
-use socket::Socket;
+use socket::{Segment, Socket};
 use wire::checksum::transport;
 use wire::ipv4::{HEADER_LEN, Ipv4};
 use wire::proto;
@@ -70,6 +72,7 @@ pub struct Stack<const N: usize, const RX: usize, const TX: usize> {
     sockets: [Option<Socket<RX, TX>>; N],
     last_id: u32,
     ranked: bool,
+    cookies: Cookies,
 }
 
 impl<const N: usize, const RX: usize, const TX: usize> Default for Stack<N, RX, TX> {
@@ -84,13 +87,15 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
             sockets: [const { None }; N],
             last_id: 0,
             ranked: false,
+            cookies: Cookies::NONE,
         }
     }
 
     /// One where a connection keeps its place only if [`Stack::set_rank`] says that
     /// it is worth it. Those with the same tag come from the same direction. No
     /// direction gets the last two places, and the one with the most connections
-    /// makes room first, and there the address with the most.
+    /// makes room first, and there the address with the most. It keeps nothing about
+    /// those who have not answered yet, see [`Stack::proven`].
     pub const fn ranked() -> Self {
         let mut stack = Self::new();
         stack.ranked = true;
@@ -221,12 +226,36 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
         Some(self.last_id)
     }
 
-    /// The sender of a packet that `receive` would take for a new connection.
-    pub fn wants_to_connect(&self, packet: &[u8]) -> Option<SocketAddrV4> {
+    /// The sender of a packet that completes a handshake with a [`Stack::ranked`],
+    /// for which `receive` would look for a place now. His address is not invented.
+    /// If the packet is dropped instead, he sends it again.
+    pub fn proven(
+        &mut self,
+        now_ms: u64,
+        packet: &[u8],
+        tag: u8,
+        io: &mut impl Io,
+    ) -> Option<SocketAddrV4> {
         let (local, remote, tcp) = parse(packet)?;
-        let known = self.sockets.iter().flatten();
-        let known = known.into_iter().any(|s| s.is_between(local, remote));
-        (begins(&tcp) && !known).then_some(remote)
+        let mut known = self.sockets.iter().flatten();
+        if known.any(|s| s.is_between(local, remote)) {
+            return None;
+        }
+        self.cookies.renew(now_ms, || io.random());
+        self.completes(local, remote, &tcp, tag).then_some(remote)
+    }
+
+    /// Whether this is the first segment of someone who has received our answer.
+    fn completes(&self, local: SocketAddrV4, remote: SocketAddrV4, tcp: &Tcp, tag: u8) -> bool {
+        let seq = tcp.seq().wrapping_sub(1);
+        let request = Request {
+            local,
+            remote,
+            seq,
+            tag,
+        };
+        let kind = tcp.flags() & (flags::SYN | flags::ACK | flags::RST);
+        kind == flags::ACK && self.cookies.is_valid(&request, tcp.ack().wrapping_sub(1))
     }
 
     /// Handles an IPv4 packet with a TCP segment. New connections are accepted
@@ -246,24 +275,82 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
             }
             return;
         }
-        if let Some(tag) = accept.filter(|_| begins(&tcp))
-            && let Some(place) = match self.ranked {
-                true => self.ranked_place_for(*remote.ip(), tag),
-                false => self.place_for(*remote.ip()),
+        if let Some(tag) = accept {
+            let done = match self.ranked {
+                true => self.greet(now_ms, local, remote, &tcp, tag, io),
+                false => self.accept(now_ms, local, remote, &tcp, tag, io),
+            };
+            if done.is_some() {
+                return;
             }
-            && let Some(id) = self.next_id()
-            && let Some(slot) = self.sockets.get_mut(place)
-        {
-            if let Some(old) = slot.take().filter(|_| self.ranked) {
-                old.reset(io);
-            }
-            let mut socket = Socket::accept(id, now_ms, local, remote, &tcp, io.random());
-            socket.tag = tag;
-            socket.transmit(now_ms, io);
-            *slot = Some(socket);
-            return;
         }
         refuse(packet, io);
+    }
+
+    fn accept(
+        &mut self,
+        now_ms: u64,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        tcp: &Tcp,
+        tag: u8,
+        io: &mut impl Io,
+    ) -> Option<()> {
+        begins(tcp).then_some(())?;
+        let place = self.place_for(*remote.ip())?;
+        let id = self.next_id()?;
+        let slot = self.sockets.get_mut(place)?;
+        let mut socket = Socket::accept(id, now_ms, local, remote, tcp, io.random());
+        socket.tag = tag;
+        socket.transmit(now_ms, io);
+        *slot = Some(socket);
+        Some(())
+    }
+
+    /// The same for [`Stack::ranked`].
+    fn greet(
+        &mut self,
+        now_ms: u64,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        tcp: &Tcp,
+        tag: u8,
+        io: &mut impl Io,
+    ) -> Option<()> {
+        self.cookies.renew(now_ms, || io.random());
+        if begins(tcp) {
+            let seq = tcp.seq();
+            let request = Request {
+                local,
+                remote,
+                seq,
+                tag,
+            };
+            let answer = Segment {
+                local,
+                remote,
+                seq: self.cookies.make(&request),
+                ack: seq.wrapping_add(1),
+                kind: flags::SYN | flags::ACK,
+                window: RX,
+                data: &[],
+            };
+            io.send_for(tag, answer.write(&mut [0; MAX_PACKET])?);
+            return Some(());
+        }
+        self.completes(local, remote, tcp, tag).then_some(())?;
+        let place = self.ranked_place_for(*remote.ip(), tag)?;
+        let id = self.next_id()?;
+        let slot = self.sockets.get_mut(place)?;
+        if let Some(old) = slot.take() {
+            old.reset(io);
+        }
+        let mut socket = Socket::accepted(id, now_ms, local, remote, tcp);
+        socket.tag = tag;
+        if !socket.receive(now_ms, *local.ip(), tcp, io) {
+            *slot = Some(socket);
+        }
+        Some(())
     }
 
     /// A place for a new connection. Those that are not established make room.
@@ -314,7 +401,6 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
                 Reverse(from(s.tag)),
                 s.rank,
                 Reverse(at(*s.remote.ip(), s.tag)),
-                !s.is_half_open(),
                 s.id,
             )
         });

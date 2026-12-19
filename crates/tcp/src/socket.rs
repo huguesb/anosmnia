@@ -70,6 +70,49 @@ pub struct Socket<const RX: usize, const TX: usize> {
     linger_ms: Option<u64>,
 }
 
+/// One to be sent.
+pub struct Segment<'d> {
+    pub local: SocketAddrV4,
+    pub remote: SocketAddrV4,
+    pub seq: u32,
+    /// Only used with the flag for it.
+    pub ack: u32,
+    pub kind: u8,
+    pub window: usize,
+    pub data: &'d [u8],
+}
+
+impl Segment<'_> {
+    pub fn write<'p>(&self, packet: &'p mut [u8; MAX_PACKET]) -> Option<&'p [u8]> {
+        let syn = self.kind & flags::SYN != 0;
+        let mss = u16::try_from(MSS).ok()?.to_be_bytes();
+        let options = [2, 4, mss[0], mss[1]];
+        let options = if syn { &options[..] } else { &[] };
+        let header = HEADER_LEN.checked_add(options.len())?;
+        let len = header.checked_add(self.data.len())?;
+        let (src, dst) = (*self.local.ip(), *self.remote.ip());
+        let total = Header::new(src, dst, proto::TCP).write(packet, len)?;
+        let segment = packet.get_mut(ipv4::HEADER_LEN..total)?;
+        let (head, body) = segment.split_at_mut_checked(header)?;
+        body.copy_from_slice(self.data);
+        let (h, rest) = head.split_first_chunk_mut::<HEADER_LEN>()?;
+        rest.copy_from_slice(options);
+        [h[0], h[1]] = self.local.port().to_be_bytes();
+        [h[2], h[3]] = self.remote.port().to_be_bytes();
+        [h[4], h[5], h[6], h[7]] = self.seq.to_be_bytes();
+        if self.kind & flags::ACK != 0 {
+            [h[8], h[9], h[10], h[11]] = self.ack.to_be_bytes();
+        }
+        h[12] = u8::try_from(header / 4).ok()? << 4;
+        h[13] = self.kind;
+        let window = u16::try_from(self.window).unwrap_or(u16::MAX);
+        [h[14], h[15]] = window.to_be_bytes();
+        let sum = transport(src, dst, proto::TCP, segment).to_be_bytes();
+        segment.get_mut(16..18)?.copy_from_slice(&sum);
+        packet.get(..total)
+    }
+}
+
 fn size(n: usize) -> u32 {
     u32::try_from(n).unwrap_or(u32::MAX)
 }
@@ -131,6 +174,22 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
         let mut socket = Self::new(id, now, local, remote, start);
         socket.state = State::Accepting;
         socket.learn(syn);
+        socket
+    }
+
+    /// A connection whose handshake is over with this segment, which `receive` has to
+    /// see as well. We have forgotten what the SYN said.
+    pub fn accepted(
+        id: u32,
+        now: u64,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        tcp: &Tcp,
+    ) -> Self {
+        let mut socket = Self::new(id, now, local, remote, tcp.ack());
+        socket.expected = tcp.seq();
+        socket.announced = socket.free();
+        socket.established(tcp, now);
         socket
     }
 
@@ -225,43 +284,18 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
 
     fn segment(&self, seq: u32, kind: u8, data: &[u8], io: &mut impl Io) {
         let mut packet = [0; MAX_PACKET];
-        if let Some(packet) = self.write(&mut packet, seq, kind, data) {
+        let segment = Segment {
+            local: self.local,
+            remote: self.remote,
+            seq,
+            ack: self.expected,
+            kind,
+            window: self.free(),
+            data,
+        };
+        if let Some(packet) = segment.write(&mut packet) {
             io.send_for(self.tag, packet);
         }
-    }
-
-    fn write<'p>(
-        &self,
-        packet: &'p mut [u8; MAX_PACKET],
-        seq: u32,
-        kind: u8,
-        data: &[u8],
-    ) -> Option<&'p [u8]> {
-        let syn = kind & flags::SYN != 0;
-        let mss = u16::try_from(MSS).ok()?.to_be_bytes();
-        let options = [2, 4, mss[0], mss[1]];
-        let options = if syn { &options[..] } else { &[] };
-        let header = HEADER_LEN.checked_add(options.len())?;
-        let len = header.checked_add(data.len())?;
-        let (src, dst) = (*self.local.ip(), *self.remote.ip());
-        let total = Header::new(src, dst, proto::TCP).write(packet, len)?;
-        let segment = packet.get_mut(ipv4::HEADER_LEN..total)?;
-        let (head, body) = segment.split_at_mut_checked(header)?;
-        body.copy_from_slice(data);
-        let (h, rest) = head.split_first_chunk_mut::<HEADER_LEN>()?;
-        rest.copy_from_slice(options);
-        [h[0], h[1]] = self.local.port().to_be_bytes();
-        [h[2], h[3]] = self.remote.port().to_be_bytes();
-        [h[4], h[5], h[6], h[7]] = seq.to_be_bytes();
-        if kind & flags::ACK != 0 {
-            [h[8], h[9], h[10], h[11]] = self.expected.to_be_bytes();
-        }
-        h[12] = u8::try_from(header / 4).ok()? << 4;
-        h[13] = kind;
-        [h[14], h[15]] = u16::try_from(self.free()).ok()?.to_be_bytes();
-        let sum = transport(src, dst, proto::TCP, segment).to_be_bytes();
-        segment.get_mut(16..18)?.copy_from_slice(&sum);
-        packet.get(..total)
     }
 
     /// Sends what may be sent now.
