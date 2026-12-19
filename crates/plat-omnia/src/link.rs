@@ -21,6 +21,16 @@ pub struct Link {
 }
 
 impl Link {
+    /// In Mbit/s, or 0 when down.
+    pub fn mbit(self) -> u16 {
+        match self.speed {
+            _ if !self.up => 0,
+            Speed::M10 => 10,
+            Speed::M100 => 100,
+            Speed::M1000 => 1000,
+        }
+    }
+
     /// No link.
     pub const DOWN: Self = Self {
         up: false,

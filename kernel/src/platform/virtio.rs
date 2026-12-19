@@ -295,6 +295,16 @@ impl NetDev for NetDevice {
         status & 1 != 0
     }
 
+    fn speeds(&self) -> impl Iterator<Item = u16> {
+        // SAFETY: as above.
+        let status = unsafe { ((self.base + CONFIG + 6) as *const u16).read_volatile() };
+        core::iter::once(if status & 1 != 0 {
+            hal::UNKNOWN_SPEED
+        } else {
+            0
+        })
+    }
+
     fn receive(&mut self, budget: usize, mut sink: impl FnMut(Buf)) -> usize {
         let mut count = 0;
         while count < budget

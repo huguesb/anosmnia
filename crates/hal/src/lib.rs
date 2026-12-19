@@ -15,6 +15,9 @@ pub const MIN_FRAME: usize = 14;
 /// Longest frame a device accepts: a full packet with a VLAN tag.
 pub const MAX_FRAME: usize = 1518;
 
+/// There is a link, and that is all that is known.
+pub const UNKNOWN_SPEED: u16 = 1;
+
 /// An Ethernet device.
 ///
 /// Frames start at the destination address and carry no frame check sequence.
@@ -27,6 +30,10 @@ pub trait NetDev {
     /// Whether frames can pass. Also brings the device in line with a changed
     /// link, so call it a few times per second.
     fn link_up(&mut self) -> bool;
+
+    /// The speed at each socket in Mbit/s, or 0 without a link, as of the last
+    /// call of `link_up`. [`UNKNOWN_SPEED`] if the device does not tell.
+    fn speeds(&self) -> impl Iterator<Item = u16>;
 
     /// Pass up to `budget` received frames to `sink` and give the device fresh
     /// buffers. Returns the number of frames; `budget` means there may be more.

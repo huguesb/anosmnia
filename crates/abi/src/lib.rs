@@ -221,7 +221,8 @@ pub enum ConfigChange {
 
 mod network;
 pub use network::{
-    Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, ServiceState, ServiceStatus,
+    Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
+    ServiceStatus,
 };
 
 /// Bytes in front of a received packet.

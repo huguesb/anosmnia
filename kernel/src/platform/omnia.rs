@@ -13,7 +13,8 @@ use plat_omnia::link::Link;
 use plat_omnia::mbus::{self, DmaWindows};
 use plat_omnia::mdio::Mdio;
 use plat_omnia::mvneta::{Mvneta, Port, Rings};
-use plat_omnia::{dt, mcu, phy, switch::Switch};
+use plat_omnia::switch::{LAN_PORTS, Switch};
+use plat_omnia::{dt, mcu, phy};
 
 pub const NAME: &str = "omnia";
 
@@ -191,10 +192,19 @@ type Ethernet = Mvneta<BUFFERS>;
 static ETHERNETS: [Once<MaybeUninit<Ethernet>>; 2] =
     [const { Once::new(MaybeUninit::uninit()) }; 2];
 
+/// Leads to the PHY of the WAN and to the switch of the LAN. Both devices are
+/// used by one core, so nobody waits.
+static MANAGEMENT: Lock<Option<Mdio>> = Lock::new(None);
+
 pub struct NetDevice {
     port: &'static mut Ethernet,
-    /// The way to the PHY, for the WAN. The link to the LAN switch is fixed.
-    phy: Option<Mdio>,
+    /// The switch of the LAN, if it works, or none for the WAN.
+    switch: Option<Switch>,
+    is_wan: bool,
+    /// Of the switch's sockets.
+    speeds: [u16; LAN_PORTS as usize],
+    /// The socket whose link is looked at next.
+    next: u8,
 }
 
 /// Set up the WAN (0) or the LAN (1). The controllers have no interrupt here:
@@ -236,22 +246,32 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
             return None;
         }
     };
-    // SAFETY: the bus is only used here and by the WAN device. The LAN is set
-    // up after the WAN, before that device is in use, and lets go of the bus.
-    let mut mdio = unsafe { Mdio::new() };
-    let phy = if index == 0 {
-        if let Err(e) = phy::init(&mut mdio) {
+    let mut mdio = MANAGEMENT.lock();
+    // SAFETY: the registers are mapped, and there is no other instance.
+    let mdio = mdio.get_or_insert_with(|| unsafe { Mdio::new() });
+    let mut switch = None;
+    if index == 0 {
+        if let Err(e) = phy::init(mdio) {
             crate::log!("net{index}: PHY: {e:?}");
         }
-        Some(mdio)
     } else {
-        match Switch::new(&mut mdio) {
-            Ok(_) => port.set_link(Link::GIGABIT),
+        match Switch::new(mdio) {
+            Ok(s) => {
+                // That to the switch itself is fixed.
+                port.set_link(Link::GIGABIT);
+                switch = Some(s);
+            }
             Err(e) => crate::log!("net{index}: switch: {e:?}"),
         }
-        None
+    }
+    let device = NetDevice {
+        port,
+        switch,
+        is_wan: index == 0,
+        speeds: [0; _],
+        next: 0,
     };
-    Some((NetDevice { port, phy }, None))
+    Some((device, None))
 }
 
 impl NetDev for NetDevice {
@@ -260,10 +280,27 @@ impl NetDev for NetDevice {
     }
 
     fn link_up(&mut self) -> bool {
-        if let Some(mdio) = &mut self.phy {
+        let mut mdio = MANAGEMENT.lock();
+        let Some(mdio) = &mut *mdio else { return false };
+        if self.is_wan {
             self.port.set_link(phy::link(mdio).unwrap_or(Link::DOWN));
+        } else if let Some(switch) = &mut self.switch {
+            // One per call: each takes about 0.1 ms, and packets wait.
+            let link = switch.link(mdio, self.next).unwrap_or(Link::DOWN);
+            self.speeds[usize::from(self.next)] = link.mbit();
+            self.next = (self.next + 1) % LAN_PORTS;
         }
         self.port.link_up()
+    }
+
+    fn speeds(&self) -> impl Iterator<Item = u16> {
+        let wan = self
+            .is_wan
+            .then(|| self.port.speeds())
+            .into_iter()
+            .flatten();
+        let lan = if self.is_wan { &[][..] } else { &self.speeds };
+        wan.chain(lan.iter().copied())
     }
 
     fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize {

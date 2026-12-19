@@ -59,7 +59,9 @@ impl Lease {
 }
 
 /// Length of an encoded [`Network`].
-pub const NETWORK_LEN: usize = 24;
+pub const NETWORK_LEN: usize = 24 + 2 * SOCKETS;
+/// Most network sockets of a router: the WAN and five for the LAN.
+pub const SOCKETS: usize = 6;
 
 /// State of the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,10 +76,21 @@ pub struct Network {
     pub wan_mac: [u8; 6],
     /// The same for the LAN.
     pub lan_mac: [u8; 6],
+    /// Speed at each socket in Mbit/s, the WAN first. See the constants for
+    /// other values.
+    pub speeds: [u16; SOCKETS],
 }
 
 impl Network {
-    /// Flags, two zero bytes, the lease, the Ethernet addresses.
+    /// There is no link.
+    pub const DOWN: u16 = 0;
+    /// There is a link, and that is all that is known.
+    pub const UNKNOWN_SPEED: u16 = 1;
+    /// There is no such socket.
+    pub const NO_SOCKET: u16 = u16::MAX;
+
+    /// Flags, two zero bytes, the lease, the Ethernet addresses, the speeds with
+    /// the low byte first.
     pub fn encode(&self) -> [u8; NETWORK_LEN] {
         let mut out = [0; NETWORK_LEN];
         out[0] = u8::from(self.wan_link)
@@ -87,7 +100,10 @@ impl Network {
             out[3..12].copy_from_slice(&lease.encode());
         }
         out[12..18].copy_from_slice(&self.wan_mac);
-        out[18..].copy_from_slice(&self.lan_mac);
+        out[18..24].copy_from_slice(&self.lan_mac);
+        for (out, speed) in out[24..].as_chunks_mut().0.iter_mut().zip(self.speeds) {
+            *out = speed.to_le_bytes();
+        }
         out
     }
 
@@ -102,6 +118,7 @@ impl Network {
             lease: (b[0] & 4 != 0).then(|| Lease::decode(&lease)),
             wan_mac: mac(12),
             lan_mac: mac(18),
+            speeds: core::array::from_fn(|i| u16::from_le_bytes([b[24 + 2 * i], b[25 + 2 * i]])),
         }
     }
 }

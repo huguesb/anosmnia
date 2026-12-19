@@ -352,6 +352,16 @@ def kernel_fault(name, fault):
         return next(l for l in log.splitlines() if KERNEL_FAULTS[fault] in l).strip()
 
 
+def stop_at_prompt(router, log):
+    """The board has just reset. Stop it at U-Boot's prompt, where the next
+    hwboot can take over, instead of letting OpenWrt start."""
+    end = time.monotonic() + 15
+    while "\n=> " not in log() and time.monotonic() < end:
+        subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{router}", "Space"])
+        time.sleep(0.05)
+    subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{router}", "C-c"])
+
+
 class Router:
     """A test image running on real hardware, driven through its console."""
 
@@ -377,13 +387,7 @@ class Router:
 
     def close(self):
         if "U-Boot SPL" in self.log():
-            # The board has just reset. Stop it at U-Boot's prompt, where the
-            # next hwboot can take over, instead of letting OpenWrt start.
-            end = time.monotonic() + 15
-            while "\n=> " not in self.log() and time.monotonic() < end:
-                subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{self.router}", "Space"])
-                time.sleep(0.05)
-            subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{self.router}", "C-c"])
+            stop_at_prompt(self.router, self.log)
         self.hwboot.stdin.close()
         self.hwboot.wait()
 

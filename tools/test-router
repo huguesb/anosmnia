@@ -20,12 +20,14 @@ import socket
 import subprocess
 import sys
 import time
+import zlib
 
 sys.dont_write_bytecode = True
 import limit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-NAME = os.environ.get("TEST_ROUTER", "tr")
+# Networks are shared by the whole machine, so other checkouts need other names.
+NAME = os.environ.get("TEST_ROUTER") or f"t{zlib.crc32(ROOT.encode()) % 10000}"
 OUT = f"{ROOT}/target/test-router/{NAME}"
 LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
 WEB = "192.0.2.80"
@@ -156,7 +158,7 @@ def start(site, info, cores=2):
     log = f"{OUT}/{site}.log"
     command = [
         *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-smp", cores,
-        "-m", "256M", "-display", "none", "-monitor", "none", "-no-reboot",
+        "-m", "256M", "-display", "none", "-monitor", "none",
         "-chardev", f"socket,id=c,path={OUT}/{site}.sock,server=on,wait=off,logfile={log}", "-serial", "chardev:c",
         "-global", "virtio-mmio.force-legacy=false", "-kernel", f"{OUT}/{site}.bin",
         *info["sites"][site]["qemu"].split(),
@@ -385,6 +387,19 @@ def administration():
         f.write(good_text)
 
 
+def reboot():
+    lan, log = "10.1.0.1", f"{OUT}/a.log"
+    boots = lambda: open(log, errors="replace").read().count("packets are handled by core")
+    before = boots()
+    ok, out = admin("a-pc", lan, "reboot")
+    check(ok, f"the request is answered{'' if ok else ': ' + out}")
+    until("it starts again", 10, lambda: boots() > before)
+    check("restart requested by admin" in open(log, errors="replace").read(), "because of the request")
+    until("the administrator gets in again", 10, lambda: admin("a-pc", lan, "status")[0])
+    tunnels_up()
+    until("the LAN has the internet", 10, lambda: ping("a-pc", WEB))
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -397,7 +412,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, reboot, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 # Together these are all cases. Every group has its own network and routers.
 GROUPS = (
@@ -405,7 +420,7 @@ GROUPS = (
     ("services_fail", "one_address", "both_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("hub_moves", "forged_dns", "administration"),
-    ("dhcp_silent", "dhcp_refuse", "wan_link"),
+    ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot"),
 )
 
 
@@ -414,7 +429,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"tr{i}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdef'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:

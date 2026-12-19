@@ -12,7 +12,7 @@ use crate::sync::{Lock, Once};
 use abi::{Error, PACKET_HEADER};
 use arch_armv7::cpu;
 use core::net::SocketAddrV4;
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering, fence};
 use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc};
 use heapless::Vec;
 use route::Iface;
@@ -114,6 +114,9 @@ static NEWS: AtomicBool = AtomicBool::new(false);
 /// Tells the first core that traffic waits for a tunnel.
 static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
 static LINKS: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES];
+/// For [`abi::Network`].
+static SPEEDS: [AtomicU16; abi::SOCKETS] =
+    [const { AtomicU16::new(abi::Network::NO_SOCKET) }; abi::SOCKETS];
 /// Counts rounds of the second core.
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
@@ -329,6 +332,11 @@ impl Forwarder {
             if core::mem::replace(&mut self.ports.links[i], up) != up {
                 LINKS[i].store(up, Ordering::Relaxed);
                 crate::log!("net{i}: link {}", if up { "up" } else { "down" });
+            }
+            // The first device has the socket of the WAN, the other those of the LAN.
+            let speeds = device.iter().flat_map(NetDev::speeds);
+            for (to, speed) in SPEEDS[i..].iter().zip(speeds) {
+                to.store(speed, Ordering::Relaxed);
             }
         }
     }
@@ -794,6 +802,7 @@ impl Host {
             }),
             wan_mac,
             lan_mac,
+            speeds: SPEEDS.each_ref().map(|s| s.load(Ordering::Relaxed)),
         }
     }
 

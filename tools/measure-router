@@ -10,7 +10,7 @@ If a LAN port is on the same network, there is a real LAN host too. Then WAN,
 LAN and this machine's one adapter share a wire, which limits those results.
 
 --admin tries the admin service from the LAN instead of measuring: a config that
-is confirmed, and one that locks the administrator out.
+is confirmed, one that locks the administrator out, and a restart.
 """
 import argparse
 import importlib.machinery
@@ -31,9 +31,16 @@ DEV = "enp197s0f0u2u2"
 FAR = "203.0.113.80"
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 
-loader = importlib.machinery.SourceFileLoader("test_router", f"{ROOT}/tools/test-router")
-test = importlib.util.module_from_spec(importlib.util.spec_from_loader("test_router", loader))
-loader.exec_module(test)
+
+
+def tool_module(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), f"{ROOT}/tools/{name}")
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+test, kernel = tool_module("test-router"), tool_module("test-kernel")
 sh = test.sh
 
 
@@ -115,7 +122,7 @@ def lease(router, since):
     raise RuntimeError("the router got no address")
 
 
-def administration(router):
+def administration(name, router):
     """From the host on the LAN. That it is the right router is proven by its key."""
     identity = open(f"{OUT}/identity.pub").read()
     test.OUT = OUT  # where its helpers find and leave configs
@@ -150,6 +157,20 @@ def administration(router):
     test.until("he gets in again", 10, lambda: tool("status")[0])
     test.check(printer() == "10.1.0.77", "with the old config")
     print(tool("logs")[1])
+
+    path = f"{STATE}/omnia/console/{name}.log"
+    since = os.path.getsize(path)
+
+    def console():
+        with open(path, "rb") as f:
+            f.seek(since)
+            return f.read().decode(errors="replace").replace("\r", "")
+
+    ok, out = tool("reboot")
+    test.check(ok, f"a restart is asked for {out}")
+    test.until("the board resets", 10, lambda: "U-Boot SPL" in console())
+    test.check("restart requested by admin" in console(), "because of the request")
+    kernel.stop_at_prompt(name, console)
 
 
 def inside(router, since, seconds, admin):
@@ -195,7 +216,7 @@ def inside(router, since, seconds, admin):
         if macs[0] == macs[1]:
             raise RuntimeError("WAN and LAN port answer with the same address")
         if admin:
-            return administration(ROUTER)
+            return administration(router, ROUTER)
         root("ip", "route", "add", "default", "via", "10.1.0.1", ns="mr-lan")
         subprocess.run(["sudo", "ip", "netns", "exec", "mr-lan", "iperf3", "-s", "-D"], check=True)
         show("LAN to WAN", "mr-lan", FAR, seconds)

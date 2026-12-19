@@ -1,6 +1,6 @@
 //! What the admin protocol may ask of the router.
 
-use abi::{ConfigChange, ServiceState};
+use abi::{ConfigChange, Network, ServiceState};
 use admin::{
     ConfigStatus, Failed, Health, Link, Refusal, Router, Service, Status, TunnelStatus, WanLease,
 };
@@ -179,10 +179,10 @@ impl Router for Gate {
                 last_failure: text(&s.reason).try_into().unwrap_or_default(),
             });
         }
-        let link = |name: &str, up: bool| Link {
-            name: name.try_into().unwrap_or_default(),
-            speed: up.then_some(0),
-        };
+        // As on the case of the Omnia.
+        const SOCKETS: [&str; abi::SOCKETS] = ["wan", "lan0", "lan1", "lan2", "lan3", "lan4"];
+        let sockets = SOCKETS.into_iter().zip(network.speeds);
+        let sockets = sockets.filter(|(_, speed)| *speed != Network::NO_SOCKET);
         Status {
             version: env!("CARGO_PKG_VERSION").parse().expect("version"),
             slot: Slot::A,
@@ -201,8 +201,15 @@ impl Router for Gate {
                     seconds_left: published[0].saturating_sub(now),
                 })
             }),
-            links: [link("wan", network.wan_link), link("lan", network.lan_link)]
-                .into_iter()
+            links: sockets
+                .map(|(name, speed)| Link {
+                    name: name.try_into().unwrap_or_default(),
+                    speed: match speed {
+                        Network::DOWN => None,
+                        Network::UNKNOWN_SPEED => Some(0),
+                        speed => Some(speed),
+                    },
+                })
                 .collect(),
             lan_leases: published[1] as u16,
             hub: tunnel(HUB),

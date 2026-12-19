@@ -657,6 +657,10 @@ impl<const N: usize> NetDev for Mvneta<N> {
         self.link.up
     }
 
+    fn speeds(&self) -> impl Iterator<Item = u16> {
+        core::iter::once(self.link.mbit())
+    }
+
     fn receive(&mut self, budget: usize, mut sink: impl FnMut(Buf)) -> usize {
         let waiting = (self.regs.read(RXQ_STATUS) & 0x3fff) as usize;
         let count = waiting.min(budget).min(MAX_UPDATE);
