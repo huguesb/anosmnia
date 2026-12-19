@@ -214,6 +214,7 @@ mod tests {
                 server: "10.20.0.1".parse().unwrap(),
             }),
             hub: "10.99.0.1".parse().unwrap(),
+            public: &[],
             hub_name: "hub.example.net",
             hub_only: &["vpn.example.net", "x.a.example.net"],
         };

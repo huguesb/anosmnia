@@ -24,6 +24,7 @@ fn fuzz(server: &mut Server, now: &mut u64, data: &[u8]) -> [u32; 2] {
         let client = Client {
             address: [192, 168, 10, op >> 5].into(),
             port: 1,
+            asked: std::net::Ipv4Addr::UNSPECIFIED,
             tcp: op & 8 != 0,
             origin: if op & 16 != 0 {
                 Origin::Peer

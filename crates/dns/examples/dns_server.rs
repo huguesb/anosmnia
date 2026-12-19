@@ -208,6 +208,7 @@ fn main() -> io::Result<()> {
             }
         }),
         hub: needed("--hub").parse().expect("address"),
+        public: &[[1, 1, 1, 1], [8, 8, 8, 8], [9, 9, 9, 9]].map(Ipv4Addr::from),
         hub_name: option("--hub-name").unwrap_or(""),
         hub_only: &options("--hub-only"),
     };
@@ -275,6 +276,7 @@ fn main() -> io::Result<()> {
                 let client = Client {
                     address: *from.ip(),
                     port: from.port(),
+                    asked: listen.0,
                     tcp,
                     origin: if local { Origin::Lan } else { Origin::Peer },
                 };

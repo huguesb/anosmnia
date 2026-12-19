@@ -41,12 +41,3 @@ pub use server::{
 };
 pub use stream::{BadLength, Stream};
 pub use wire::MAX_MESSAGE;
-
-use core::net::Ipv4Addr;
-
-/// Asked only while the hub is down, and for the hub's own name.
-pub const PUBLIC_RESOLVERS: [Ipv4Addr; 3] = [
-    Ipv4Addr::new(1, 1, 1, 1),
-    Ipv4Addr::new(8, 8, 8, 8),
-    Ipv4Addr::new(9, 9, 9, 9),
-];

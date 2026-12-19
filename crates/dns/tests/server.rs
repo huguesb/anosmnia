@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use dns::{Client, Destination, Origin, PUBLIC_RESOLVERS, Server, UPSTREAM_PORTS};
+use dns::{Client, Destination, Origin, Server, UPSTREAM_PORTS};
 use std::net::Ipv4Addr;
 
 /// A query sent to another server.
@@ -224,6 +224,7 @@ fn the_peer_only_gets_our_names() {
     let peer = Client {
         address: PEER,
         port: 999,
+        asked: std::net::Ipv4Addr::UNSPECIFIED,
         tcp: false,
         origin: Origin::Peer,
     };
@@ -667,7 +668,7 @@ fn probes_continue_when_all_slots_are_taken() {
             );
         }
     }
-    assert_eq!(b.upstream().len(), dns::MAX_PENDING - 4);
+    assert_eq!(b.upstream().len(), dns::MAX_PENDING - 5);
     b.wait(2000);
     assert!(b.upstream().iter().any(is_probe));
     b.server.resolve_hub(b.now, &mut b.io);
@@ -675,7 +676,7 @@ fn probes_continue_when_all_slots_are_taken() {
     // Everything ends, one way or the other.
     b.replies();
     b.wait(20_000);
-    assert_eq!(b.replies().len(), dns::MAX_PENDING - 4);
+    assert_eq!(b.replies().len(), dns::MAX_PENDING - 5);
 }
 
 #[test]

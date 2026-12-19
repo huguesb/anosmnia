@@ -4,7 +4,7 @@
 mod common;
 
 use common::*;
-use dns::{Client, Config, Destination, Origin, PUBLIC_RESOLVERS, Peer, Server};
+use dns::{Client, Config, Destination, Origin, Peer, Server};
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
 
@@ -188,6 +188,7 @@ fn run(seed: u64, loss: u32) -> (u32, u32) {
                             let client = Client {
                                 address: configs[site].network.address,
                                 port: local_port,
+                                asked: std::net::Ipv4Addr::UNSPECIFIED,
                                 tcp,
                                 origin: Origin::Peer,
                             };

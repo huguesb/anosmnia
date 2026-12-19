@@ -4,11 +4,11 @@ use crate::cache::Cache;
 use crate::health::Health;
 use crate::local::{self, Host, Names};
 use crate::route::{Network, Route, route};
+use crate::wire;
 use crate::wire::{
     Answer, Asker, BadQuery, CLASS_IN, MAX_MESSAGE, Query, Question, Response, Writer, flag, qtype,
     rcode,
 };
-use crate::{PUBLIC_RESOLVERS, wire};
 use core::net::Ipv4Addr;
 use core::ops::RangeInclusive;
 
@@ -25,7 +25,9 @@ const BOOTSTRAP_ATTEMPTS: u8 = 3;
 pub const MAX_PENDING: usize = 128;
 /// Slots that clients cannot fill: one probe, and one lookup of the hub's name
 /// at each public resolver.
-const RESERVED: usize = 1 + PUBLIC_RESOLVERS.len();
+const RESERVED: usize = 1 + MAX_PUBLIC;
+/// Public resolvers that are used; any others are ignored.
+const MAX_PUBLIC: usize = 4;
 /// Clients waiting for answers, and how many of those one address can be.
 const MAX_WAITERS: usize = 256;
 const MAX_WAITERS_PER_CLIENT: usize = 32;
@@ -48,6 +50,8 @@ pub struct Config<'a> {
     pub peer: Option<Peer<'a>>,
     /// DNS server of the hub, inside its tunnel.
     pub hub: Ipv4Addr,
+    /// Public resolvers, asked only while the hub is down, and for its name.
+    pub public: &'a [Ipv4Addr],
     /// Public name of the hub.
     pub hub_name: &'a str,
     /// Suffixes that must never go to a public resolver.
@@ -75,6 +79,8 @@ pub enum Origin {
 pub struct Client {
     pub address: Ipv4Addr,
     pub port: u16,
+    /// Which of our addresses it asked. The answer must come from there.
+    pub asked: Ipv4Addr,
     pub tcp: bool,
     pub origin: Origin,
 }
@@ -200,7 +206,7 @@ impl<'a> Server<'a> {
             io.hub_address(None);
             return;
         };
-        for server in PUBLIC_RESOLVERS {
+        for &server in self.config.public.iter().take(MAX_PUBLIC) {
             self.start_internal(now_ms, question, Purpose::Bootstrap, server, io);
         }
     }
@@ -507,8 +513,9 @@ impl<'a> Server<'a> {
         match purpose {
             Purpose::Clients(Route::Default) if self.health.is_up() => hub,
             Purpose::Clients(Route::Default) => {
-                let i = self.public.checked_rem(PUBLIC_RESOLVERS.len())?;
-                PUBLIC_RESOLVERS.get(i).copied()
+                let known = self.config.public;
+                let i = self.public.checked_rem(known.len().min(MAX_PUBLIC))?;
+                known.get(i).copied()
             }
             Purpose::Clients(Route::HubOnly) => hub.filter(|_| self.health.is_up()),
             Purpose::Clients(Route::Peer) => self.config.peer.map(|p| p.server),

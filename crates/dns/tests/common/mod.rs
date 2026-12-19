@@ -19,6 +19,11 @@ pub const NXDOMAIN: u16 = 3;
 pub const NOTIMP: u16 = 4;
 pub const REFUSED: u16 = 5;
 
+pub const PUBLIC_RESOLVERS: [Ipv4Addr; 3] = [
+    Ipv4Addr::new(1, 1, 1, 1),
+    Ipv4Addr::new(8, 8, 8, 8),
+    Ipv4Addr::new(9, 9, 9, 9),
+];
 pub const HUB: Ipv4Addr = Ipv4Addr::new(10, 99, 0, 1);
 pub const PEER: Ipv4Addr = Ipv4Addr::new(192, 168, 20, 1);
 
@@ -49,6 +54,7 @@ pub fn config() -> &'static Config<'static> {
             server: PEER,
         }),
         hub: HUB,
+        public: &PUBLIC_RESOLVERS,
         hub_name: "hub.example.net",
         hub_only: &["vpn.example.net"],
     };
@@ -59,6 +65,7 @@ pub fn lan(last: u8, port: u16) -> Client {
     Client {
         address: Ipv4Addr::new(192, 168, 10, last),
         port,
+        asked: Ipv4Addr::new(192, 168, 10, 1),
         tcp: false,
         origin: Origin::Lan,
     }
