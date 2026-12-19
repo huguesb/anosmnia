@@ -1,0 +1,29 @@
+//! Turris Omnia (Marvell Armada 385) devices.
+//!
+//! What the board looks like from here:
+//!
+//! ```text
+//! eth2 (0x34000) --SGMII-- 88E1512 PHY, MDIO address 1 -- WAN socket
+//! eth1 (0x30000) --RGMII-- port 5 of the 88E6176 switch, MDIO address 0x10
+//!                          ports 0..4 -- LAN sockets
+//! ```
+//!
+//! Hardware addresses are compiled in. The caller supplies an identity-mapped
+//! address space: device registers strongly ordered, and DMA memory mapped as
+//! [`mvneta::Coherency`] says.
+#![cfg_attr(not(test), no_std)]
+#![warn(missing_docs, clippy::undocumented_unsafe_blocks)]
+
+pub mod dt;
+pub mod link;
+pub mod mbus;
+pub mod mdio;
+mod mmio;
+pub mod mvneta;
+pub mod phy;
+pub mod switch;
+pub mod timer;
+pub mod wdt;
+
+/// Where the SoC's internal registers are, as left by U-Boot.
+pub const INTERNAL_REGS: usize = 0xf100_0000;

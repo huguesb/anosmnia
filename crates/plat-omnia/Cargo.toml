@@ -1,0 +1,11 @@
+[package]
+name = "plat-omnia"
+version.workspace = true
+edition.workspace = true
+description = "Turris Omnia (Armada 385) devices: Ethernet, MDIO, switch, timer, watchdog"
+
+[dependencies]
+hal = { path = "../hal" }
+
+[lints]
+workspace = true
