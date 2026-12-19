@@ -13,6 +13,8 @@ unsafe_op_in_unsafe_fn = "deny"
 
 [profile.dev]
 panic = "abort"
+# Without it the cryptography is so slow that tests take eight times as long.
+opt-level = 1
 
 [profile.release]
 panic = "abort"
