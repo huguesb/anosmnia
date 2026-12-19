@@ -315,8 +315,8 @@ def tunnel_load():
     """Every byte between the sites is compared, while the tunnel of router a goes
     and comes back, services of both fail, and the line damages, repeats and
     reorders messages. LOAD_S makes it longer than the usual 10 seconds for each
-    of its two parts."""
-    seconds = max(10, float(os.environ.get("LOAD_S", 0)))
+    of its two parts, up to 60: the captures of all that traffic are in memory."""
+    seconds = min(60, max(10, float(os.environ.get("LOAD_S", 0))))
     flows = [*LAB, "exec", "{}-pc", "python3", "-B", f"{ROOT}/tools/lab/flows.py"]
     lan = SITES["a"]["lan"] + ".1"
     with open(f"{OUT}/load.toml", "w") as f:
@@ -344,6 +344,8 @@ def tunnel_load():
         stop_service("ab"[n % 2], SERVICES[n // 2 % len(SERVICES)])
 
     def disturb(n):
+        if seconds > 10:  # or the kernel would wait longer and longer before each restart
+            time.sleep(6)
         if n % 4 == 3:
             for file in ("load", "a"):
                 until(f"config {file} runs", 20, lambda: admin("a-pc", lan, "config", "apply", f"{OUT}/{file}.toml", "--allow-loss")[0])
@@ -354,7 +356,7 @@ def tunnel_load():
     check(not any(r.get("udp_late") for r in results), f"after {rounds} disturbances: nothing is out of order")
     lab("fault", "netem", "wan-a", "delay", "1ms", "corrupt", "2%", "duplicate", "10%", "reorder", "25%")
     try:
-        load(5302, fail)
+        load(5302, lambda n: (time.sleep(6 * (seconds > 10)), fail(n)))
     finally:
         lab("fault", "clear")
     until("the site tunnel works", 30, lambda: ping("a-pc", pc("b")))
