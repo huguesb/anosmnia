@@ -30,6 +30,8 @@ pub struct Service {
     pub lease: bool,
     /// Whether it runs the WireGuard handshakes.
     pub tunnel: bool,
+    /// Most bytes it may have the kernel keep across its own restarts.
+    pub saved: usize,
     /// Queue ends it may use. It refers to them by position in this list.
     pub ports: &'static [Port],
 }
@@ -95,6 +97,9 @@ pub enum Filter {
     EtherType(u16),
     /// Unfragmented IPv4 UDP packets to this port.
     UdpPort(u16),
+    /// Answers to ARP probes (RFC 5227), which are sent from address 0.0.0.0.
+    /// The router has no use for them.
+    ProbeAnswers,
 }
 
 impl Filter {
@@ -102,6 +107,11 @@ impl Filter {
         let be16 = |at: usize| Some(u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]));
         match self {
             Filter::EtherType(t) => be16(12) == Some(t),
+            Filter::ProbeAnswers => {
+                be16(12) == Some(0x0806)
+                    && be16(20) == Some(2)
+                    && frame.get(38..42) == Some(&[0; 4])
+            }
             Filter::UdpPort(port) => {
                 const IP: usize = 14;
                 let Some(&version) = frame.get(IP) else {
@@ -138,6 +148,16 @@ pub const RAM: usize = {
     let (mut sum, mut i) = (0, 0);
     while i < SERVICES.len() {
         sum += SERVICES[i].ram + SERVICES[i].stack;
+        i += 1;
+    }
+    sum
+};
+
+/// State kept for all processes together.
+pub const SAVED: usize = {
+    let (mut sum, mut i) = (0, 0);
+    while i < SERVICES.len() {
+        sum += SERVICES[i].saved;
         i += 1;
     }
     sum

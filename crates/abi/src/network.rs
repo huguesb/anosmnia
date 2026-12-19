@@ -59,7 +59,7 @@ impl Lease {
 }
 
 /// Length of an encoded [`Network`].
-pub const NETWORK_LEN: usize = 12;
+pub const NETWORK_LEN: usize = 24;
 
 /// State of the network.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,35 +70,44 @@ pub struct Network {
     pub lan_link: bool,
     /// The address in use, if there is one.
     pub lease: Option<Lease>,
+    /// Ethernet address of the WAN port.
+    pub wan_mac: [u8; 6],
+    /// The same for the LAN.
+    pub lan_mac: [u8; 6],
 }
 
 impl Network {
-    /// Flags, two zero bytes, the lease.
+    /// Flags, two zero bytes, the lease, the Ethernet addresses.
     pub fn encode(&self) -> [u8; NETWORK_LEN] {
         let mut out = [0; NETWORK_LEN];
         out[0] = u8::from(self.wan_link)
             | u8::from(self.lan_link) << 1
             | u8::from(self.lease.is_some()) << 2;
         if let Some(lease) = self.lease {
-            out[3..].copy_from_slice(&lease.encode());
+            out[3..12].copy_from_slice(&lease.encode());
         }
+        out[12..18].copy_from_slice(&self.wan_mac);
+        out[18..].copy_from_slice(&self.lan_mac);
         out
     }
 
     /// The reverse.
     pub fn decode(b: &[u8; NETWORK_LEN]) -> Self {
         let mut lease = [0; Lease::LEN];
-        lease.copy_from_slice(&b[3..]);
+        lease.copy_from_slice(&b[3..12]);
+        let mac = |at: usize| core::array::from_fn(|i| b[at + i]);
         Self {
             wan_link: b[0] & 1 != 0,
             lan_link: b[0] & 2 != 0,
             lease: (b[0] & 4 != 0).then(|| Lease::decode(&lease)),
+            wan_mac: mac(12),
+            lan_mac: mac(18),
         }
     }
 }
 
 /// Length of an encoded [`ServiceStatus`].
-pub const SERVICE_LEN: usize = 28;
+pub const SERVICE_LEN: usize = 32;
 
 /// What a service is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +132,8 @@ pub struct ServiceStatus {
     pub failures: u32,
     /// Seconds since it was last started.
     pub running_secs: u32,
+    /// The number it last published, or 0. It says what the number means.
+    pub published: u32,
 }
 
 impl ServiceStatus {
@@ -132,7 +143,8 @@ impl ServiceStatus {
         out[..16].copy_from_slice(&self.name);
         out[16] = self.state as u8;
         out[20..24].copy_from_slice(&self.failures.to_le_bytes());
-        out[24..].copy_from_slice(&self.running_secs.to_le_bytes());
+        out[24..28].copy_from_slice(&self.running_secs.to_le_bytes());
+        out[28..].copy_from_slice(&self.published.to_le_bytes());
         out
     }
 
@@ -150,6 +162,7 @@ impl ServiceStatus {
             },
             failures: word(20),
             running_secs: word(24),
+            published: word(28),
         }
     }
 }

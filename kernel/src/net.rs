@@ -377,6 +377,7 @@ pub struct Host {
     settings: Option<&'static Settings>,
     tunnels: Option<&'static Tunnels>,
     tunnel_port: u16,
+    macs: [[u8; 6]; DEVICES],
     tunnels_polled: u64,
 }
 
@@ -518,6 +519,7 @@ impl Host {
             settings,
             tunnels,
             tunnel_port,
+            macs,
             tunnels_polled: 0,
         }
     }
@@ -669,6 +671,7 @@ impl Host {
     }
 
     pub fn status(&self) -> abi::Network {
+        let [wan_mac, lan_mac] = self.macs;
         let [wan_link, lan_link] = LINKS.each_ref().map(|l| l.load(Ordering::Relaxed));
         abi::Network {
             wan_link,
@@ -678,6 +681,8 @@ impl Host {
                 prefix: l.prefix,
                 gateway: l.gateway,
             }),
+            wan_mac,
+            lan_mac,
         }
     }
 

@@ -26,6 +26,8 @@ const LAST_RESTART_MS: u64 = 30_000;
 const STABLE_US: u64 = 60_000_000;
 /// A ready process that has not run for this long means the scheduler is broken.
 const STARVED_US: u64 = 5_000_000;
+/// With this many failures, the saved state may be the reason.
+const DISCARD_AFTER: u32 = 3;
 /// Memory cleared per round, so that a restart does not hold up others.
 const CLEAR_STEP: usize = 64 << 10;
 const LOG_BURST: u32 = 4096;
@@ -108,10 +110,13 @@ struct Process {
     failures_ever: u32,
     log_credit: u32,
     log_dropped: u32,
+    published: u32,
+    /// What the service wants to find after a restart, and its length.
+    saved: (&'static mut [u8], usize),
 }
 
 impl Process {
-    fn new(index: usize, space: Result<Space, &'static str>) -> Self {
+    fn new(index: usize, space: Result<Space, &'static str>, saved: &'static mut [u8]) -> Self {
         let service = &SERVICES[index];
         if let Err(reason) = space {
             log!("service {} cannot run: {reason}", service.name);
@@ -137,6 +142,8 @@ impl Process {
             failures_ever: 0,
             log_credit: LOG_BURST,
             log_dropped: 0,
+            published: 0,
+            saved: (saved, 0),
         }
     }
 
@@ -161,6 +168,7 @@ impl Process {
             },
             failures: self.failures_ever,
             running_secs: ((now - self.started) / 1_000_000) as u32,
+            published: self.published,
         }
     }
 
@@ -199,6 +207,10 @@ impl Process {
         let delay = (FIRST_RESTART_MS << self.failures.min(16)).min(LAST_RESTART_MS);
         self.failures += 1;
         self.failures_ever = self.failures_ever.wrapping_add(1);
+        self.published = 0;
+        if self.failures >= DISCARD_AFTER {
+            self.saved.1 = 0;
+        }
         self.state = State::Failed(now + delay * 1000);
 
         let name = self.service.name;
@@ -298,6 +310,7 @@ pub struct Kernel {
 impl Kernel {
     pub fn new(
         spaces: [Result<Space, &'static str>; SERVICES.len()],
+        mut saved: &'static mut [u8],
         queues: [Queue; QUEUES.len()],
         net: Host,
         seeder: Seeder,
@@ -307,7 +320,8 @@ impl Kernel {
         Self {
             processes: spaces.map(|space| {
                 i += 1;
-                Process::new(i - 1, space)
+                let saved = saved.split_off_mut(..SERVICES[i - 1].saved);
+                Process::new(i - 1, space, saved.expect("sized for all services"))
             }),
             queues,
             net,
@@ -678,6 +692,30 @@ fn system_call(
             let out: &mut [u8; abi::SERVICE_LEN] = out.try_into().map_err(|_| "length")?;
             let status = status.map(|s| *out = s.encode());
             done(status.ok_or(Error::Empty))
+        }
+        sys::PUBLISH => {
+            p.published = a0;
+            Ok(Outcome::Return(0))
+        }
+        sys::SAVE => {
+            let state = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            let (room, len) = &mut p.saved;
+            let to = room.get_mut(..state.len()).ok_or("length")?;
+            to.copy_from_slice(state);
+            *len = state.len();
+            Ok(Outcome::Return(0))
+        }
+        sys::SAVED => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let state = &p.saved.0[..p.saved.1];
+            match out.get_mut(..state.len()) {
+                _ if state.is_empty() => error(Error::Empty),
+                Some(out) => {
+                    out.copy_from_slice(state);
+                    Ok(Outcome::Return(state.len() as u32))
+                }
+                None => error(Error::TooLong),
+            }
         }
         sys::TUNNEL_COMMAND if p.service.tunnel => {
             let command = space.readable(a0, a1).ok_or(BAD_POINTER)?;

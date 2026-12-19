@@ -214,6 +214,29 @@ pub fn service(number: u32) -> Option<ServiceStatus> {
     Some(ServiceStatus::decode(&bytes))
 }
 
+/// Let others see a number in the [`ServiceStatus`] of this service.
+pub fn publish(number: u32) {
+    // SAFETY: no pointers involved.
+    unsafe { call(sys::PUBLISH, [number, 0, 0, 0]) };
+}
+
+/// Have the kernel keep `state` for this service when it is restarted. It
+/// replaces what was saved before, and may not exceed the size in the service
+/// table.
+pub fn save(state: &[u8]) {
+    // SAFETY: the kernel only reads the bytes.
+    unsafe { call(sys::SAVE, [state.as_ptr() as u32, state.len() as u32, 0, 0]) };
+}
+
+/// Read back what an earlier life of this service has saved. Empty if there is
+/// nothing, or if it exceeds `out`.
+pub fn saved(out: &mut [u8]) -> &[u8] {
+    let args = [out.as_mut_ptr() as u32, out.len() as u32, 0, 0];
+    // SAFETY: the kernel writes at most `out.len()` bytes into `out`.
+    let len = result(unsafe { call(sys::SAVED, args) }.0).unwrap_or(0);
+    &out[..len]
+}
+
 /// Carry out an encoded `wg::Command`. Only for the tunnel service.
 pub fn tunnel_command(command: &[u8]) -> Result<(), Error> {
     let args = [command.as_ptr() as u32, command.len() as u32, 0, 0];

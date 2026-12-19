@@ -1,10 +1,9 @@
-//! Stands in for the DHCP client and the DNS server until they exist: sets a WAN
-//! address given at build time, and answers DNS queries with an error, which at
-//! least shows who can reach the server.
+//! Stands in for the DNS server until it exists: answers queries with an error,
+//! which at least shows who can reach the server.
 #![no_std]
 #![no_main]
 
-use abi::{Env, Lease, PACKET_HEADER, Port};
+use abi::{Env, PACKET_HEADER, Port};
 use core::net::SocketAddrV4;
 use wire::ipv4::Ipv4;
 use wire::udp::{self, Udp};
@@ -14,15 +13,7 @@ abi::entry!(main);
 const QUERIES: Port = Port(0);
 const ANSWERS: Port = Port(1);
 
-/// An encoded `Lease`, or nothing.
-static WAN: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/wan.bin"));
-
 fn main(_env: Env) -> ! {
-    if let Some(bytes) = WAN.as_array() {
-        let lease = Lease::decode(bytes);
-        let result = abi::set_lease(Some(&lease));
-        abi::log!("WAN address: {result:?}");
-    }
     let mut query = [0; 600];
     let mut packet = [0; 600];
     loop {

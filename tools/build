@@ -6,7 +6,6 @@
 # idle; they do not apply to selftest:
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
-#   WAN=ADDRESS/PREFIX,GATEWAY
 # Produces target/kernel-<platform>[-selftest].{elf,bin}
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
@@ -16,12 +15,12 @@ target=armv7a-none-eabi
 features="$p"
 [ -n "${RELEASE:-}" ] || features+=",dev"
 name="kernel-$p"
-packages=(standin tunnel) # add the packages of real services here
+packages=(dhcpc standin tunnel) # add the packages of real services here
 case "${2:-}" in
   "") ;;
   selftest)
     features+=",selftest"; name+=-selftest; packages=(selftest)
-    unset CONFIG TUNNEL_KEY WAN ;;
+    unset CONFIG TUNNEL_KEY ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 
@@ -37,14 +36,9 @@ export BUILD_TIME=$(date +%s)
 if [ -n "${CONFIG:-}" ]; then
   cargo run -q --release -p config --example pack -- "$CONFIG" "$SERVICE_DIR/config.bin"
 fi
-if [[ "${WAN:-}" =~ ^([0-9.]+)/([0-9]+),([0-9.]+)$ ]]; then
-  octets="${BASH_REMATCH[1]}.${BASH_REMATCH[3]}.${BASH_REMATCH[2]}"
-  printf "$(printf '\\x%02x' ${octets//./ })"
-elif [ -n "${WAN:-}" ]; then
-  echo "WAN: expected ADDRESS/PREFIX,GATEWAY" >&2; exit 2
-fi >"$SERVICE_DIR/wan.bin"
+# One cargo run for all: it builds them at the same time.
+cargo build --release "${packages[@]/#/-p}" --target "$target"
 for package in "${packages[@]}"; do
-  cargo build --release -p "$package" --target "$target"
   # A package has one program (src/main.rs) or several (src/bin/NAME.rs).
   for source in "services/$package"/src/{main,bin/*}.rs; do
     [ -f "$source" ] || continue

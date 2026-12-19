@@ -1,6 +1,6 @@
 //! The services of the router.
 
-use super::{Endpoint, Net, Port, QueueSpec, Service, service_image};
+use super::{Endpoint, Filter, Net, Port, QueueSpec, Service, service_image};
 
 const TUNNEL_REPORTS: usize = 0;
 const HANDSHAKES_IN: usize = 1;
@@ -9,6 +9,12 @@ const LOOKUP_IN: usize = 3;
 const LOOKUP_OUT: usize = 4;
 const DNS_IN: usize = 5;
 const DNS_OUT: usize = 6;
+const WAN_DHCP_IN: usize = 7;
+const WAN_PROBE_ANSWERS: usize = 8;
+const WAN_DHCP_OUT: usize = 9;
+const WAN_RENEW_OUT: usize = 10;
+
+const WAN: usize = 0;
 
 /// Where answers to peer lookups arrive.
 const LOOKUP: Endpoint = Endpoint::Udp(5454);
@@ -21,6 +27,22 @@ const fn queue(slots: usize, size: usize, net: Net) -> QueueSpec {
         size,
         net: Some(net),
     }
+}
+
+const fn from(dev: usize, filter: Filter) -> Net {
+    Net::From { dev, filter }
+}
+
+const fn frames_from(dev: usize, filter: Filter) -> QueueSpec {
+    queue(8, 1514, from(dev, filter))
+}
+
+/// Room for the longest DHCP message we send.
+const DHCP_FRAME: usize = 14 + 20 + 8 + dhcp::MAX_MESSAGE;
+
+const fn frames_to(dev: usize) -> QueueSpec {
+    let per_second = 100;
+    queue(8, DHCP_FRAME, Net::To { dev, per_second })
 }
 
 pub const QUEUES: &[QueueSpec] = &[
@@ -52,10 +74,39 @@ pub const QUEUES: &[QueueSpec] = &[
             per_second: 1_000,
         },
     ),
+    frames_from(WAN, Filter::UdpPort(68)),
+    queue(4, 64, from(WAN, Filter::ProbeAnswers)),
+    frames_to(WAN),
+    queue(
+        2,
+        DHCP_FRAME,
+        Net::Send {
+            from: Endpoint::Udp(68),
+            per_second: 10,
+        },
+    ),
 ];
 
 pub const SERVICES: &[Service] = &[
-    // Stands in for the DHCP client and the DNS server.
+    Service {
+        name: "dhcpc",
+        image: service_image!("dhcpc"),
+        arg: 0,
+        ram: 16 << 10,
+        stack: 16 << 10,
+        cpu_us: 5_000,
+        reboot: false,
+        lease: true,
+        tunnel: false,
+        saved: dhcp::client::SAVED_LEN,
+        ports: &[
+            Port::Recv(WAN_DHCP_IN),
+            Port::Recv(WAN_PROBE_ANSWERS),
+            Port::Send(WAN_DHCP_OUT),
+            Port::Send(WAN_RENEW_OUT),
+        ],
+    },
+    // Stands in for the DNS server.
     Service {
         name: "standin",
         image: service_image!("standin"),
@@ -64,8 +115,9 @@ pub const SERVICES: &[Service] = &[
         stack: 16 << 10,
         cpu_us: 5_000,
         reboot: false,
-        lease: true,
+        lease: false,
         tunnel: false,
+        saved: 0,
         ports: &[Port::Recv(DNS_IN), Port::Send(DNS_OUT)],
     },
     Service {
@@ -78,6 +130,7 @@ pub const SERVICES: &[Service] = &[
         reboot: false,
         lease: false,
         tunnel: true,
+        saved: 0,
         ports: &[
             Port::Recv(TUNNEL_REPORTS),
             Port::Recv(HANDSHAKES_IN),

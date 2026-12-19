@@ -83,6 +83,7 @@ const fn faulty(name: &'static str, mode: u32, ports: &'static [Port]) -> Servic
         reboot: false,
         lease: false,
         tunnel: false,
+        saved: 0,
         ports,
     }
 }
@@ -98,6 +99,7 @@ pub const SERVICES: &[Service] = &[
         reboot: false,
         lease: false,
         tunnel: false,
+        saved: 0,
         ports: &[],
     },
     Service {
@@ -110,6 +112,7 @@ pub const SERVICES: &[Service] = &[
         reboot: false,
         lease: false,
         tunnel: false,
+        saved: 0,
         ports: &[Port::Recv(NET_IN), Port::Send(NET_OUT)],
     },
     faulty("panic", 0, &[]),

@@ -1,0 +1,17 @@
+[package]
+name = "common"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+config = { path = "../../crates/config" }
+dhcp = { path = "../../crates/dhcp" }
+wire = { path = "../../crates/wire" }
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+bench = false

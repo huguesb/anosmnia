@@ -1,0 +1,88 @@
+//! What several services need: packets in and out, and the configuration.
+#![no_std]
+
+pub mod ethernet;
+
+use abi::{Interface, PACKET_HEADER, Port};
+use config::Document;
+use core::net::{Ipv4Addr, SocketAddrV4};
+use wire::ipv4::{self, Ipv4};
+use wire::udp::{self, Udp};
+
+/// Largest packet the router passes to a service or takes from one.
+pub const MAX_PACKET: usize = 1500;
+
+static CONFIG: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"));
+
+/// The configuration, or `None` if there is none yet.
+pub fn config() -> Option<Document<'static>> {
+    (!CONFIG.is_empty()).then(|| Document::parse(CONFIG).expect("config"))
+}
+
+/// For a service that has nothing to do until it is started again.
+pub fn idle(why: &str) -> ! {
+    abi::log!("idle: {why}");
+    loop {
+        abi::wait(0, None);
+    }
+}
+
+/// Fill `out` with random numbers. There are none in the first seconds after
+/// boot; this waits for them.
+pub fn random(out: &mut [u8]) {
+    while abi::random(out).is_err() {
+        abi::sleep_ms(50);
+    }
+}
+
+pub fn random_u32() -> u32 {
+    let mut bytes = [0; 4];
+    random(&mut bytes);
+    u32::from_ne_bytes(bytes)
+}
+
+/// A UDP datagram that the router passed to a service.
+pub struct Datagram<'a> {
+    pub interface: Interface,
+    pub from: SocketAddrV4,
+    pub to: SocketAddrV4,
+    pub payload: &'a [u8],
+}
+
+impl<'a> Datagram<'a> {
+    /// Take a message from the router apart.
+    pub fn parse(message: &'a [u8]) -> Option<Self> {
+        let (header, packet) = message.split_first_chunk::<PACKET_HEADER>()?;
+        let mut datagram = Self::from_packet(packet)?;
+        datagram.interface = Interface::from_number(header[0])?;
+        Some(datagram)
+    }
+
+    /// The same for a bare packet, as if from the WAN.
+    fn from_packet(packet: &'a [u8]) -> Option<Self> {
+        let ip = Ipv4::parse(packet).filter(|ip| !ip.is_fragment())?;
+        let udp = Udp::parse(ip.payload())?;
+        udp.checksum_ok(ip.src(), ip.dst()).then_some(Self {
+            interface: Interface::Wan,
+            from: SocketAddrV4::new(ip.src(), udp.src_port()),
+            to: SocketAddrV4::new(ip.dst(), udp.dst_port()),
+            payload: udp.payload(),
+        })
+    }
+}
+
+/// Send a datagram through the router. The source address 0.0.0.0 stands for
+/// that of the interface it leaves through. If there is no room it is lost, as
+/// on the way.
+pub fn send(queue: Port, from: SocketAddrV4, to: SocketAddrV4, payload: &[u8]) {
+    let mut packet = [0; MAX_PACKET];
+    let whole = ipv4::HEADER_LEN + udp::HEADER_LEN + payload.len() <= MAX_PACKET;
+    if whole && let Some(len) = udp::write(&mut packet, from, to, payload) {
+        let _ = abi::send(queue, &packet[..len]);
+    }
+}
+
+/// Any of our addresses, with this port.
+pub const fn any(port: u16) -> SocketAddrV4 {
+    SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port)
+}

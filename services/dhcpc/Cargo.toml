@@ -1,0 +1,18 @@
+[package]
+name = "dhcpc"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+common = { path = "../common" }
+dhcp = { path = "../../crates/dhcp" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "dhcpc"
+test = false
+bench = false

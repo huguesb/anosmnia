@@ -61,7 +61,12 @@
 //! It is stopped, the reason is logged, and it is started again from scratch
 //! with all its memory reset and its incoming queues emptied. The delay starts
 //! at 100 ms, doubles up to 30 s, and starts over after a minute without
-//! failure. State that must survive has to be stored elsewhere.
+//! failure.
+//!
+//! State that must survive can be handed to the kernel with [`save`]. After
+//! three failures without a stable minute in between it is discarded, since it
+//! may be what makes the service fail. It does not outlast a restart of the
+//! router.
 //!
 //! Messages it had already sent are still delivered: `Ok` from [`send`] keeps
 //! its meaning, and dropping them would not protect a receiver, which may have
@@ -100,6 +105,9 @@
 //! | [`sys::SERVICE`] | number, buffer of [`SERVICE_LEN`] bytes, length | 0, or `Empty` if there is no such service |
 //! | [`sys::TUNNEL_COMMAND`] | encoded `wg::Command`, length | 0, `Refused` or `Unavailable`; needs permission |
 //! | [`sys::TUNNEL_REPORT`] | peer, buffer, length | 0, `Empty` if there is no such peer; needs permission |
+//! | [`sys::PUBLISH`] | number | 0 |
+//! | [`sys::SAVE`] | state, length | 0 |
+//! | [`sys::SAVED`] | buffer, capacity | length, `Empty` or `TooLong` |
 //!
 //! # Randomness
 //!
@@ -159,6 +167,9 @@ pub mod sys {
     pub const SERVICE: u32 = 10;
     pub const TUNNEL_COMMAND: u32 = 11;
     pub const TUNNEL_REPORT: u32 = 12;
+    pub const PUBLISH: u32 = 13;
+    pub const SAVE: u32 = 14;
+    pub const SAVED: u32 = 15;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.

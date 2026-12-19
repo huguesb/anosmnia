@@ -30,6 +30,9 @@ global_asm!(include_str!("boot.s"), options(raw));
 #[unsafe(link_section = ".noinit")]
 static QUEUE_STORAGE: Once<[u8; services::QUEUE_STORAGE]> = Once::new([0; services::QUEUE_STORAGE]);
 
+#[unsafe(link_section = ".noinit")]
+static SAVED: Once<[u8; services::SAVED]> = Once::new([0; services::SAVED]);
+
 /// The state of the first core's event loop.
 struct KernelCell(UnsafeCell<Option<Kernel>>);
 // SAFETY: only the first core uses it; see `kernel`.
@@ -122,7 +125,13 @@ extern "C" fn kmain(dtb: usize) {
         let mut seeder = random::Seeder::new(platform::entropy());
         seeder.poll(platform::now_us());
         let settings = config::load();
-        Kernel::new(spaces, queues, net::Host::start(settings), seeder)
+        Kernel::new(
+            spaces,
+            SAVED.take(),
+            queues,
+            net::Host::start(settings),
+            seeder,
+        )
     };
     // SAFETY: nothing uses the cell before this returns.
     unsafe { *KERNEL.0.get() = Some(kernel) };
