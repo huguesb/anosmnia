@@ -6,8 +6,14 @@ r"""Builds, breaks and checks the simulated network.
 
 Nothing here touches the machine's own network namespace: every interface is
 created directly inside a namespace, and no namespace is connected to it.
+
+With `wire`, all four ports of the routers are on one wire, as on the test bench,
+where a switch joins them to a single adapter of this machine. What a router sends
+goes to the bridge that belongs to the address of the port it came from, so the rest
+of the lab is the same. Only the routers hear each other's broadcasts directly.
 """
 
+import glob
 import ipaddress
 import os
 import shutil
@@ -16,6 +22,7 @@ import subprocess
 import sys
 import time
 
+import hw
 from net import *
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -30,6 +37,9 @@ HUB = {
     "name": "hub.example.net", "address": "192.0.2.10", "tunnel": "10.99.0.1", "net": "10.99.0.0/24",
     "suffix": "vpn.example", "lookup_port": 5454,
 }
+# Of the routers in QEMU, when they share a wire.
+QEMU_PORTS = {"wan-a": "02:00:00:00:0a:01", "lan-a": "02:00:00:00:0a:02", "wan-b": "02:00:00:00:0b:01", "lan-b": "02:00:00:00:0b:02"}
+CAPTURE_MB = 16
 PRIVATE_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
 PRIVATE_SUFFIXES = ("home.arpa", "vpn.example", "10.in-addr.arpa", "168.192.in-addr.arpa")
 
@@ -100,7 +110,10 @@ class Lab:
 
     # --- up and down ---
 
-    def up(self, standins=SITES, uid=0, hubd=None):
+    def up(self, standins=SITES, uid=0, hubd=None, wire=None, long=False):
+        """`wire` maps "wan-a" and so on to the Ethernet addresses of the routers on the
+        bench, or is empty for routers in QEMU. With `long`, the captures are split into
+        files that violations(forget=True) can remove."""
         if self.running():
             raise RuntimeError("the lab is already up")
         hubd = hubd or next(
@@ -110,12 +123,12 @@ class Lab:
             raise RuntimeError("hubd is not built: run cargo build --release -p hubd, or give --hubd PATH")
         os.makedirs(self.dir, mode=0o755)
         try:
-            self.build(standins, uid, hubd)
+            self.build(standins, uid, hubd, wire, long)
         except BaseException:
             self.down()
             raise
 
-    def build(self, standins, uid, hubd):
+    def build(self, standins, uid, hubd, wire, long):
         for node in NODES:
             run("ip", "netns", "add", self.ns(node))
             self.ip(node, "link", "set", "lo", "up")
@@ -142,18 +155,40 @@ class Lab:
                 tap = f"tap-{side}-{s}"
                 self.ip("sw", "tuntap", "add", "dev", tap, "mode", "tap", "user", uid)
                 self.ip("sw", "link", "set", tap, "master", f"{side}-{s}", "up")
+        if wire is not None:
+            self.join_wire(wire)
 
         keys = {n: self.keypair(n) for n in ("hub", "a", "b", "nas-a", "nas-b")}
         sites = {s: site_info(s) | {"key": keys[s]} for s in SITES}
         save(f"{self.dir}/info.json", {"hub": HUB | {"key": keys["hub"]}, "sites": sites})
         save(f"{self.dir}/state.json", default_state())
 
-        self.build_core(keys)
+        self.build_core(keys, long)
         self.build_hub(sites, hubd)
         for s in SITES:
             if s in standins:
                 self.standin(s)
             self.build_clients(s, keys)
+
+    def join_wire(self, addresses):
+        if addresses:
+            if not hw.owner():
+                raise RuntimeError(f"nobody has reserved {hw.DEV}: see lab hw lock")
+            adapter = hw.DEV
+            run("ip", "link", "set", adapter, "netns", self.ns("sw"))
+        else:
+            adapter, addresses = "adapter", QEMU_PORTS
+            self.ip("sw", "link", "add", "bench", "type", "bridge", "forward_delay", 0, "mcast_snooping", 0)
+            self.ip("sw", "link", "set", "bench", "up")
+            self.ip("sw", "link", "add", adapter, "type", "veth", "peer", "name", "bench-adapter")
+            for port in ("bench-adapter", *(f"tap-{p}" for p in QEMU_PORTS)):
+                self.ip("sw", "link", "set", port, "master", "bench", "up")
+        self.ip("sw", "link", "set", adapter, "up")
+        for segment, address in addresses.items():
+            port = f"from-{segment}"
+            self.ip("sw", "link", "add", "link", adapter, "name", port, "type", "macvlan", "mode", "source", "nodst")
+            self.ip("sw", "link", "set", "dev", port, "type", "macvlan", "macaddr", "add", address)
+            self.ip("sw", "link", "set", port, "master", segment, "up")
 
     def join(self, segment, node, dev):
         """Connect a node to a bridge, naming the bridge's port after the node."""
@@ -169,7 +204,7 @@ class Lab:
             f.write(private)
         return run("wg", "pubkey", input=private).strip()
 
-    def build_core(self, keys):
+    def build_core(self, keys, long):
         self.ip("isp", "addr", "add", "192.0.2.1/24", "dev", "core")
         self.ip("isp", "addr", "add", f"{ISP_DNS}/32", "dev", "lo")
         self.ip("isp", "route", "add", "blackhole", "default")
@@ -184,10 +219,10 @@ class Lab:
         self.apply_isp_rules()
         # Not the data between the sites, whose content nobody checks: it would fill
         # the memory that all captures of this machine share.
-        bulk = f"udp src port {ROUTER_PORT} and udp dst port {ROUTER_PORT} and udp[8] = 4 and " + " and ".join(f"net {WAN[s]}.0/24" for s in SITES)
+        bulk = f"udp port ({ROUTER_PORT} or {NAS_PORT}) and udp[8] = 4 and " + " and ".join(f"net {WAN[s]}.0/24" for s in SITES)
         for s in SITES:
             self.spawn("isp", f"capture-{s}", "tcpdump", "-Z", "root", "-i", f"wan-{s}", "-p", "-n", "-U",
-                       "--immediate-mode", "-s", 600, "-w", f"{self.dir}/wan-{s}.pcap", f"not ({bulk})")
+                       "--immediate-mode", *(("-s", 250, "-C", CAPTURE_MB) if long else ("-s", 600)), "-w", f"{self.dir}/wan-{s}.pcap", f"not ({bulk})")
             self.service("isp", "isp-dhcp", "dhcpd", self.dir, f"wan-{s}", s, f"{WAN[s]}.1")
             self.service("isp", "isp-forge", "forge", self.dir, f"wan-{s}")
         self.service("isp", "isp-dns", "dns", self.dir, "isp", ISP_DNS, *(f"{WAN[s]}.1" for s in SITES))
@@ -251,6 +286,10 @@ class Lab:
                     pass
             if pids:
                 time.sleep(0.3)
+        if self.ns("sw") in self.running() and f" {hw.DEV}:" in self.ip("sw", "link", "show"):
+            # It would come back by itself, but later.
+            self.ip("sw", "link", "set", hw.DEV, "netns", 1)
+            run("ip", "link", "set", hw.DEV, "up")
         for ns in self.running():
             run("ip", "netns", "del", ns)
         shutil.rmtree(self.dir, ignore_errors=True)
@@ -352,8 +391,9 @@ class Lab:
 
     # --- observation ---
 
-    def violations(self):
-        """What the routers let out of their WAN ports and never should."""
+    def violations(self, forget=False):
+        """What the routers let out of their WAN ports and never should. With `forget`,
+        what has been checked is removed, except what is still being written."""
         time.sleep(0.3)  # let tcpdump write what it has
         found = set()
         private = lambda name: any(name == s or name.endswith("." + s) for s in PRIVATE_SUFFIXES)
@@ -365,11 +405,14 @@ class Lab:
                     found.add(f"the ISP's DNS server was asked for {q['name']}")
                 elif private(q["name"]):
                     found.add(f"public resolver {q['to']} was asked for the private name {q['name']}")
+            if forget and os.path.exists(path):
+                os.truncate(path, 0)
         for s in SITES:
             ours = ipaddress.ip_network(f"{WAN[s]}.0/24")
             isp = ipaddress.ip_address(f"{WAN[s]}.1")
             packets = 0
-            for _, src, dst, proto, sport, dport, payload in pcap(f"{self.dir}/wan-{s}.pcap"):
+            files = sorted(glob.glob(f"{self.dir}/wan-{s}.pcap*"), key=lambda f: (len(f), f))
+            for _, src, dst, proto, sport, dport, payload in (p for f in files for p in pcap(f)):
                 packets += 1
                 if any(a in n for a in (src, dst) for n in PRIVATE_NETS):
                     found.add(f"site {s}: private address on the WAN: {src} to {dst}")
@@ -385,4 +428,6 @@ class Lab:
                     found.add(f"site {s}: DHCP server answers on the WAN")
             if not packets:
                 found.add(f"site {s}: the WAN capture is empty, so nothing was checked")
+            for f in files[:-1] if forget else ():
+                os.unlink(f)
         return sorted(found)
