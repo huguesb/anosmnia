@@ -1,0 +1,597 @@
+#!/usr/bin/env python3
+"""Test the loader, updates and power cuts in QEMU.
+
+  tools/test-loader [CASE...] [--points N] [--no-build]
+
+Builds the loader with signing keys made for this run, a small test system in
+several versions, and complete disks with host/mkdisk. The cases:
+
+  drivers     disktest writes to and reads from a virtio disk and an eMMC card
+  normal      the confirmed image starts, also with the second key
+  kernel      the loader starts the real kernel
+  confirm     an update is installed, confirmed, and stays after a restart
+  emmc        the same on an emulated eMMC card with the router's driver
+  hang        an update that hangs is ended by the watchdog and rolled back
+  panic       an update that panics is rolled back
+  wait        an update that nobody confirms is rolled back
+  corrupt     damaged images never start; two of them lead to rescue
+  signature   nor do images with a wrong signature or for another platform
+  retries     systems that always fail are tried forever, never rescue
+  state       a lost or damaged boot state does not prevent booting
+  unreadable  a read error does not condemn an image
+  slow        a slow disk keeps the watchdog quiet, a stuck one does not
+  cut         power is cut after every write of an update, twice: with all
+              writes stored, and with the unflushed ones partly lost
+  cut-panic   the same for an update that panics
+  kill        QEMU is killed at random times during updates
+
+--points N limits the cut cases to about N of their points.
+Logs and disks of failed runs stay in target/test-loader.
+"""
+
+import argparse
+import base64
+import concurrent.futures
+import os
+import random
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+WORK = f"{ROOT}/target/test-loader"
+BLOCK = 512
+# As in crates/layout and host/mkdisk.
+AREA = 262144
+STATE = AREA
+RESCUE = AREA + 1024
+SLOTS = {"A": AREA + 45056, "B": AREA + 110592}
+WATCHDOG = 10  # seconds, in loader/src/platform/virt.rs
+
+
+class Failed(Exception):
+    pass
+
+
+def check(ok, text):
+    if not ok:
+        raise Failed(text)
+
+
+def run(*command, env=None):
+    done = subprocess.run(command, capture_output=True, text=True, env={**os.environ, **(env or {})})
+    if done.returncode != 0:
+        raise Failed(f"{command[0]}: {done.stderr.strip()[-2000:]}")
+    return done.stdout.strip()
+
+
+class Images:
+    """Signing keys and signed images, made for one run of the tests."""
+
+    def __init__(self, build):
+        self.dir = f"{WORK}/images"
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+        run("cargo", "build", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "omniactl", "-p", "mkdisk")
+        self.keys = {}
+        for name in ("one", "two", "wrong"):
+            self.keys[name] = run(f"{ROOT}/target/debug/omniactl", "keygen", "signing", f"{self.dir}/{name}.key")
+        trusted = f"{self.keys['one']},{self.keys['two']}"
+        run(f"{ROOT}/tools/build-loader", "virt", env={"IMAGE_KEYS": trusted})
+        if build:
+            run(f"{ROOT}/tools/build", "virt")
+        with open(f"{ROOT}/target/testsystem-virt.bin", "rb") as f:
+            self.system = f.read()
+        check(self.system.count(b"TRIAL-ACTION-IS:") >= 1, "no place for the action")
+
+    def sign(self, payload, version, key="one", platform="virt"):
+        fd, source = tempfile.mkstemp(dir=self.dir)
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
+        out = source + ".img"
+        run(f"{ROOT}/target/debug/omniactl", "image", "sign", "--platform", platform,
+            "--version", version, "--signing-key", f"{self.dir}/{key}.key", source, out)
+        os.unlink(source)
+        return out
+
+    def test_system(self, version, action="confirm", pad=0, **options):
+        old = b"TRIAL-ACTION-IS:confirm         "
+        payload = self.system.replace(old, b"TRIAL-ACTION-IS:" + action.encode().ljust(16))
+        return self.sign(payload + bytes(pad), version, **options)
+
+
+def make_disk(path, slot_a, slot_b=None):
+    more = ["--slot-b", slot_b] if slot_b else []
+    run(f"{ROOT}/target/debug/mkdisk", path, "--loader", f"{ROOT}/target/loader-virt.bin",
+        "--slot-a", slot_a, *more)
+    return path
+
+
+def copy(source, target):
+    run("cp", "--sparse=always", "--reflink=auto", source, target)
+    return target
+
+
+def patch(path, block, data):
+    with open(path, "r+b") as f:
+        f.seek(block * BLOCK)
+        f.write(data)
+
+
+def peek(path, block, size):
+    with open(path, "rb") as f:
+        f.seek(block * BLOCK)
+        return f.read(size)
+
+
+class Machine:
+    """QEMU, starting the loader as U-Boot would after each reset."""
+
+    def __init__(self, log, disk, update=None, card=False, program="loader-virt.bin",
+                 watchdog=True, cores=1, node=None, extra=()):
+        self.log_path = log
+        open(log, "w").close()
+        command = [
+            "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-m", "256M",
+            "-smp", str(cores), "-display", "none", "-monitor", "none", "-serial", f"file:{log}",
+            "-global", "virtio-mmio.force-legacy=false", "-kernel", f"{ROOT}/target/{program}", *extra,
+        ]
+        if watchdog:
+            command += ["-device", "i6300esb", "-action", "watchdog=reset"]
+        command += ["-blockdev", node or f"driver=raw,node-name=disk,file.driver=file,file.filename={disk}"]
+        if card:
+            command += ["-device", "sdhci-pci,sd-spec-version=3", "-device", "emmc,drive=disk"]
+        else:
+            command += ["-device", "virtio-blk-device,drive=disk"]
+        if update:
+            command += ["-blockdev", f"driver=raw,node-name=update,read-only=on,file.driver=file,file.filename={update}",
+                        "-device", "virtio-blk-device,drive=update"]
+        self.process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+
+    def log(self):
+        with open(self.log_path, errors="replace") as f:
+            return f.read().replace("\r", "")
+
+    def wait(self, pattern, timeout=60):
+        """The log so far, once a line in it matches."""
+        end = time.monotonic() + timeout
+        while True:
+            log = self.log()
+            if re.search(pattern + r".*\n", log):
+                return log
+            if self.process.poll() is not None:
+                raise Failed(f"QEMU ended: {self.process.stderr.read()}")
+            check(time.monotonic() < end, f"no {pattern!r} within {timeout} s")
+            time.sleep(0.02)
+
+
+def starts(log):
+    """The slots started, in order."""
+    return "".join(re.findall(r"^starting slot ([AB])", log, re.M))
+
+
+class Test:
+    """Files of one test case."""
+
+    def __init__(self, images, name):
+        self.images = images
+        self.name = name
+        self.dir = f"{WORK}/{name}"
+        shutil.rmtree(self.dir, ignore_errors=True)
+        os.makedirs(self.dir)
+        self.count = 0
+
+    def disk(self, *slots):
+        self.count += 1
+        return make_disk(f"{self.dir}/disk{self.count}", *slots)
+
+    def boot(self, disk, name="log", **options):
+        return Machine(f"{self.dir}/{name}", disk, **options)
+
+
+def drivers(t):
+    disks = []
+    for name in ("card", "virtio"):
+        path = f"{t.dir}/{name}"
+        with open(path, "wb") as f:
+            f.write(random.randbytes(3 << 20))
+            f.truncate(4 << 30)  # smaller cards use byte addresses
+        disks.append(path)
+    before = [peek(p, 0, 3 << 20) for p in disks]
+    with Machine(f"{t.dir}/log", disks[0], card=True, program="disktest-virt.bin", watchdog=False) as m:
+        log = m.wait("disktest done")
+    with Machine(f"{t.dir}/log2", disks[1], program="disktest-virt.bin", watchdog=False) as m:
+        log += m.wait("disktest done")
+    check("FAILED" not in log and log.count("write: good") == 2, "see the log")
+    for path, old in zip(disks, before):
+        new = peek(path, 0, 3 << 20)
+        changed = {i // BLOCK for i in range(0, 3 << 20, BLOCK) if old[i:i + BLOCK] != new[i:i + BLOCK]}
+        check(changed and min(changed) >= 5000 and max(changed) < 7500, "wrote to the wrong place")
+        check(new[5700 * BLOCK:5701 * BLOCK] == b"\xa5" * BLOCK, "a block is wrong")
+    return "both disks read and written"
+
+
+def normal(t):
+    for key in ("one", "two"):
+        with t.boot(t.disk(t.images.test_system("1.0.0", key=key)), key) as m:
+            log = m.wait("idle")
+            check("system 1.0.0 in slot A, trial false" in log and starts(log) == "A", "wrong start")
+    return re.search(r"starting slot A.*", log)[0]
+
+
+def kernel(t):
+    with open(f"{ROOT}/target/kernel-virt.bin", "rb") as f:
+        image = t.images.sign(f.read(), "0.1.0")
+    with t.boot(t.disk(image), watchdog=False, cores=2) as m:
+        log = m.wait("packets are handled by")
+        time.sleep(1)
+        log = m.log()
+        check(starts(log) == "A" and "PANIC" not in log and "FAULT" not in log, "the kernel failed")
+    return re.search(r"kernel 0.*", log)[0]
+
+
+def confirm(t, card=False):
+    disk = t.disk(t.images.test_system("1.0.0"))
+    update = t.images.test_system("2.0.0")
+    if card:
+        os.truncate(disk, 4 << 30)
+    with t.boot(disk, "update", update=update, card=card) as m:
+        log = m.wait("system 2.0.0 idle")
+        check(starts(log) == "AB", f"started {starts(log)}")
+        check("system 2.0.0 in slot B, trial true" in log, "not on trial")
+    with t.boot(disk, "after", card=card) as m:
+        log = m.wait("idle")
+        check("system 2.0.0 in slot B, trial false" in log and starts(log) == "B", "not kept")
+    # And back into slot A.
+    with t.boot(disk, "next", update=t.images.test_system("2.0.1"), card=card) as m:
+        log = m.wait("system 2.0.1 idle")
+        check(starts(log) == "BA", f"started {starts(log)}")
+    return "installed, confirmed and kept, twice"
+
+
+def rollback(t, action):
+    disk = t.disk(t.images.test_system("1.0.0"))
+    start = time.monotonic()
+    with t.boot(disk, update=t.images.test_system("2.0.0", action)) as m:
+        log = m.wait("system 1.0.0 idle")
+        check("system 2.0.0 in slot B, trial true" in log, "the update did not start")
+        check("update to 2.0.0 was rolled back" in log and starts(log) == "ABA", f"started {starts(log)}")
+    took = time.monotonic() - start
+    if action == "hang":
+        check(took > WATCHDOG - 1, "ended by something else than the watchdog")
+    with t.boot(disk, "after") as m:
+        check(starts(m.wait("idle")) == "A", "the update started again")
+    return f"rolled back after {took:.1f} s"
+
+
+def refused(t, bad, why):
+    """An image that must not start, in each slot and in both."""
+    good = t.images.test_system("1.0.0")
+    disk = t.disk(bad, good)
+    with t.boot(disk, f"{why}-a") as m:
+        log = m.wait("idle")
+        check(starts(log) == "B" and f"slot A: Rejected({why})" in log, f"{why}: started {starts(log)}")
+    with t.boot(disk, f"{why}-again") as m:
+        check(starts(m.wait("idle")) == "B", f"{why}: started later")
+    disk = t.disk(good, bad)
+    with t.boot(disk, f"{why}-b") as m:
+        check(starts(m.wait("idle")) == "A", why)
+    disk = t.disk(bad, bad)
+    check(peek(disk, RESCUE, 4) == bytes(4), "rescue flag set from the start")
+    with t.boot(disk, f"{why}-both") as m:
+        log = m.wait("asking for rescue")
+        time.sleep(1)  # it restarts, and nothing must ever start
+        check(starts(m.log()) == "", f"{why}: started")
+    check(peek(disk, RESCUE, 4) == b"RESC", "rescue flag not set")
+
+
+def corrupt(t):
+    good = open(t.images.test_system("1.0.0"), "rb").read()
+    count = 0
+    for at, why in ((3, "NotAnImage"), (30, "WrongSignature"), (450, "WrongSignature"),
+                    (600, "WrongPayload"), (len(good) - 1, "WrongPayload")):
+        bad = bytearray(good)
+        bad[at] ^= 0x10
+        path = f"{t.dir}/bad{at}"
+        with open(path, "wb") as f:
+            f.write(bad)
+        refused(t, path, why)
+        count += 1
+    empty = f"{t.dir}/empty"
+    with open(empty, "wb") as f:
+        f.write(bytes(BLOCK))
+    refused(t, empty, "NotAnImage")
+    return f"{count + 1} kinds of damage"
+
+
+def signature(t):
+    refused(t, t.images.test_system("3.0.0", key="wrong"), "WrongSignature")
+    refused(t, t.images.test_system("3.0.0", platform="omnia"), "WrongPlatform")
+    # Even if the boot state calls for it, and also as an update.
+    disk = t.disk(t.images.test_system("1.0.0"))
+    with t.boot(disk, "update", update=t.images.test_system("3.0.0", key="wrong")) as m:
+        log = m.wait("idle")
+        check("update refused: WrongSignature" in log and starts(log) == "A", "accepted")
+    # The slot changes after the update was checked, before its trial.
+    disk = t.disk(t.images.test_system("1.0.0"))
+    with t.boot(disk, "trial", update=t.images.test_system("2.0.0", "panic")) as m:
+        m.wait("restarting for the update")
+    other = open(t.images.test_system("3.0.0", key="wrong"), "rb").read()
+    patch(disk, SLOTS["B"], other)
+    with t.boot(disk, "swapped") as m:
+        log = m.wait("idle")
+        check(starts(log) == "A" and "system 3" not in log, "the replaced image started")
+    return "wrong key and wrong platform never start"
+
+
+def retries(t):
+    bad = [t.images.test_system(v, "always-panic") for v in ("1.0.0", "1.1.0")]
+    results = []
+    for name, slots in (("two", bad), ("one", bad[:1])):
+        disk = t.disk(*slots)
+        with t.boot(disk, name) as m:
+            end = time.monotonic() + 120
+            while len(starts(m.log())) < 14:
+                check(time.monotonic() < end, "too few starts")
+                time.sleep(0.1)
+            log = m.log()
+        check("rescue" not in log and peek(disk, RESCUE, 4) == bytes(4), "asked for rescue")
+        results.append(starts(log)[:14])
+    check(results[0].startswith("AAABBBAAABBB"), f"started {results[0]}")
+    check(set(results[1]) == {"A"}, f"started {results[1]}")
+    # A good image next to one that always fails gets its turn.
+    with t.boot(t.disk(bad[0], t.images.test_system("1.0.0")), "good") as m:
+        check(starts(m.wait("idle")) == "AAAB", "the good image did not start")
+    return f"started {results[0]}, never rescue"
+
+
+def state(t):
+    good = t.images.test_system("1.0.0")
+    for name, data in (("zero", bytes(1024 * BLOCK)), ("random", random.randbytes(1024 * BLOCK))):
+        disk = t.disk(good)
+        patch(disk, STATE, data)
+        with t.boot(disk, name) as m:
+            check(starts(m.wait("idle")) == "A", name)
+        disk = t.disk(good, good)
+        patch(disk, STATE, data)
+        patch(disk, SLOTS["A"], bytes(BLOCK))
+        with t.boot(disk, name + "-b") as m:
+            check(starts(m.wait("idle")) == "B", name)
+    return "boots without it"
+
+
+def unreadable(t):
+    disk = t.disk(t.images.test_system("1.0.0"), t.images.test_system("1.1.0"))
+    def node(*blocks):
+        text = f"driver=blkdebug,node-name=disk,image.driver=file,image.filename={disk}"
+        for i, block in enumerate(blocks):
+            text += (f",inject-error.{i}.event=none,inject-error.{i}.iotype=read,"
+                     f"inject-error.{i}.errno=5,inject-error.{i}.sector={block}")
+        return text
+    with t.boot(disk, "one", node=node(SLOTS["A"] + 3)) as m:
+        log = m.wait("idle")
+        check("slot A: cannot be read" in log and starts(log) == "B", f"started {starts(log)}")
+    with t.boot(disk, "both", node=node(SLOTS["A"], SLOTS["B"])) as m:
+        m.wait("the disk cannot be read; restarting")
+        time.sleep(1)
+        check("rescue" not in m.log() and starts(m.log()) == "", "gave up")
+    with t.boot(disk, "after") as m:
+        check(starts(m.wait("idle")) == "A", "slot A was condemned")
+    return "tried again, not condemned"
+
+
+def slow(t):
+    disk = t.disk(t.images.test_system("1.0.0", pad=3 << 20))
+    node = ("driver=raw,node-name=disk,file.driver=throttle,file.throttle-group=slow,"
+            f"file.file.driver=file,file.file.filename={disk}")
+    def limit(rate):
+        return ("-object", f"throttle-group,id=slow,x-bps-read={rate}")
+    with t.boot(disk, "slow", node=node, extra=limit(200_000)) as m:
+        log = m.wait("starting slot A")
+        took = int(re.search(r"after (\d+) ms", log)[1])
+        check(took > WATCHDOG * 1000, "too fast for this test")
+        check(log.count("loader 0.") == 1, "reset although it made progress")
+    with t.boot(disk, "stuck", node=node, extra=limit(1000)) as m:
+        end = time.monotonic() + 90
+        while m.log().count("loader 0.") < 2:
+            check(time.monotonic() < end, "never reset")
+            time.sleep(0.2)
+        check(starts(m.log()) == "", "started")
+    return f"loading for {took / 1000:.0f} s is fine, a stuck disk leads to a reset"
+
+
+def recorded_writes(path):
+    """The (block, data) of each write, or None for a flush, in order."""
+    with open(path, "rb") as f:
+        log = f.read()
+    magic, version, entries, sector = struct.unpack_from("<QQQI", log)
+    check((magic, version, sector) == (0x6A736677736872, 1, BLOCK), "unknown log format")
+    at, out = sector, []
+    for _ in range(entries):
+        block, count, flags, _ = struct.unpack_from("<QQQQ", log, at)
+        at += sector
+        if count:
+            out.append((block, log[at:at + count * sector]))
+            at += count * sector
+        if flags & 1:
+            out.append(None)
+    return out
+
+
+def cut(t, action, points):
+    base = t.disk(t.images.test_system("1.0.0"))
+    update = t.images.test_system("2.0.0", action)
+    end = "system 2.0.0 idle" if action == "confirm" else "system 1.0.0 idle"
+    disk = copy(base, f"{t.dir}/recorded")
+    log_file = f"{t.dir}/writes"
+    open(log_file, "w").close()
+    node = (f"driver=blklogwrites,node-name=disk,file.driver=file,file.filename={disk},"
+            f"log.driver=file,log.filename={log_file}")
+    with t.boot(disk, "recording", update=update, node=node) as m:
+        m.wait(end)
+        time.sleep(0.3)
+    writes = recorded_writes(log_file)
+    replay = copy(base, f"{t.dir}/replayed")
+    for write in filter(None, writes):
+        patch(replay, *write)
+    check(run("cmp", disk, replay) == "", "the recording is not complete")
+
+    chosen = range(len(writes) + 1)
+    if points and points < len(chosen):
+        # Always near the ends, where the boot state changes.
+        near = {*chosen[:14], *chosen[-14:]}
+        chosen = sorted(near | set(random.sample(chosen, max(points - len(near), 0))))
+    jobs = [(n, lost) for n in chosen for lost in (False, True)]
+    kept = []
+    with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() // 3)) as pool:
+        for result in pool.map(lambda job: after_cut(t, base, update, action, writes, *job), jobs):
+            kept.append(result)
+    os.unlink(disk)
+    os.unlink(replay)
+    new = kept.count("2.0.0")
+    if action == "confirm":
+        check(0 < new, "the update never survived")
+    else:
+        check(new == 0, "a bad update was kept")
+    return (f"{len(jobs)} cuts in {len(writes)} writes and flushes: ended with the new version "
+            f"{new} times, with the old one {len(kept) - new} times, always booted")
+
+
+def after_cut(t, base, update, action, writes, n, lost):
+    """Boot what is on the disk if power is cut after n steps."""
+    name = f"cut{n}{'-lost' if lost else ''}"
+    disk = copy(base, f"{t.dir}/{name}.disk")
+    done = writes[:n]
+    safe = max((i for i, w in enumerate(done) if w is None), default=-1) + 1
+    choice = random.Random(n)
+    with open(disk, "r+b") as f:
+        for i, write in enumerate(done):
+            if write is None:
+                continue
+            block, data = write
+            if lost and i >= safe:
+                # Not flushed: stored, lost or stored in part, in any combination.
+                fate = choice.randrange(3)
+                if fate == 0:
+                    continue
+                if fate == 1:
+                    data = data[:choice.randrange(len(data))]
+            f.seek(block * BLOCK)
+            f.write(data)
+    try:
+        with t.boot(disk, name, update=update) as m:
+            log = m.wait("idle")
+    except Failed as e:
+        raise Failed(f"after {n} steps{', some lost' if lost else ''}: {e}") from None
+    first = re.search(r"^(starting slot|no slot|the disk).*", log, re.M)
+    check(first and first[1] == "starting slot", f"{name}: did not boot at once")
+    check("rescue" not in log, f"{name}: asked for rescue")
+    if action == "confirm":
+        check("PANIC" not in log and "EXCEPTION" not in log, f"{name}: failure")
+    version = re.search(r"system (\S+) idle", log)[1]
+    if version == "1.0.0":
+        # Only right if the trial had started before the cut and was not confirmed.
+        check("was rolled back" in log, f"{name}: the update did not happen")
+        if action == "confirm":
+            first_state = re.search(r"^state: .*", log, re.M)[0]
+            check("b: Trial { started: true }" in first_state, f"{name}: rolled back without a trial")
+    os.unlink(disk)
+    os.unlink(f"{t.dir}/{name}")
+    return version
+
+
+def kill(t, rounds=60):
+    disk = t.disk(t.images.test_system("1.0.0"))
+    version, installed = 1, 0
+    for i in range(rounds):
+        update = t.images.test_system(f"{version + 1}.0.0")
+        with t.boot(disk, "killed", update=update) as m:
+            time.sleep(random.uniform(0.05, 1.2))
+        os.unlink(update)
+        with t.boot(disk, "after") as m:
+            log = m.wait("idle")
+        check("rescue" not in log and "PANIC" not in log, f"round {i}: failure")
+        found = int(re.search(r"system (\d+)\.0\.0 idle", log)[1])
+        check(found in (version, version + 1), f"round {i}: version {found} from nowhere")
+        installed += found - version
+        version = found
+    return f"{rounds} kills, {installed} updates went through, always booted"
+
+
+CASES = {
+    "drivers": drivers,
+    "normal": normal,
+    "kernel": kernel,
+    "confirm": confirm,
+    "emmc": lambda t: confirm(t, card=True),
+    "hang": lambda t: rollback(t, "hang"),
+    "panic": lambda t: rollback(t, "panic"),
+    "wait": lambda t: rollback(t, "wait"),
+    "corrupt": corrupt,
+    "signature": signature,
+    "retries": retries,
+    "state": state,
+    "unreadable": unreadable,
+    "slow": slow,
+    "cut": None,
+    "cut-panic": None,
+    "kill": kill,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("cases", nargs="*", metavar="CASE")
+    parser.add_argument("--points", type=int, default=0, metavar="N")
+    parser.add_argument("--no-build", action="store_true", help="do not build the kernel again")
+    args = parser.parse_args()
+    unknown = set(args.cases) - set(CASES)
+    if unknown:
+        parser.error(f"unknown case: {', '.join(unknown)}")
+    CASES["cut"] = lambda t: cut(t, "confirm", args.points)
+    CASES["cut-panic"] = lambda t: cut(t, "panic", args.points)
+    os.makedirs(WORK, exist_ok=True)
+    images = Images(not args.no_build)
+
+    def one(name):
+        try:
+            return True, CASES[name](Test(images, name))
+        except Failed as e:
+            return False, f"{e} (see target/test-loader/{name})"
+
+    names = args.cases or list(CASES)
+    # These use many processes, or measure time.
+    alone = [n for n in names if n in ("cut", "cut-panic", "kill", "slow", "hang")]
+    failed = 0
+
+    def report(name, result):
+        nonlocal failed
+        ok, text = result
+        failed += not ok
+        if ok:
+            shutil.rmtree(f"{WORK}/{name}", ignore_errors=True)
+        print(f"{'ok    ' if ok else 'FAILED'} {name}: {text}", flush=True)
+
+    with concurrent.futures.ThreadPoolExecutor(max(1, os.cpu_count() // 4)) as pool:
+        futures = {pool.submit(one, n): n for n in names if n not in alone}
+        for future in concurrent.futures.as_completed(futures):
+            report(futures[future], future.result())
+    for name in alone:
+        report(name, one(name))
+    print(f"{len(names) - failed} of {len(names)} passed")
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
