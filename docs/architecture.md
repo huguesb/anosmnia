@@ -256,7 +256,7 @@ Each router has one key pair and one UDP port, with two peers. This keeps the en
 
 ### 6.1.1 NAS replication
 
-Backup replication between the two sites already runs in its own WireGuard tunnel between the NAS devices. Sending it through the site tunnel would encrypt it twice and reduce its packet size. Instead, a config rule names that one UDP flow (NAS address and port at each end). The router sends it directly to the other site's current WAN address, and the other router restores the original addresses, so neither NAS changes its configuration. Only packets from the other site's current WAN address match. If the direct path is not available, the flow uses the site tunnel. That is also so if the hub names a private address for the other site which is not in `private.wan`.
+Backup replication between the two sites already runs in its own WireGuard tunnel between the NAS devices. Sending it through the site tunnel would encrypt it twice and reduce its packet size. Instead, a config rule names that one UDP flow (NAS address and port at each end). The router sends it directly to the other site's current WAN address, and the other router restores the original addresses, so neither NAS changes its configuration. Only packets from the other site's current WAN address match, and only once the site has proven that it is there (section 6.3). A guess is not enough: somebody else may have that address by now. If the direct path is not available, the flow uses the site tunnel. That is also so if the hub names a private address for the other site which is not in `private.wan`.
 
 This makes replication plain packet forwarding for the routers. The site tunnel's own speed is still a priority for all other traffic.
 
@@ -359,8 +359,18 @@ WireGuard updates a peer's endpoint when an authenticated packet arrives from a 
 | One site's address changes | Repairs itself: the changed site contacts the other | Same, the hub is not needed |
 | Both change at about the same time | Each learns the new address from the hub | Site tunnel stays down until the hub returns |
 | Hub address changes | Resolve its name again (section 8.2) | Not applicable |
+| Both routers restart | Each asks the hub, and tries the last address | Same, the hub is not needed |
+| Both restart with new addresses | Each learns the new address from the hub | Site tunnel stays down until the hub returns |
 
-The hub matters only for the double change and for first contact. The routers know the last endpoint only in memory. In the failing case they keep retrying it, and `status` shows that the site tunnel is down. After a restart a router waits for the hub's answer or for a packet from the other site. Internet access, local DNS and DHCP are unaffected. This assumes WAN addresses are public; the router warns if its lease is in a private or carrier-NAT range.
+The hub matters only for the double change and for first contact. In the failing case the routers keep retrying the last endpoint, and `status` shows that the site tunnel is down. Internet access, local DNS and DHCP are unaffected. This assumes WAN addresses are public; the router warns if its lease is in a private or carrier-NAT range.
+
+**Last addresses on the disk.** The tunnel service has the kernel store where the other site and the hub last were, each with the public key that it belongs to.
+
+- *What is stored.* Only an address that is proven: the latest handshake came from it, and an authentic data packet in a session too. Somebody who catches one packet and sends it on from elsewhere does not get his address stored. Somebody who passes on everything, handshakes included, does. He could do that before, and still can read nothing.
+- *When.* 30 seconds after a change, so that both tunnels are written together, then at most once in 10 minutes. What still waits for these 10 minutes is written before a planned restart. A change in the last 30 seconds before any restart, or one that waits when power fails, is lost, and the older address remains.
+- *What it is used for.* A first guess after the start, nothing else. The hub's answer replaces it at once as long as nothing was heard from the other site, and so does an authentic packet from elsewhere. In QEMU, when both have new addresses and the hub returns, the site tunnel works after 21 seconds.
+- *If it is wrong.* A record that is damaged, has another version, belongs to another key, or names an address that no host can have, counts as none. If the tunnel service fails three times in a row, the kernel no longer gives it the record, in case that is the reason.
+- *If somebody else has the address by now.* He gets the first message of a handshake every few seconds. It tells him our address and that we speak WireGuard; who we are is encrypted for the other site's key. He cannot answer it, so there is no session, and no data leaves. Packets of the NAS boxes, which bypass the site tunnel, are not sent there or taken from there either (section 6.1.1). Private addresses remain blocked on the WAN.
 
 ### 6.4 Hub responder
 
@@ -443,10 +453,10 @@ The peer answers forwarded queries only for its own names, which prevents forwar
 **Bootstrap.** The hub's name must be resolved before its tunnel exists:
 
 1. Obtain the WAN lease.
-2. Try the last working hub address from eMMC, if there is one.
+2. Try the last working hub address from eMMC, if there is one, or else the optional static address from the config.
 3. At the same time, ask 1.1.1.1, 8.8.8.8 and 9.9.9.9 directly for the hub's name. This internal lookup is the only query that goes to them regardless of hub state.
-4. If both fail, use the optional static address from the config.
-5. After the handshake succeeds, store the address that worked. (Not done yet, like step 2.)
+4. An answer wins while the hub is silent. If nobody knows the name, try the last working and the static address in turn, 30 seconds each.
+5. Once the hub has proven itself, store its address (section 6.3).
 
 A forged answer cannot impersonate the hub, because the tunnel checks its key. It can only delay the connection. The name is resolved again whenever handshakes keep failing.
 
@@ -616,7 +626,8 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Time mark | 0.5 MB | Two alternating records, section 8.3 |
 | Leases | 0.5 MB | Two alternating records |
 | Older config | 4 MB | Two alternating records: the config in the previous schema, section 7 |
-| Free | 11 MB | Not used |
+| Last addresses | 0.5 MB | Two alternating records, section 6.3 |
+| Free | 10.5 MB | Not used |
 | Slot A, slot B | 32 MB each | Signed images |
 
 Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).

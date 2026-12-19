@@ -58,6 +58,8 @@ sequenceDiagram
 
 Each router asks every 30 seconds, and at once when its own address changes. It uses the answer only if it has heard nothing from the other site for 40 seconds. A new address of the hub itself is found by its public name. The hub can only say where a site is: whoever answers there must have the right key.
 
+Each router also has on its disk where the other site and the hub last were. After a restart it tries them there first, so if both routers restart while the hub is down, they still find each other. If both addresses have changed as well, the site tunnel waits for the hub.
+
 More: architecture, sections 6 and 8.2.
 
 ## 2. Inside a router
@@ -93,7 +95,7 @@ A service is a program with memory of its own. It can use only the queues and ca
 | `dhcpc` | DHCP on the WAN | Set the router's WAN address | Keys, the disk, anything from the LAN |
 | `dhcpd` | DHCP on the LAN | Have its leases stored | Keys, anything from the WAN |
 | `dns` | Queries from the LAN and the tunnels, answers from other servers | Nothing else | Keys, the disk, queries from the WAN |
-| `tunnel` | WireGuard handshakes, answers of `hubd` | Read the tunnels' keys, give the kernel a session, have its time mark stored | The contents of the tunnels, the admin key, a way to change the config |
+| `tunnel` | WireGuard handshakes, answers of `hubd` | Read the tunnels' keys, give the kernel a session, have its time mark and the last addresses of the other ends stored | The contents of the tunnels, the admin key, a way to change the config |
 | `admin` | HTTPS from the LAN and the hub, and from the other site if the config allows it | Read its own key; change config, system and preshared keys; read the log; restart the router | The router's tunnel key, preshared keys that are stored already, anything from the WAN |
 
 All of them can read the running config, which has no secrets, the state of the router, and random numbers.

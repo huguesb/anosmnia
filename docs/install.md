@@ -128,6 +128,7 @@ Do not copy our area from one router to another after the first start, and treat
 | System | Update, first 30 s in good health | The slot that is not running, and the boot state |
 | System | Config confirmed | One of the two records in each of its two areas: first blocks 276480 to 284671, in the previous schema, then blocks 266240 to 274431 |
 | System | Time mark once an hour; leases at most every 5 minutes | One of the two records of that area, in blocks 274432 to 276479 |
+| System | The other site or the hub has a new address, at most every 10 minutes and before a planned restart | One of the two records, in blocks 284672 to 285695 |
 | System | A preshared key is added or removed, twice each time | Both copies, in blocks 263168 to 264191 |
 | System | First start: the router's keys. Later only if one copy is damaged | Blocks 264192 to 266239 |
 
