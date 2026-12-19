@@ -23,8 +23,11 @@ They do not write to SPI flash.
   k-big       the kernel installs an image that fills a slot, while pings show
               whether that delays packets; borrows the lab's interface
   power       someone pulls the plug when asked, --cuts times, while the kernel
-              stores configs and installs updates; run it alone. With --simulate,
-              sudden resets take the place of the cuts. Leaves the router running
+              stores configs and installs updates; run it alone. A switchable plug
+              can do that: give two commands, --off and --on, which must fail if the
+              plug does not answer. It is switched on again at the end, also after
+              Ctrl-C or an error. With --simulate, sudden resets take the place of
+              the cuts. Leaves the router running
   resets      resets at random times, most of them during writes, for N minutes
               (default 3; at most a few hundred ms after the system starts)
 
@@ -47,6 +50,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 import limit
+import plug
 import powercuts
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -631,8 +635,12 @@ def main():
     parser.add_argument("--minutes", type=float, default=3)
     parser.add_argument("--cuts", type=int, default=25)
     parser.add_argument("--simulate", action="store_true")
+    parser.add_argument("--off", metavar="COMMAND", help="switches the router's plug off")
+    parser.add_argument("--on", metavar="COMMAND")
     args = parser.parse_args()
     power = args.cases == ["power"]
+    if bool(args.off) != bool(args.on) or args.off and (args.simulate or not power):
+        parser.error("--off and --on go together, with the case power and without --simulate")
     unknown = set() if power else set(args.cases) - set(CASES)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
@@ -668,7 +676,8 @@ def main():
     router.load(files, images.loader)
     print(f"loading took {time.monotonic() - start:.1f} s", flush=True)
     if power:
-        return powercuts.PowerCuts(router, images, sys.modules[__name__], args.simulate).run(args.cuts)
+        switch = plug.Plug(args.off, args.on) if args.off else None
+        return powercuts.PowerCuts(router, images, sys.modules[__name__], args.simulate, switch).run(args.cuts)
     for name in names:
         start = time.monotonic()
         try:
@@ -691,6 +700,6 @@ if __name__ == "__main__":
     limit.memory()
     try:
         main()
-    except (Failed, hwboot.Failure) as e:
+    except (Failed, hwboot.Failure, plug.PlugFailed) as e:
         print(f"FAILED: {e}")
         sys.exit(1)

@@ -1,5 +1,6 @@
-"""The case "power" of tools/test-storage: someone pulls the plug again and again
-while the router stores configs and installs updates."""
+"""The case "power" of tools/test-storage: the router loses its power again and again
+while it stores configs and installs updates. Someone pulls the plug, or tools/plug.py
+switches it."""
 import collections
 import os
 import random
@@ -7,6 +8,8 @@ import re
 import subprocess
 import threading
 import time
+
+import plug
 
 NS = "omlab-hw"  # as in tools/lab/hw.py
 DEV = "enp197s0f0u2u2"
@@ -76,10 +79,12 @@ class Lan:
 
 
 class PowerCuts:
-    def __init__(self, router, images, bench, simulate):
-        """`bench` is tools/test-storage."""
+    def __init__(self, router, images, bench, simulate, switch=None):
+        """`bench` is tools/test-storage, `switch` a plug.Plug."""
         self.r, self.con, self.images, self.bench, self.check = router, router.con, images, bench, bench.check
         self.simulate = simulate
+        self.plug = switch
+        self.last_output = 0
         self.lan = Lan()
         self.root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.log = open(f"{images.dir}/power.log", "wb")
@@ -103,7 +108,10 @@ class PowerCuts:
     # The console. Nothing may be typed while the router starts: U-Boot would stop.
 
     def poll(self):
-        self.log.write(self.con.poll())
+        new = self.con.poll()
+        if new:
+            self.last_output = time.monotonic()
+        self.log.write(new)
         self.log.flush()
 
     def mark(self):
@@ -192,8 +200,12 @@ class PowerCuts:
             self.down_since = self.down_since or now
             if now - self.down_since > 30:
                 raise Gone
+        if self.asked and self.plug and self.plug.is_off(max(self.lan.last_reply, self.last_output)):
+            raise Gone
         if self.cut_at and not self.asked and now >= self.cut_at:
-            if not self.simulate:
+            if self.plug:
+                self.plug.switch_off()
+            elif not self.simulate:
                 print("    >>> PULL THE PLUG NOW, or in the next seconds <<<", flush=True)
             elif self.is_up():
                 self.con.line("cut")
@@ -377,6 +389,34 @@ class PowerCuts:
 
     # One cut after the other
 
+    def switch_on_again(self):
+        """The router was seen to be gone. Keep it without power for a while."""
+        self.check(self.asked, "the router has stopped or restarted by itself")
+        self.con.seen = self.con.seen[len(self.before_cut()):]
+        last_sign = max(self.lan.last_reply, self.last_output)
+        self.plug.wait()
+        while not self.plug.is_off(self.last_output):
+            self.poll()
+            time.sleep(0.02)
+        seconds = random.uniform(*plug.OFF_FOR)
+        before = self.last_output
+        while time.monotonic() < last_sign + seconds:
+            self.poll()
+            self.check(RESET not in self.con.seen and self.last_output == before,
+                       "the router runs, though the plug should be off")
+            time.sleep(0.02)
+        self.con.seen = b""
+        for _ in range(3):
+            self.plug.switch_on()
+            end = time.monotonic() + plug.STARTS_WITHIN
+            while RESET not in self.con.seen and time.monotonic() < end:
+                self.poll()
+                time.sleep(0.02)
+            if RESET in self.con.seen:
+                print(f"    it was without power for {seconds:.0f} s", flush=True)
+                return
+        raise plug.PlugFailed("the plug should be on, but the router does not start")
+
     def recover(self, gone):
         stage = gone.stage
         self.count += 1
@@ -385,8 +425,11 @@ class PowerCuts:
         if not gone.back:
             self.gone = True
             self.lan.close()
+            if self.plug:
+                self.switch_on_again()
             # The first output after the cut may have arrived already.
-            self.con.seen = self.con.seen[len(self.before_cut()):]
+            else:
+                self.con.seen = self.con.seen[len(self.before_cut()):]
             if not self.con.seen:
                 print("    the router is gone: put the plug back now", flush=True)
             hint = time.monotonic() + 60
@@ -397,7 +440,8 @@ class PowerCuts:
                     print("    still nothing on the console. If the router has power, pull the plug and put it back", flush=True)
                     hint += 60
                 time.sleep(0.05)
-            print("    it has power again; leave it alone until you are asked", flush=True)
+            if not self.plug:
+                print("    it has power again; leave it alone until you are asked", flush=True)
             self.wait_until_up()
             self.gone = False
         self.lan.open(self.root)
@@ -417,7 +461,10 @@ class PowerCuts:
         self.lan.open(self.root)
         self.examine()
         print("The router starts by itself, without a key pressed. " + ("Resets replace the cuts." if self.simulate else
-              f"{cuts} cuts to go, about a minute each. Pull the plug only when asked. Ctrl-C ends the test."), flush=True)
+              f"{cuts} cuts to go, about a minute each. " + "Pull the plug only when asked. " * (not self.plug)
+              + "Ctrl-C ends the test."), flush=True)
+        if self.plug:
+            self.plug.catch_endings()
         try:
             while self.count < cuts:
                 kind = list(KINDS)[self.count % len(KINDS)]
@@ -426,6 +473,8 @@ class PowerCuts:
                     print(f"{self.count + 1} of {cuts}: {KINDS[kind]}", flush=True)
                     # Any moment of the operation, whoever pulls the plug.
                     longest = {"configs": 4, "large updates": 20, "small updates": 10}[kind]
+                    if self.plug:  # a person needs a few seconds more
+                        longest += 5
                     self.cut_at, self.asked = time.monotonic() + random.uniform(1, longest), False
                     self.storing = kind == "configs"
                     if self.storing:
@@ -449,18 +498,22 @@ class PowerCuts:
         except KeyboardInterrupt:
             self.cut_at = None
             print("\ninterrupted", flush=True)
-            if self.count and not self.gone:
+            if self.count and not self.gone and not (self.plug and self.plug.may_be_off):
                 self.lan.close()  # which ends what was running
                 try:
                     self.finish()
                 except (KeyboardInterrupt, Gone):
                     print("that check was not completed", flush=True)
-        except self.bench.Failed:
+        except (self.bench.Failed, plug.PlugFailed):
             print("\nSomething is wrong. The router is left as it is, for a closer look", flush=True)
             raise
         finally:
-            self.lan.close()
-            self.summary()
+            try:
+                if self.plug:
+                    self.plug.leave_on()
+            finally:
+                self.lan.close()
+                self.summary()
 
     def finish(self):
         print("a last check of everything next to our areas, about a minute", flush=True)

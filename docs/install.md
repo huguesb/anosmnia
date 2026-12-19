@@ -141,5 +141,5 @@ source 0x1800000
 
 ## Open points
 
-- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. Neither QEMU nor a reset can show whether that works: a reset leaves the card powered. `tools/test-storage b --unit-file FILE power` tests it with someone who pulls the plug when asked; not done yet.
+- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. Neither QEMU nor a reset can show whether that works: a reset leaves the card powered. `tools/test-storage b --unit-file FILE power` tests it with someone who pulls the plug when asked, or with a switchable plug: `--off COMMAND --on COMMAND --cuts 300`, about a minute for each cut. The commands must fail if the plug does not answer. Every cut comes at a random moment and lasts 3 to 15 seconds. If the router goes on running or does not come back, the test ends with an error. Either way it switches the plug on at the end; only if this computer or the test itself is killed (SIGKILL) can it stay off. Not done yet.
 - Router a. Nothing has been tested there.

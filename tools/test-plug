@@ -1,0 +1,214 @@
+#!/usr/bin/env python3
+"""Check the power cut test (tools/powercuts.py, tools/plug.py) with a made-up router
+and a plug that is a file. Takes a few seconds.
+
+  tools/test-plug [CUTS]     default 40
+"""
+import contextlib
+import io
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import types
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import plug
+import powercuts
+
+FAST = {"OFF_FOR": (0.02, 0.04), "QUIET": 0.02, "LATE": 0.3, "STARTS_WITHIN": 0.3, "LIMIT": 0.5, "PAUSE": 0.01}
+
+
+class Failed(Exception):
+    pass
+
+
+def check(ok, text):
+    if not ok:
+        raise Failed(text)
+
+
+class Router:
+    """Prints and answers as long as the file says "on"."""
+
+    def __init__(self, state):
+        self.state, self.was_on, self.next, self.seen = state, True, 0, b""
+        self.starts, self.off_since, self.off_for = 0, None, []
+        self.last_reply = 0
+        self.crash = False
+
+    def poll(self):
+        now, new = time.monotonic(), b""
+        with open(self.state) as f:
+            on = f.read().strip() == "on"
+        if on and (not self.was_on or self.crash):
+            self.starts, self.crash = self.starts + 1, False
+            new = b"U-Boot SPL\npackets are handled by core 1\n"
+            if self.off_since:
+                self.off_for.append(now - self.off_since)
+        if not on and self.was_on:
+            self.off_since = now
+        self.was_on = on
+        if on and now > self.next:
+            self.last_reply, self.next = now, now + 0.005
+        self.seen += new
+        return new
+
+    def line(self, _):
+        pass
+
+    def mark(self):
+        self.poll()
+        self.seen = b""
+
+
+class Lan:
+    def __init__(self, router):
+        self.router = router
+
+    last_reply = property(lambda self: self.router.last_reply)
+
+    def open(self, _):
+        pass
+
+    def close(self):
+        pass
+
+
+class Prompt:
+    """U-Boot's, with the settings that the test asks for."""
+
+    def __init__(self, con):
+        self.con = con
+
+    def __call__(self, _):
+        return "bootdelay=0 boot_targets=mmc0 distro_bootcmd"
+
+    def prepare(self, _):
+        pass
+
+
+class Test(powercuts.PowerCuts):
+    """All of the real test, but for what it asks of the real router."""
+
+    def __init__(self, folder, off, on, **options):
+        for name in ("config.toml", "admin.key"):
+            with open(f"{folder}/{name}", "w") as f:
+                f.write("A" * 43 + "=")
+        self.router, self.options, self.examined = Router(f"{folder}/state"), options, 0
+        super().__init__(Prompt(self.router), types.SimpleNamespace(dir=folder),
+                         types.SimpleNamespace(check=check, Failed=Failed), False, plug.Plug(off, on))
+        self.lan, self.up_since, self.down_since = Lan(self.router), 0, None
+
+    def neighbours(self, all_of_it):
+        return {}
+
+    def check_neighbours(self, all_of_it=False):
+        pass
+
+    def wait_until_up(self):
+        self.up_since, self.con.seen = time.monotonic(), b""
+
+    def examine(self, cut=False):
+        self.examined += cut
+        if self.examined == self.options.get("damage_after"):
+            raise Failed("the config is damaged")
+        return "all of it"
+
+    def store_config(self):
+        self.new_config = None
+        while True:
+            if self.options.get("crash"):
+                self.router.crash, self.options["crash"] = True, False
+            self.watch()
+            time.sleep(0.001)
+
+    def update(self, size=0):
+        self.store_config()
+
+
+def run(cuts, off=None, on=None, state="on", during=None, **options):
+    """Returns the test, what ended it and what it printed."""
+    with tempfile.TemporaryDirectory() as folder:
+        path = f"{folder}/state"
+        with open(path, "w") as f:
+            f.write(state)
+        write = lambda s: f"echo {s} > {path}"
+        off, on = (c.format(path=path, off=write("off"), on=write("on"), folder=folder) for c in (off or "{off}", on or "{on}"))
+        test, ended, text = Test(folder, off, on, **options), None, io.StringIO()
+        if during:
+            threading.Thread(target=during, args=(test,), daemon=True).start()
+        with contextlib.redirect_stdout(text):
+            try:
+                test.run(cuts)
+            except (Failed, plug.PlugFailed, SystemExit) as e:
+                ended = e
+        for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+            signal.signal(s, signal.default_int_handler if s == signal.SIGINT else signal.SIG_DFL)
+        with open(path) as f:
+            test.last_state = f.read().strip()
+        return test, str(ended or ""), text.getvalue()
+
+
+def main():
+    began, cuts = time.monotonic(), int((sys.argv[1:] or [40])[0])
+    for name, value in FAST.items():
+        setattr(plug, name, value)
+    powercuts.random.uniform = lambda a, b, real=powercuts.random.uniform: real(a, b) if b < 1 else real(0, 0.02)
+    powercuts.random.seed(1)
+    print("no lost, late or early cut:")
+    test, ended, _ = run(cuts)
+    assert (test.count, test.router.starts, test.examined, ended) == (cuts, cuts, cuts, ""), (test.count, test.router.starts, ended)
+    assert test.last_state == "on" and FAST["OFF_FOR"][0] <= min(test.router.off_for) + 0.01, min(test.router.off_for)
+    print(f"  {cuts} cuts in {time.monotonic() - began:.1f} s")
+    test, ended, _ = run(5, off="(sleep 0.1; {off}) &")
+    assert test.count == 5 and not ended, ended
+    print("  a plug that switches after the command has ended")
+    test, ended, _ = run(5, off="{off}; sleep 0.2")
+    assert test.count == 5 and not ended, ended
+    print("  a command that ends long after the router has gone")
+    test, ended, _ = run(3, on="echo x >> {folder}/n; [ $(wc -l < {folder}/n) -gt 2 ] || exit 1; {on}")
+    assert test.count == 3 and not ended, ended
+    print("  a plug that only switches on at the third try")
+
+    print("noticed, and switched on again:")
+    for name, wanted, options in (
+        ("the plug does not answer", "switch off failed: no route", {"off": "echo no route >&2; exit 1"}),
+        ("the command hangs", "did not end within", {"off": "sleep 9"}),
+        ("the plug does nothing", "the router still runs", {"off": "true"}),
+        ("the power comes back by itself", "though the plug should be off", {"off": "{off}; (sleep 0.05; {on}) &", "seconds": (0.2, 0.3)}),
+        ("the router restarts by itself", "stopped or restarted by itself", {"crash": True}),
+        ("a check of the router fails", "the config is damaged", {"damage_after": 2}),
+    ):
+        plug.OFF_FOR = options.pop("seconds", FAST["OFF_FOR"])
+        test, ended, _ = run(5, **options)
+        assert wanted in ended and test.last_state == "on", f"{name}: {ended}, {test.last_state}"
+        print(f"  {name}")
+    plug.OFF_FOR = FAST["OFF_FOR"]
+    test, ended, text = run(5, on="exit 1")
+    assert "THE PLUG MAY STILL BE OFF" in text and "Switch it on with: exit 1" in text, text
+    print("  it cannot be switched on again, and says so")
+
+    print("interrupted while the plug is off, or about to be:")
+    for name, signals in (("Ctrl-C", [signal.SIGINT]), ("Ctrl-C again and again", [signal.SIGINT] * 5),
+                          ("terminated", [signal.SIGTERM]), ("the terminal is closed", [signal.SIGHUP])):
+        for off in ("{off}", "sleep 0.1; {off}"):
+            def during(test):
+                while not test.plug.may_be_off:
+                    time.sleep(0.001)
+                for s in signals:
+                    os.kill(os.getpid(), s)
+                    time.sleep(0.01)
+            plug.OFF_FOR = 5, 5
+            test, ended, text = run(5, off=off, during=during)
+            assert test.last_state == "on" and "the plug is switched on" in text, f"{name}: {text}"
+        print(f"  {name}")
+    print(f"all good after {time.monotonic() - began:.1f} s")
+
+
+if __name__ == "__main__":
+    main()

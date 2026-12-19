@@ -195,6 +195,7 @@ def main():
         [("format", ["cargo", "fmt", "--all", "--", "--check"]),
          ("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT]),
          ("host tests", ["tools/check", "--host-tests"]),
+         ("power cuts, made up", ["tools/test-plug"]),
          ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
         [lint("loader omnia", "loader", "-p", "loader", "--features", "omnia"),
          lint("loader omnia, writing", "loader", "-p", "loader", "--features", "omnia,write"),
