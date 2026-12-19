@@ -110,25 +110,67 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     /// until [`Router::set_lease`]. Without `tunnels`, traffic for them is
     /// dropped.
     pub fn new(
-        mut fw: Firewall<'a, FLOWS, LINES>,
+        fw: Firewall<'a, FLOWS, LINES>,
         macs: [[u8; 6]; 2],
         settings: &Settings,
         tunnels: Option<&'a Tunnels<A>>,
     ) -> Option<Self> {
-        fw.set_policy(&settings.policy).ok()?;
+        let [wan, lan] = macs.map(Mac);
+        let link = |iface, mac| Ethernet {
+            iface,
+            mac,
+            neighbours: Neighbours::new(mac),
+        };
+        let mut new = Self {
+            fw,
+            links: [link(WAN, wan), link(LAN, lan)],
+            addrs: [None; 4],
+            shaper: None,
+            tunnels: None,
+            tunnel_port: 0,
+            pending: [const { Deque::new() }; PEERS],
+            lease: None,
+            id: 0,
+            next_housekeeping: 0,
+        };
+        new.configure(settings, tunnels).then_some(new)
+    }
+
+    /// Change to other settings, with their tunnels. The WAN address stays, and
+    /// so do connections, as long as they are in use: the rules apply to new
+    /// ones. If it returns false, only parts of the settings are in place.
+    pub fn configure(&mut self, settings: &Settings, tunnels: Option<&'a Tunnels<A>>) -> bool {
+        self.change(settings, tunnels).is_some()
+    }
+
+    fn change(&mut self, settings: &Settings, tunnels: Option<&'a Tunnels<A>>) -> Option<()> {
+        self.fw.set_policy(&settings.policy).ok()?;
         for (iface, config) in settings.interfaces() {
-            fw.set_interface(iface, config).ok()?;
+            self.fw.set_interface(iface, config).ok()?;
         }
-        let (address, len) = settings.lan;
-        fw.set_addr(LAN, Some((address, len))).ok()?;
-        let mut addrs = [None, Some(address), None, None];
-        if let Some(t) = &settings.tunnel {
-            for iface in [HUB, SITE] {
-                fw.set_addr(iface, Some((t.address, 32))).ok()?;
-                if let Some(a) = addrs.get_mut(usize::from(iface.0)) {
-                    *a = Some(t.address);
-                }
+        let to_tunnel =
+            |t: Target| matches!(t, Target::Via { iface, .. } if iface == HUB || iface == SITE);
+        self.fw.update_routes(|routes| {
+            loop {
+                let route = routes.iter().find(|(_, t)| to_tunnel(*t));
+                let Some((prefix, _)) = route else { break };
+                routes.remove(prefix);
             }
+        });
+        let (address, len) = settings.lan;
+        let own = settings.tunnel.as_ref().map(|t| t.address);
+        // First away with the old ones, whose routes could be those of others.
+        for iface in [HUB, SITE] {
+            if self.addrs.get(usize::from(iface.0)) != Some(&own) {
+                self.fw.set_addr(iface, None).ok()?;
+            }
+        }
+        self.fw.set_addr(LAN, Some((address, len))).ok()?;
+        for iface in [HUB, SITE] {
+            self.fw.set_addr(iface, own.map(|a| (a, 32))).ok()?;
+        }
+        self.addrs = [self.addrs[0], Some(address), own, own];
+        if let Some(t) = &settings.tunnel {
             // These exist whether the tunnel is up or not, so that its traffic
             // never goes to the WAN instead.
             let networks = [(HUB, &t.hub), (SITE, &t.site)];
@@ -136,32 +178,22 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                 let Cidr { address, prefix } = *net;
                 let prefix = Prefix::new(address, prefix)?;
                 let gateway = None;
-                fw.update_routes(|r| r.insert(prefix, Target::Via { iface, gateway }))
+                self.fw
+                    .update_routes(|r| r.insert(prefix, Target::Via { iface, gateway }))
                     .ok()?;
             }
         }
-        let [wan, lan] = macs.map(Mac);
-        let link = |iface, mac| Ethernet {
-            iface,
-            mac,
-            neighbours: Neighbours::new(mac),
-        };
-        let mut links = [link(WAN, wan), link(LAN, lan)];
-        links[1]
+        self.links[1]
             .neighbours
             .set_addr(Prefix::new(address, len).map(|p| (address, p)));
-        Some(Self {
-            fw,
-            links,
-            addrs,
-            shaper: settings.shape.map(Shaper::new),
-            tunnels,
-            tunnel_port: settings.tunnel.as_ref().map_or(0, |t| t.port),
-            pending: [const { Deque::new() }; PEERS],
-            lease: None,
-            id: 0,
-            next_housekeeping: 0,
-        })
+        match (&mut self.shaper, settings.shape) {
+            (Some(shaper), Some(shape)) => shaper.configure(shape),
+            (shaper, shape) => *shaper = shape.map(Shaper::new),
+        }
+        self.tunnels = tunnels;
+        self.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
+        self.pending.iter_mut().for_each(Deque::clear);
+        Some(())
     }
 
     /// Changes the WAN address.

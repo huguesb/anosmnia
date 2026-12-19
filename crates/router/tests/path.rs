@@ -290,6 +290,65 @@ fn a_lan_host_reaches_the_internet_through_nat() {
     assert_eq!(describe(&back), format!("{INTERNET}:80 > {HOST}:4000"));
 }
 
+/// Another config takes effect without ending what goes on.
+#[test]
+fn settings_change_in_place() {
+    let mut a = site(1);
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.output(WAN);
+
+    let mut config = config(1);
+    config.lan.address = "10.1.0.2/24".parse().unwrap();
+    config.dhcp.last = "10.1.0.198".parse().unwrap();
+    let tunnel = config.tunnel.as_mut().unwrap();
+    tunnel.address = "10.99.0.7".parse().unwrap();
+    tunnel.site.as_mut().unwrap().networks[0] = "10.5.0.0/24".parse().unwrap();
+    tunnel.site.as_mut().unwrap().dns = "10.5.0.1".parse().unwrap();
+    config.nas = None;
+    config.check().unwrap();
+    let mut settings = Settings::NONE;
+    settings.translate(&config).unwrap();
+    assert!(a.router.configure(&settings, Some(a.tunnels)));
+
+    let answer = tcp(
+        &format!("{INTERNET}:80"),
+        &format!("{WAN_A}:4000"),
+        flags::SYN | flags::ACK,
+    );
+    a.input(WAN, &answer);
+    a.answer_arp();
+    let back = a.output(LAN);
+    assert_eq!(describe(&back), format!("{INTERNET}:80 > {HOST}:4000"));
+
+    a.input(LAN, &echo(HOST, "10.1.0.2", icmp::kind::ECHO_REQUEST, 7));
+    a.output(LAN);
+    let routes = a.router.firewall().routes();
+    let to = |a: &str| {
+        routes
+            .lookup(ip(a))
+            .and_then(|t| t.hop(ip(a)))
+            .map(|h| h.iface)
+    };
+    assert_eq!(to("10.5.0.9"), Some(router::SITE));
+    assert_eq!(to("10.2.0.9"), Some(WAN)); // where the firewall drops it
+    assert_eq!(routes.lookup(ip("10.99.0.7")), Some(route::Target::Local));
+    assert_eq!(to("10.99.0.2"), Some(router::HUB));
+
+    // And without tunnels.
+    config.tunnel = None;
+    settings.translate(&config).unwrap();
+    assert!(a.router.configure(&settings, None));
+    assert_eq!(
+        a.router
+            .firewall()
+            .routes()
+            .lookup(ip("10.99.0.7"))
+            .and_then(|t| t.hop(ip("10.99.0.7")))
+            .map(|h| h.iface),
+        Some(WAN)
+    );
+}
+
 #[test]
 fn waits_for_the_gateway_and_uses_its_address() {
     let mut a = site(1);
