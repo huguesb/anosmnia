@@ -1075,6 +1075,18 @@ fn nas_traffic_takes_the_direct_path() {
     a.input(LAN, &syn(HOST, REMOTE, 22));
     b.input(WAN, &a.output(WAN));
     b.io.sent.clear();
+    // Before that, somebody else may be there.
+    for _ in 0..50 {
+        a.now += 100;
+        a.poll();
+    }
+    let probes = |f: &Buf| describe(&f[14..]).ends_with(":51821");
+    assert!(!a.io.sent.iter().any(|(_, f)| probes(f)));
+    a.io.sent.clear();
+    b.now = a.now;
+    b.input(LAN, &syn(REMOTE, HOST, 22));
+    a.input(WAN, &b.output(WAN));
+    a.io.sent.clear();
     // Then they check the direct path.
     for _ in 0..50 {
         for s in [&mut a, &mut b] {
@@ -1272,8 +1284,15 @@ fn the_direct_path_does_not_go_to_private_addresses() {
         if allowed {
             config.private.wan = Some([net("10.200.0.0/24")].into_iter().collect());
         }
-        let mut a = site_with(1, &config);
-        a.install(SITE_PEER, Role::Initiator, [1, 2], "10.200.0.1:51900");
+        let (mut a, b) = (site_with(1, &config), site(2));
+        let there = "10.200.0.1:51900";
+        a.install(SITE_PEER, Role::Responder, [1, 2], there);
+        b.install(SITE_PEER, Role::Initiator, [2, 1], there);
+        let mut packet = b.io.pool.alloc(0).unwrap();
+        packet.set_len(100).unwrap();
+        let sealed = b.tunnels.seal(b.now, SITE_PEER, &mut packet, 0).unwrap();
+        let to = format!("{WAN_A}:51900");
+        a.input(WAN, &udp(there, &to, &packet[..sealed.len]));
         for _ in 0..20 {
             a.now += 100;
             a.poll();

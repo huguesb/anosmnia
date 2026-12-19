@@ -419,6 +419,7 @@ fn a_flood_does_not_keep_the_real_peer_out() {
     let wanted = PeerReport {
         peer: 0,
         handshake_wanted: true,
+        proven: false,
         endpoint: None,
         session_age: None,
         timestamp: [0; 12],
@@ -536,6 +537,46 @@ fn starts_without_traffic_as_soon_as_the_endpoint_is_known() {
     node.control.as_mut().unwrap().set_endpoint(peer, endpoint);
     net.run(50);
     assert!(net.session_age(0).is_some() && net.session_age(1).is_some());
+}
+
+/// What somebody says about the peer's address is a guess until the peer sends data
+/// from there. A handshake alone could have been passed on by somebody else.
+#[test]
+fn an_endpoint_is_proven_by_data() {
+    let mut net = Net::new(17, Setup::default());
+    let proven = |net: &Net, node: usize| {
+        let report = net.nodes[node].data.report(net.time, 0).unwrap();
+        report.proven.then_some(report.endpoint.unwrap())
+    };
+    assert_eq!((proven(&net, 0), proven(&net, 1)), (None, None));
+    net.connect();
+    net.expect_flow();
+    let [a, b] = [net.nodes[0].address, net.nodes[1].address];
+    assert_eq!((proven(&net, 0), proven(&net, 1)), (Some(b), Some(a)));
+
+    let guess = |net: &Net, endpoint| {
+        let command = Command::SetEndpoint { peer: 0, endpoint };
+        net.nodes[0].data.apply(net.time, &command).unwrap();
+    };
+    guess(&net, b);
+    assert_eq!(proven(&net, 0), Some(b), "that was known");
+    guess(&net, "203.0.113.99:7".parse().unwrap());
+    assert_eq!(proven(&net, 0), None);
+    net.send(1, 100).unwrap();
+    net.run(1000);
+    assert_eq!(proven(&net, 0), Some(b), "it is not there but here");
+    let session = Command::Install(wg::NewSession {
+        peer: 0,
+        role: wg::Role::Responder,
+        local_index: 0x7770_0000,
+        remote_index: 1,
+        send: wg::Secret::from_bytes([1; 32]),
+        receive: wg::Secret::from_bytes([2; 32]),
+        endpoint: "203.0.113.99:7".parse().unwrap(),
+        timestamp: [1; 12],
+    });
+    net.nodes[0].data.apply(net.time, &session).unwrap();
+    assert_eq!(proven(&net, 0), None);
 }
 
 #[test]

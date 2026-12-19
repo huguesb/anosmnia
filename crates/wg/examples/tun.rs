@@ -344,6 +344,7 @@ fn flood(args: &[String]) {
     let wanted = PeerReport {
         peer: 0,
         handshake_wanted: true,
+        proven: false,
         endpoint: Some(target),
         session_age: None,
         timestamp: [0; 12],

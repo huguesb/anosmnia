@@ -826,8 +826,10 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             }
         }
         if let Some(tunnels) = self.tunnels {
-            // Authenticated packets tell where the other site is.
-            let site = tunnels.report(now, SITE_PEER).and_then(|r| r.endpoint);
+            // Authenticated packets tell where the other site is. An address that is only
+            // a guess may belong to somebody else by now.
+            let site = tunnels.report(now, SITE_PEER).filter(|r| r.proven);
+            let site = site.and_then(|r| r.endpoint);
             self.fw.set_direct_peer(site.map(|e| *e.ip()));
         }
         // The firewall's timers must run even when there is no buffer.

@@ -199,7 +199,7 @@ struct Peer {
     roles: AtomicU32,
     /// Held by `apply` and `poll`.
     busy: AtomicBool,
-    /// Address and port, zero for none.
+    /// Address and port, zero for none, and maybe `GUESS`.
     endpoint: AtomicU64,
     persistent_ms: u64,
     timestamp: [AtomicU32; 3],
@@ -216,10 +216,12 @@ struct Peer {
     received_bytes: AtomicU64,
 }
 
-fn endpoint_bits(endpoint: Option<SocketAddrV4>) -> u64 {
-    endpoint.map_or(0, |e| {
-        u64::from(u32::from(*e.ip())) << 16 | u64::from(e.port())
-    })
+/// Next to an endpoint: no data packet has come from there yet. As one bit of the same
+/// number, it costs nothing for each packet.
+const GUESS: u64 = 1 << 48;
+
+fn endpoint_bits(e: SocketAddrV4) -> u64 {
+    u64::from(u32::from(*e.ip())) << 16 | u64::from(e.port())
 }
 
 fn raise(flag: &AtomicBool) {
@@ -254,8 +256,17 @@ impl Peer {
         (port != 0).then(|| SocketAddrV4::new(Ipv4Addr::from((bits >> 16) as u32), port))
     }
 
-    fn set_endpoint(&self, endpoint: SocketAddrV4) -> bool {
-        let bits = endpoint_bits(Some(endpoint));
+    /// Uses this until a data packet comes from elsewhere.
+    fn guess_endpoint(&self, endpoint: SocketAddrV4) {
+        let bits = endpoint_bits(endpoint);
+        if self.endpoint.load(Ordering::Relaxed) != bits {
+            self.endpoint.store(bits | GUESS, Ordering::Relaxed);
+        }
+    }
+
+    /// An authentic data packet has come from here. Returns whether that is news.
+    fn prove_endpoint(&self, endpoint: SocketAddrV4) -> bool {
+        let bits = endpoint_bits(endpoint);
         let differs = self.endpoint.load(Ordering::Relaxed) != bits;
         if differs {
             self.endpoint.store(bits, Ordering::Relaxed);
@@ -324,7 +335,7 @@ impl Peer {
         });
         self.erase_unused(roles);
 
-        self.set_endpoint(session.endpoint);
+        self.guess_endpoint(session.endpoint);
         for (d, s) in self
             .timestamp
             .iter()
@@ -395,6 +406,10 @@ impl Peer {
             peer: id,
             handshake_wanted,
             endpoint: self.endpoint(),
+            proven: {
+                let bits = self.endpoint.load(Ordering::Relaxed);
+                bits != 0 && bits & GUESS == 0
+            },
             session_age: self.sending(now).map(|(.., view)| view.age(now)),
             timestamp,
             last_receive: self.last_receive.get().map(|t| now.saturating_sub(t)),
@@ -484,7 +499,7 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
             for range in config.allowed {
                 this.routes.add(*range, id)?;
             }
-            peer.endpoint = AtomicU64::new(endpoint_bits(config.endpoint));
+            peer.endpoint = AtomicU64::new(config.endpoint.map_or(0, |e| endpoint_bits(e) | GUESS));
             peer.persistent_ms = u64::from(config.persistent_keepalive).saturating_mul(1000);
             if peer.persistent_ms > 0 {
                 peer.persistent.set(0);
@@ -723,7 +738,7 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
             peer.handshake_wanted.store(false, Ordering::Relaxed);
             raise(&peer.changed);
         }
-        if from.port() != 0 && peer.set_endpoint(from) {
+        if from.port() != 0 && peer.prove_endpoint(from) {
             raise(&peer.changed);
         }
         // Renew early enough that a one-way flow never meets an expired key.
@@ -756,7 +771,7 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
         peer.exclusively(|| match command {
             Command::Install(session) => peer.install(now, session),
             Command::SetEndpoint { endpoint, .. } => {
-                peer.set_endpoint(*endpoint);
+                peer.guess_endpoint(*endpoint);
                 Ok(())
             }
             Command::Forget { .. } => {

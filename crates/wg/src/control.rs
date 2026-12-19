@@ -220,9 +220,9 @@ impl<const PEERS: usize> Handshaker<PEERS> {
     /// `Command::SetEndpoint` to the data path as well.
     pub fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
         if let Some(p) = self.peer(peer.into())
-            && p.endpoint.replace(endpoint).is_none()
+            && p.endpoint.replace(endpoint) != Some(endpoint)
         {
-            // Earlier tries had nowhere to go, so this one need not wait.
+            // Earlier tries went elsewhere, so this one need not wait.
             p.next_try = 0;
         }
     }
