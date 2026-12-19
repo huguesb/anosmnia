@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+"""Test that tools/soak would notice what may go wrong, without any router: traffic to
+servers that change, repeat or lose data, and made-up answers of routers."""
+import contextlib
+import importlib.machinery
+import importlib.util
+import os
+import socket
+import sys
+import tempfile
+import threading
+import time
+import types
+
+sys.dont_write_bytecode = True
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(1, f"{ROOT}/tools/lab")
+import steady
+
+source = importlib.machinery.SourceFileLoader("soak", f"{ROOT}/tools/soak")
+soak = importlib.util.module_from_spec(importlib.util.spec_from_loader("soak", source))
+source.exec_module(soak)
+steady.CONNECTION, steady.SILENCE = 0.4, 0.6
+
+
+def server(change=lambda data: data, times=1, cut=False):
+    """Sends back what comes, but not quite. Returns its port."""
+    listener = socket.create_server(("127.0.0.1", 0))
+    port = listener.getsockname()[1]
+    u = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    u.bind(("127.0.0.1", port))
+
+    def tcp():
+        while True:
+            s, _ = listener.accept()
+            with s, contextlib.suppress(OSError):
+                while data := s.recv(1 << 16):
+                    s.sendall(change(data))
+                    if cut:
+                        break
+
+    def udp():
+        while True:
+            data, source = u.recvfrom(2048)
+            for _ in range(times):
+                u.sendto(change(data), source)
+
+    for work in (tcp, udp):
+        threading.Thread(target=work, daemon=True).start()
+    return port
+
+
+def flip(data):
+    return data[:-1] + bytes([data[-1] ^ 1])
+
+
+def traffic():
+    good, silent = steady.Server, socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    silent.bind(("127.0.0.1", 0))
+    free = socket.create_server(("127.0.0.1", 0))
+    port = free.getsockname()[1]
+    free.close()
+    good(port)
+    flows = {n: steady.Flow("127.0.0.1", p, 2) for n, p in (
+        ("good", port), ("changed", server(flip)), ("repeated", server(times=2)), ("cut", server(cut=True)),
+        ("silent", silent.getsockname()[1]))}
+    time.sleep(1.5)
+    got = {n: f.report() for n, f in flows.items()}
+    clean = {k: got["good"][k] for k in (*soak.WRONG, "broken", "udp_late")}
+    assert not any(clean.values()) and got["good"]["connections"] >= 3 and got["good"]["udp_received"] > 100, got["good"]
+    assert got["good"]["silent"] < 0.5 and got["good"]["tcp_received"] > 100_000, got["good"]
+    assert got["changed"]["tcp_bad"] and got["changed"]["udp_bad"], got["changed"]
+    assert got["repeated"]["udp_repeated"] > 100 and not got["repeated"]["udp_bad"], got["repeated"]
+    assert got["cut"]["broken"], got["cut"]
+    assert got["silent"]["silent"] > 1, got["silent"]
+
+
+def status(**changes):
+    now = {"version": "1.0.0", "uptime_secs": 1000, "last_reset": "power on", "disk": "good", "system_on_trial": False,
+           "config": {"generation": 3, "trial": None}, "health": {"wan": True, "hub": True, "site": True}, "lan_leases": 1,
+           "hub": {"handshake_age": 9}, "site": {"handshake_age": 9}, "services": [{"name": "dns", "failures": 0, "running": True}],
+           "counters": [{"name": "flows", "value": 9}, {"name": "free buffers", "value": 7900}, {"name": "dropped: table full", "value": 0}]}
+    return now | changes
+
+
+def judge():
+    def judged(after=100, **changes):
+        s = types.SimpleNamespace(boots={"a": None}, leases={"a": "10.1.0.100"})
+        soak.Soak.judge(s, "a", status(), 5000)
+        return soak.Soak.judge(s, "a", status(**{"uptime_secs": 1000 + after} | changes), 5100)
+
+    assert judged()["drift"] == 0
+    assert judged(after=101)["drift"] == 1
+    full = [{"name": "free buffers", "value": 7900}, {"name": "dropped: table full", "value": 1}]
+    for what, changes in {
+            "a restart": {"uptime_secs": 50}, "one in QEMU": {"last_reset": "a panic"}, "a clock that is wrong": {"after": 110},
+            "a failed service": {"services": [{"name": "dns", "failures": 1, "running": True}]},
+            "a service that does not run": {"services": [{"name": "dns", "failures": 0, "running": False}]},
+            "a full table": {"counters": full}, "lost buffers": {"counters": [{"name": "free buffers", "value": 100}]},
+            "a bad disk": {"disk": "failing"}, "a tunnel that is down": {"health": {"wan": True, "hub": False, "site": True}},
+            "a lost lease": {"lan_leases": 0}}.items():
+        try:
+            judged(**changes)
+        except soak.Fault:
+            continue
+        raise AssertionError(f"nobody notices {what}")
+
+
+def order():
+    """Every kind comes once in each round."""
+    s = types.SimpleNamespace(book={"id": "1", "light": 0, "heavy": 0, "next_heavy": 1e9, "ran": 0, "every": 1}, bench=False, rounds=None)
+    for _ in range(3):
+        assert sorted(soak.Soak.choose(s) for _ in soak.LIGHT) == sorted(soak.LIGHT)
+    s.book["next_heavy"] = 0
+    assert len(soak.Soak.choose(s)) == 2 and s.book["heavy"] == 1 and s.book["next_heavy"] == soak.RESTARTS
+
+
+def short_files():
+    with tempfile.TemporaryDirectory() as d:
+        for n in range(1000):
+            soak.append(f"{d}/log", f"line {n}\n", limit=1000)
+        with open(f"{d}/log") as f:
+            lines = f.readlines()
+        assert len("".join(lines)) <= 1000 and lines[-1] == "line 999\n"
+
+
+if __name__ == "__main__":
+    for case in (judge, order, short_files, traffic):
+        case()
+    print("tools/soak notices all of it")

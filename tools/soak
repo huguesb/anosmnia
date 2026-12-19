@@ -1,0 +1,1031 @@
+#!/usr/bin/env python3
+"""Run two routers for days as two sites, disturb them, and stop at the first fault.
+
+  tools/soak start [options]   begin, or go on where it was stopped
+  tools/soak status            what has happened so far, at any time
+  tools/soak stop              end it for now; also after a fault, to give everything back
+  tools/soak try [options]     here and now: every disturbance once, without pauses
+
+  --name NAME      another run beside the usual one, "soak"
+  --new            forget what was there and begin again
+  --every SECONDS  between two disturbances (default 600). Restarts of all kinds come
+                   18 times less often, so that slow leaks can be seen
+  --mbit N         each way between the sites, and as much between the NAS devices
+                   (default 8, for QEMU). The bench carries all of it twice
+  --hours N        stop after so many hours in all
+  --routers FILE   use real routers, else two in QEMU. See below
+
+It runs as the systemd user unit "omnia-soak", or "omnia-soak-NAME", with at most 8 GB of
+memory: "systemctl --user status omnia-soak" shows every process that belongs to it. It
+ends when you log out, unless "loginctl enable-linger" was called. All it needs and
+leaves is in ~/.local/state/omnia/soak/NAME, less than 1 GB: a copy of the tools, so that
+the checkout may change, keys, disks, samples.jsonl with a line for each minute,
+events.txt, and after a fault the folder "fault".
+
+The network is that of tools/lab with all ports of the routers on one wire, as on the
+bench. TCP and UDP run between the sites, between the NAS devices, to the internet and
+from the hub, with every byte compared. Meanwhile the hub monitors the routers, hosts ask
+their own router and the other site's, and addresses on LAN and WAN are renewed all the
+time. In turn come: a config that is kept, one that locks the administrator out, new WAN
+addresses, an outage of the hub, an update to the other version, a restart, and power cuts.
+
+It is a fault if, apart from a disturbance and the time to recover from it, something
+gets no answer for more than 10 seconds or a connection breaks; and at any time if a byte
+is wrong, a packet comes twice, a router lets something out that it must not, restarts by
+itself, or its log has complaints. Then the traffic ends, but routers and network stay as
+they are until "stop".
+
+FILE describes the test routers. With --new, this ERASES their eMMC and installs our system
+(tools/install-router), which takes about two minutes for each:
+  {"a": {"wan": ADDRESS, "lan": ADDRESS, "unit": FILE, "console": FILE, "off": COMMAND, "on": COMMAND},
+   "b": {...}}
+"wan" and "lan" are the Ethernet addresses of the ports, "unit" has the serial number, and
+"console" is what tools/console writes. "off" and "on" switch the plug, and may be missing.
+Keep the file outside the repository. The run keeps the serial consoles and the network
+adapter of the bench from everybody else until it is stopped.
+"""
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import random
+import re
+import shutil
+import signal
+import statistics
+import subprocess
+import sys
+import threading
+import time
+import zlib
+
+sys.dont_write_bytecode = True
+import identity
+import limit
+import plug
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+
+
+def test_module(name):
+    source = importlib.machinery.SourceFileLoader(name.replace("-", "_"), f"{ROOT}/tools/{name}")
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(source.name, source))
+    source.exec_module(module)
+    return module
+
+
+test = test_module("test-router")
+
+SITES = "a", "b"
+PORT = 5300
+VERSIONS = "1.0.0", "1.1.0"
+SAMPLE = 60  # seconds
+CAPTURES = 120  # seconds between looks at what the routers have sent to the WAN
+SILENT = 10  # seconds without an answer that are a fault
+RECOVERY = 150  # seconds that everything may take to work again
+RESTARTS = 18  # times less often than the rest
+# Must stay zero in every job, whatever happens.
+WRONG = "tcp_bad", "udp_bad", "udp_repeated", "checksum_errors"
+COMPLAINTS = re.compile(r"PANIC|FAULT|DAMAGED|stuck|failed|refused|no CPU time|lines dropped")
+# A dropped packet of this kind means that a table is full.
+FULL = "dropped: table full", "dropped: zone limit", "dropped: source limit"
+
+
+class Fault(Exception):
+    pass
+
+
+class Stopped(Exception):
+    pass
+
+
+def folder(name):
+    return f"{STATE}/omnia/soak/{name}"
+
+
+def unit(name):
+    return "omnia-soak" if name == "soak" else f"omnia-soak-{name}"
+
+
+def sh(*args, **options):
+    done = test.sh(*args, **options)
+    if done.returncode:
+        raise RuntimeError(f"{' '.join(map(str, args))}: {(done.stderr or done.stdout).strip()}")
+    return done.stdout
+
+
+def append(path, text, limit=2 << 20):
+    """Add to a file that forgets its older half when it has become too long."""
+    with open(path, "a") as f:
+        f.write(text)
+    if os.path.getsize(path) > limit:
+        with open(path) as f:
+            lines = f.readlines()
+        with open(f"{path}.new", "w") as f:
+            f.writelines(lines[len(lines) // 2:])
+        os.rename(f"{path}.new", path)
+
+
+def tail(path, size=200_000):
+    with contextlib.suppress(OSError), open(path, "rb") as f:
+        f.seek(max(0, os.path.getsize(path) - size))
+        return f.read().decode(errors="replace").replace("\r", "")
+    return ""
+
+
+def duration(seconds):
+    m, s = divmod(int(seconds), 60)
+    h, m = divmod(m, 60)
+    return f"{h // 24} d {h % 24} h" if h >= 48 else f"{h} h {m} min" if h else f"{m} min {s} s" if m else f"{s} s"
+
+
+def hwboot():
+    """The part of tools/hwboot that reserves a router. Only the bench needs it."""
+    return test_module("hwboot")
+
+
+def slept():
+    """How long this machine has been suspended since it started."""
+    return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+# --- Preparation ---
+
+
+def prepare(name, args):
+    """Make the folder of a new run."""
+    out = folder(name)
+    shutil.rmtree(out, ignore_errors=True)
+    os.makedirs(f"{out}/tree/target/release", mode=0o700)
+    os.chmod(out, 0o700)
+    print("building", flush=True)
+    sh("cargo", "build", "--release", "-p", "omniactl", "-p", "hubd", "-p", "mkdisk", cwd=ROOT)
+    for tool in ("omniactl", "hubd"):
+        shutil.copy(f"{ROOT}/target/release/{tool}", f"{out}/tree/target/release/{tool}")
+    os.makedirs(f"{out}/tree/crates/config")
+    shutil.copy(f"{ROOT}/crates/config/ingress.toml", f"{out}/tree/crates/config/")
+    secret(f"{out}/hub.key", sh("wg", "genkey"))
+    for tunnel in ("hub-a", "hub-b", "site"):
+        secret(f"{out}/{tunnel}.psk", sh("wg", "genpsk"))
+    identity.ssh(f"{out}/laptop")
+    book = {"name": name, "id": f"{random.randrange(1 << 16):04x}", "every": args.every, "mbit": args.mbit, "hours": args.hours,
+            "began": time.time(), "ran": 0, "parts": 0, "jobs": {}, "changes": {}, "light": 0, "heavy": 0, "next_heavy": 0,
+            "record": 0, "bench": bool(args.routers), "routers": {s: {} for s in SITES}, "quiet": {}, "fault": None, "now": "", "paired": False}
+    platform = "virt"
+    if args.routers:
+        platform = "omnia"
+        with open(args.routers) as f:
+            book["routers"] = json.load(f)
+        for s in SITES:
+            # Better now than when something is erased.
+            for key in ("unit", "console"):
+                os.stat(book["routers"][s][key])
+            for key in ("wan", "lan"):
+                if not re.fullmatch("([0-9a-f]{2}:){5}[0-9a-f]{2}", book["routers"][s][key]):
+                    raise RuntimeError(f"router {s}: no address for {key}")
+    make_disks(out, book, platform)
+    for s in SITES if args.routers else ():
+        router = book["routers"][s]
+        router["since"] = os.path.getsize(router["console"])
+        subprocess.run([f"{ROOT}/tools/install-router", s, f"{out}/{s}.disk", "--unit-file", router["unit"]], check=True)
+        os.unlink(f"{out}/{s}.disk")
+    save(book)
+
+
+def secret(path, text):
+    with open(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+
+
+def make_disks(out, book, platform):
+    """Two disks as after an installation, with the same image, and another version of it."""
+    env = {n: v for n, v in os.environ.items() if n not in ("CONFIG", "TUNNEL_KEY", "ADMIN_KEY")}
+    env["BUILD_DIR"] = f"{ROOT}/target/without-keys"
+    keys, kernel = f"{ROOT}/target/test-keys", f"{env['BUILD_DIR']}/kernel-virt.bin"
+    if platform == "omnia":
+        keys, kernel = f"{STATE}/omnia/test-keys", f"{env['BUILD_DIR']}/kernel-omnia-write.bin"
+        env |= {"DISK_WRITE": "1", "IMAGE_KEYS": ",".join(sh(test.OMNIACTL, "pubkey", f"{keys}/{k}.key").strip() for k in ("one", "two"))}
+    sh(f"{ROOT}/tools/build-loader", platform, env=env)
+    sh(f"{ROOT}/tools/build", platform, env=env)
+    shutil.copy(f"{ROOT}/target/loader-{platform}.bin", f"{out}/tree/target/")
+    for version in VERSIONS:
+        sh(test.OMNIACTL, "image", "sign", "--platform", platform, "--version", version, "--signing-key",
+           f"{keys}/one.key", kernel, f"{out}/{version}.img")
+    first = f"{out}/{VERSIONS[0]}.img"
+    for s in SITES:
+        with open(f"{out}/{s}.toml", "w") as f:
+            f.write(config(out, s, {"a": public("1"), "b": public("2")}))
+        sh(f"{ROOT}/target/release/mkdisk", f"{out}/{s}.disk", "--loader", f"{ROOT}/target/loader-{platform}.bin",
+           "--slot-a", first, "--slot-b", first, "--config", f"{out}/{s}.toml")
+
+
+def public(digit):
+    """Some valid key, for a router whose own is not known yet."""
+    return sh("wg", "pubkey", input=f"{digit * 42}A=").strip()
+
+
+def config(out, site, keys, record=0, preshared=False):
+    """The config of tools/test-router with short leases, and with a name that changes."""
+    n = SITES.index(site) + 1
+    info = {"hub": {"key": sh("wg", "pubkey", input=open(f"{out}/hub.key").read()).strip()},
+            "sites": {s: {"key": keys[s], "nas_mac": f"02:00:00:00:0{n}:10"} for s in SITES}}
+    text = test.config(site, info).replace("lease_secs = 43200", "lease_secs = 120")
+    text = identity.administrator(text, identity.ssh(f"{out}/laptop"))
+    if preshared:
+        text = replace(text, '# preshared_key = "hub-1"', 'preshared_key = "hub"')
+        text = replace(text, '# preshared_key = "site-1"', 'preshared_key = "site"')
+    address = f"{test.SITES[site]['lan']}.{20 + record % 60}"
+    return replace(text, "[tunnel]", f'[[dns.record]]\nname = "changing"\naddress = "{address}"\n\n[tunnel]')
+
+
+def replace(text, old, new):
+    if text.count(old) != 1:
+        raise RuntimeError(f"{old!r} is not once in the config")
+    return text.replace(old, new)
+
+
+def save(book):
+    path = f"{folder(book['name'])}/book.json"
+    with open(f"{path}.new", "w") as f:
+        json.dump(book, f, indent=1)
+    os.rename(f"{path}.new", path)
+
+
+def load(name):
+    try:
+        with open(f"{folder(name)}/book.json") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+# --- The run ---
+
+
+class Node:
+    """tools/lab/steady.py in a node of the lab."""
+
+    def __init__(self, name, jobs, errors):
+        self.name, self.jobs, self.heard = name, {}, time.monotonic()
+        self.answers, self.changed, self.last = {}, threading.Condition(), 0
+        self.process = subprocess.Popen(
+            [*test.LAB, "exec", name, sys.executable, "-B", f"{ROOT}/tools/lab/steady.py", json.dumps(jobs)],
+            text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.process.stdout:
+            line = json.loads(line)
+            with self.changed:
+                if "jobs" in line:
+                    self.jobs, self.heard = line["jobs"], time.monotonic()
+                else:
+                    self.answers[line["id"]] = line
+                self.changed.notify_all()
+        self.process.wait()
+        with self.changed:
+            self.changed.notify_all()
+
+    def order(self, limit, **what):
+        with self.changed:
+            self.last = number = self.last + 1
+            with contextlib.suppress(OSError):
+                self.process.stdin.write(json.dumps({"id": number, **what}) + "\n")
+                self.process.stdin.flush()
+            self.changed.wait_for(lambda: number in self.answers or self.process.poll() is not None, limit)
+            if number not in self.answers:
+                raise RuntimeError(f"the host {self.name} of the test does not answer")
+            return self.answers.pop(number)
+
+    def run(self, *command, timeout=60):
+        """Whether it succeeded, and what it said."""
+        answer = self.order(timeout + 10, run=[str(c) for c in command], timeout=timeout)
+        return answer["code"] == 0, answer["out"]
+
+    def ask(self, kind, to, **more):
+        return self.order(20, **{"try": {"kind": kind, "to": to, **more}})["answer"]
+
+
+def jobs(mbit, every):
+    """What the hosts do. Everything of the hub has a name that begins so."""
+    a, b = (test.SITES[s] for s in SITES)
+    slow = min(mbit, 1)
+    serve = {"name": "serve", "kind": "serve", "port": PORT}
+    flow = lambda name, to, mbit: {"name": name, "kind": "flow", "to": to, "port": PORT, "mbit": mbit}
+    dns = lambda name, to, ask, want: {"name": name, "kind": "dns", "to": to, "ask": ask, "want": want, "every": every}
+
+    def asks(s, own, far):
+        o = "b" if s == "a" else "a"
+        return [flow(f"{s} to internet", test.WEB, slow),
+                {"name": f"{s} pings router {o}", "kind": "ping", "to": f"{far['lan']}.1", "every": every},
+                dns(f"{s} asks router {o}", f"{far['lan']}.1", f"nas.{o}.home.arpa", f"{far['lan']}.10"),
+                dns(f"{s} asks for a name of {o}", f"{own['lan']}.1", f"nas.{o}.home.arpa", f"{far['lan']}.10"),
+                dns(f"{s} asks for a public name", f"{own['lan']}.1", "www.example.net", test.WEB),
+                {"name": f"{s} gets a page", "kind": "web", "to": test.WEB, "every": every}]
+
+    return {
+        "inet": [serve], "b-nas": [serve],
+        "a-nas": [serve, flow("NAS to NAS", "10.3.0.2", mbit)],
+        "a-pc": [flow("site to site", f"{b['lan']}.10", mbit), *asks("a", a, b)],
+        "b-pc": asks("b", b, a),
+        "hub": [flow("hub to a", f"{a['lan']}.10", slow)] + [q for s, own in (("a", a), ("b", b)) for q in (
+            {"name": f"hub pings {s}", "kind": "ping", "to": own["tunnel"], "every": every},
+            dns(f"hub asks {s}", own["tunnel"], f"nas.{s}.home.arpa", f"{own['lan']}.10"))],
+    }
+
+
+class Soak:
+    def __init__(self, name, rounds=None):
+        self.book, self.out, self.rounds = load(name), folder(name), rounds
+        self.bench, self.routers = self.book["bench"], self.book["routers"]
+        self.nodes, self.held, self.boots, self.logs, self.leases = {}, None, {}, {}, {}
+        self.base = self.book["jobs"]
+        self.start, self.before = time.monotonic(), self.book["ran"]
+        self.next_sample = self.next_captures = 0
+        self.asleep = slept()
+        test.OUT = self.out
+        test.LAB = [f"{ROOT}/tools/lab/lab", "--name", name]
+        test.OMNIACTL = f"{ROOT}/target/release/omniactl"
+
+    # What has happened
+
+    def say(self, text):
+        line = f"{time.strftime('%F %T')} {text}"
+        append(f"{self.out}/events.txt", line + "\n")
+        print(line, flush=True)
+
+    def now(self, text):
+        self.book["now"] = text
+        self.save()
+
+    def save(self):
+        self.book["ran"] = self.before + time.monotonic() - self.start
+        merged = dict(self.base)
+        for name, job in self.all_jobs():
+            old = merged.get(name, {})
+            merged[name] = {k: max(v, old.get(k, 0)) if k in ("slowest_ms", "outage") else v + old.get(k, 0)
+                            for k, v in job.items() if isinstance(v, int) and k != "silent"}
+        self.book["jobs"] = merged
+        save(self.book)
+
+    def all_jobs(self):
+        return [(name, job) for node in self.nodes.values() for name, job in node.jobs.items() if name != "serve"]
+
+    # The network and the routers
+
+    def up(self):
+        """The network, with the keys of this run at the hub. Then the routers, if they are in QEMU."""
+        lab = [*test.LAB, "up", "--long", "--no-standin", "a", "--no-standin", "b", "--wire"]
+        if self.bench:
+            if not self.held:
+                self.consoles = [hwboot().take_lock(s, 60) for s in SITES]
+                self.held = subprocess.Popen([*test.LAB, "hw", "lock", "--wait", "60", "--timeout", "1e8", "--", "cat"],
+                                             text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                self.held.stdin.write("held\n")
+                self.held.stdin.flush()
+                if not self.held.stdout.readline():
+                    raise RuntimeError("the network adapter of the bench is not free: see lab hw status")
+            sh(*lab, "bench", input=json.dumps({f"{side}-{s}": self.routers[s][side] for s in SITES for side in ("wan", "lan")}))
+        else:
+            sh(*lab, "qemu")
+        with open(f"{self.out}/hub.conf", "w") as f:
+            os.chmod(f.name, 0o600)
+            f.write(f"[Interface]\nListenPort = 51820\nPrivateKey = {open(f'{self.out}/hub.key').read()}")
+            for s in SITES if self.book["paired"] else ():
+                own = test.SITES[s]
+                f.write(f"\n[Peer]\nPublicKey = {self.routers[s]['tunnel']}\nPresharedKey = {open(f'{self.out}/hub-{s}.psk').read()}"
+                        f"AllowedIPs = {own['tunnel']}/32, {own['lan']}.0/24\n")
+        root = [*test.LAB, "exec", "--root", "hub"]
+        sh(*root, "wg", "setconf", "wg0", f"{self.out}/hub.conf")
+        for s in SITES:
+            sh(*root, "ip", "route", "add", f"{test.SITES[s]['lan']}.0/24", "dev", "wg0")
+        self.info = json.loads(sh(*test.LAB, "info"))
+        for s in SITES:
+            self.boots[s] = None
+            if not self.bench:
+                self.power_on(s)
+
+    def begin(self, work):
+        errors = open(f"{self.out}/hosts.txt", "w")
+        self.nodes = {n: Node(n, j, errors) for n, j in work.items()}
+
+    def quieten(self):
+        """End the traffic."""
+        for node in self.nodes.values():
+            with contextlib.suppress(OSError):
+                node.process.stdin.close()
+        for node in self.nodes.values():
+            node.process.wait()
+
+    def down(self):
+        self.quieten()
+        self.nodes = {}
+        sh(*test.LAB, "down")
+
+    def power_on(self, site):
+        if self.bench:
+            return self.plugs(site).switch_on()
+        append(f"{self.out}/{site}-console.txt", tail(f"{self.out}/{site}.log"))
+        test.ROUTERS[site] = test.start(site, self.info, installed="")
+
+    def power_off(self, site):
+        if self.bench:
+            p = self.plugs(site)
+            p.switch_off()
+            p.wait()
+            if p.problem:
+                raise p.problem
+            time.sleep(random.uniform(*plug.OFF_FOR))
+        else:
+            test.cut_power(site)
+
+    def plugs(self, site):
+        return plug.Plug(self.routers[site]["off"], self.routers[site]["on"])
+
+    def console(self, site):
+        """The console since the installation, or of QEMU since its start; at most the end."""
+        if not self.bench:
+            return tail(f"{self.out}/{site}.log")
+        path = self.routers[site]["console"]
+        return tail(path, min(200_000, os.path.getsize(path) - self.routers[site]["since"]))
+
+    def omniactl(self, site, *args, timeout=60):
+        router = self.routers[site]
+        return self.nodes[f"{site}-pc"].run(
+            test.OMNIACTL, "--router", f"{test.SITES[site]['lan']}.1", "--router-key", router["admin"],
+            "--key", f"{self.out}/laptop", *args, timeout=timeout)
+
+    def must(self, site, *args, **more):
+        ok, out = self.omniactl(site, *args, **more)
+        if not ok:
+            raise Fault(f"{site}: omniactl {' '.join(map(str, args))}: {out.strip()[-1000:]}")
+        return out
+
+    def adopt(self):
+        """Give both routers the preshared keys and the configs of this run."""
+        self.say("setting up the routers")
+        self.up()
+        self.begin({f"{s}-pc": [] for s in SITES})
+        for s in SITES:
+            self.until(f"{s} says its keys", 60, lambda: {"admin", "tunnel"} <= self.public_keys(s).keys())
+            self.routers[s] |= self.public_keys(s)
+        for s in SITES:
+            self.until(f"{s} lets the administrator in", 90, lambda: self.omniactl(s, "status")[0])
+            self.must(s, "psk", "add", "hub", f"{self.out}/hub-{s}.psk")
+            self.must(s, "psk", "add", "site", f"{self.out}/site.psk")
+            time.sleep(1)
+            self.write_config(s)
+            self.must(s, "config", "apply", f"{self.out}/{s}.toml", "--allow-loss")
+        self.book["paired"] = True
+        self.save()
+        self.down()
+
+    def public_keys(self, site):
+        return dict(re.findall(r"public keys: (\w+) (\S+)", self.console(site)))
+
+    def write_config(self, site):
+        keys = {s: self.routers[s]["tunnel"] for s in SITES}
+        with open(f"{self.out}/{site}.toml", "w") as f:
+            f.write(config(self.out, site, keys, self.book["record"], True))
+
+    # Watching
+
+    def until(self, what, limit, good):
+        end = time.monotonic() + limit
+        while not good():
+            if time.monotonic() > end:
+                raise Fault(f"not within {limit} s: {what}")
+            time.sleep(0.3)
+
+    def look(self, limit=None, ignore=None):
+        """Check what must always be right. With a limit, also that nothing is silent for longer."""
+        for node in self.nodes.values():
+            if node.process.poll() is not None or time.monotonic() - node.heard > 20:
+                raise RuntimeError(f"the host {node.name} of the test has ended: {tail(f'{self.out}/hosts.txt', 1000)}")
+        for name, job in self.all_jobs():
+            wrong = [f"{k} {job[k]}" for k in WRONG if job.get(k)]
+            if wrong:
+                raise Fault(f"{name}: {', '.join(wrong)}")
+            if limit and job["silent"] > limit and not (ignore and name.startswith(ignore)):
+                raise Fault(f"{name}: nothing for {job['silent']:.0f} s")
+        if not self.bench:
+            for s in SITES:
+                if test.ROUTERS[s].poll() is not None:
+                    raise RuntimeError(f"QEMU for {s} has ended")
+                if os.path.getsize(f"{self.out}/{s}.log") > 50 << 20:
+                    raise Fault(f"{s}: more than 50 MB on the console")
+
+    def progress(self):
+        """What grows with every answer, by job. TCP and UDP count apart."""
+        return {(name, k): job[k] for name, job in self.all_jobs() for k in ("good", "tcp_received", "udp_received") if k in job}
+
+    def settle(self, limit=RECOVERY, ignore=None):
+        """Until everything works. Returns the longest silence of anything."""
+        start, before, longest = time.monotonic(), self.progress(), 0
+        while True:
+            time.sleep(0.5)
+            self.look()
+            now = self.progress()
+            late = {name for (name, k), n in now.items() if n <= before.get((name, k), 0)}
+            late |= {name for name, job in self.all_jobs() if job["silent"] > 2}
+            late = {n for n in late if not (ignore and n.startswith(ignore))}
+            longest = max([longest, *(job["silent"] for name, job in self.all_jobs() if not (ignore and name.startswith(ignore)))])
+            if now and not late:
+                return longest
+            if time.monotonic() - start > limit:
+                raise Fault(f"after {limit} s these do not work: {', '.join(sorted(late)) or 'all'}")
+
+    def broken(self):
+        return {name: job["broken"] for name, job in self.all_jobs() if job.get("broken")}
+
+    def missing(self):
+        """What has not come back, by job. Packets that are underway count too."""
+        return {name: job["lost"] if "lost" in job else job["udp_sent"] - job["udp_received"] for name, job in self.all_jobs()}
+
+    def quiet(self, seconds, samples=1):
+        """Nothing may go wrong for some time, and there is at least one sample."""
+        end, broken, missing = time.monotonic() + seconds, self.broken(), self.missing()
+        while time.monotonic() < end or samples > 0:
+            if slept() - self.asleep > 1:
+                self.say(f"this machine was asleep for {duration(slept() - self.asleep)}")
+                self.asleep, self.boots = slept(), dict.fromkeys(SITES)
+                self.settle()
+                broken, missing = self.broken(), self.missing()
+            self.look(SILENT)
+            if self.broken() != broken:
+                raise Fault(f"connections broke: {self.broken()}, before: {broken}")
+            if time.monotonic() >= self.next_sample or samples > 0 and seconds == 0:
+                self.next_sample = time.monotonic() + SAMPLE
+                self.sample()
+                samples -= 1
+            if time.monotonic() >= self.next_captures:
+                self.next_captures = time.monotonic() + CAPTURES
+                self.outside()
+            time.sleep(0.5)
+        for name, n in self.missing().items():
+            self.book["quiet"][name] = self.book["quiet"].get(name, 0) + n - missing.get(name, 0)
+
+    def status(self, site):
+        """One failure may be bad luck."""
+        for _ in range(2):
+            ok, out = self.omniactl(site, "status", "--json", timeout=15)
+            if ok:
+                return json.loads(out)
+            time.sleep(2)
+        raise Fault(f"{site}: no status: {out.strip()}")
+
+    def sample(self):
+        line = {"t": round(time.time())}
+        for s in SITES:
+            asked = time.time()
+            now = self.status(s)
+            line[s] = self.judge(s, now, asked)
+            time.sleep(0.6)  # it lets in only two connections in a second
+            self.read_log(s)
+            address = self.lan_address(s)
+            if self.leases.setdefault(s, address) != address:
+                raise Fault(f"{s}-pc had the address {self.leases[s]} and now has {address}")
+        path = f"{self.out}/samples.jsonl"
+        with open(path, "a") as f:
+            f.write(json.dumps(line) + "\n")
+        if os.path.getsize(path) > 8 << 20:
+            # Of the older half, every other one is enough.
+            with open(path) as f:
+                lines = f.readlines()
+            with open(f"{path}.new", "w") as f:
+                f.writelines(lines[:len(lines) // 2:2] + lines[len(lines) // 2:])
+            os.rename(f"{path}.new", path)
+        self.save()
+
+    def lan_address(self, site):
+        """What the router's DHCP server has given to a host."""
+        with contextlib.suppress(FileNotFoundError), open(f"/run/omnia-lab/{self.book['name']}/lease-{site}-pc.json") as f:
+            return (json.load(f) or {}).get("address")
+
+    def judge(self, site, now, asked):
+        """Find faults in a status, and return what to record of it."""
+        counters = {c["name"]: c["value"] for c in now["counters"]}
+        up, boot = now["uptime_secs"], self.boots[site]
+        if not boot:
+            boot = self.boots[site] = {"t": asked, "up": up, "reset": now["last_reset"], "failures": 0, "full": 0}
+        drift = up - boot["up"] - (asked - boot["t"])
+        # In QEMU, the clock goes on after a reset, but there the reason is another.
+        if abs(drift) > 3 + 0.0005 * (asked - boot["t"]) or now["last_reset"] != boot["reset"]:
+            raise Fault(f"{site}: a restart that nobody asked for, or a wrong clock: {drift:+.1f} s. Last reset: {now['last_reset']}")
+        if self.leases.get(site) and not now["lan_leases"]:
+            raise Fault(f"{site}: the router has forgotten the lease of {site}-pc")
+        failures = sum(s["failures"] for s in now["services"])
+        if failures > boot["failures"] or not all(s["running"] for s in now["services"]):
+            raise Fault(f"{site}: a service has failed: {[s for s in now['services'] if s['failures'] or not s['running']]}")
+        full = sum(counters.get(k, 0) for k in FULL)
+        if full > boot["full"]:
+            raise Fault(f"{site}: a table is full: {counters}")
+        if counters.get("free buffers", 4096) < 4096:
+            raise Fault(f"{site}: half of the packet buffers are gone: {counters}")
+        if now["disk"] != "good" or now["system_on_trial"] or now["config"]["trial"] or not all(now["health"].values()):
+            raise Fault(f"{site}: not well: {now}")
+        return {"up": up, "drift": round(drift, 1), "version": version(now), "generation": now["config"]["generation"],
+                "leases": now["lan_leases"], "hub_age": now["hub"]["handshake_age"], "site_age": now["site"]["handshake_age"],
+                "count": {k: v for k, v in counters.items() if v or not k.startswith("dropped")}}
+
+    def read_log(self, site):
+        """Look at the lines that are new."""
+        lines = self.must(site, "logs", timeout=15).splitlines()
+        last = self.logs.get(site)
+        new = lines[lines.index(last) + 1:] if last in lines else lines
+        self.logs[site] = lines[-1] if lines else None
+        append(f"{self.out}/{site}-log.txt", "".join(f"{line}\n" for line in new))
+        bad = [line for line in new if COMPLAINTS.search(line) and "last start:" not in line]
+        if bad:
+            raise Fault(f"{site}: in the log: {bad[:5]}")
+
+    def outside(self):
+        """What the routers have sent to the WAN, and whether they answer it."""
+        done = test.sh(*test.LAB, "check", "--forget")
+        if done.returncode:
+            raise Fault(f"on the WAN: {(done.stdout + done.stderr).strip()}")
+        for s in SITES:
+            address = self.nodes[f"{s}-pc"].jobs[f"{s} gets a page"]["value"]
+            for port in (53, 4747):
+                if answer := self.nodes["inet"].ask("tcp", address, port=port):
+                    raise Fault(f"{s}: port {port} is {answer} for the internet")
+            if self.nodes["inet"].ask("dns", address, ask=f"nas.{s}.home.arpa"):
+                raise Fault(f"{s}: DNS answers the internet")
+
+    # Disturbances
+
+    def changing(self, site):
+        return self.nodes[f"{site}-pc"].ask("dns", f"{test.SITES[site]['lan']}.1", ask=f"changing.{site}.home.arpa")
+
+    def config(self, site):
+        """A new config that is kept."""
+        self.book["record"] += 1
+        self.write_config(site)
+        self.must(site, "config", "apply", f"{self.out}/{site}.toml", timeout=150)
+        want = f"{test.SITES[site]['lan']}.{20 + self.book['record'] % 60}"
+        self.until(f"{site}: the changed name is {want}", 10, lambda: self.changing(site) == want)
+
+    def rollback(self, site):
+        """One that locks the administrator out."""
+        before, stored = self.changing(site), self.must(site, "config", "get")
+        time.sleep(1)
+        text = open(f"{self.out}/{site}.toml").read()
+        text = replace(text, 'name = "lan-to-router"\nfrom = "lan"\nto = "self"\n',
+                       'name = "lan-to-router"\nfrom = "lan"\nto = "self"\nprotocol = "udp"\n')
+        address = re.search(r'name = "changing"\naddress = "(.*)"', text)[1]
+        text = replace(text, f'"changing"\naddress = "{address}"', '"changing"\naddress = "192.0.2.99"')
+        with open(f"{self.out}/{site}-bad.toml", "w") as f:
+            f.write(text)
+        ok, out = self.omniactl(site, "config", "apply", f"{self.out}/{site}-bad.toml", "--seconds", 10, timeout=150)
+        if ok:
+            raise Fault(f"{site}: a config was kept that locks the administrator out: {out}")
+        self.until(f"{site}: the administrator is back", 40, lambda: self.omniactl(site, "status")[0])
+        time.sleep(1)
+        if self.changing(site) != before or self.must(site, "config", "get") != stored:
+            raise Fault(f"{site}: the old config is not back")
+
+    def address(self, *sites):
+        """The ISP hands out other addresses."""
+        page = lambda s: self.nodes[f"{s}-pc"].ask("web", test.WEB)
+        before = {s: page(s) for s in sites}
+        sh(*test.LAB, "fault", "address", "both" if len(sites) == 2 else sites[0])
+        with open(f"/run/omnia-lab/{self.book['name']}/state.json") as f:
+            new = json.load(f)["address"]
+        for s in sites:
+            self.until(f"{s} has the address {new[s]} instead of {before[s]}", 90, lambda: page(s) == new[s])
+
+    def hub(self):
+        """The hub is gone for a while. The sites do not need it, except to find each other."""
+        sh(*test.LAB, "fault", "hub", "down")
+        try:
+            self.settle(60, ignore="hub")
+            end = time.monotonic() + min(180, 20 + self.book["every"] / 4)
+            while time.monotonic() < end:
+                self.look(SILENT, ignore="hub")
+                time.sleep(0.5)
+        finally:
+            sh(*test.LAB, "fault", "hub", "up")
+
+    def restarted(self, site, *reasons):
+        self.boots[site] = None
+        self.until(f"{site} is back", RECOVERY, lambda: self.omniactl(site, "status", timeout=5)[0])
+        time.sleep(1)
+        now = self.status(site)
+        if not any(r in now["last_reset"] for r in reasons):
+            raise Fault(f"{site}: the last reset was not as expected: {now['last_reset']}")
+        return now
+
+    def update(self, site):
+        old = version(self.status(site))
+        new = next(v for v in VERSIONS if v != old)
+        time.sleep(1)
+        out = self.must(site, "flash", f"{self.out}/{new}.img", "--allow-older", timeout=400)
+        now = self.restarted(site, "")
+        if version(now) != new:
+            raise Fault(f"{site}: {version(now)} runs and not {new}: {out}")
+
+    def restart(self, site):
+        self.must(site, "reboot")
+        time.sleep(1)
+        self.restarted(site, "requested by admin")
+
+    def power(self, site):
+        self.power_off(site)
+        self.power_on(site)
+        self.restarted(site, "power on")
+
+    def choose(self):
+        """What comes next. All kinds come in turn, each time in another order."""
+        heavy = self.book["ran"] >= self.book["next_heavy"] and (self.rounds is None or self.book["light"] % len(LIGHT) == 0 and self.book["light"])
+        which = "heavy" if heavy else "light"
+        deck = list(LIGHT if not heavy else HEAVY)
+        if heavy and (not self.bench or all(self.routers[s].get("off") for s in SITES)):
+            deck += POWER
+        n = self.book[which]
+        random.Random(f"{self.book['id']} {which} {n // len(deck)}").shuffle(deck)
+        if self.rounds and heavy and n == len(deck) * self.rounds:
+            return None
+        self.book[which] += 1
+        if heavy and self.rounds is None:
+            self.book["next_heavy"] = self.book["ran"] + RESTARTS * self.book["every"]
+        return deck[n % len(deck)]
+
+    def disturb(self, kind, *sites):
+        what = f"{kind} {' and '.join(sites)}".strip()
+        self.now(what)
+        start = time.monotonic()
+        getattr(self, kind)(*sites)
+        took, silent = time.monotonic() - start, self.settle()
+        change = self.book["changes"].setdefault(kind, {"count": 0, "longest": 0, "silent": 0})
+        change["count"] += 1
+        change["longest"] = round(max(change["longest"], time.monotonic() - start), 1)
+        change["silent"] = round(max(change["silent"], silent), 1)
+        self.say(f"{what}: {took:.0f} s, and all works after {time.monotonic() - start - took:.0f} s more")
+
+    def run(self):
+        if self.book["fault"]:
+            for n in range(5, 0, -1):  # keep the last few
+                old, new = (f"{self.out}/fault{f'-{i}' if i else ''}" for i in (n - 1, n))
+                if os.path.exists(old):
+                    shutil.rmtree(new, ignore_errors=True)
+                    os.rename(old, new)
+            self.say(f"going on after a fault: {self.book['fault']}")
+            self.book["fault"] = None
+        self.book["parts"] += 1
+        self.now("starting")
+        if self.book["next_heavy"] == 0 and self.rounds is None:
+            self.book["next_heavy"] = RESTARTS * self.book["every"]
+        if not self.book["paired"]:
+            self.adopt()
+        self.up()
+        self.begin(jobs(self.book["mbit"], 1 if self.rounds else 5))
+        self.settle()
+        self.say("everything works")
+        self.quiet(0)
+        while not (self.book["hours"] and self.book["ran"] > self.book["hours"] * 3600):
+            what = self.choose()
+            if not what:
+                break
+            self.now("quiet")
+            self.quiet(self.book["every"], samples=0 if self.rounds else 1)
+            self.disturb(*what)
+            self.quiet(0)
+        self.quiet(0)
+        self.outside()
+        self.now("finished")
+        self.say("finished without a fault")
+
+    def evidence(self):
+        """Save what may explain a fault, before anything changes."""
+        out = f"{self.out}/fault"
+        shutil.rmtree(out, ignore_errors=True)
+        os.makedirs(out)
+
+        def keep(name, get):
+            try:
+                text = get()
+            except Exception as e:  # whatever is broken now
+                text = f"none: {e!r}"
+            with open(f"{out}/{name}", "w") as f:
+                f.write(text)
+
+        keep("fault.txt", lambda: f"{time.strftime('%F %T')} during: {self.book['now']}\n{self.book['fault']}\n")
+        keep("jobs.json", lambda: json.dumps(dict(self.all_jobs()), indent=1))
+        for s in SITES:
+            keep(f"{s}-console.txt", lambda: self.console(s))
+            for what in (("status",), ("logs",), ("leases",), ("config", "get")):
+                keep(f"{s}-{what[-1]}.txt", lambda: self.omniactl(s, *what, timeout=15)[1])
+                time.sleep(0.6)
+        keep("lab.txt", lambda: sh(*test.LAB, "status"))
+        for node in ("hub", "a-nas", "b-nas"):
+            keep(f"{node}-wg.txt", lambda: sh(*test.LAB, "exec", "--root", node, "wg", "show"))
+        for node in ("sw", "a-pc", "b-pc", "isp"):
+            keep(f"{node}-links.txt", lambda: sh(*test.LAB, "exec", "--root", node, "ip", "-s", "addr"))
+        for s in SITES:
+            # The two newest files, which are complete only up to a moment ago.
+            keep(f"wan-{s}.list", lambda: sh("sudo", "sh", "-c", 'cp $(ls -t "$1"* | head -2) "$2" && chown "$3" "$2"/wan-*',
+                                             "sh", f"/run/omnia-lab/{self.book['name']}/wan-{s}.pcap", out, os.getuid()))
+
+
+def version(status):
+    v = status["version"]
+    return v if isinstance(v, str) else "{major}.{minor}.{patch}".format(**v)
+
+
+LIGHT = (("config", "a"), ("config", "b"), ("rollback", "a"), ("rollback", "b"), ("address", "a"), ("address", "b"), ("address", "a", "b"), ("hub",))
+HEAVY = (("update", "a"), ("update", "b"), ("restart", "a"), ("restart", "b"))
+POWER = (("power", "a"), ("power", "b"))
+
+
+def run(name, rounds=None):
+    """Returns whether all was good. After a fault, waits until it is stopped, unless there are rounds."""
+    def stop(*_):
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        raise Stopped
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    soak = Soak(name, rounds)
+    clean(name)
+    try:
+        soak.run()
+    except Stopped:
+        soak.say("stopped")
+        soak.now("stopped")
+        return True
+    except Exception as e:
+        try:
+            # What is not a Fault is about this test or this machine.
+            kind = "" if isinstance(e, Fault) else f"the test itself failed: {type(e).__name__}: "
+            soak.book["fault"] = f"{kind}{e}"
+            soak.say(f"FAULT during {soak.book['now']!r}: {soak.book['fault']}")
+            soak.evidence()
+            soak.save()
+            soak.quieten()
+            soak.say(f"see {soak.out}/fault")
+            if not rounds:
+                print("routers and network stay as they are until \"tools/soak stop\"", flush=True)
+                while True:
+                    signal.pause()
+        except Stopped:
+            pass
+        return False
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        soak.down()
+        if soak.held and soak.held.poll() is None:
+            soak.held.stdin.close()
+            soak.held.wait()
+    return True
+
+
+def clean(name):
+    """Remove the network and all that runs in it, whatever became of the program."""
+    subprocess.run([f"{ROOT}/tools/lab/lab", "--name", name, "down"], check=False)
+
+
+# --- Commands ---
+
+
+def is_running(name):
+    return test.sh("systemctl", "--user", "is-active", "--quiet", unit(name)).returncode == 0
+
+
+def bring_tools(name):
+    """The programs in Python, as they are now."""
+    tree = f"{folder(name)}/tree/tools"
+    shutil.rmtree(tree, ignore_errors=True)
+    shutil.copytree(f"{ROOT}/tools", tree, ignore=shutil.ignore_patterns("__pycache__"))
+
+
+def start(args):
+    if is_running(args.name):
+        sys.exit(f"it runs already: tools/soak status --name {args.name}")
+    book = load(args.name)
+    if args.new or not book:
+        prepare(args.name, args)
+    elif args.routers:
+        sys.exit("this run has its routers already: --new begins another one, and erases them")
+    else:
+        book |= {k: v for k in ("every", "mbit", "hours") if (v := getattr(args, k)) != DEFAULTS[k]}
+        save(book)
+    bring_tools(args.name)
+    out, name = folder(args.name), unit(args.name)
+    program = f"{sys.executable} -B {out}/tree/tools/soak"
+    test.sh("systemctl", "--user", "reset-failed", name)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(f"{out}/output.txt")
+    sh("systemd-run", "--user", f"--unit={name}", f"--description=Omnia routers, long run in {out}",
+       "-p", "KillMode=mixed", "-p", "TimeoutStopSec=120", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0",
+       "-p", f"StandardOutput=append:{out}/output.txt", "-p", f"StandardError=append:{out}/output.txt",
+       "-p", f"ExecStopPost={program} clean --name {args.name}",
+       *program.split(), "run", "--name", args.name)
+    print(f"started as the user unit {name}. It ends with\n  tools/soak stop{f' --name {args.name}' if args.name != 'soak' else ''}")
+
+
+def stop(args):
+    if not is_running(args.name):
+        print("it does not run")
+    sh("systemctl", "--user", "stop", unit(args.name))
+    clean(args.name)
+
+
+def status(args):
+    book = load(args.name)
+    if not book:
+        sys.exit(f"there is no run in {folder(args.name)}")
+    parts = f", in {book['parts']} parts" if book["parts"] > 1 else ""
+    print(f"{unit(args.name)} {'runs' if is_running(args.name) else 'does NOT run'}: {duration(book['ran'])} since "
+          f"{time.strftime('%F %T', time.localtime(book['began']))}{parts}")
+    print(f"FAULT: {book['fault']}\n  see {folder(args.name)}/fault" if book["fault"] else f"no fault, now: {book['now']}")
+    print("\ntraffic, with every byte compared; in brackets, how much was lost while nothing was disturbed:")
+    quiet = lambda name: max(0, book["quiet"].get(name, 0))
+    for name, j in book["jobs"].items():
+        if "tcp_received" in j:
+            lost = j["udp_sent"] - j["udp_received"]
+            print(f"  {name:28} {j['tcp_received'] / 1e9:8.2f} GB over TCP in {j['connections']} connections, {j['broken']} broken; "
+                  f"{j['udp_received']} packets over UDP, {lost} lost ({quiet(name)}), {j['udp_late']} late")
+    print("\nquestions:")
+    for name, j in book["jobs"].items():
+        if "good" in j:
+            print(f"  {name:28} {j['good']:7} answers, {j['lost']} missing ({quiet(name)}), the slowest after {j['slowest_ms']} ms")
+    print("\ndisturbances:")
+    for kind, c in book["changes"].items():
+        print(f"  {kind:10} {c['count']:4} times, all worked again within {c['longest']} s, silent for {c['silent']} s at most")
+    lines = []
+    with contextlib.suppress(FileNotFoundError), open(f"{folder(args.name)}/samples.jsonl") as f:
+        lines = [json.loads(line) for line in f]
+    for s in SITES if lines else ():
+        trends(s, [(x["t"], x[s]) for x in lines])
+    if test.sh("loginctl", "show-user", "-P", "Linger", str(os.getuid())).stdout.strip() != "yes":
+        print("\nit ends when you log out: loginctl enable-linger prevents that")
+
+
+def trends(site, samples):
+    """What could show a leak: the first and the last hour, and the extremes."""
+    last = samples[-1][1]
+    print(f"\nrouter {site}: version {last['version']}, up {duration(last['up'])}, config {last['generation']}, {len(samples)} samples")
+    first = [x for t, x in samples if t <= samples[0][0] + 3600]
+    final = [x for t, x in samples if t >= samples[-1][0] - 3600]
+    for what, of in (("connections", lambda x: x["count"].get("flows", 0)), ("free buffers", lambda x: x["count"].get("free buffers", 0)),
+                     ("LAN leases", lambda x: x["leases"])):
+        every = [of(x) for _, x in samples]
+        print(f"  {what:13} {statistics.median(map(of, first)):6.0f} in the first hour, {statistics.median(map(of, final)):6.0f} in the last, "
+              f"from {min(every)} to {max(every)}")
+    # Since the last restart. The router tells whole seconds, so little time says little.
+    longest = max(samples, key=lambda x: abs(x[1]["drift"]))[1]
+    print(f"  clock         {last['drift']:+.1f} s against this machine since it was first asked, {longest['drift']:+.1f} s at most")
+    drops = {k.removeprefix("dropped: "): v for k, v in last["count"].items() if k.startswith("dropped")}
+    print(f"  dropped since its start: {', '.join(f'{k} {v}' for k, v in drops.items()) or 'nothing'}")
+
+
+DEFAULTS = {"every": 600, "mbit": 8, "hours": 0}
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("command", choices=["start", "status", "stop", "try", "run", "round", "clean"])
+    p.add_argument("--name", default="soak")
+    p.add_argument("--new", action="store_true")
+    p.add_argument("--every", type=float, default=DEFAULTS["every"])
+    p.add_argument("--mbit", type=float, default=DEFAULTS["mbit"])
+    p.add_argument("--hours", type=float, default=DEFAULTS["hours"])
+    p.add_argument("--routers")
+    args = p.parse_args()
+    if not re.fullmatch(r"[a-z][a-z0-9]{0,7}", args.name):
+        p.error("a name has up to 8 small letters and digits")  # it is part of longer ones
+    match args.command:
+        case "start":
+            limit.memory()
+            start(args)
+        case "status":
+            status(args)
+        case "stop":
+            stop(args)
+        case "run":
+            return not run(args.name)
+        case "round":
+            return not run(args.name, 1)
+        case "clean":
+            clean(args.name)
+        case "try":
+            limit.memory()
+            if args.name == "soak":
+                args.name = f"try{zlib.crc32(ROOT.encode()) % 10000}"  # other checkouts have other names
+            args.every = 0
+            prepare(args.name, args)
+            bring_tools(args.name)
+            # From the same place as the long run, but in this terminal.
+            out = folder(args.name)
+            code = subprocess.run([sys.executable, "-B", f"{out}/tree/tools/soak", "round", "--name", args.name]).returncode
+            if not code:
+                shutil.rmtree(out)
+            return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

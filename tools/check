@@ -194,6 +194,7 @@ def main():
          ("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT]),
          ("host tests", ["tools/check", "--host-tests"]),
          ("power cuts, made up", ["tools/test-plug"]),
+         ("faults in a long run, made up", ["tools/test-soak"]),
          ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
         [lint("loader omnia", "loader", "-p", "loader", "--features", "omnia"),
          lint("loader omnia, writing", "loader", "-p", "loader", "--features", "omnia,write"),
@@ -218,6 +219,7 @@ def main():
         alone += [orders("owner_and_two_workers"),
                   ("kernel tests, long", ["tools/test-kernel", "--long"]),
                   ("two routers", ["tools/test-router"]),
+                  ("two routers with every disturbance", ["tools/soak", "try"]),
                   ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"]),
                   ("loader and updates", ["tools/test-loader", "--no-build"])]
     if args.router:
