@@ -1,0 +1,13 @@
+[package]
+name = "hubd"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+peerlookup = { path = "../../crates/peerlookup" }
+serde = { version = "1", features = ["derive"] }
+socket2 = { version = "0.6", features = ["all"] }
+toml = "0.9"

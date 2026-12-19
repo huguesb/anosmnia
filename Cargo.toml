@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/*", "kernel"]
+members = ["crates/*", "host/*", "kernel"]
 # The kernel only builds for the bare-metal target; see tools/build.
 default-members = ["crates/fdt"]
 
