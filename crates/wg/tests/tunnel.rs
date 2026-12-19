@@ -1,0 +1,656 @@
+//! Behaviour of whole tunnels under trouble, in simulated time.
+mod common;
+use common::*;
+use std::collections::HashSet;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use wg::*;
+
+#[test]
+fn connects_and_carries_all_sizes() {
+    let mut net = Net::new(1, Setup::default());
+    net.connect();
+    for len in 28..1420 {
+        let id = net.send(len % 2, len).unwrap();
+        net.run_with(20, 10, |_| {});
+        let got = net.nodes[1 - len % 2].got.last().unwrap();
+        assert_eq!((packet_id(got), got.len()), (id, len));
+    }
+    assert_eq!(net.nodes[0].sent_handshakes, 1);
+    assert_eq!(net.nodes[1].sent_handshakes, 0);
+}
+
+#[test]
+fn is_silent_when_idle() {
+    let mut net = Net::new(2, Setup::default());
+    net.run(600_000);
+    assert_eq!(
+        net.nodes[0].sent_handshakes + net.nodes[1].sent_handshakes,
+        0
+    );
+    net.connect();
+    net.run(60_000);
+    net.keep_log = true;
+    net.run(3_600_000);
+    assert!(
+        net.log.is_empty(),
+        "sent {} messages while idle",
+        net.log.len()
+    );
+    // Keys do not outlive the session.
+    assert_eq!((net.session_age(0), net.session_age(1)), (None, None));
+    assert!(net.send(0, 100).is_none());
+    net.connect();
+}
+
+#[test]
+fn persistent_keepalive_holds_the_tunnel_up() {
+    let mut net = Net::new(
+        3,
+        Setup {
+            keepalive: 25,
+            ..Setup::default()
+        },
+    );
+    net.run(5_000);
+    net.run_with(3_600_000, 10, |n| {
+        assert!(n.session_age(0).is_some() && n.session_age(1).is_some());
+        let last = n.nodes[0].data.report(n.time, 0).unwrap().last_receive;
+        assert!(last.unwrap() < 30_000);
+    });
+    net.expect_flow();
+}
+
+#[test]
+fn renews_keys_without_losing_packets() {
+    // One-way traffic in each direction: only the initiator renews.
+    for sender in 0..2 {
+        let mut net = Net::new(4, Setup::default());
+        net.connect();
+        let mut sent = 0;
+        let before = net.nodes[1 - sender].got.len();
+        let mut oldest = 0;
+        net.run_with(1_000_000, 10, |n| {
+            n.send(sender, 500).expect("session gap");
+            sent += 1;
+            oldest = oldest.max(n.session_age(0).unwrap());
+        });
+        net.run(100);
+        assert_eq!(net.nodes[1 - sender].got.len() - before, sent);
+        assert!(oldest < time::REJECT_AFTER);
+        let handshakes = net.nodes[0].sent_handshakes;
+        assert!((6..=9).contains(&handshakes), "{handshakes}");
+        net.assert_no_repeats();
+    }
+}
+
+#[test]
+fn survives_loss_reordering_and_duplicates() {
+    for seed in 0..6 {
+        let mut net = Net::new(100 + seed, Setup::default());
+        (net.loss, net.duplicate, net.delay) = (30, 20, (1, 400));
+        let mut sent = 0;
+        net.run_with(1_200_000, 20, |n| {
+            for i in 0..2 {
+                sent += u32::from(n.send(i, 300).is_some());
+            }
+        });
+        let got = net.nodes[0].got.len() + net.nodes[1].got.len();
+        // 70 % arrive; the rest is the time without a session, which is short.
+        assert!(
+            got as f64 > 0.68 * 120_000.0,
+            "seed {seed}: {got} of {sent}"
+        );
+        net.assert_no_repeats();
+    }
+}
+
+#[test]
+fn simultaneous_start_converges() {
+    for seed in 0..20 {
+        let mut net = Net::new(200 + seed, Setup::default());
+        net.delay = (50, 60);
+        net.send(0, 100);
+        net.send(1, 100);
+        net.run(2_000);
+        net.expect_flow();
+        // And both renewing at once later.
+        net.run_with(300_000, 100, |n| {
+            assert!(n.send(0, 100).is_some());
+            assert!(n.send(1, 100).is_some());
+        });
+        net.expect_flow();
+    }
+}
+
+/// Two routers that come back together after a power cut: the same instant, the
+/// same delay both ways, so that every message crosses its counterpart. Each
+/// side keeps its own attempt while it answers the other's, so the first
+/// exchange already succeeds. Under loss the retries carry random jitter.
+#[test]
+fn identical_start_always_converges() {
+    for delay in [1, 10, 50, 300, 2000] {
+        for seed in 0..200 {
+            let keepalive = if seed % 2 == 0 { 25 } else { 0 };
+            let mut net = Net::new(
+                1000 + seed,
+                Setup {
+                    keepalive,
+                    ..Setup::default()
+                },
+            );
+            net.delay = (delay, delay + 1);
+            if keepalive == 0 {
+                net.send(0, 100);
+                net.send(1, 100);
+            }
+            // One round trip, the confirming keepalive and some steps.
+            net.run(3 * delay + 100);
+            for i in 0..2 {
+                assert!(
+                    net.session_age(i).is_some(),
+                    "delay {delay}, seed {seed}: {i} has no session"
+                );
+            }
+            let handshakes = net.nodes.iter().map(|n| n.sent_handshakes);
+            assert!(handshakes.eq([1, 1]), "both must have started, once");
+            for i in 0..2 {
+                let id = net.send(i, 100).unwrap();
+                net.run(delay + 20);
+                assert!(net.nodes[1 - i].got.iter().any(|p| packet_id(p) == id));
+            }
+        }
+    }
+}
+
+#[test]
+fn identical_start_converges_under_loss() {
+    let mut slowest = 0;
+    for seed in 0..300 {
+        let mut net = Net::new(
+            5000 + seed,
+            Setup {
+                keepalive: 25,
+                ..Setup::default()
+            },
+        );
+        (net.delay, net.loss) = ((20, 21), 40);
+        let start = net.time;
+        while net.session_age(0).is_none() || net.session_age(1).is_none() {
+            net.run(100);
+            assert!(net.time - start < 80_000, "seed {seed}");
+        }
+        slowest = slowest.max(net.time - start);
+        net.loss = 0;
+        net.run(1000);
+        net.expect_flow();
+    }
+    assert!(slowest > 5_000, "the loss must have forced some retries");
+}
+
+/// Retries come 5 seconds apart plus a random part, drawn from the caller's
+/// random numbers, that differs between routers.
+#[test]
+fn retries_are_spread_by_random_jitter() {
+    let mut gaps = HashSet::new();
+    for seed in 0..50 {
+        let mut net = Net::new(
+            seed,
+            Setup {
+                keepalive: 25,
+                ..Setup::default()
+            },
+        );
+        net.loss = 100;
+        let mut last = [None; 2];
+        let mut count = [0; 2];
+        net.run_with(30_000, 1, |n| {
+            for i in 0..2 {
+                if n.nodes[i].sent_handshakes > count[i] {
+                    count[i] = n.nodes[i].sent_handshakes;
+                    if let Some(t) = last[i].replace(n.time) {
+                        assert!((5000..=5335).contains(&(n.time - t)), "{}", n.time - t);
+                        gaps.insert(n.time - t);
+                    }
+                }
+            }
+        });
+    }
+    assert!(gaps.len() > 150, "only {} different gaps", gaps.len());
+}
+
+#[test]
+fn follows_a_peer_that_moves() {
+    let mut net = Net::new(5, Setup::default());
+    net.connect();
+    for (i, new) in [
+        (0, "192.0.2.77:4000"),
+        (1, "192.0.2.88:5000"),
+        (0, "192.0.2.99:1"),
+    ] {
+        net.nodes[i].address = addr(new);
+        net.send(i, 100).unwrap();
+        net.run(100);
+        net.expect_flow();
+        let seen = net.nodes[1 - i].data.report(net.time, 0).unwrap().endpoint;
+        assert_eq!(seen, Some(addr(new)));
+    }
+    // The tunnel process heard of it too: handshakes go to the new address.
+    net.run(200_000);
+    net.connect();
+}
+
+#[test]
+fn a_replayed_packet_does_not_move_the_endpoint() {
+    let mut net = Net::new(6, Setup::default());
+    net.keep_log = true;
+    net.connect();
+    net.expect_flow();
+    let evil = addr("192.0.2.66:666");
+    let endpoints = |n: &Net| [0, 1].map(|i| n.nodes[i].data.report(n.time, 0).unwrap().endpoint);
+    let before = endpoints(&net);
+    let old: Vec<_> = net.log.drain(..).map(|p| (p.to, p.bytes)).collect();
+    let counts = [net.nodes[0].got.len(), net.nodes[1].got.len()];
+    for (to, bytes) in old {
+        let i = net.nodes.iter().position(|n| n.address == to).unwrap();
+        net.deliver(i, evil, bytes);
+    }
+    assert_eq!(endpoints(&net), before);
+    assert_eq!([net.nodes[0].got.len(), net.nodes[1].got.len()], counts);
+    net.expect_flow();
+}
+
+#[test]
+fn data_flows_while_the_tunnel_process_restarts() {
+    let mut net = Net::new(7, Setup::default());
+    net.connect();
+    // Crash both processes every 7 seconds, each time dead for 2 seconds.
+    let start = net.time;
+    let mut lost = 0;
+    net.run_with(900_000, 10, |n| {
+        for i in 0..2 {
+            let phase = (n.time - start + 3000 * i as u64) % 7000;
+            if phase == 0 {
+                n.nodes[i].control = None;
+            } else if phase == 2000 {
+                n.nodes[i].start_control(n.time);
+            }
+            lost += usize::from(n.send(i, 400).is_none());
+        }
+    });
+    assert_eq!(lost, 0);
+    net.run(100);
+    let got = net.nodes[0].got.len() + net.nodes[1].got.len();
+    assert!(got >= 180_000, "{got}");
+}
+
+#[test]
+fn sessions_outlive_a_dead_process_only_until_they_expire() {
+    let mut net = Net::new(8, Setup::default());
+    net.connect();
+    net.nodes[0].control = None;
+    net.nodes[1].control = None;
+    net.run_with(170_000, 1000, |n| {
+        assert!(n.send(0, 100).is_some() && n.send(1, 100).is_some());
+    });
+    net.run(15_000);
+    assert!(net.send(0, 100).is_none() && net.send(1, 100).is_none());
+    let time = net.time;
+    net.nodes[0].start_control(time);
+    net.nodes[1].start_control(time);
+    net.connect();
+}
+
+#[test]
+fn old_handshakes_are_refused_even_after_a_restart() {
+    let mut net = Net::new(9, Setup::default());
+    net.keep_log = true;
+    net.connect();
+    let first = net.log.iter().find(|p| p.bytes[0] == 1).unwrap();
+    let (from, initiation) = (first.from, first.bytes.clone());
+    let time = net.time;
+    net.nodes[1].control = None;
+    net.nodes[1].start_control(time);
+    net.nodes[1].dropped.clear();
+    net.deliver(1, from, initiation);
+    assert_eq!(net.nodes[1].dropped, [Dropped::Replayed]);
+    net.expect_flow();
+}
+
+#[test]
+fn recovers_from_a_reboot() {
+    let mut net = Net::new(10, Setup::default());
+    for round in 0..5 {
+        net.connect();
+        let i = round % 2;
+        // The kernel forgets everything; only the stored mark survives, and the
+        // monotonic clock starts again.
+        let allowed = [Cidr::new([10, 1 - i as u8, 0, 0].into(), 16)];
+        net.nodes[i].data = Data::new(
+            aead::Portable,
+            1420,
+            &[PeerRoutes {
+                allowed: &allowed,
+                endpoint: Some(net.nodes[1 - i].address),
+                persistent_keepalive: 0,
+            }],
+        )
+        .unwrap();
+        net.nodes[i].clock_offset = -(net.time as i64);
+        let time = net.time;
+        net.nodes[i].start_control(time);
+        // The rebooted side has traffic.
+        net.send(i, 100);
+        net.run(1000);
+        net.expect_flow();
+        // Or only the other one does: it notices the silence and renews.
+        net.run(200_000);
+    }
+}
+
+#[test]
+fn recovers_from_clock_jumps() {
+    for jump in [500_000, -500_000, 86_400_000 * 400, -900_000] {
+        let mut net = Net::new(11, Setup::default());
+        net.run(1_000_000);
+        net.connect();
+        net.nodes[0].clock_offset += jump;
+        net.run_with(400_000, 100, |n| {
+            n.send(0, 100);
+            n.send(1, 100);
+        });
+        net.expect_flow();
+    }
+}
+
+#[test]
+fn a_flood_does_not_keep_the_real_peer_out() {
+    let mut net = Net::new(12, Setup::default());
+    // The attacker knows node 1's public key, so its messages have a valid
+    // mac1, but it cannot receive at the addresses it claims.
+    let victim = SecretKey::from_bytes([42; 32]);
+    let mut attacker = Handshaker::<1>::new(
+        SecretKey::generate(&mut Rng(77)),
+        Timestamps::new(0, 0),
+        [PeerIdentity {
+            public_key: victim.public(),
+            preshared_key: None,
+            endpoint: Some(addr("203.0.113.9:1")),
+        }],
+    )
+    .ok()
+    .unwrap();
+    attacker.timestamps().mark_stored(1 << 40);
+    let allowed = [Cidr::new([10, 0, 0, 0].into(), 16)];
+    let friend = SecretKey::from_bytes([43; 32]);
+    let mut server = Handshaker::<1>::new(
+        SecretKey::from_bytes([42; 32]),
+        Timestamps::new(0, 0),
+        [PeerIdentity {
+            public_key: friend.public(),
+            preshared_key: None,
+            endpoint: None,
+        }],
+    )
+    .ok()
+    .unwrap();
+    let server_data = Data::new(
+        aead::Portable,
+        1420,
+        &[PeerRoutes {
+            allowed: &allowed,
+            endpoint: None,
+            persistent_keepalive: 0,
+        }],
+    )
+    .unwrap();
+    let mut client = Handshaker::<1>::new(
+        SecretKey::from_bytes([43; 32]),
+        Timestamps::new(0, 0),
+        [PeerIdentity {
+            public_key: victim.public(),
+            preshared_key: None,
+            endpoint: Some(addr("203.0.113.9:1")),
+        }],
+    )
+    .ok()
+    .unwrap();
+    client.timestamps().mark_stored(1 << 40);
+    let wanted = PeerReport {
+        peer: 0,
+        handshake_wanted: true,
+        endpoint: None,
+        session_age: None,
+        timestamp: [0; 12],
+        last_receive: None,
+        sent_bytes: 0,
+        received_bytes: 0,
+    };
+    let (mut cookies, mut costly, mut connected_at) = (0, 0, None);
+    let mut out = [0; HANDSHAKE_MAX];
+    let home = addr("198.51.100.1:51820");
+    client.report(5000, &wanted);
+    for now in 5000..25_000u64 {
+        // 2000 forged initiations per second.
+        for _ in 0..2 {
+            attacker.report(now * 100_000, &wanted);
+            let mut m = [0; HANDSHAKE_MAX];
+            // It gives up on a series now and then, as it should.
+            let Some((_, n)) = attacker.poll(now * 100_000, &mut net.rng, &mut m) else {
+                continue;
+            };
+            let from = addr(&format!(
+                "192.0.2.{}:{}",
+                net.rng.below(256),
+                1 + net.rng.below(60000)
+            ));
+            match server.receive(now, from, &m[..n], &mut net.rng, &mut out) {
+                Ok(r) => {
+                    assert!(r.command.is_none());
+                    assert!(r.send.unwrap().1 < n, "reply must not amplify");
+                    cookies += 1;
+                }
+                Err(Dropped::Unauthentic) => costly += 1,
+                Err(e) => panic!("{e:?}"),
+            }
+        }
+        let mut m = [0; HANDSHAKE_MAX];
+        if let Some((_, n)) = client.poll(now, &mut net.rng, &mut m)
+            && let Ok(r) = server.receive(now, home, &m[..n], &mut net.rng, &mut out)
+        {
+            if let Some(c) = &r.command {
+                server_data.apply(now, c).unwrap();
+            }
+            let (_, n) = r.send.unwrap();
+            let r = client.receive(now, addr("203.0.113.9:1"), &out[..n], &mut net.rng, &mut m);
+            if r.unwrap().command.is_some() {
+                connected_at.get_or_insert(now);
+            }
+        }
+    }
+    assert!(connected_at.is_some_and(|t| t < 12_000), "{connected_at:?}");
+    assert!(costly < 60, "{costly} costly messages, {cookies} cookies");
+}
+
+#[test]
+fn peers_may_only_use_their_own_addresses() {
+    let mut net = Net::new(13, Setup::default());
+    net.connect();
+    net.nodes[1].open_errors.clear();
+    let before = net.nodes[1].got.len();
+    let mut inner: Vec<Vec<u8>> = vec![
+        packet(1, 1, 1, 60),              // the receiver's own range
+        packet(9, 1, 1, 60),              // nobody's range
+        vec![0x60; 60],                   // IPv6
+        vec![0x45; 10],                   // cut short
+        packet(0, 1, 1, 60)[..40].into(), // longer than the message
+    ];
+    inner[0][12] = 10;
+    let count = inner.len();
+    for p in inner {
+        let now = net.time;
+        let mut buf = vec![0; 200];
+        buf[HEADER_LEN..HEADER_LEN + p.len()].copy_from_slice(&p);
+        let s = net.nodes[0].data.seal(now, 0, &mut buf, p.len()).unwrap();
+        let from = net.nodes[0].address;
+        net.deliver(1, from, buf[..s.len].to_vec());
+    }
+    assert_eq!(net.nodes[1].open_errors, vec![OpenError::NotAllowed; count]);
+    assert_eq!(net.nodes[1].got.len(), before);
+}
+
+#[test]
+fn stops_trying_and_starts_again() {
+    let mut net = Net::new(14, Setup::default());
+    net.loss = 100;
+    net.send(0, 100);
+    net.run(400_000);
+    // About one attempt every 5 seconds, for 90 seconds.
+    let n = net.nodes[0].sent_handshakes;
+    assert!((16..=19).contains(&n), "{n}");
+    net.loss = 0;
+    net.connect();
+}
+
+#[test]
+fn a_passive_side_learns_the_endpoint() {
+    let mut net = Net::new(
+        15,
+        Setup {
+            knows_endpoint: [true, false],
+            ..Setup::default()
+        },
+    );
+    assert_eq!(
+        net.nodes[1].data.seal(1000, 0, &mut [0; 200], 30),
+        Err(SealError::NoEndpoint)
+    );
+    net.connect();
+}
+/// Two threads seal and two open while the session is replaced again and again:
+/// each time `pace` more packets were sealed, or as fast as possible if zero.
+/// Every packet is offered twice. Returns packets sealed and delivered, and the
+/// number of replacements.
+fn share_one_tunnel(pace: u64) -> (usize, usize, u32) {
+    const EACH: u64 = 60_000;
+    let mut net = Net::new(16, Setup::default());
+    net.connect();
+    let now = net.time;
+    let (a, b) = (&net.nodes[0], &net.nodes[1]);
+    let (sender, receiver) = (&a.data, &b.data);
+    let install = |round: u32| {
+        let key = |n: u8| {
+            let mut k = [n; 32];
+            k[..4].copy_from_slice(&round.to_le_bytes());
+            Secret::from_bytes(k)
+        };
+        let session = |role, endpoint, send, receive| {
+            Command::Install(NewSession {
+                peer: 0,
+                role,
+                local_index: round << 4,
+                remote_index: round << 4,
+                send: key(send),
+                receive: key(receive),
+                endpoint,
+                timestamp: [0; 12],
+            })
+        };
+        let responder = session(Role::Responder, a.address, 1, 2);
+        receiver.apply(now, &responder).unwrap();
+        let initiator = session(Role::Initiator, b.address, 2, 1);
+        sender.apply(now, &initiator).unwrap();
+    };
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(256);
+    let rx = Mutex::new(rx);
+    let nonces = Mutex::new(HashSet::new());
+    let ids = Mutex::new(HashSet::new());
+    let stop = AtomicBool::new(false);
+    let progress = AtomicU64::new(0);
+    let rounds = std::thread::scope(|s| {
+        let sealers: Vec<_> = (0..2u64)
+            .map(|t| {
+                let (tx, nonces, progress) = (tx.clone(), &nonces, &progress);
+                s.spawn(move || {
+                    for i in 0..EACH {
+                        let p = packet(0, 1, t * EACH + i, 64);
+                        let mut buf = vec![0; 200];
+                        buf[HEADER_LEN..HEADER_LEN + 64].copy_from_slice(&p);
+                        // The session is replaced far more often than in real
+                        // life, so giving up now and then is fine.
+                        let Ok(sealed) = sender.seal(now, 0, &mut buf, 64) else {
+                            continue;
+                        };
+                        buf.truncate(sealed.len);
+                        let nonce: [u8; 12] = buf[4..16].try_into().unwrap();
+                        assert!(nonces.lock().unwrap().insert(nonce), "nonce used twice");
+                        tx.send(buf).unwrap();
+                        progress.fetch_add(1, Ordering::Relaxed);
+                    }
+                })
+            })
+            .collect();
+        drop(tx);
+        let openers: Vec<_> = (0..2)
+            .map(|_| {
+                s.spawn(|| {
+                    loop {
+                        let Ok(buf) = rx.lock().unwrap().recv() else {
+                            return;
+                        };
+                        for mut copy in [buf.clone(), buf] {
+                            if let Ok(o) = receiver.open(now, a.address, &mut copy) {
+                                let id = packet_id(&copy[o.packet]);
+                                assert!(ids.lock().unwrap().insert(id), "delivered twice");
+                            }
+                        }
+                    }
+                })
+            })
+            .collect();
+        let replacer = s.spawn(|| {
+            let mut round = 1;
+            while !stop.load(Ordering::Relaxed) {
+                if progress.load(Ordering::Relaxed) < u64::from(round) * pace {
+                    std::thread::yield_now();
+                    continue;
+                }
+                install(round);
+                receiver.poll(now, 0);
+                sender.poll(now, 0);
+                round += 1;
+                if pace == 0 {
+                    std::thread::sleep(std::time::Duration::from_micros(300));
+                }
+            }
+            round
+        });
+        for t in sealers.into_iter().chain(openers) {
+            t.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        replacer.join().unwrap()
+    });
+    let (sealed, got) = (nonces.lock().unwrap().len(), ids.lock().unwrap().len());
+    (sealed, got, rounds)
+}
+
+#[test]
+fn both_cores_share_one_tunnel() {
+    // Fewer packets are under way than are sealed between two replacements, so
+    // the previous session still opens them all.
+    let (sealed, got, rounds) = share_one_tunnel(1000);
+    assert!(rounds > 50, "{rounds} replacements");
+    assert!(
+        sealed > 119_000 && got > sealed * 99 / 100,
+        "{got} of {sealed}, {rounds} rounds"
+    );
+}
+
+#[test]
+fn frantic_replacement_breaks_no_promise() {
+    // How many packets survive depends on the speed of the machine. That none
+    // is delivered twice and no nonce repeats does not.
+    let (sealed, got, rounds) = share_one_tunnel(0);
+    assert!(rounds > 50 && got > 0, "{got} of {sealed}, {rounds} rounds");
+}

@@ -1,0 +1,453 @@
+//! The handshake side: runs in the tunnel process and owns the long-term keys.
+use crate::boundary::{Command, NewSession, PeerReport, Role};
+use crate::cookie::{Checker, Signer};
+use crate::limit::{LoadMeter, SourceLimiter};
+use crate::message::{
+    INITIATION, INITIATION_LEN, Message, RESPONSE, RESPONSE_LEN, TIMESTAMP_LEN, header, parse,
+};
+use crate::timestamp::Timestamps;
+use crate::{ConfigError, MAX_PEERS, time};
+use core::net::SocketAddrV4;
+use noise::{Incoming, Initiator, Protocol, PublicKey, Random, Secret, SecretKey, Transport};
+
+const WIREGUARD: Protocol<'static> = Protocol::ik_psk2(b"WireGuard v1 zx2c4 Jason@zx2c4.com");
+
+/// Room for the largest message the handshake side sends.
+pub const HANDSHAKE_MAX: usize = INITIATION_LEN;
+
+/// A peer may start a handshake no more often than this.
+const INITIATION_INTERVAL: u64 = 20;
+
+/// Who a peer is. Peers are numbered in the order given to `Handshaker::new`.
+pub struct PeerIdentity {
+    pub public_key: PublicKey,
+    pub preshared_key: Option<Secret>,
+    pub endpoint: Option<SocketAddrV4>,
+}
+
+/// What to do after receiving a message. Do `command` first, then `send`.
+#[derive(Default)]
+pub struct Reply {
+    pub command: Option<Command>,
+    /// Destination and length of the message in the output buffer.
+    pub send: Option<(SocketAddrV4, usize)>,
+}
+
+/// Why a handshake message was ignored, for counters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    Malformed,
+    /// Wrong mac1, unknown sender or failed authentication.
+    Unauthentic,
+    /// Not an answer to anything we sent.
+    Unexpected,
+    /// A handshake older than, or the same as, one already seen.
+    Replayed,
+    RateLimited,
+}
+
+impl From<noise::Error> for Dropped {
+    fn from(_: noise::Error) -> Self {
+        Self::Unauthentic
+    }
+}
+
+struct Pending {
+    state: Initiator<'static>,
+    local_index: u32,
+}
+
+struct Peer {
+    public_key: PublicKey,
+    preshared_key: Secret,
+    static_static: Secret,
+    signer: Signer,
+    endpoint: Option<SocketAddrV4>,
+    /// Our latest initiation, until it is answered.
+    pending: Option<Pending>,
+    /// Start of the current series of attempts.
+    trying_since: Option<u64>,
+    next_try: u64,
+    last_sent: Option<u64>,
+    /// Newest timestamp accepted from the peer, and when it arrived.
+    timestamp: [u8; TIMESTAMP_LEN],
+    last_initiation: Option<u64>,
+}
+
+impl Peer {
+    fn start_trying(&mut self, now: u64) {
+        if self.trying_since.is_none() {
+            self.trying_since = Some(now);
+            self.next_try = match self.last_sent {
+                // The clock may have gone back: never wait longer than normal.
+                Some(t) if t <= now => now.max(t.saturating_add(time::REKEY_TIMEOUT)),
+                _ => now,
+            };
+        }
+    }
+
+    fn stop_trying(&mut self) {
+        self.trying_since = None;
+    }
+}
+
+fn random_u32(rng: &mut impl Random) -> u32 {
+    let mut bytes = [0; 4];
+    rng.fill(&mut bytes);
+    u32::from_le_bytes(bytes)
+}
+
+/// Never zero, and names the peer in its low bits.
+fn new_index(peer: usize, rng: &mut impl Random) -> u32 {
+    let high = random_u32(rng) & !(MAX_PEERS as u32).wrapping_sub(1);
+    high.max(MAX_PEERS as u32) | peer as u32
+}
+
+fn peer_of(index: u32) -> usize {
+    index as usize % MAX_PEERS
+}
+
+/// Handshakes with up to `PEERS` peers.
+pub struct Handshaker<const PEERS: usize> {
+    secret: SecretKey,
+    public: PublicKey,
+    checker: Checker,
+    load: LoadMeter,
+    limiter: SourceLimiter,
+    timestamps: Timestamps,
+    peers: [Option<Peer>; PEERS],
+}
+
+impl<const PEERS: usize> Handshaker<PEERS> {
+    pub fn new(
+        secret: SecretKey,
+        timestamps: Timestamps,
+        peers: impl IntoIterator<Item = PeerIdentity>,
+    ) -> Result<Self, ConfigError> {
+        if PEERS > MAX_PEERS {
+            return Err(ConfigError::TooManyPeers);
+        }
+        let public = secret.public();
+        let mut table = [const { None }; PEERS];
+        let mut free = 0usize;
+        for p in peers {
+            let taken = |q: &Peer| q.public_key == p.public_key;
+            if p.public_key == public || table.iter().flatten().any(taken) {
+                return Err(ConfigError::BadKey);
+            }
+            let slot = table.get_mut(free).ok_or(ConfigError::TooManyPeers)?;
+            free = free.saturating_add(1);
+            *slot = Some(Peer {
+                static_static: secret
+                    .agree(&p.public_key)
+                    .map_err(|_| ConfigError::BadKey)?,
+                signer: Signer::new(&p.public_key),
+                public_key: p.public_key,
+                preshared_key: p
+                    .preshared_key
+                    .unwrap_or_else(|| Secret::from_bytes([0; 32])),
+                endpoint: p.endpoint,
+                pending: None,
+                trying_since: None,
+                next_try: 0,
+                last_sent: None,
+                timestamp: [0; TIMESTAMP_LEN],
+                last_initiation: None,
+            });
+        }
+        Ok(Self {
+            checker: Checker::new(&public),
+            secret,
+            public,
+            load: LoadMeter::new(),
+            limiter: SourceLimiter::new(),
+            timestamps,
+            peers: table,
+        })
+    }
+
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public
+    }
+
+    /// For `mark_due` and `mark_stored`.
+    pub fn timestamps(&mut self) -> &mut Timestamps {
+        &mut self.timestamps
+    }
+
+    fn peer(&mut self, id: usize) -> Option<&mut Peer> {
+        self.peers.get_mut(id)?.as_mut()
+    }
+
+    /// Takes a report from the data path.
+    pub fn report(&mut self, now: u64, report: &PeerReport) {
+        let Some(peer) = self.peer(report.peer.into()) else {
+            return;
+        };
+        if report.endpoint.is_some() {
+            peer.endpoint = report.endpoint;
+        }
+        peer.timestamp = peer.timestamp.max(report.timestamp);
+        // A request can cross with the session it asked for.
+        let just_renewed = report.session_age.is_some_and(|a| a < time::REKEY_TIMEOUT);
+        if report.handshake_wanted && !just_renewed {
+            peer.start_trying(now);
+        } else if report.session_age.is_some_and(|a| a < time::REKEY_AFTER) {
+            // The peer's own handshake got there first.
+            peer.stop_trying();
+        }
+    }
+
+    /// Uses a new address for a peer, from DNS or the lookup service. Pass
+    /// `Command::SetEndpoint` to the data path as well.
+    pub fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
+        if let Some(p) = self.peer(peer.into()) {
+            p.endpoint = Some(endpoint);
+        }
+    }
+
+    /// The next time `poll` has something to do, if nothing else happens.
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.peers
+            .iter()
+            .flatten()
+            .filter(|p| p.trying_since.is_some())
+            .map(|p| p.next_try)
+            .min()
+    }
+
+    /// Writes the next initiation that is due to `out` and returns where to send
+    /// it. Call until it returns `None`.
+    pub fn poll(
+        &mut self,
+        now: u64,
+        rng: &mut impl Random,
+        out: &mut [u8; HANDSHAKE_MAX],
+    ) -> Option<(SocketAddrV4, usize)> {
+        for (id, peer) in self.peers.iter_mut().enumerate() {
+            let Some(peer) = peer else { continue };
+            let Some(since) = peer.trying_since else {
+                continue;
+            };
+            if peer.next_try > now {
+                // A clock that went back must not silence us for long.
+                let latest = now.saturating_add(2 * time::REKEY_TIMEOUT);
+                peer.next_try = peer.next_try.min(latest);
+                continue;
+            }
+            if now.saturating_sub(since) >= time::REKEY_ATTEMPT {
+                // New traffic starts a new series.
+                peer.stop_trying();
+                peer.pending = None;
+                continue;
+            }
+            let jitter = u64::from(random_u32(rng) % time::JITTER);
+            peer.next_try = now
+                .saturating_add(time::REKEY_TIMEOUT)
+                .saturating_add(jitter);
+            let Some(to) = peer.endpoint else { continue };
+            let Some(timestamp) = self.timestamps.next(now) else {
+                // Waiting for the caller to store a mark.
+                peer.next_try = now.saturating_add(100);
+                continue;
+            };
+            let local_index = new_index(id, rng);
+            let noise = header(out, [INITIATION, local_index]);
+            let started = Initiator::start(
+                WIREGUARD,
+                &self.public,
+                &peer.public_key,
+                &peer.static_static,
+                rng,
+                &timestamp,
+                noise,
+            );
+            // Fails only for a weak peer key, which `new` has ruled out.
+            let Ok((state, _)) = started else { continue };
+            peer.signer.sign(now, local_index, out);
+            peer.pending = Some(Pending { state, local_index });
+            peer.last_sent = Some(now);
+            return Some((to, INITIATION_LEN));
+        }
+        None
+    }
+
+    /// Handles a message of type 1 to 3. Any reply is written to `out`.
+    pub fn receive(
+        &mut self,
+        now: u64,
+        from: SocketAddrV4,
+        packet: &[u8],
+        rng: &mut impl Random,
+        out: &mut [u8; HANDSHAKE_MAX],
+    ) -> Result<Reply, Dropped> {
+        let message = parse(packet).ok_or(Dropped::Malformed)?;
+        if from.port() == 0 {
+            return Err(Dropped::Malformed);
+        }
+        let sender = match message {
+            Message::Cookie {
+                receiver,
+                nonce,
+                sealed,
+            } => {
+                let taken = self
+                    .peer(peer_of(receiver))
+                    .is_some_and(|p| p.signer.receive(now, receiver, nonce, sealed));
+                return if taken {
+                    Ok(Reply::default())
+                } else {
+                    Err(Dropped::Unexpected)
+                };
+            }
+            Message::Initiation { sender, .. } => sender,
+            Message::Response {
+                sender, receiver, ..
+            } => {
+                let expected = self
+                    .peer(peer_of(receiver))
+                    .and_then(|p| p.pending.as_ref())
+                    .is_some_and(|p| p.local_index == receiver);
+                if !expected {
+                    return Err(Dropped::Unexpected);
+                }
+                sender
+            }
+        };
+
+        if !self.checker.mac1_ok(packet) {
+            return Err(Dropped::Unauthentic);
+        }
+        if self.load.count(now) {
+            if !self.checker.mac2_ok(now, from, packet, rng) {
+                let len = self.checker.reply(now, from, packet, sender, rng, out);
+                return Ok(Reply {
+                    command: None,
+                    send: len.map(|n| (from, n)),
+                });
+            }
+            if !self.limiter.allow(now, *from.ip()) {
+                return Err(Dropped::RateLimited);
+            }
+        }
+        match message {
+            Message::Initiation { sender, noise } => {
+                self.initiation(now, from, sender, noise, rng, out)
+            }
+            Message::Response {
+                sender,
+                receiver,
+                noise,
+            } => self.response(from, sender, receiver, noise),
+            Message::Cookie { .. } => Err(Dropped::Unexpected),
+        }
+    }
+
+    fn initiation(
+        &mut self,
+        now: u64,
+        from: SocketAddrV4,
+        remote_index: u32,
+        noise: &[u8],
+        rng: &mut impl Random,
+        out: &mut [u8; HANDSHAKE_MAX],
+    ) -> Result<Reply, Dropped> {
+        let incoming = Incoming::read(WIREGUARD, &self.secret, &self.public, noise)?;
+        let (id, peer) = self
+            .peers
+            .iter_mut()
+            .enumerate()
+            .find_map(|(id, p)| {
+                Some((id, p.as_mut()?)).filter(|(_, p)| p.public_key == *incoming.remote())
+            })
+            .ok_or(Dropped::Unauthentic)?;
+        let mut timestamp = [0; TIMESTAMP_LEN];
+        let (responder, _) = incoming.accept(&peer.static_static, &mut timestamp)?;
+        if timestamp <= peer.timestamp {
+            return Err(Dropped::Replayed);
+        }
+        let too_soon = |t: u64| t <= now && now.saturating_sub(t) < INITIATION_INTERVAL;
+        if peer.last_initiation.is_some_and(too_soon) {
+            return Err(Dropped::RateLimited);
+        }
+        peer.timestamp = timestamp;
+        peer.last_initiation = Some(now);
+
+        let local_index = new_index(id, rng);
+        let message = out.get_mut(..RESPONSE_LEN).ok_or(Dropped::Malformed)?;
+        let body = header(message, [RESPONSE, local_index, remote_index]);
+        let (transport, _) = responder.reply(rng, &peer.preshared_key, &[], body)?;
+        peer.signer.sign(now, local_index, message);
+        peer.endpoint = Some(from);
+        peer.last_sent = Some(now);
+        // If we were about to start one ourselves, give this one a chance.
+        peer.next_try = peer.next_try.max(now.saturating_add(time::REKEY_TIMEOUT));
+        let ids = (local_index, remote_index);
+        Ok(Reply {
+            command: Some(session(
+                id,
+                Role::Responder,
+                ids,
+                transport,
+                from,
+                timestamp,
+            )),
+            send: Some((from, RESPONSE_LEN)),
+        })
+    }
+
+    fn response(
+        &mut self,
+        from: SocketAddrV4,
+        remote_index: u32,
+        local_index: u32,
+        noise: &[u8],
+    ) -> Result<Reply, Dropped> {
+        let id = peer_of(local_index);
+        let peer = self
+            .peers
+            .get_mut(id)
+            .and_then(Option::as_mut)
+            .ok_or(Dropped::Unexpected)?;
+        let pending = peer.pending.as_ref().ok_or(Dropped::Unexpected)?;
+        let (transport, _) =
+            pending
+                .state
+                .finish(&self.secret, &peer.preshared_key, noise, &mut [])?;
+        peer.pending = None;
+        peer.stop_trying();
+        peer.endpoint = Some(from);
+        let ids = (local_index, remote_index);
+        Ok(Reply {
+            command: Some(session(
+                id,
+                Role::Initiator,
+                ids,
+                transport,
+                from,
+                peer.timestamp,
+            )),
+            send: None,
+        })
+    }
+}
+
+fn session(
+    peer: usize,
+    role: Role,
+    (local_index, remote_index): (u32, u32),
+    transport: Transport,
+    endpoint: SocketAddrV4,
+    timestamp: [u8; TIMESTAMP_LEN],
+) -> Command {
+    Command::Install(NewSession {
+        peer: peer as u8,
+        role,
+        local_index,
+        remote_index,
+        send: transport.send,
+        receive: transport.receive,
+        endpoint,
+        timestamp,
+    })
+}

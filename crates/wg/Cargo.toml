@@ -1,0 +1,18 @@
+[package]
+name = "wg"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+aead = { package = "omnia-aead", path = "../aead" }
+noise = { path = "../noise" }
+blake2 = { version = "0.11", default-features = false, features = ["zeroize"] }
+chacha20poly1305 = { version = "0.11", default-features = false }
+subtle = { version = "2.6", default-features = false }
+zeroize = { version = "1.9", default-features = false }
+
+[dev-dependencies]
+libc = "0.2"
+
+[lints]
+workspace = true

@@ -1,0 +1,325 @@
+#!/usr/bin/env python3
+"""Interoperability of this crate with the WireGuard in the Linux kernel.
+
+  cargo build --release -p wg --example tun
+  crates/wg/examples/interop target/release/examples/tun [--quick] [--only NAME]
+  crates/wg/examples/interop "qemu-arm -cpu cortex-a9 .../tun" --only sizes
+
+Everything runs in a private user, mount and network namespace, so no root is
+needed and the host's interfaces, routes and firewall cannot be reached. Each
+test gets its own pair of network namespaces joined by a cable: "ours" runs the
+example, "linux" the kernel's WireGuard. All tests run at the same time; the
+full set takes about seven minutes because keys are renewed after two.
+Needs the wireguard and sch_netem modules, wg, ip, tc, ping and python3.
+"""
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+if os.environ.get("INTEROP_INSIDE") != "1":
+    os.environ["INTEROP_INSIDE"] = "1"
+    os.execvp("unshare", ["unshare", "-Urnm", "--kill-child", "--fork", "--pid", "--mount-proc",
+                          sys.executable, *sys.argv])
+
+QUICK = "--quick" in sys.argv
+ONLY = sys.argv[sys.argv.index("--only") + 1] if "--only" in sys.argv else None
+TUN = shlex.split(sys.argv[1])
+WORK = tempfile.mkdtemp(prefix="wg-interop-")
+
+
+def sh(*cmd, check=True, stdin=None):
+    r = subprocess.run(cmd, input=stdin, capture_output=True, text=True)
+    if check and r.returncode:
+        raise RuntimeError(f"{' '.join(cmd)}: {r.stdout}{r.stderr}")
+    return r.stdout
+
+
+def hexkey(b64):
+    import base64
+    return base64.b64decode(b64).hex()
+
+
+class Lab:
+    """ours 10.0.0.1 -- cable -- 10.0.0.2 linux; tunnel 10.7.0.1 and .2"""
+
+    def __init__(self, name, keepalive=0, restart=0, ours_knows=True, linux_knows=True):
+        self.name, self.a, self.b = name, name + "-ours", name + "-linux"
+        self.dir = os.path.join(WORK, name)
+        os.mkdir(self.dir)
+        for ns in (self.a, self.b):
+            sh("ip", "netns", "add", ns)
+            sh("ip", "-n", ns, "link", "set", "lo", "up")
+        sh("ip", "-n", self.a, "link", "add", "eth", "type", "veth", "peer", "name", "eth",
+           "netns", self.b)
+        for ns, ip in ((self.a, 1), (self.b, 2)):
+            sh("ip", "-n", ns, "addr", "add", f"10.0.0.{ip}/24", "dev", "eth")
+            sh("ip", "-n", ns, "link", "set", "eth", "up")
+        keys = [sh("wg", "genkey").strip() for _ in range(2)]
+        pubs = [sh("wg", "pubkey", stdin=k).strip() for k in keys]
+        psk = sh("wg", "genpsk").strip()
+        self.public = pubs[0]
+
+        conf = f"""[Interface]
+PrivateKey = {keys[1]}
+ListenPort = 5002
+[Peer]
+PublicKey = {pubs[0]}
+PresharedKey = {psk}
+AllowedIPs = 10.7.0.1/32
+"""
+        if linux_knows:
+            conf += "Endpoint = 10.0.0.1:5001\n"
+        path = os.path.join(self.dir, "wg.conf")
+        with open(path, "w") as f:
+            f.write(conf)
+        sh("ip", "-n", self.b, "link", "add", "wg0", "type", "wireguard")
+        self.linux("wg", "setconf", "wg0", path)
+        sh("ip", "-n", self.b, "addr", "add", "10.7.0.2/24", "dev", "wg0")
+        sh("ip", "-n", self.b, "link", "set", "wg0", "mtu", "1420", "up")
+
+        self.log = os.path.join(self.dir, "log")
+        endpoint = "10.0.0.2:5002" if ours_knows else "-"
+        peer = f"{hexkey(pubs[1])},{hexkey(psk)},{endpoint},{keepalive},10.7.0.2/32"
+        self.process = subprocess.Popen(
+            ["ip", "netns", "exec", self.a, *TUN, "run", "tun0", "5001", hexkey(keys[0]),
+             os.path.join(self.dir, "mark"), str(restart), peer],
+            stdout=open(self.log, "w"), stderr=subprocess.STDOUT)
+        self.wait(lambda: "ready" in self.read_log(), 20)
+        sh("ip", "-n", self.a, "addr", "add", "10.7.0.1/24", "dev", "tun0")
+        sh("ip", "-n", self.a, "link", "set", "tun0", "mtu", "1420", "up")
+
+    def wait(self, condition, seconds):
+        end = time.time() + seconds
+        while not condition():
+            assert self.process.poll() is None, "example died: " + self.read_log()[-2000:]
+            assert time.time() < end, "timed out: " + self.read_log()[-2000:]
+            time.sleep(0.05)
+
+    def read_log(self):
+        return open(self.log).read()
+
+    def ours(self, *cmd, **kw):
+        return sh("ip", "netns", "exec", self.a, *cmd, **kw)
+
+    def linux(self, *cmd, **kw):
+        return sh("ip", "netns", "exec", self.b, *cmd, **kw)
+
+    def netem(self, *rule):
+        for ns in (self.a, self.b):
+            sh("tc", "-n", ns, "qdisc", "replace", "dev", "eth", "root", "netem", *rule)
+
+    def ping(self, side, count, interval=0.1, *extra):
+        """Returns (sent, received, duplicates)."""
+        run, to = (self.ours, "10.7.0.2") if side == "ours" else (self.linux, "10.7.0.1")
+        out = run("ping", "-q", "-n", "-W", "5", "-c", str(count), "-i", str(interval), *extra,
+                  to, check=False)
+        m = re.search(r"(\d+) packets transmitted, (\d+) received(?:, \+(\d+) duplicates)?", out)
+        assert m, out
+        return int(m[1]), int(m[2]), int(m[3] or 0)
+
+    def sessions(self, role=None):
+        pattern = f"session Some\\({role or '.*'}\\)"
+        return len(re.findall(pattern, self.read_log()))
+
+    def linux_endpoint(self):
+        return self.linux("wg", "show", "wg0", "endpoints").split()[1]
+
+    def copy(self, sender, size):
+        """Sends random bytes over TCP through the tunnel and compares hashes."""
+        server = ("import socket,hashlib;s=socket.socket();s.bind(('',7000));s.listen();"
+                  "print('up',flush=True);c,_=s.accept();h=hashlib.sha256()\n"
+                  "while d:=c.recv(65536):h.update(d)\nprint(h.hexdigest())")
+        client = ("import socket,hashlib,os,sys;c=socket.create_connection((sys.argv[1],7000));"
+                  "h=hashlib.sha256()\nfor _ in range(int(sys.argv[2])//65536):"
+                  "d=os.urandom(65536);h.update(d);c.sendall(d)\n"
+                  "c.close();print(h.hexdigest())")
+        frm, to = (self.a, self.b) if sender == "ours" else (self.b, self.a)
+        ip = "10.7.0.2" if sender == "ours" else "10.7.0.1"
+        s = subprocess.Popen(["ip", "netns", "exec", to, sys.executable, "-c", server],
+                             stdout=subprocess.PIPE, text=True)
+        assert s.stdout.readline() == "up\n"
+        start = time.time()
+        sent = sh("ip", "netns", "exec", frm, sys.executable, "-c", client, ip, str(size))
+        got = s.stdout.read()
+        assert sent == got, "data damaged"
+        return time.time() - start
+
+
+def test_ours_first():
+    lab = Lab("first", linux_knows=False)
+    sent, got, _ = lab.ping("ours", 20)
+    assert got == sent, f"{got}/{sent}"
+    assert lab.sessions("Initiator") == 1 and lab.linux_endpoint() == "10.0.0.1:5001"
+    return "1 handshake started by ours, 20/20 pings"
+
+
+def test_linux_first():
+    lab = Lab("second", ours_knows=False)
+    sent, got, _ = lab.ping("linux", 20)
+    assert got == sent, f"{got}/{sent}"
+    assert lab.sessions("Responder") == 1 and lab.sessions() == 1
+    return "1 handshake started by Linux, 20/20 pings"
+
+
+def test_sizes():
+    lab = Lab("sizes")
+    lab.ping("ours", 1)
+    step = 97 if QUICK else 7
+    sizes = [*range(0, 1392, step), 1392]
+    for size in sizes:
+        for side in ("ours", "linux"):
+            sent, got, _ = lab.ping(side, 1, 0.1, "-s", str(size), "-M", "do")
+            assert got == 1, f"{size} bytes from {side}"
+    return f"{len(sizes)} packet sizes up to the MTU, each way"
+
+
+def test_copy():
+    lab = Lab("copy")
+    size = 64 << 20
+    return ", ".join(f"64 MiB from {s} intact" for s in ("ours", "linux") if lab.copy(s, size) or 1)
+
+
+def renewal(name, side, role):
+    lab = Lab(name)
+    count = 100 if QUICK else 4000
+    sent, got, dup = lab.ping(side, count)
+    assert (got, dup) == (sent, 0), f"{got}/{sent}, {dup} duplicates"
+    sessions = lab.sessions(role)
+    assert QUICK or sessions >= 4, f"only {sessions} sessions"
+    return f"{got}/{sent} pings over {sessions} sessions, all with ours as {role}"
+
+
+def test_renew_ours():
+    return renewal("renew1", "ours", "Initiator")
+
+
+def test_renew_linux():
+    return renewal("renew2", "linux", "Responder")
+
+
+def test_roaming():
+    lab = Lab("roam")
+    assert lab.ping("ours", 5)[1] == 5
+    # Ours moves: Linux must follow.
+    sh("ip", "-n", lab.a, "addr", "add", "10.0.0.11/24", "dev", "eth")
+    sh("ip", "-n", lab.a, "addr", "del", "10.0.0.1/24", "dev", "eth")
+    sent, got, _ = lab.ping("ours", 20)
+    assert got == sent, f"after we moved: {got}/{sent}"
+    assert lab.linux_endpoint() == "10.0.0.11:5001"
+    # Linux moves: ours must follow.
+    sh("ip", "-n", lab.b, "addr", "add", "10.0.0.22/24", "dev", "eth")
+    sh("ip", "-n", lab.b, "addr", "del", "10.0.0.2/24", "dev", "eth")
+    lab.linux("wg", "set", "wg0", "listen-port", "5022")
+    sent, got, _ = lab.ping("linux", 20)
+    assert got == sent, f"after Linux moved: {got}/{sent}"
+    assert lab.ping("ours", 20)[1] == 20
+    assert lab.sessions() == 1, "roaming must not need a handshake"
+    if not QUICK:
+        # The next handshake must use the new address as well.
+        assert lab.ping("ours", 65, 2)[1] == 65
+        assert "initiation to 10.0.0.22:5022" in lab.read_log()
+        return "both ends moved, no packet lost, renewal went to the new address"
+    return "both ends moved, no packet lost"
+
+
+def test_bad_network():
+    lab = Lab("bad", keepalive=5)
+    lab.netem("delay", "30ms", "15ms", "loss", "10%", "duplicate", "5%", "reorder", "20%")
+    count = 100 if QUICK else 3500
+    results = {}
+    threads = [threading.Thread(target=lambda s=s: results.update({s: lab.ping(s, count)}))
+               for s in ("ours", "linux")]
+    [t.start() for t in threads]
+    time.sleep(3)
+    seconds = lab.copy("ours", 2 << 20) + lab.copy("linux", 2 << 20)
+    [t.join() for t in threads]
+    for sent, got, dup in results.values():
+        # Both the ping and its answer must survive: 0.9 * 0.9 = 81 %.
+        # A hundred pings vary too much by chance for the tighter limit.
+        assert got > (0.6 if QUICK else 0.74) * sent and dup == 0, results
+    return (f"10% loss, reordering, duplication: pings {results}, 4 MiB intact in "
+            f"{seconds:.0f} s, {lab.sessions()} sessions")
+
+
+def test_restarts():
+    lab = Lab("restart", restart=5)
+    count = 100 if QUICK else 3500
+    sent, got, _ = lab.ping("ours", count)
+    lab.copy("linux", 8 << 20)
+    stops = lab.read_log().count("handshake side stopped")
+    assert got == sent, f"{got}/{sent}"
+    assert "Replayed" not in lab.read_log()
+    return f"{got}/{sent} pings while the handshake side restarted {stops} times"
+
+
+def test_cookies():
+    lab = Lab("cookie", ours_knows=False)
+    flood = subprocess.Popen(["ip", "netns", "exec", lab.b, *TUN, "flood", "10.0.0.1:5001",
+                              hexkey(lab.public), "400", "20"])
+    time.sleep(2)
+    sent, got, _ = lab.ping("linux", 100)
+    flood.wait()
+    log = lab.read_log()
+    cookies = log.count("cookie to")
+    assert "cookie to 10.0.0.2:5002" in log, "Linux was never asked for a cookie"
+    assert lab.sessions() == 1 and got > 0, (lab.sessions(), got)
+    return f"under a flood ({cookies} cookies sent) Linux connected with its cookie, {got}/{sent} pings"
+
+
+def test_simultaneous():
+    """Both ends start at once; a long cable makes the first messages cross."""
+    rounds, crossed, slowest = (3 if QUICK else 25), 0, 0.0
+    for i in range(rounds):
+        lab = Lab(f"both{i}")
+        lab.netem("delay", "150ms")
+        start = time.time()
+        pings = [subprocess.Popen(["ip", "netns", "exec", ns, "ping", "-q", "-n", "-c", "1", "-W",
+                                   "60", ip], stdout=subprocess.DEVNULL)
+                 for ns, ip in ((lab.a, "10.7.0.2"), (lab.b, "10.7.0.1"))]
+        for p in pings:
+            assert p.wait() == 0, "a ping was lost"
+        slowest = max(slowest, time.time() - start)
+        crossed += lab.sessions("Initiator") > 0 and lab.sessions("Responder") > 0
+        assert lab.ping("ours", 5)[1] == 5 and lab.ping("linux", 5)[1] == 5
+        lab.process.terminate()
+    assert crossed > rounds / 2, f"handshakes crossed in only {crossed} rounds"
+    return f"{rounds} rounds, crossing in {crossed}, slowest first ping {slowest:.1f} s"
+
+
+def main():
+    sh("mount", "-t", "tmpfs", "none", "/run")
+    tests = {n[5:]: f for n, f in globals().items() if n.startswith("test_")}
+    if ONLY:
+        tests = {ONLY: tests[ONLY]}
+    results = {}
+
+    def run(name, f):
+        try:
+            results[name] = (True, f())
+        except Exception as e:
+            results[name] = (False, f"{type(e).__name__}: {e}")
+        print(f"{'ok  ' if results[name][0] else 'FAIL'} {name}: {results[name][1]}", flush=True)
+
+    threads = [threading.Thread(target=run, args=t) for t in tests.items()]
+    for t in threads:
+        t.start()
+        time.sleep(0.5)
+    for t in threads:
+        t.join()
+    failed = [n for n, (ok, _) in results.items() if not ok]
+    if failed:
+        print(f"logs in {WORK}")
+    else:
+        shutil.rmtree(WORK)
+    # Leaving ends the namespace's first process, which stops all others.
+    sys.stdout.flush()
+    os._exit(1 if failed else 0)
+
+
+main()
