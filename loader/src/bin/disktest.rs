@@ -101,7 +101,8 @@ fn compare(disk: &mut Disk, buffer: &mut [u8]) -> Result<bool, platform::Error> 
 }
 
 fn speed(disk: &mut Disk, buffer: &mut [u8]) -> Result<bool, platform::Error> {
-    const MB: usize = 64;
+    // QEMU's card is slow, and its speed says nothing.
+    const MB: usize = if cfg!(feature = "virt") { 8 } else { 64 };
     let start = now_us();
     for n in 0..MB * 2048 / (buffer.len() / BLOCK) {
         disk.read(8192 + (n * buffer.len() / BLOCK) as u32, buffer)?;

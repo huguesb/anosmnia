@@ -99,6 +99,10 @@ def main():
         [("format", ["cargo", "fmt", "--all", "--", "--check"])],
         [("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT])],
         [("host tests", ["cargo", "test", *host, "--no-fail-fast"])],
+        [("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
+        [("lint loader omnia", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia", *STRICT])],
+        [("lint loader omnia, writing", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia,write", *STRICT])],
+        [("lint loader virt", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "virt,write", *STRICT])],
         [("build omnia", ["tools/build", "omnia"])],
         [("lint kernel omnia", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "omnia", *STRICT], services)],
         [("lint services", ["cargo", "clippy", *(f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")),
@@ -106,11 +110,12 @@ def main():
         [("build virt", ["tools/build", "virt"])],
         [("lint kernel virt", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "virt", *STRICT], services)],
         [("kernel tests, short", ["tools/test-kernel", "--short"])],
+        [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])],
     ]
     if args.full:
         groups += [[("kernel tests, long", ["tools/test-kernel", "--long"])],
                    [("two routers", ["tools/test-router"])],
-                   [("loader and updates", ["tools/test-loader"])]]
+                   [("loader and updates", ["tools/test-loader", "--no-build"])]]
     if args.router:
         groups.append([(f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router])])
     start = time.monotonic()

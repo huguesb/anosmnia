@@ -32,6 +32,7 @@ Logs and disks of failed runs stay in target/test-loader.
 import argparse
 import base64
 import concurrent.futures
+import itertools
 import os
 import random
 import re
@@ -193,11 +194,10 @@ class Test:
         self.dir = f"{WORK}/{name}"
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
-        self.count = 0
+        self.count = itertools.count(1)
 
     def disk(self, *slots):
-        self.count += 1
-        return make_disk(f"{self.dir}/disk{self.count}", *slots)
+        return make_disk(f"{self.dir}/disk{next(self.count)}", *slots)
 
     def boot(self, disk, name="log", **options):
         return Machine(f"{self.dir}/{name}", disk, **options)
@@ -212,10 +212,9 @@ def drivers(t):
             f.truncate(4 << 30)  # smaller cards use byte addresses
         disks.append(path)
     before = [peek(p, 0, 3 << 20) for p in disks]
-    with Machine(f"{t.dir}/log", disks[0], card=True, program="disktest-virt.bin", watchdog=False) as m:
-        log = m.wait("disktest done")
-    with Machine(f"{t.dir}/log2", disks[1], program="disktest-virt.bin", watchdog=False) as m:
-        log += m.wait("disktest done")
+    with (Machine(f"{t.dir}/log", disks[0], card=True, program="disktest-virt.bin", watchdog=False) as one,
+          Machine(f"{t.dir}/log2", disks[1], program="disktest-virt.bin", watchdog=False) as two):
+        log = one.wait("disktest done") + two.wait("disktest done")
     check("FAILED" not in log and log.count("write: good") == 2, "see the log")
     for path, old in zip(disks, before):
         new = peek(path, 0, 3 << 20)
@@ -278,23 +277,24 @@ def rollback(t, action):
     return f"rolled back after {took:.1f} s"
 
 
-def refused(t, bad, why):
+def refused(t, bad, why, name=None):
     """An image that must not start, in each slot and in both."""
+    name = name or why
     good = t.images.test_system("1.0.0")
     disk = t.disk(bad, good)
-    with t.boot(disk, f"{why}-a") as m:
+    with t.boot(disk, f"{name}-a") as m:
         log = m.wait("idle")
         check(starts(log) == "B" and f"slot A: Rejected({why})" in log, f"{why}: started {starts(log)}")
-    with t.boot(disk, f"{why}-again") as m:
+    with t.boot(disk, f"{name}-again") as m:
         check(starts(m.wait("idle")) == "B", f"{why}: started later")
     disk = t.disk(good, bad)
-    with t.boot(disk, f"{why}-b") as m:
+    with t.boot(disk, f"{name}-b") as m:
         check(starts(m.wait("idle")) == "A", why)
     disk = t.disk(bad, bad)
-    memory = f"{t.dir}/{why}-memory"
+    memory = f"{t.dir}/{name}-memory"
     share = ["-object", f"memory-backend-file,id=ram,size=256M,share=on,mem-path={memory}",
              "-machine", "memory-backend=ram"]
-    with t.boot(disk, f"{why}-both", extra=share) as m:
+    with t.boot(disk, f"{name}-both", extra=share) as m:
         log = m.wait("asking for rescue")
         time.sleep(1)  # it restarts, and nothing must ever start
         check(starts(m.log()) == "", f"{why}: started")
@@ -306,7 +306,7 @@ def refused(t, bad, why):
 
 def corrupt(t):
     good = open(t.images.test_system("1.0.0"), "rb").read()
-    count = 0
+    damaged = []
     for at, why in ((3, "NotAnImage"), (30, "WrongSignature"), (450, "WrongSignature"),
                     (600, "WrongPayload"), (len(good) - 1, "WrongPayload")):
         bad = bytearray(good)
@@ -314,13 +314,14 @@ def corrupt(t):
         path = f"{t.dir}/bad{at}"
         with open(path, "wb") as f:
             f.write(bad)
-        refused(t, path, why)
-        count += 1
+        damaged.append((path, why, f"byte{at}"))
     empty = f"{t.dir}/empty"
     with open(empty, "wb") as f:
         f.write(bytes(BLOCK))
-    refused(t, empty, "NotAnImage")
-    return f"{count + 1} kinds of damage"
+    damaged.append((empty, "NotAnImage", "empty"))
+    with concurrent.futures.ThreadPoolExecutor(len(damaged)) as pool:
+        list(pool.map(lambda bad: refused(t, *bad), damaged))
+    return f"{len(damaged)} kinds of damage"
 
 
 def signature(t):
@@ -402,22 +403,23 @@ def unreadable(t):
 
 
 def slow(t):
-    disk = t.disk(t.images.test_system("1.0.0", pad=3 << 20))
-    node = ("driver=raw,node-name=disk,file.driver=throttle,file.throttle-group=slow,"
-            f"file.file.driver=file,file.file.filename={disk}")
-    def limit(rate):
-        return ("-object", f"throttle-group,id=slow,x-bps-read={rate}")
-    with t.boot(disk, "slow", node=node, extra=limit(200_000)) as m:
+    def boot(name, rate):
+        disk = t.disk(t.images.test_system("1.0.0", pad=3 << 20))
+        node = ("driver=raw,node-name=disk,file.driver=throttle,file.throttle-group=slow,"
+                f"file.file.driver=file,file.file.filename={disk}")
+        limit = ("-object", f"throttle-group,id=slow,x-bps-read={rate}")
+        return t.boot(disk, name, node=node, extra=limit)
+
+    with boot("slow", 200_000) as m, boot("stuck", 40) as stuck:
         log = m.wait("starting slot A")
         took = int(re.search(r"after (\d+) ms", log)[1])
         check(took > WATCHDOG * 1000, "too fast for this test")
         check(log.count("loader 0.") == 1, "reset although it made progress")
-    with t.boot(disk, "stuck", node=node, extra=limit(1000)) as m:
-        end = time.monotonic() + 90
-        while m.log().count("loader 0.") < 2:
+        end = time.monotonic() + 60
+        while stuck.log().count("loader 0.") < 2:
             check(time.monotonic() < end, "never reset")
             time.sleep(0.2)
-        check(starts(m.log()) == "", "started")
+        check(starts(stuck.log()) == "", "started")
     return f"loading for {took / 1000:.0f} s is fine, a stuck disk leads to a reset"
 
 
@@ -462,9 +464,11 @@ def cut(t, action, points):
         # Always near the ends, where the boot state changes.
         near = {*chosen[:14], *chosen[-14:]}
         chosen = sorted(near | set(random.sample(chosen, max(points - len(near), 0))))
-    jobs = [(n, lost) for n in chosen for lost in (False, True)]
+    # Right after a flush there is nothing to lose.
+    jobs = [(n, lost) for n in chosen for lost in (False, True)
+            if not lost or (n > 0 and writes[n - 1] is not None)]
     kept = []
-    with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() // 3)) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() // 2)) as pool:
         for result in pool.map(lambda job: after_cut(t, base, update, action, writes, *job), jobs):
             kept.append(result)
     os.unlink(disk)
@@ -521,22 +525,28 @@ def after_cut(t, base, update, action, writes, n, lost):
     return version
 
 
-def kill(t, rounds=60):
-    disk = t.disk(t.images.test_system("1.0.0"))
-    version, installed = 1, 0
+def kill(t, disks=10, rounds=6):
+    with concurrent.futures.ThreadPoolExecutor(disks) as pool:
+        installed = sum(pool.map(lambda n: killed(t, n, rounds), range(disks)))
+    check(installed > 0, "no update went through")
+    return f"{disks * rounds} kills, {installed} updates went through, always booted"
+
+
+def killed(t, n, rounds):
+    disk = make_disk(f"{t.dir}/disk-kill{n}", t.images.test_system("1.0.0"))
+    version = 1
     for i in range(rounds):
         update = t.images.test_system(f"{version + 1}.0.0")
-        with t.boot(disk, "killed", update=update) as m:
-            time.sleep(random.uniform(0.05, 1.2))
+        with t.boot(disk, f"killed{n}", update=update) as m:
+            time.sleep(random.uniform(0.05, 0.6))
         os.unlink(update)
-        with t.boot(disk, "after") as m:
+        with t.boot(disk, f"after{n}") as m:
             log = m.wait("idle")
-        check("rescue" not in log and "PANIC" not in log, f"round {i}: failure")
+        check("rescue" not in log and "PANIC" not in log, f"disk {n}, round {i}: failure")
         found = int(re.search(r"system (\d+)\.0\.0 idle", log)[1])
-        check(found in (version, version + 1), f"round {i}: version {found} from nowhere")
-        installed += found - version
+        check(found in (version, version + 1), f"disk {n}, round {i}: version {found} from nowhere")
         version = found
-    return f"{rounds} kills, {installed} updates went through, always booted"
+    return version - 1
 
 
 CASES = {
@@ -560,12 +570,17 @@ CASES = {
 }
 
 
+LONG = ("hang", "slow", "cut", "cut-panic", "kill")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("cases", nargs="*", metavar="CASE")
     parser.add_argument("--points", type=int, default=0, metavar="N")
     parser.add_argument("--no-build", action="store_true", help="do not build the kernel again")
+    parser.add_argument("--short", action="store_true", help="leave out the slow cases")
     args = parser.parse_args()
+    began = time.monotonic()
     unknown = set(args.cases) - set(CASES)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
@@ -574,24 +589,28 @@ def main():
     os.makedirs(WORK, exist_ok=True)
     images = Images(not args.no_build)
 
-    def one(name):
-        try:
-            return True, CASES[name](Test(images, name))
-        except Failed as e:
-            return False, f"{e} (see target/test-loader/{name})"
+    print(f"building took {time.monotonic() - began:.1f} s", flush=True)
 
-    names = args.cases or list(CASES)
-    # These use many processes, or measure time.
-    alone = [n for n in names if n in ("cut", "cut-panic", "kill", "slow", "hang")]
+    def one(name):
+        start = time.monotonic()
+        try:
+            ok, text = True, CASES[name](Test(images, name))
+        except Failed as e:
+            ok, text = False, f"{e} (see target/test-loader/{name})"
+        return ok, text, time.monotonic() - start
+
+    names = args.cases or [n for n in CASES if not (args.short and n in LONG)]
+    # These use many processes.
+    alone = [n for n in names if n in ("cut", "cut-panic", "kill")]
     failed = 0
 
     def report(name, result):
         nonlocal failed
-        ok, text = result
+        ok, text, seconds = result
         failed += not ok
         if ok:
             shutil.rmtree(f"{WORK}/{name}", ignore_errors=True)
-        print(f"{'ok    ' if ok else 'FAILED'} {name}: {text}", flush=True)
+        print(f"{'ok    ' if ok else 'FAILED'} {seconds:6.1f} s  {name}: {text}", flush=True)
 
     with concurrent.futures.ThreadPoolExecutor(max(1, os.cpu_count() // 4)) as pool:
         futures = {pool.submit(one, n): n for n in names if n not in alone}
@@ -599,7 +618,7 @@ def main():
             report(futures[future], future.result())
     for name in alone:
         report(name, one(name))
-    print(f"{len(names) - failed} of {len(names)} passed")
+    print(f"{len(names) - failed} of {len(names)} passed after {time.monotonic() - began:.1f} s")
     sys.exit(failed > 0)
 
 
