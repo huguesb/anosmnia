@@ -37,7 +37,8 @@ It is a fault if, apart from a disturbance and the time to recover from it, some
 gets no answer for more than 10 seconds or a connection breaks; and at any time if a byte
 is wrong, a packet comes twice, a router lets something out that it must not, restarts by
 itself, or its log has complaints. Then the traffic ends, but routers and network stay as
-they are until "stop".
+they are until "stop". When this machine has less than 1 GB of free space, the run ends
+and gives everything back, which is no fault. "start" goes on.
 
 FILE describes the test routers. With --new, this ERASES their eMMC and installs our system
 (tools/install-router), which takes about two minutes for each:
@@ -50,6 +51,7 @@ adapter of the bench from everybody else until it is stopped.
 """
 import argparse
 import contextlib
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -87,6 +89,7 @@ SITES = "a", "b"
 PORT = 5300
 VERSIONS = "1.0.0", "1.1.0"
 SAMPLE = 60  # seconds
+ROOM = 1 << 30  # bytes that must be free, or the run stops
 STALL = 1  # seconds without CPU time for a host of the test, after which it cannot blame a router
 CAPTURES = 120  # seconds between looks at what the routers have sent to the WAN
 SILENT = 10  # seconds without an answer that are a fault
@@ -108,6 +111,10 @@ class Fault(Exception):
 
 class Stopped(Exception):
     pass
+
+
+class Full(Exception):
+    """This machine has too little free space."""
 
 
 def folder(name):
@@ -158,6 +165,11 @@ def hwboot():
 def slept():
     """How long this machine has been suspended since it started."""
     return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+def is_full(out):
+    """Whether the disk with our folder, or the memory with the captures, has too little space."""
+    return any(shutil.disk_usage(path).free < room for path, room in ((out, ROOM), ("/run", ROOM // 8)))
 
 
 def cpu_waits():
@@ -585,6 +597,8 @@ class Soak:
                 self.book["stalls"] = self.book.get("stalls", 0) + 1
                 self.settle()
                 self.excused, broken, missing, late = time.monotonic(), self.broken(), self.missing(), self.late()
+            if is_full(self.out):
+                raise Full
             self.look(SILENT)
             if self.broken() != broken:
                 raise Fault(f"connections broke: {self.broken()}, before: {broken}")
@@ -922,6 +936,12 @@ def run(name, rounds=None):
         soak.now("stopped")
         return True
     except Exception as e:
+        if is_full(soak.out) or isinstance(e, Full) or isinstance(e, OSError) and e.errno == errno.ENOSPC:
+            # Whatever went wrong, it says nothing about a router.
+            with contextlib.suppress(OSError):
+                soak.say(f"stopped, as this machine has too little free space: {shutil.disk_usage(soak.out).free >> 20} MB in {soak.out}")
+                soak.now("stopped: this machine had too little free space")
+            return not rounds
         try:
             # What is not a Fault is about this test or this machine.
             kind = "" if isinstance(e, Fault) else f"the test itself failed: {type(e).__name__}: "
@@ -981,6 +1001,9 @@ def bring_tools(name):
 def start(args):
     if is_running(args.name):
         sys.exit(f"it runs already: tools/soak status --name {args.name}")
+    os.makedirs(folder(args.name), exist_ok=True)
+    if is_full(folder(args.name)):
+        sys.exit(f"less than {ROOM >> 20} MB are free: a run would stop at once")
     book = load(args.name)
     if args.new or not book:
         prepare(args.name, args)
