@@ -1,0 +1,13 @@
+[package]
+name = "image"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ed25519-dalek = { version = "3", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive"] }
+sha2 = { version = "0.11", default-features = false }
+store = { path = "../store" }
