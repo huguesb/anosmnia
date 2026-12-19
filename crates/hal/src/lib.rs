@@ -1,0 +1,36 @@
+//! Interfaces between the kernel and platform drivers, and the packet buffers
+//! that pass through them.
+#![cfg_attr(not(test), no_std)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
+mod buf;
+mod spsc;
+
+pub use buf::{BUF_SIZE, Buf, HEADROOM, Pool, PoolMemory};
+pub use spsc::{Consumer, Producer, Spsc};
+
+/// An Ethernet device.
+///
+/// Frames start at the destination address and carry no frame check sequence.
+/// Passing a [`Buf`] to the device gives up access to it until the device is
+/// finished with it, at which point the driver drops it back into its pool.
+pub trait NetDev {
+    /// The station address.
+    fn mac(&self) -> [u8; 6];
+
+    fn link_up(&mut self) -> bool;
+
+    /// Pass up to `budget` received frames to `sink` and give the device fresh
+    /// buffers. Returns the number of frames; `budget` means there may be more.
+    fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize;
+
+    /// Queue a frame for transmission. A full ring hands the frame back.
+    fn transmit(&mut self, frame: Buf) -> Result<(), Buf>;
+
+    /// Tell the device about the frames queued since the last call.
+    fn flush(&mut self);
+
+    /// Clear the device's interrupt. Call it before looking for work, so that
+    /// anything arriving afterwards raises a new one.
+    fn ack_interrupt(&mut self);
+}

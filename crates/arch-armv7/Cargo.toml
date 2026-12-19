@@ -1,0 +1,7 @@
+[package]
+name = "arch-armv7"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
