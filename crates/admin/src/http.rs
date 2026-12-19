@@ -138,6 +138,7 @@ pub enum Request {
     Hosts,
     Keys,
     Logs,
+    Metrics,
     Config,
     /// Shuts a host out of the LAN port, for a time or for good. `force` accepts one that
     /// the config names.
@@ -174,9 +175,13 @@ pub enum Request {
 impl Request {
     pub fn role(&self) -> config::Role {
         match self {
-            Self::Status | Self::Leases | Self::Hosts | Self::Keys | Self::Logs | Self::Config => {
-                config::Role::Read
-            }
+            Self::Status
+            | Self::Leases
+            | Self::Hosts
+            | Self::Keys
+            | Self::Logs
+            | Self::Metrics
+            | Self::Config => config::Role::Read,
             _ => config::Role::Admin,
         }
     }
@@ -184,7 +189,13 @@ impl Request {
     /// What it changes, for the log.
     pub fn change(&self) -> Option<&'static str> {
         Some(match self {
-            Self::Status | Self::Leases | Self::Hosts | Self::Keys | Self::Logs | Self::Config => {
+            Self::Status
+            | Self::Leases
+            | Self::Hosts
+            | Self::Keys
+            | Self::Logs
+            | Self::Metrics
+            | Self::Config => {
                 return None;
             }
             Self::Block { .. } => "block a host",
@@ -220,6 +231,7 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
         (Get, "/hosts") => Request::Hosts,
         (Get, "/keys") => Request::Keys,
         (Get, "/logs") => Request::Logs,
+        (Get, "/metrics") => Request::Metrics,
         (Get, "/config") => Request::Config,
         (Put, "/config") => Request::Apply {
             seconds: fields.number("seconds")?,
@@ -250,8 +262,8 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
         (Delete, path) if path.starts_with(HOSTS) => Request::Unblock(host(path)?),
         (
             _,
-            "/status" | "/leases" | "/hosts" | "/keys" | "/logs" | "/config" | "/config/confirm"
-            | "/config/revert" | "/image" | "/image/confirm" | "/reboot",
+            "/status" | "/leases" | "/hosts" | "/keys" | "/logs" | "/metrics" | "/config"
+            | "/config/confirm" | "/config/revert" | "/image" | "/image/confirm" | "/reboot",
         ) => return Err(Refusal::WrongMethod),
         (_, path) if path.starts_with(PRESHARED) || path.starts_with(HOSTS) => {
             return Err(Refusal::WrongMethod);

@@ -40,6 +40,7 @@ dependencies = [
  "hosts",
  "image",
  "linked_list_allocator",
+ "numbers",
  "store",
  "tcp",
  "tls",
@@ -1213,6 +1214,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "numbers"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "config",
+ "heapless 0.9.4",
+ "hosts",
+ "telemetry",
+ "wg",
+]
+
+[[package]]
 name = "omnia-aead"
 version = "0.1.0"
 dependencies = [
@@ -2004,6 +2017,18 @@ dependencies = [
  "hosts",
  "tcp",
  "wire",
+]
+
+[[package]]
+name = "telemetryd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "common",
+ "config",
+ "numbers",
+ "tcp",
+ "telemetry",
 ]
 
 [[package]]

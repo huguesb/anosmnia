@@ -1,0 +1,21 @@
+[package]
+name = "telemetryd"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+common = { path = "../common" }
+config = { path = "../../crates/config" }
+numbers = { path = "../numbers" }
+tcp = { path = "../../crates/tcp" }
+telemetry = { path = "../../crates/telemetry" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "telemetryd"
+test = false
+bench = false

@@ -14,6 +14,7 @@ heapless = { version = "0.9", default-features = false }
 hosts = { path = "../../crates/hosts" }
 image = { path = "../../crates/image" }
 linked_list_allocator = "0.10.6"
+numbers = { path = "../numbers" }
 store = { path = "../../crates/store" }
 tcp = { path = "../../crates/tcp" }
 tls = { path = "../../crates/tls" }

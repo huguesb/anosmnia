@@ -197,6 +197,9 @@ impl Router for Fake {
     fn logs(&mut self) -> &[u8] {
         &self.log
     }
+    fn metrics(&mut self) -> &[u8] {
+        b"omnia_uptime_seconds 1\n"
+    }
     fn leases(&mut self, each: &mut dyn FnMut(&Lease)) {
         for n in 0..self.leases {
             each(&Lease {

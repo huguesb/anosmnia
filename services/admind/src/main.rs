@@ -73,6 +73,7 @@ fn main(env: Env) -> ! {
     let ports = SEGMENTS_IN.iter().fold(LEASES.mask(), |m, p| m | p.mask());
     let _ = abi::send(LEASES_WANTED, &[1]);
     loop {
+        abi::publish(ALLOCATOR.0.lock().used() as u32);
         let next = admin.connections.next_poll().into_iter().chain(reboot_at);
         abi::wait(ports, next.min());
         let now = abi::now_ms();

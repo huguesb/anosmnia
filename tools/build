@@ -41,7 +41,7 @@ case "$p" in
     export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ;;
   omnia) [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;
 esac
-packages=(dhcpc dhcpd dnsd tunnel admind) # add the packages of real services here
+packages=(dhcpc dhcpd dnsd tunnel telemetryd admind) # add the packages of real services here
 case "${2:-}" in
   "") ;;
   selftest)

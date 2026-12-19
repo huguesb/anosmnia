@@ -140,7 +140,13 @@ pub fn status(s: &Status) -> String {
         }
         line("service", text);
     }
-    for counter in &s.counters {
+    // The others are for `omniactl metrics`.
+    let more = |name: &str| {
+        ["core ", "disk: ", "wan: ", "lan: "]
+            .iter()
+            .any(|p| name.starts_with(p))
+    };
+    for counter in s.counters.iter().filter(|c| !more(&c.name)) {
         line("count", format!("{} {}", counter.name, counter.value));
     }
     out

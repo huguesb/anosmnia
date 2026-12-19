@@ -61,7 +61,8 @@ fn main(mut env: Env) -> ! {
         private_names: &private,
     };
     let mut server = Server::new(&config, env.heap, abi::now_ms());
-    let mut net = Net::new();
+    let site = config.peer.as_ref().map(|p| p.server);
+    let mut net = Net::new(config.hub, site);
     let _ = abi::send(NAMES_WANTED, &[1]);
     let mut was_up = None;
     loop {
@@ -73,6 +74,7 @@ fn main(mut env: Env) -> ! {
             abi::log!("the hub's DNS is {}", if up { "used" } else { "not used" });
             abi::publish(up.into());
         }
+        net.publish();
         abi::wait(INPUTS, server.deadline().min(net.deadline()));
         receive(&mut server, &mut net);
     }

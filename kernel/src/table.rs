@@ -38,6 +38,8 @@ const ADMIN_TO_LAN: usize = 27;
 const ADMIN_TO_HUB: usize = 28;
 const ADMIN_TO_SITE: usize = 29;
 const BLOCKED: usize = 30;
+const TELEMETRY_IN: usize = 31;
+const TELEMETRY_OUT: usize = 32;
 
 const WAN: usize = 0;
 const LAN: usize = 1;
@@ -132,6 +134,8 @@ pub const QUEUES: &[QueueSpec] = &[
     send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
     send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
     queue(2, size_of::<hosts::Mac>() * hosts::BLOCKED, Net::Blocked),
+    receive(16, PACKET, Endpoint::Telemetry, FROM_INSIDE),
+    send(16, PACKET, Endpoint::Telemetry, 1_000),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -268,6 +272,25 @@ pub const SERVICES: &[Service] = &[
             Port::Recv(LEASES),
             Port::Send(LEASES_WANTED),
         ],
+    },
+    Service {
+        name: "telemetry",
+        image: service_image!("telemetryd"),
+        arg: 0,
+        // The config and the text of one sample.
+        ram: 144 << 10,
+        stack: 512 << 10,
+        cpu_us: 2_000,
+        reboot: false,
+        lease: false,
+        tunnel: false,
+        admin: false,
+        watch: true,
+        key: None,
+        configured: true,
+        saved: 0,
+        stored: None,
+        ports: &[Port::Recv(TELEMETRY_IN), Port::Send(TELEMETRY_OUT)],
     },
 ];
 

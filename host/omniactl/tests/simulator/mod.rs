@@ -281,6 +281,9 @@ impl Router for Kernel {
             site: false,
         }
     }
+    fn metrics(&mut self) -> &[u8] {
+        b"omnia_uptime_seconds 1\n"
+    }
     fn leases(&mut self, each: &mut dyn FnMut(&Lease)) {
         each(&Lease {
             address: "10.1.0.77".parse().unwrap(),

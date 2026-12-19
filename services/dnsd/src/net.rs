@@ -1,7 +1,7 @@
 //! Sends messages, over UDP or on TCP connections.
 
 use crate::{HUB_ADDRESS, REPLIES, TCP_REPLIES, UPSTREAM, origin};
-use abi::{Interface, PACKET_HEADER};
+use abi::{COUNTS, Interface, PACKET_HEADER};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use dns::{Client, Destination, MAX_MESSAGE, Origin, Server};
 use tcp::{Id, Stack};
@@ -17,6 +17,11 @@ const IDLE_MS: u64 = 10_000;
 
 pub struct Net {
     tcp: Stack<CONNECTIONS, FRAME, FRAME>,
+    hub: Option<Ipv4Addr>,
+    site: Option<Ipv4Addr>,
+    /// See `telemetry::DNS`.
+    counts: [u32; COUNTS],
+    changed: bool,
 }
 
 /// Passes on TCP segments.
@@ -35,8 +40,27 @@ impl tcp::Io for Segments {
 }
 
 impl Net {
-    pub fn new() -> Self {
-        Self { tcp: Stack::new() }
+    /// The servers are only needed to count who is asked.
+    pub fn new(hub: Option<Ipv4Addr>, site: Option<Ipv4Addr>) -> Self {
+        Self {
+            tcp: Stack::new(),
+            hub,
+            site,
+            counts: [0; COUNTS],
+            changed: false,
+        }
+    }
+
+    /// Lets others see what was counted.
+    pub fn publish(&mut self) {
+        if core::mem::take(&mut self.changed) {
+            abi::count(&self.counts);
+        }
+    }
+
+    fn count(&mut self, what: usize) {
+        self.counts[what] = self.counts[what].wrapping_add(1);
+        self.changed = true;
     }
 
     pub fn deadline(&self) -> u64 {
@@ -137,6 +161,13 @@ impl dns::Io for Net {
     fn send(&mut self, to: Destination, message: &[u8]) {
         match to {
             Destination::Client(c) => {
+                self.count(match message.get(3).map(|b| b & 0xf) {
+                    Some(0) => 0,
+                    Some(3) => 1,
+                    Some(2) => 2,
+                    Some(5) => 3,
+                    _ => 4,
+                });
                 let from = SocketAddrV4::new(c.asked, DNS_PORT);
                 let to = SocketAddrV4::new(c.address, c.port);
                 if !c.tcp {
@@ -155,6 +186,11 @@ impl dns::Io for Net {
                 local_port,
                 tcp,
             } => {
+                self.count(match Some(server) {
+                    s if s == self.hub => 5,
+                    s if s == self.site => 6,
+                    _ => 7,
+                });
                 let to = SocketAddrV4::new(server, DNS_PORT);
                 if !tcp {
                     common::send(UPSTREAM, common::any(local_port), to, message);

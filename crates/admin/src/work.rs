@@ -42,6 +42,8 @@ pub trait Router {
     fn log(&mut self, line: core::fmt::Arguments<'_>);
     /// Recent entries of the log.
     fn logs(&mut self) -> &[u8];
+    /// All numbers about the router, as text for Prometheus.
+    fn metrics(&mut self) -> &[u8];
     /// Calls this for each lease of the LAN.
     fn leases(&mut self, each: &mut dyn FnMut(&Lease));
 
@@ -227,6 +229,11 @@ impl Work {
                 let log = router.logs();
                 fits(log.len(), context.room)?;
                 return Ok(Answer::text(log.to_vec()));
+            }
+            Request::Metrics => {
+                let metrics = router.metrics();
+                fits(metrics.len(), context.room)?;
+                return Ok(Answer::text(metrics.to_vec()));
             }
             Request::Config => {
                 let document = router.running();

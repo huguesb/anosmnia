@@ -136,6 +136,8 @@ enum Command {
     },
     /// Show the router's recent log.
     Logs,
+    /// Print numbers about the router, in the format of Prometheus.
+    Metrics,
     /// Install an image, restart, and confirm it once everything works again.
     Flash {
         image: PathBuf,
@@ -400,6 +402,10 @@ fn run(cli: Cli) -> Result<()> {
             hosts::block(&mut target.connect()?, &host, time, yes)?;
         }
         Command::Unblock { host, yes } => hosts::unblock(&mut target.connect()?, &host, yes)?,
+        Command::Metrics => {
+            let metrics = target.connect()?.get("/metrics")?.body;
+            print!("{}", String::from_utf8_lossy(&metrics).replace('\x1b', "?"));
+        }
         Command::Logs => {
             let log = target.connect()?.get("/logs")?.body;
             print!("{}", String::from_utf8_lossy(&log).replace('\x1b', "?"));

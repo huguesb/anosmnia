@@ -12,12 +12,7 @@ use core::net::Ipv4Addr;
 use heapless::Vec;
 use hosts::{Blocks, Command, Report};
 use image::{Reject, Slot, Version};
-use wg::PeerReport;
-
-const HUB: u8 = 0;
-const SITE: u8 = 1;
-/// Peers send something every 25 seconds.
-const ALIVE_MS: u64 = 60_000;
+use numbers::{HUB, SITE, report};
 
 /// The disk needs milliseconds for each of these, so a client can wait for it. The
 /// time is only used up if it hangs.
@@ -134,12 +129,6 @@ fn text(bytes: &[u8]) -> &str {
     str::from_utf8(&bytes[..len]).unwrap_or("?")
 }
 
-fn report(peer: u8) -> Option<PeerReport> {
-    let mut bytes = [0; wg::REPORT_LEN];
-    abi::tunnel_report(peer, &mut bytes).ok()?;
-    PeerReport::decode(&bytes)
-}
-
 fn tunnel(peer: u8, preshared_key: Option<&Name>) -> Option<TunnelStatus> {
     report(peer).map(|r| TunnelStatus {
         preshared_key: preshared_key.cloned(),
@@ -151,11 +140,7 @@ fn tunnel(peer: u8, preshared_key: Option<&Name>) -> Option<TunnelStatus> {
 }
 
 fn is_alive(peer: u8) -> bool {
-    // A new session shows it too: the peer has taken part in that.
-    report(peer).is_some_and(|r| {
-        let ages = [r.last_receive, r.session_age];
-        ages.into_iter().flatten().any(|age| age < ALIVE_MS)
-    })
+    report(peer).is_some_and(|r| numbers::is_alive(&r))
 }
 
 /// Ask the kernel until it has a result. The other clients wait too.
@@ -300,6 +285,13 @@ impl Router for Gate {
 
     fn logs(&mut self) -> &[u8] {
         abi::read_log(self.log)
+    }
+
+    fn metrics(&mut self) -> &[u8] {
+        let len = abi::config(self.document).unwrap_or(0);
+        let document = Document::parse(&self.document[..len]);
+        let len = document.map_or(0, |d| numbers::write(&d, self.log));
+        &self.log[..len]
     }
 
     fn leases(&mut self, each: &mut dyn FnMut(&admin::Lease)) {

@@ -5,7 +5,7 @@
 //! |---|---|---|
 //! | `GET /status`, `/leases`, `/keys` | read | JSON |
 //! | `GET /hosts` | read | JSON: who is on the LAN |
-//! | `GET /logs`, `/config` | read | text |
+//! | `GET /logs`, `/config`, `/metrics` | read | text |
 //! | `PUT /config?seconds=N`, `&without_me=1` | admin | runs a config document for so long |
 //! | `POST /config/confirm?hash=H`, `&force=1` | admin | keeps it, over a new connection |
 //! | `POST /config/revert` | admin | returns to the stored one |
