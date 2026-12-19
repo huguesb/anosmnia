@@ -48,7 +48,10 @@ BLOCK = 512
 # As in crates/layout and host/mkdisk.
 AREA = 262144
 STATE = AREA
-RESCUE = AREA + 1024
+# As in loader/src/platform: where the loader leaves its message, from the start of
+# the memory, and what it says to ask for rescue.
+MESSAGE = 0x3f00000
+RESCUE = bytes.fromhex("52455343adbaacbc")
 SLOTS = {"A": AREA + 45056, "B": AREA + 110592}
 WATCHDOG = 10  # seconds, in loader/src/platform/virt.rs
 
@@ -288,12 +291,17 @@ def refused(t, bad, why):
     with t.boot(disk, f"{why}-b") as m:
         check(starts(m.wait("idle")) == "A", why)
     disk = t.disk(bad, bad)
-    check(peek(disk, RESCUE, 4) == bytes(4), "rescue flag set from the start")
-    with t.boot(disk, f"{why}-both") as m:
+    memory = f"{t.dir}/{why}-memory"
+    share = ["-object", f"memory-backend-file,id=ram,size=256M,share=on,mem-path={memory}",
+             "-machine", "memory-backend=ram"]
+    with t.boot(disk, f"{why}-both", extra=share) as m:
         log = m.wait("asking for rescue")
         time.sleep(1)  # it restarts, and nothing must ever start
         check(starts(m.log()) == "", f"{why}: started")
-    check(peek(disk, RESCUE, 4) == b"RESC", "rescue flag not set")
+    with open(memory, "rb") as f:
+        f.seek(MESSAGE)
+        check(f.read(8) == RESCUE, "no message for the boot script")
+    os.unlink(memory)
 
 
 def corrupt(t):
@@ -346,7 +354,7 @@ def retries(t):
                 check(time.monotonic() < end, "too few starts")
                 time.sleep(0.1)
             log = m.log()
-        check("rescue" not in log and peek(disk, RESCUE, 4) == bytes(4), "asked for rescue")
+        check("rescue" not in log, "asked for rescue")
         results.append(starts(log)[:14])
     check(results[0].startswith("AAABBBAAABBB"), f"started {results[0]}")
     check(set(results[1]) == {"A"}, f"started {results[1]}")

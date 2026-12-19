@@ -20,6 +20,9 @@ pub use virt::*;
 
 /// Memory for a system image, up to the size of a slot.
 pub const SYSTEM_SIZE: usize = layout::SLOT_SIZE;
+/// Placed at `MESSAGE` before a reset, this makes the boot script start the rescue
+/// system: "RESC", and the same with all bits inverted.
+pub const RESCUE: [u32; 2] = [0x4353_4552, !0x4353_4552];
 
 /// For test programs that are done. tools/hwboot types "reboot"; otherwise the
 /// watchdog ends this.

@@ -349,7 +349,7 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 |---|---|---|
 | FAT partition (existing) | 16 MB | `boot.scr`, loader, device tree; OpenWrt's files while it is still in use |
 | OpenWrt root (existing) | about 104 MB | Kept as a fallback until the last milestone |
-| Boot state | 1 MB | Two alternating records of slot status and attempts left; separately, a one-block rescue flag simple enough for a script to read |
+| Boot state | 1 MB | Two alternating records of slot status and attempts left |
 | Secrets | 1 MB | Two alternating records |
 | Config | 4 MB | Two alternating records |
 | Runtime state | 16 MB | Leases, endpoints, time mark, random seed, last panic |
@@ -372,7 +372,7 @@ An image is a header (platform, version, length, hash) with an Ed25519 signature
 ### 10.4 Boot sequence
 
 1. U-Boot starts the watchdog with a 60-second limit and runs `boot.scr`.
-2. `boot.scr` reads the rescue flag from eMMC. If set, it clears the flag and starts the rescue system. Otherwise it loads and starts the loader. Clearing it from the script is untested **[assumption]**.
+2. `boot.scr` looks for a request for rescue in memory, where the loader leaves it before a reset. If there is one, it clears it and starts the rescue system. Otherwise it loads and starts the loader. The script writes nothing to the eMMC: writes from this U-Boot sometimes fail, because it does not apply the workaround for erratum FE-2946959 of the eMMC controller.
 3. The loader picks a slot, reduces its attempt count **on eMMC first**, verifies the signature and starts the kernel. It leaves the watchdog running.
 4. The kernel starts, services the watchdog, and reports health.
 
@@ -388,10 +388,10 @@ An image is a header (platform, version, length, hash) with an Ed25519 signature
 
 ### 10.5 When both slots fail
 
-This applies only when neither slot holds a correctly signed image. The loader sets the rescue flag and resets, and `boot.scr` starts the rescue system from SPI NOR. U-Boot restores the stock rescue command on every boot ([turris_omnia.c](https://github.com/u-boot/u-boot/blob/v2026.10/board/CZ.NIC/turris_omnia/turris_omnia.c)). Independently of our software, holding the reset button makes U-Boot ignore the saved boot order and start rescue.
+This applies only when neither slot holds a correctly signed image. The loader leaves a request in memory and resets, and `boot.scr` starts the rescue system from SPI NOR. Memory keeps its contents during a reset (25 of 25 tries on router b), but not without power, so a request can never stay behind. If it were lost, the loader would run and ask again. U-Boot restores the stock rescue command on every boot ([turris_omnia.c](https://github.com/u-boot/u-boot/blob/v2026.10/board/CZ.NIC/turris_omnia/turris_omnia.c)). Independently of our software, holding the reset button makes U-Boot ignore the saved boot order and start rescue.
 
 - Rescue has modes for reflashing from USB, a shell, and SSH without a password on one LAN port ([Turris documentation](https://docs.turris.cz/hw/omnia/rescue-modes/)). Our script must select the shell mode explicitly.
-- The behaviour of the rescue version now on these routers is unverified **[assumption]**. It must be tested before OpenWrt is removed.
+- Tested on router b, with rescue version 3.6.1-1: our script starts the shell on the serial console, and that mode writes nothing. For 4 seconds before, pressing the reset button selects another mode; some of those erase the eMMC and write the U-Boot environment.
 - If the loader itself hangs, the board resets every 60 seconds until someone uses the reset button. The loader is therefore not updated by the normal `flash` command.
 - A router in rescue does not route. Recovery needs someone on site.
 
@@ -440,7 +440,7 @@ Assumptions, with the milestone that checks each:
 | The chip has no general IOMMU; NEON is present and usable | 1 |
 | Both WAN addresses are public | Before 6 |
 | The kernel can record a panic to eMMC | 8 |
-| Rescue works as documented, and the script can clear the rescue flag | 9 |
+| The rescue shell can restore a router | 9 |
 
 ## 14. Owner decisions (2026-12-18)
 

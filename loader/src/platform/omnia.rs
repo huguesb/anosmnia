@@ -8,6 +8,9 @@ pub use plat_omnia::timer::now_us;
 
 pub const NAME: &str = "omnia";
 pub const SYSTEM: usize = 0x0100_0000;
+/// Memory for the message to the boot script, which U-Boot and the programs it
+/// starts leave alone.
+pub const MESSAGE: usize = 0x0010_0000;
 /// Whether this build contains code to write to the disk.
 pub const CAN_WRITE: bool = cfg!(feature = "write");
 

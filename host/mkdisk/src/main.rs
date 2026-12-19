@@ -228,14 +228,4 @@ mod tests {
         file.read_to_end(&mut found).unwrap();
         assert!(found == [7; 70_000]);
     }
-
-    #[test]
-    fn the_script_knows_the_rescue_flag() {
-        let layout = Layout::new(OURS).unwrap();
-        let block = layout.rescue_flag.first - OURS.first;
-        let word = u32::from_le_bytes(*layout::RESCUE);
-        assert!(script::TEXT.contains(&format!("${{omnia_area}} + {block:#x}\n")));
-        assert!(script::TEXT.contains(&format!("*0x2000000 == {word:#x};")));
-        assert!(script::TEXT.contains("mmc 0 3 "));
-    }
 }

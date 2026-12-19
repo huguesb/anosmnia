@@ -74,16 +74,6 @@ impl Machine {
             Err(_) => None,
         }
     }
-
-    /// For the boot script, which starts the rescue system.
-    fn request_rescue(&mut self) {
-        let block = layout::rescue_block();
-        let at = self.layout.rescue_flag.first;
-        let result = self.disk.write(at, &block);
-        if let Err(error) = result.and_then(|()| self.disk.flush()) {
-            println!("cannot set the rescue flag: {error:?}");
-        }
-    }
 }
 
 impl image::Loader for Machine {
@@ -169,11 +159,21 @@ fn main(_: u32, dtb: usize) -> ! {
             unsafe { run(platform::SYSTEM, Started { slot, trial }.encode(), dtb) }
         }
         Start::Rescue => {
-            machine.request_rescue();
+            request_rescue();
             restart("no slot has a good image: asking for rescue")
         }
         Start::Retry => restart("the disk cannot be read"),
     }
+}
+
+/// Tells the boot script, after the reset, to start the rescue system.
+///
+/// Memory keeps its contents during a reset, but not without power. So nothing
+/// stored can make a router start its rescue system again and again.
+fn request_rescue() {
+    // SAFETY: free memory, as `prepare` says about the memory for the system. With
+    // the data cache off, this is stored before the reset.
+    unsafe { (platform::MESSAGE as *mut [u32; 2]).write_volatile(platform::RESCUE) };
 }
 
 fn restart(reason: &str) -> ! {

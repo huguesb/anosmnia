@@ -1,19 +1,19 @@
 # Run by U-Boot from the first eMMC partition. Never returns to U-Boot, whose next
 # steps would be to boot from USB and then from the network.
 
-# The rescue flag is block 0x400 of the third partition (crates/layout), "RESC".
-# Clear it first, so that rescue starts once and not forever.
-part start mmc 0 3 omnia_area
-setexpr omnia_flag ${omnia_area} + 0x400
-mw.l 0x2000000 0 0x80
-if mmc read 0x2000000 ${omnia_flag} 1 && itest.l *0x2000000 == 0x43534552; then
+# The loader asks for rescue with two words in memory (loader/src/platform), which
+# survive a reset but not a power cut. Clear them first, so that rescue starts once.
+# Nothing here writes to the eMMC.
+if itest.l *0x100000 == 0x43534552 && itest.l *0x100004 == 0xbcacbaad; then
 	echo "Rescue was requested"
-	mw.l 0x2000000 0 0x80
-	mmc write 0x2000000 ${omnia_flag} 1
+	mw.l 0x100000 0 2
+	dcache flush
 else
-	if load mmc 0:1 0x1000000 loader.bin; then
-		bootz 0x1000000 - ${fdtcontroladdr}
-	fi
+	for attempt in 1 2 3; do
+		if load mmc 0:1 0x1000000 loader.bin; then
+			bootz 0x1000000 - ${fdtcontroladdr}
+		fi
+	done
 	echo "The loader is missing or damaged"
 fi
 

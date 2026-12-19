@@ -6,7 +6,7 @@
 //! | From | Size | Contents |
 //! |---|---|---|
 //! | 0 | 512 KiB | which slot to start, a [`store::Record`] |
-//! | 1024 | 1 block | the rescue flag |
+//! | 1024 | 512 KiB | not used |
 //! | 2048 | 1 MiB | secrets |
 //! | 4096 | 4 MiB | config |
 //! | 12288 | 16 MiB | runtime state |
@@ -26,7 +26,7 @@
 )]
 
 use image::Slot;
-use store::{BLOCK, Block, Region};
+use store::{Block, Region};
 
 /// Partition type "non-filesystem data", so that no system tries to mount it.
 pub const KIND: u8 = 0xda;
@@ -34,17 +34,6 @@ pub const KIND: u8 = 0xda;
 pub const BLOCKS: u32 = 176_128;
 /// The largest image, with its header, in bytes.
 pub const SLOT_SIZE: usize = 32 << 20;
-
-/// The start of the block that tells the boot script to start the rescue
-/// system. Anything else means no.
-pub const RESCUE: &[u8; 4] = b"RESC";
-
-/// A whole block with the rescue flag set.
-pub fn rescue_block() -> Block {
-    let mut block = [0; BLOCK];
-    block.iter_mut().zip(RESCUE).for_each(|(o, b)| *o = *b);
-    block
-}
 
 /// An entry of the partition table.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,7 +64,6 @@ pub fn partitions(first: &Block) -> Option<[Partition; 4]> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout {
     pub boot_state: Region,
-    pub rescue_flag: Region,
     pub secrets: Region,
     pub config: Region,
     pub runtime: Region,
@@ -100,7 +88,6 @@ impl Layout {
         };
         Some(Self {
             boot_state: area(0, 1024)?,
-            rescue_flag: area(1024, 1)?,
             secrets: area(2048, 2048)?,
             config: area(4096, 8192)?,
             runtime: area(12_288, 32_768)?,
@@ -120,6 +107,7 @@ impl Layout {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use store::BLOCK;
 
     fn disk(entries: &[(u8, u32, u32)]) -> Block {
         let mut block = [0; BLOCK];
@@ -140,7 +128,6 @@ mod tests {
         let layout = Layout::find(&table).unwrap();
         let areas = [
             layout.boot_state,
-            layout.rescue_flag,
             layout.secrets,
             layout.config,
             layout.runtime,
@@ -151,7 +138,7 @@ mod tests {
         for pair in areas.windows(2) {
             assert!(pair[0].first + pair[0].blocks <= pair[1].first);
         }
-        assert_eq!(areas[6].first + areas[6].blocks, first + BLOCKS);
+        assert_eq!(areas[5].first + areas[5].blocks, first + BLOCKS);
         assert_eq!(layout.slot_a.blocks as usize * BLOCK, SLOT_SIZE);
     }
 
