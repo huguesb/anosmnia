@@ -42,7 +42,7 @@ def key(name):
 
 def build():
     keys = {n: key(n) for n in ("hub", "a", "b")}
-    text = test.config("a", {"hub": {"key": keys["hub"]}, "sites": {n: {"key": keys[n]} for n in "ab"}})
+    text = test.config("a", {"hub": {"key": keys["hub"]}, "sites": {n: {"key": keys[n], "nas_mac": "02:00:00:00:01:10"} for n in "ab"}})
     text = text.replace("192.0.2.10", "10.77.0.4")  # there is no hub
     # Only for this: route from the WAN back to the WAN.
     text = text.replace('[[firewall.rule]]\nname = "wan-drop"',

@@ -7,7 +7,7 @@
 use crate::path::{self, Path, Tunnels};
 use crate::platform::{self, GIC, NetDevice};
 use crate::queue::Queue;
-use crate::services::{Endpoint, Net, QUEUES};
+use crate::services::{Endpoint, Filter, Net, QUEUES};
 use crate::sync::{Lock, Once};
 use abi::{Error, PACKET_HEADER};
 use arch_armv7::cpu;
@@ -317,12 +317,38 @@ impl Forwarder {
     }
 }
 
+/// The queues that take frames, by device. Every frame is compared with these,
+/// so the others are left out beforehand.
+const RECEIVERS: [&[(Filter, usize)]; DEVICES] = {
+    const fn count(device: usize) -> usize {
+        let (mut n, mut i) = (0, 0);
+        while i < QUEUES.len() {
+            n += matches!(QUEUES[i].net, Some(Net::From { dev, .. }) if dev == device) as usize;
+            i += 1;
+        }
+        n
+    }
+    const fn list<const N: usize>(device: usize) -> [(Filter, usize); N] {
+        let mut out = [(Filter::ProbeAnswers, 0); N];
+        let (mut n, mut i) = (0, 0);
+        while i < QUEUES.len() {
+            if let Some(Net::From { dev, filter }) = QUEUES[i].net
+                && dev == device
+            {
+                out[n] = (filter, i);
+                n += 1;
+            }
+            i += 1;
+        }
+        out
+    }
+    [&list::<{ count(0) }>(0), &list::<{ count(1) }>(1)]
+};
+
 /// The queue for a frame from `device`: the first with a matching filter.
 fn receiver(device: usize, frame: &[u8]) -> Option<usize> {
-    QUEUES.iter().position(|q| match q.net {
-        Some(Net::From { dev, filter }) => dev == device && filter.matches(frame),
-        _ => false,
-    })
+    let found = RECEIVERS[device].iter().find(|(f, _)| f.matches(frame));
+    found.map(|(_, q)| *q)
 }
 
 /// Whether a service that owns `endpoint` may send this packet. The router

@@ -25,7 +25,8 @@ const BATCH: usize = 8;
 type Leases<'a> = Server<'a, MAX_LEASES>;
 
 fn main(env: Env) -> ! {
-    let own = abi::network().lan_mac;
+    let network = abi::network();
+    let own = network.lan_mac;
     let Some(document) = common::config() else {
         common::idle("no config");
     };
@@ -84,17 +85,19 @@ fn main(env: Env) -> ! {
         if abi::recv(NAMES_WANTED, &mut [0]).is_ok() {
             names = pool.clone();
         }
-        receive(own, &mut server, &mut out);
+        receive(own, network.wan_mac, &mut server, &mut out);
     }
 }
 
-fn receive(own: HwAddr, server: &mut Leases, out: &mut [u8; MAX_MESSAGE]) {
+/// `wan` is our own DHCP client. Someone may connect the WAN port to the LAN.
+fn receive(own: HwAddr, wan: HwAddr, server: &mut Leases, out: &mut [u8; MAX_MESSAGE]) {
     let mut frame = [0; 1514];
     for _ in 0..BATCH {
         let Ok(frame) = abi::recv(FRAMES_IN, &mut frame) else {
             break;
         };
-        if let Some(d) = ethernet::datagram(frame)
+        if frame.get(6..12) != Some(&wan)
+            && let Some(d) = ethernet::datagram(frame)
             && let Some(action) = server.receive(abi::now_ms(), d.payload, out)
         {
             perform(own, action, out);

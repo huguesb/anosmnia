@@ -47,6 +47,8 @@ fn main(_env: Env) -> ! {
                 Action::Send(to) => send(own, &to, &out),
                 Action::Configure(lease) => {
                     if !configure(Some(&lease)) {
+                        // For another one, perhaps from another server.
+                        client.conflict(now);
                         continue;
                     }
                     abi::save(&lease.to_bytes());
