@@ -332,13 +332,16 @@ impl Router for Gate {
         Ok(())
     }
 
-    fn store(&mut self, _document: &[u8]) -> Result<(), Failed> {
+    fn store(&mut self, _document: &[u8]) -> Result<(), Refusal> {
+        if matches!(abi::system().disk, abi::Disk::Missing | abi::Disk::ReadOnly) {
+            return Err(Refusal::CannotStore);
+        }
         let kept = wait_for(STORE_LIMIT_MS, || {
             let result = abi::change_config(ConfigChange::Keep, 0);
             (result != Err(Error::Pending)).then_some(result)
         });
-        kept.and_then(Result::ok).ok_or(Failed)?;
-        self.generation = self.load().ok_or(Failed)?;
+        kept.and_then(Result::ok).ok_or(Refusal::Storage)?;
+        self.generation = self.load().ok_or(Refusal::Storage)?;
         abi::log!("config: generation {} is confirmed", self.generation);
         Ok(())
     }

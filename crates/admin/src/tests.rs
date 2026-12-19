@@ -98,9 +98,9 @@ impl Router for Fake {
         self.running = Some(document.generation);
         Ok(())
     }
-    fn store(&mut self, document: &[u8]) -> Result<(), Failed> {
+    fn store(&mut self, document: &[u8]) -> Result<(), Refusal> {
         if self.refuse_store {
-            return Err(Failed);
+            return Err(Refusal::Storage);
         }
         self.stored = document.to_vec();
         self.generation += 1;

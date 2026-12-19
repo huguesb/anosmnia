@@ -9,8 +9,9 @@ and a host whose packets the router sends back out of the port they came from.
 If a LAN port is on the same network, there is a real LAN host too. Then WAN,
 LAN and this machine's one adapter share a wire, which limits those results.
 
---admin tries the admin service from the LAN instead of measuring: a config that
-is confirmed, one that locks the administrator out, and a restart.
+--admin tries the admin service from the LAN instead of measuring: a good config,
+one that locks the administrator out, and a restart. The image has no code to
+write to the eMMC, so the router must run the good one but refuse to keep it.
 """
 import argparse
 import importlib.machinery
@@ -69,6 +70,7 @@ def build():
     with open(f"{OUT}/a.toml", "w") as f:
         f.write(text)
     env = os.environ | {"BUILD_DIR": test.BUILD, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "ADMIN_KEY": f"{OUT}/identity.key"}
+    env.pop("DISK_WRITE", None)  # this may run on a router whose eMMC must not change
     subprocess.run([f"{ROOT}/tools/build", "omnia"], env=env, check=True)
     os.replace(f"{test.BUILD}/kernel-omnia.bin", f"{OUT}/router.bin")
     return keys
@@ -148,14 +150,17 @@ def administration(name, router):
         test.check(done.returncode == 124, f"no answer to the WAN at {to}")
     record = '[[dns.record]]\nname = "printer"\naddress = "10.1.0.77"\n\n[tunnel]'
     ok, out = tool("config", "apply", test.changed("good", ("[tunnel]", record)))
-    test.check(ok and printer() == "10.1.0.77", f"a config is applied and confirmed:\n{out}")
+    test.check(not ok and "running generation" in out and "cannot store" in out, f"a config runs, but is not kept:\n{out}")
+    test.until("the old one is back", 10, lambda: printer() == "")
+    ok, out = tool("config", "get")
+    test.check(ok and open(f"{OUT}/a.toml").read() in out, "as it was written")
     last = '[[firewall.rule]]\nname = "router-out"'
     lock = '[[firewall.rule]]\nname = "no-lan"\nfrom = "lan"\nto = "self"\nprotocol = "tcp"\nports = ["4747"]\nverdict = "drop"\n\n'
     bad = test.changed("bad", ("[tunnel]", record.replace(".77", ".78")), (last, lock + last))
     ok, out = tool("config", "apply", bad, "--seconds", 10)
     test.check(not ok and "not confirmed" in out, f"one that locks the administrator out is not:\n{out}")
     test.until("he gets in again", 10, lambda: tool("status")[0])
-    test.check(printer() == "10.1.0.77", "with the old config")
+    test.check(printer() == "", "with the old config")
     print(tool("logs")[1])
 
     path = f"{STATE}/omnia/console/{name}.log"
@@ -169,7 +174,7 @@ def administration(name, router):
     ok, out = tool("reboot")
     test.check(ok, f"a restart is asked for {out}")
     test.until("the board resets", 10, lambda: "U-Boot SPL" in console())
-    test.check("restart requested by admin" in console(), "because of the request")
+    test.check("restarting: requested by admin" in console(), "because of the request")
     kernel.stop_at_prompt(name, console)
 
 

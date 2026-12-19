@@ -98,7 +98,6 @@ class Images:
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         run("cargo", "build", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "omniactl", "-p", "mkdisk")
-        self.keys = f"{ROOT}/target/test-keys"
         run(f"{ROOT}/tools/build-loader", "virt")
         if build:
             run(f"{ROOT}/tools/build", "virt")
@@ -114,7 +113,7 @@ class Images:
             f.write(payload)
         out = source + ".img"
         run(f"{ROOT}/target/debug/omniactl", "image", "sign", "--platform", platform,
-            "--version", version, "--signing-key", f"{self.keys}/{key}.key", source, out)
+            "--version", version, "--signing-key", f"{KEYS}/{key}.key", source, out)
         os.unlink(source)
         return out
 
@@ -717,14 +716,10 @@ def after_cut(t, base, update, action, writes, n, lost):
 def k_cut(t, points):
     """The kernel stores its config, installs an update and is confirmed."""
     config = f"{ROOT}/crates/config/example.toml"
-    before = f"{t.dir}/kernel-virt.bin"
-    shutil.copy(f"{ROOT}/target/kernel-virt.bin", before)
-    try:
-        run(f"{ROOT}/tools/build", "virt", env={"CONFIG": config})
-        with open(f"{ROOT}/target/kernel-virt.bin", "rb") as f:
-            t.images.kernel = f.read()
-    finally:
-        shutil.copy(before, f"{ROOT}/target/kernel-virt.bin")
+    folder = f"{ROOT}/target/with-config"  # apart from the build of tools/check
+    run(f"{ROOT}/tools/build", "virt", env={"CONFIG": config, "BUILD_DIR": folder})
+    with open(f"{folder}/kernel-virt.bin", "rb") as f:
+        t.images.kernel = f.read()
     base = kernel_disk(t, "2.0.0")
 
     def use(m):

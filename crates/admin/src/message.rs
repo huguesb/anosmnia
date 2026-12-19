@@ -118,7 +118,10 @@ pub enum Refusal {
     OlderImage,
     /// Reading or writing the storage failed.
     Storage,
-    /// This version of the router cannot do that.
+    /// There is no usable disk, or this system was built without the ability to
+    /// write to it. A config on trial was taken back.
+    CannotStore,
+    /// This system cannot be updated.
     Unsupported,
 }
 
@@ -155,7 +158,12 @@ impl fmt::Display for Refusal {
             Self::Image(Reject::WrongPayload) => "the image is damaged or too large",
             Self::OlderImage => "the image is older than the running system",
             Self::Storage => "the router's storage failed",
-            Self::Unsupported => "the router does not support this yet",
+            Self::Unsupported => {
+                "this system cannot be updated: it was not started from a slot, or cannot write to its disk"
+            }
+            Self::CannotStore => {
+                "the router cannot store anything (no usable disk, or a build that only reads), so the old config is back"
+            },
         })
     }
 }

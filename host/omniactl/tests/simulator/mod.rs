@@ -298,11 +298,11 @@ impl Router for Kernel {
         self.shared().trials += 1;
         Ok(())
     }
-    fn store(&mut self, document: &[u8]) -> Result<(), Failed> {
+    fn store(&mut self, document: &[u8]) -> Result<(), Refusal> {
         let disk = &mut self.shared().disk;
         Record::open(disk, CONFIG)
             .write(disk, document)
-            .map_err(|_| Failed)
+            .map_err(|_| Refusal::Storage)
     }
     fn restore(&mut self) {
         let document = self.shared().document();

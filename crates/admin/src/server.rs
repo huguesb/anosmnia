@@ -48,7 +48,7 @@ pub trait Router {
     /// an error, `restore` follows.
     fn apply(&mut self, document: &Document<'_>, bytes: &[u8]) -> Result<(), Failed>;
     /// Stores the document that is running now.
-    fn store(&mut self, document: &[u8]) -> Result<(), Failed>;
+    fn store(&mut self, document: &[u8]) -> Result<(), Refusal>;
     /// Runs the config that is stored.
     fn restore(&mut self);
 
@@ -385,11 +385,11 @@ impl Core {
                 let document = self.document.get(..*len).ok_or(Refusal::WrongLength)?;
                 let stored = router.store(document);
                 self.trial = None;
-                if stored.is_err() {
+                if let Err(refusal) = stored {
                     // Run whatever can be read back, so that a restart changes
                     // nothing.
                     router.restore();
-                    return Err(Refusal::Storage);
+                    return Err(refusal);
                 }
             }
             Request::ConfigRevert => {

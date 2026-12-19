@@ -103,12 +103,14 @@ class Images:
         config = config.replace("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", run(tool, "pubkey", laptop))
         with open(f"{self.dir}/config.toml", "w") as f:
             f.write(config)
+        folder = f"{ROOT}/target/with-config"  # apart from the builds of tools/check
         for name in ("tunnel", "admin"):
             with open(f"{self.dir}/{name}.key", "w") as f:
                 f.write(run("wg", "genkey"))
         run(f"{ROOT}/tools/build", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}",
-            CONFIG=f"{self.dir}/config.toml", TUNNEL_KEY=f"{self.dir}/tunnel.key", ADMIN_KEY=f"{self.dir}/admin.key")
-        self.writer = self.read(f"{ROOT}/target/kernel-omnia-write.bin")
+            CONFIG=f"{self.dir}/config.toml", TUNNEL_KEY=f"{self.dir}/tunnel.key", ADMIN_KEY=f"{self.dir}/admin.key",
+            BUILD_DIR=folder)
+        self.writer = self.read(f"{folder}/kernel-omnia-write.bin")
         self.loader = self.read(f"{ROOT}/target/loader-omnia.bin")
         self.system = self.read(f"{ROOT}/target/testsystem-omnia.bin")
         # A boot state that starts slot A, as a new disk has it.
