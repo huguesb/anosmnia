@@ -387,7 +387,9 @@ def unreadable(t):
         time.sleep(1)
         check("rescue" not in m.log() and starts(m.log()) == "", "gave up")
     with t.boot(disk, "after") as m:
-        check(starts(m.wait("idle")) == "A", "slot A was condemned")
+        # Which slot starts depends on how many attempts the failures used up.
+        log = m.wait("idle")
+        check(re.search(r"^state: Some", log, re.M) and "Bad" not in log, "a slot was condemned")
     return "tried again, not condemned"
 
 
