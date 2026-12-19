@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use dns::{Client, Destination, Origin, Server, UPSTREAM_PORTS};
+use dns::{Client, Config, Destination, Origin, Server, UPSTREAM_PORTS};
 use std::net::Ipv4Addr;
 
 /// A query sent to another server.
@@ -530,6 +530,26 @@ fn hub_outage_and_recovery() {
         b.query(lan(2, 1), &Msg::query(3, name, A));
         assert_eq!(b.only_upstream().server, HUB);
     }
+}
+
+#[test]
+fn without_a_hub_nothing_is_sent_to_one() {
+    let config = Config {
+        hub: None,
+        ..*config()
+    };
+    let mut b = Bench::silent();
+    b.server = Server::new(
+        Box::leak(Box::new(config)),
+        Box::leak(Box::new([0; 65536])),
+        0,
+    );
+    assert_eq!(b.server.deadline(), u64::MAX);
+    b.query(lan(2, 1), &Msg::query(1, "www.example.com", A));
+    assert!(PUBLIC_RESOLVERS.contains(&b.only_upstream().server));
+    b.query(lan(2, 2), &Msg::query(2, "a.vpn.example.net", A));
+    assert!(b.upstream().is_empty());
+    assert_eq!(b.only_reply().rcode(), SERVFAIL);
 }
 
 #[test]

@@ -207,7 +207,7 @@ fn main() -> io::Result<()> {
                 server: parts[2].parse().expect("address"),
             }
         }),
-        hub: needed("--hub").parse().expect("address"),
+        hub: Some(needed("--hub").parse().expect("address")),
         public: &[[1, 1, 1, 1], [8, 8, 8, 8], [9, 9, 9, 9]].map(Ipv4Addr::from),
         hub_name: option("--hub-name").unwrap_or(""),
         hub_only: &options("--hub-only"),

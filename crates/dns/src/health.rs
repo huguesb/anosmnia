@@ -16,13 +16,14 @@ pub(crate) struct Health {
 }
 
 impl Health {
-    /// The hub counts as up until shown otherwise, and is probed at once.
-    pub fn new(now_ms: u64) -> Self {
+    /// A hub counts as up until shown otherwise, and is probed at once. If
+    /// it does not exist, it is down forever.
+    pub fn new(now_ms: u64, exists: bool) -> Self {
         Self {
-            up: true,
+            up: exists,
             streak: 0,
             changed_ms: now_ms,
-            next_probe_ms: now_ms,
+            next_probe_ms: if exists { now_ms } else { u64::MAX },
         }
     }
 

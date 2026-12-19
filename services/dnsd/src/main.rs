@@ -10,7 +10,6 @@ mod net;
 use abi::{Env, Interface, Port};
 use common::Datagram;
 use config::Config;
-use core::net::Ipv4Addr;
 use dns::{Client, Host, Network, Origin, Peer, Server};
 use heapless::Vec;
 use net::Net;
@@ -53,8 +52,7 @@ fn main(env: Env) -> ! {
         network: network(&c.lan.address),
         hosts: &hosts,
         peer: tunnel.and_then(peer),
-        // Without a hub nobody answers there, and the public ones are used.
-        hub: tunnel.map_or(Ipv4Addr::LOCALHOST, |t| t.hub.dns),
+        hub: tunnel.map(|t| t.hub.dns),
         public: &c.dns.public,
         hub_name: tunnel.map_or("", |t| &t.hub.host),
         hub_only: &hub_only,

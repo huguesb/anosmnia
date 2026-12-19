@@ -53,7 +53,7 @@ pub fn config() -> &'static Config<'static> {
             network: Network::new(Ipv4Addr::new(192, 168, 20, 0), 24),
             server: PEER,
         }),
-        hub: HUB,
+        hub: Some(HUB),
         public: &PUBLIC_RESOLVERS,
         hub_name: "hub.example.net",
         hub_only: &["vpn.example.net"],

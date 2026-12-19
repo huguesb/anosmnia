@@ -48,8 +48,8 @@ pub struct Config<'a> {
     pub network: Network,
     pub hosts: &'a [Host<'a>],
     pub peer: Option<Peer<'a>>,
-    /// DNS server of the hub, inside its tunnel.
-    pub hub: Ipv4Addr,
+    /// DNS server of the hub, inside its tunnel. Without one, it counts as down.
+    pub hub: Option<Ipv4Addr>,
     /// Public resolvers, asked only while the hub is down, and for its name.
     pub public: &'a [Ipv4Addr],
     /// Public name of the hub.
@@ -158,7 +158,7 @@ impl<'a> Server<'a> {
             config,
             cache: Cache::new(cache),
             names: Names::new(),
-            health: Health::new(now_ms),
+            health: Health::new(now_ms, config.hub.is_some()),
             pending: [const { None }; MAX_PENDING],
             waiters: [const { None }; MAX_WAITERS],
             public: 0,
@@ -351,7 +351,7 @@ impl<'a> Server<'a> {
         if answer.len > MAX_MESSAGE {
             return;
         }
-        let from_hub = server == self.config.hub;
+        let from_hub = Some(server) == self.config.hub;
         if from_hub && p.purpose != Purpose::Probe {
             self.health.answered(now_ms);
         }
@@ -425,10 +425,13 @@ impl<'a> Server<'a> {
                 self.timed_out(i, now_ms, io);
             }
         }
-        if self.health.next_probe_ms() <= now_ms && !self.is_pending(Purpose::Probe) {
+        if let Some(hub) = self.config.hub
+            && self.health.next_probe_ms() <= now_ms
+            && !self.is_pending(Purpose::Probe)
+        {
             // Any server can answer this from its cache, if not by itself.
             match Question::new("", qtype::NS) {
-                Some(q) => self.start_internal(now_ms, q, Purpose::Probe, self.config.hub, io),
+                Some(q) => self.start_internal(now_ms, q, Purpose::Probe, hub, io),
                 None => self.health.delay_probe(now_ms),
             }
         }
@@ -439,7 +442,7 @@ impl<'a> Server<'a> {
             return;
         };
         let (purpose, attempts, sent_ms) = (p.purpose, p.attempts, p.sent_ms);
-        let from_hub = p.server == self.config.hub;
+        let from_hub = Some(p.server) == self.config.hub;
         // A server without TCP is not down.
         if from_hub && !p.tcp && (purpose == Purpose::Probe || self.health.is_up()) {
             self.hub_failed(sent_ms, now_ms);
@@ -484,7 +487,7 @@ impl<'a> Server<'a> {
     fn hub_failed(&mut self, sent_ms: u64, now_ms: u64) {
         if self.health.failed(sent_ms, now_ms) {
             for p in self.pending.iter_mut().flatten() {
-                if p.server == self.config.hub && p.purpose != Purpose::Probe {
+                if Some(p.server) == self.config.hub && p.purpose != Purpose::Probe {
                     p.deadline_ms = now_ms;
                 }
             }
@@ -509,7 +512,7 @@ impl<'a> Server<'a> {
     /// The server to ask next. This is the one place that decides whether a
     /// name may go to a public resolver.
     fn server_for(&self, purpose: Purpose) -> Option<Ipv4Addr> {
-        let hub = Some(self.config.hub);
+        let hub = self.config.hub;
         match purpose {
             Purpose::Clients(Route::Default) if self.health.is_up() => hub,
             Purpose::Clients(Route::Default) => {

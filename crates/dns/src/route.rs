@@ -213,7 +213,7 @@ mod tests {
                 network: network("10.20.0.0", 16),
                 server: "10.20.0.1".parse().unwrap(),
             }),
-            hub: "10.99.0.1".parse().unwrap(),
+            hub: "10.99.0.1".parse().ok(),
             public: &[],
             hub_name: "hub.example.net",
             hub_only: &["vpn.example.net", "x.a.example.net"],
