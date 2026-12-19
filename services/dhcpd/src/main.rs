@@ -21,6 +21,8 @@ const FRAMES_OUT: Port = Port(2);
 /// For those who want to know the leases: where they ask for all of them, after
 /// a restart, and where the leases go.
 const FOLLOWERS: [(Port, Port); 2] = [(Port(3), Port(4)), (Port(5), Port(6))];
+/// The kernel says here which clients are blocked, all of them each time.
+const BLOCKED: Port = Port(7);
 
 /// Messages taken per round, so that a flood does not hold up the rest.
 const BATCH: usize = 8;
@@ -79,7 +81,7 @@ fn main(mut env: Env) -> ! {
             abi::publish(server.leases().count() as u32);
             left.fill(pool.clone());
         }
-        let mut ports = FRAMES_IN.mask() | PROBE_ANSWERS.mask();
+        let mut ports = FRAMES_IN.mask() | PROBE_ANSWERS.mask() | BLOCKED.mask();
         for ((wanted, to), left) in FOLLOWERS.into_iter().zip(&mut left) {
             ports |= wanted.mask();
             if !tell(&server, to, left) {
@@ -91,6 +93,9 @@ fn main(mut env: Env) -> ! {
             if abi::recv(wanted, &mut [0]).is_ok() {
                 *left = pool.clone();
             }
+        }
+        if let Ok(blocked) = abi::recv(BLOCKED, &mut [0; 6 * hosts::BLOCKED]) {
+            server.set_blocked(abi::now_ms(), blocked.as_chunks().0);
         }
         receive(own, network.wan_mac, &mut server, &mut out);
     }

@@ -119,6 +119,10 @@
 //! | [`sys::UPDATE`] | [`UpdateStep`], data, length | [`UpdateAnswer`] and the number of bytes taken; needs permission |
 //! | [`sys::KEY`] | buffer of 32 bytes, length | 0, `Pending` or `Unavailable`; needs permission |
 //! | [`sys::COUNTERS`] | buffer for a `u64` for each of [`COUNTERS`], length | 0; needs permission |
+//! | [`sys::HOST`] | number, buffer for an encoded `hosts::Report`, length | 0, `Empty` if nobody has this place; needs permission |
+//! | [`sys::BLOCKS`] | buffer, capacity | length of the encoded `hosts::Blocks`, or `TooLong`; needs permission |
+//! | [`sys::CHANGE_BLOCK`] | encoded `hosts::Command`, length | 0, `Refused`, `Full` or `Empty` if that host is not blocked; needs permission |
+//! | [`sys::BLOCKS_STORED`] | | 0, `Pending` or `Unavailable`; needs permission |
 //!
 //! # Randomness
 //!
@@ -204,6 +208,10 @@ pub mod sys {
     pub const REMEMBER: u32 = 26;
     pub const REMEMBERED: u32 = 27;
     pub const COUNTERS: u32 = 28;
+    pub const HOST: u32 = 29;
+    pub const BLOCKS: u32 = 30;
+    pub const CHANGE_BLOCK: u32 = 31;
+    pub const BLOCKS_STORED: u32 = 32;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.

@@ -82,6 +82,9 @@ pub enum Net {
     Send { from: Endpoint, per_second: u32 },
     /// Receives `wg::PeerReport`s.
     Reports,
+    /// Receives the MAC addresses of all blocked hosts, one after the other, when that
+    /// changes and now and then.
+    Blocked,
 }
 
 /// A port of the router, for all of its addresses.
@@ -265,7 +268,7 @@ const fn check() {
     let mut q = 0;
     while q < QUEUES.len() {
         let (mut senders, mut receivers) = match QUEUES[q].net {
-            Some(Net::From { .. } | Net::Receive { .. } | Net::Reports) => (1, 0),
+            Some(Net::From { .. } | Net::Receive { .. } | Net::Reports | Net::Blocked) => (1, 0),
             Some(Net::To { .. } | Net::Send { .. }) => (0, 1),
             None => (0, 0),
         };

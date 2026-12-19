@@ -409,11 +409,12 @@ impl Kernel {
         spaces: [Result<Space, &'static str>; SERVICES.len()],
         mut saved: &'static mut [u8],
         queues: [Queue; QUEUES.len()],
-        net: Host,
+        mut net: Host,
         store: Store,
         seeder: Seeder,
         keeper: Keeper,
     ) -> Self {
+        net.set_leases(dhcp::server::saved_leases(keeper.saved(Area::Leases)));
         let mut i = 0;
         let now = platform::now_us();
         Self {
@@ -681,6 +682,11 @@ impl Kernel {
     fn check(&mut self, now: u64) {
         let fails = |p: &Process| matches!(p.state, State::Failed(_) | State::Unusable);
         self.keeper.check(now, !self.processes.iter().any(fails));
+        if self.keeper.look_after_blocks(now) {
+            self.net.set_blocked(self.keeper.blocks());
+        }
+        let blocks = self.keeper.blocks();
+        self.net.look_after_hosts(now, blocks, &mut self.queues);
         for p in &mut self.processes {
             let dropped = core::mem::take(&mut p.log_dropped);
             if dropped > 0 {
@@ -884,6 +890,9 @@ fn system_call(
             to.copy_from_slice(state);
             *len = state.len();
             p.unstored |= is_new;
+            if is_new && p.service.stored == Some(Area::Leases) {
+                net.set_leases(dhcp::server::saved_leases(state));
+            }
             let safe = p.service.stored.is_none_or(|a| keeper.is_safe(a, state));
             Ok(Outcome::Return(safe.into()))
         }
@@ -986,6 +995,29 @@ fn system_call(
             out.copy_from_slice(bytes);
             Ok(Outcome::Return(0))
         }
+        sys::HOST if p.service.admin => {
+            let out = space.writable(a1, a2).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; hosts::Report::LEN] = out.try_into().map_err(|_| "length")?;
+            let report = net.host(a0 as usize).map(|r| *out = r.encode());
+            done(report.ok_or(Error::Empty))
+        }
+        sys::BLOCKS if p.service.admin => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            copy_out(&keeper.blocks().encode(), out)
+        }
+        sys::CHANGE_BLOCK if p.service.admin => {
+            let command = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            let command = hosts::Command::decode(command);
+            let own = |b: &hosts::Block| net.is_own(b.mac);
+            done(match command {
+                Some(hosts::Command::Block(b)) if own(&b) => Err(Error::Refused),
+                Some(command) => keeper.change_block(command).map(|()| {
+                    net.set_blocked(keeper.blocks());
+                }),
+                None => Err(Error::Refused),
+            })
+        }
+        sys::BLOCKS_STORED if p.service.admin => done(keeper.blocks_stored()),
         sys::READ_LOG if p.service.admin => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))

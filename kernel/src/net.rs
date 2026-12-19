@@ -18,6 +18,7 @@ use core::sync::atomic::{
 use fw::Reason;
 use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc};
 use heapless::Vec;
+use hosts::{Blocks, Census};
 use route::Iface;
 use router::{Io, Lease, PEERS, Settings};
 use wire::ipv4::Ipv4;
@@ -112,7 +113,15 @@ const CHANGE_FAILED: u32 = 2;
 const CHANGE_US: u64 = 200_000;
 /// A new key for the firewall.
 static FIREWALL_KEY: Lock<Option<[u32; 2]>> = Lock::new(None);
-/// Tells the forwarder that there is a new address, tunnel session or key.
+/// What the hosts on the LAN transfer. The router writes it.
+static HOSTS: hosts::Table = hosts::Table::new();
+static CENSUS: Once<Census> = Once::new(Census::new());
+/// The blocked hosts, if that has changed.
+static BLOCKED: Lock<Option<Macs>> = Lock::new(None);
+type Macs = Vec<hosts::Mac, { hosts::BLOCKED }>;
+/// The service that gives out addresses hears about them this often.
+const ANNOUNCE_US: u64 = 10_000_000;
+/// Tells the forwarder that there is a new address, tunnel session, key or block.
 static NEWS: AtomicBool = AtomicBool::new(false);
 /// Tells the first core that traffic waits for a tunnel.
 static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
@@ -239,7 +248,10 @@ impl Forwarder {
             && let Some(router) = &mut self.router
         {
             if let Some(key) = FIREWALL_KEY.lock().take() {
-                router.set_firewall_key(key);
+                router.set_key(key);
+            }
+            if let Some(blocked) = BLOCKED.lock().take() {
+                router.set_blocked(&blocked);
             }
             if CHANGE.load(Ordering::Acquire) == CHANGE_WANTED {
                 let settings = SETTINGS.lock();
@@ -264,7 +276,10 @@ impl Forwarder {
             }
             for frame in frames {
                 if let Some(q) = receiver(i, &frame) {
-                    self.ports.enqueue(q, frame);
+                    let router = self.router.as_mut();
+                    if router.is_none_or(|r| r.admits(Iface(i as u8), &frame, now)) {
+                        self.ports.enqueue(q, frame);
+                    }
                 } else if let Some(router) = &mut self.router {
                     router.receive(&mut self.ports, Iface(i as u8), frame, now);
                 }
@@ -473,6 +488,9 @@ pub struct Host {
     tunnel_port: u16,
     macs: [[u8; 6]; DEVICES],
     tunnels_polled: u64,
+    census: &'static mut Census,
+    /// The next time to tell who is blocked.
+    announce_at: u64,
 }
 
 /// Notices an interrupt line that stays on although there is nothing to do.
@@ -534,11 +552,11 @@ impl Host {
     ///
     /// # Safety
     /// Must be called once, on the first core, with the final page tables.
-    pub unsafe fn start(settings: Option<&Settings>) -> Self {
+    pub unsafe fn start(settings: Option<&Settings>, blocks: &Blocks) -> Self {
         // SAFETY: called once.
-        let (to_host, from_host) = unsafe {
+        let (to_host, from_host, census) = unsafe {
             POOL.fill();
-            (TO_HOST.take(), FROM_HOST.take())
+            (TO_HOST.take(), FROM_HOST.take(), CENSUS.take())
         };
         let (to_host, from_forwarder) = to_host.split();
         let (to_forwarder, from_host) = from_host.split();
@@ -567,7 +585,11 @@ impl Host {
         // SAFETY: called once, so there are no others yet.
         let tunnels = tunnel.and_then(|t| unsafe { path::make_tunnels(t, 0) });
         // SAFETY: called once.
-        let router = settings.and_then(|s| unsafe { path::make(s, macs, tunnels) });
+        let mut router = settings.and_then(|s| unsafe { path::make(s, macs, tunnels, &HOSTS) });
+        // Before the first frame.
+        if let Some(router) = &mut router {
+            router.set_blocked(&blocks.macs());
+        }
         let routes = router.is_some();
         let helper = router.as_ref().map(|r| r.helper());
         if let Some(settings) = settings {
@@ -621,6 +643,49 @@ impl Host {
             tunnel_port,
             macs,
             tunnels_polled: 0,
+            census,
+            announce_at: 0,
+        }
+    }
+
+    /// Whether this is one of the router's own.
+    pub fn is_own(&self, mac: hosts::Mac) -> bool {
+        self.macs.contains(&mac)
+    }
+
+    /// Other hosts are blocked from now on.
+    pub fn set_blocked(&mut self, blocks: &Blocks) {
+        *BLOCKED.lock() = Some(blocks.macs());
+        self.announce_at = 0;
+        self.tell_forwarder();
+    }
+
+    /// Who has a lease comes first if there are too many hosts.
+    pub fn set_leases(&mut self, all: impl Iterator<Item = hosts::Mac>) {
+        self.census.set_leases(all);
+    }
+
+    pub fn host(&self, n: usize) -> Option<hosts::Report> {
+        self.census.report(n)
+    }
+
+    /// Once a second.
+    pub fn look_after_hosts(
+        &mut self,
+        now: u64,
+        blocks: &Blocks,
+        queues: &mut [Queue; QUEUES.len()],
+    ) {
+        self.census.update(&HOSTS, now / 1000);
+        if now < self.announce_at {
+            return;
+        }
+        self.announce_at = now + ANNOUNCE_US;
+        for (queue, spec) in queues.iter_mut().zip(QUEUES) {
+            // If the service does not read it, it does not run either.
+            if matches!(spec.net, Some(Net::Blocked)) && !queue.is_full() {
+                let _ = queue.push(blocks.macs().as_flattened());
+            }
         }
     }
 

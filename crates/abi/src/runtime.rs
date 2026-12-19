@@ -272,6 +272,38 @@ pub fn remembered(out: &mut [u8]) -> &[u8] {
     &out[..len]
 }
 
+/// Read what is known about the host on the LAN in place `n`, as an encoded
+/// `hosts::Report`, for which `out` must have the right length. Returns whether there is
+/// one. For this and the following three, only the admin service has the permission.
+pub fn host(n: usize, out: &mut [u8]) -> bool {
+    let args = [n as u32, out.as_mut_ptr() as u32, out.len() as u32, 0];
+    // SAFETY: the kernel writes `out.len()` bytes into `out`.
+    unsafe { call(sys::HOST, args) }.0 == 0
+}
+
+/// Read the list of blocked hosts, as encoded `hosts::Blocks`. Empty if it exceeds `out`.
+pub fn blocks(out: &mut [u8]) -> &[u8] {
+    let args = [out.as_mut_ptr() as u32, out.len() as u32, 0, 0];
+    // SAFETY: the kernel writes at most `out.len()` bytes into `out`.
+    let len = result(unsafe { call(sys::BLOCKS, args) }.0).unwrap_or(0);
+    &out[..len]
+}
+
+/// Carry out an encoded `hosts::Command`. It takes effect at once. `Refused`: the address
+/// or time is not valid. `Full`: too many are blocked. `Empty`: this one is not blocked.
+pub fn change_block(command: &[u8]) -> Result<(), Error> {
+    let args = [command.as_ptr() as u32, command.len() as u32, 0, 0];
+    // SAFETY: the kernel only reads the bytes.
+    result(unsafe { call(sys::CHANGE_BLOCK, args) }.0).map(|_| ())
+}
+
+/// Whether the last change is on the disk. `Pending`: ask again. `Unavailable`: the disk
+/// does not work, so the change is lost with the next restart.
+pub fn blocks_stored() -> Result<(), Error> {
+    // SAFETY: the call takes no arguments.
+    result(unsafe { call(sys::BLOCKS_STORED, [0; 4]) }.0).map(|_| ())
+}
+
 /// Read the config document that is running. Returns its length, or `None` if
 /// there is none or `out` is too short; `config::MAX_DOCUMENT` suffices.
 pub fn config(out: &mut [u8]) -> Option<usize> {

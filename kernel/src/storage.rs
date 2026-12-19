@@ -7,6 +7,7 @@ use crate::restart::{self, Previous, Text};
 use crate::sync::{Lock, Once};
 use abi::{Error, PresharedAnswer, PresharedChange, UpdateAnswer, UpdateStep};
 use core::fmt::Write;
+use hosts::Blocks;
 use image::{Reject, Slot, Started, Trust};
 use noise::SecretKey;
 use storage::keyring::{self, Keyring, Refused};
@@ -17,6 +18,7 @@ use zeroize::Zeroizing;
 const KEYS: Option<[[u8; 32]; 2]> = include!(concat!(env!("OUT_DIR"), "/keys.rs"));
 
 const _: () = assert!(config::MAX_DOCUMENT <= storage::CONFIG_SIZE);
+const _: () = assert!(Blocks::SIZE == storage::BLOCKS_SIZE);
 
 #[unsafe(link_section = ".noinit")]
 static BUFFERS: Once<[u8; MEMORY]> = Once::new([0; MEMORY]);
@@ -48,6 +50,10 @@ pub struct Keeper {
     public: Option<PublicKeys>,
     /// Whether a stored config exists that this system cannot use.
     config_refused: bool,
+    /// The hosts on the LAN that an administrator has blocked, and until when their time
+    /// has been counted.
+    blocks: Blocks,
+    counted_until: u64,
     /// Since when all services have been running.
     well_since: Option<u64>,
     healthy: bool,
@@ -120,6 +126,7 @@ impl Keeper {
                 Area::OlderConfig,
                 Area::Leases,
                 Area::Addresses,
+                Area::Blocks,
                 Area::Preshared,
                 Area::Secrets,
             ] {
@@ -131,7 +138,19 @@ impl Keeper {
                 log!("storage: this build only reads");
             }
         }
+        let blocks = match storage.as_ref().and_then(|s| s.read(Area::Blocks)) {
+            Some(stored) => Blocks::decode(stored).unwrap_or_else(|| {
+                log!("blocked hosts: the list cannot be read, NOBODY is blocked");
+                Blocks::default()
+            }),
+            None => Blocks::default(),
+        };
+        if !blocks.list().is_empty() {
+            log!("{} hosts are blocked", blocks.list().len());
+        }
         let mut keeper = Self {
+            blocks,
+            counted_until: platform::now_us(),
             storage,
             public: None,
             previous,
@@ -150,6 +169,53 @@ impl Keeper {
         }
         keeper.announce_keys();
         keeper
+    }
+
+    pub fn blocks(&self) -> &Blocks {
+        &self.blocks
+    }
+
+    pub fn change_block(&mut self, command: hosts::Command) -> Result<(), Error> {
+        self.blocks
+            .change(command)
+            .map_err(|refused| match refused {
+                hosts::Refused::Invalid => Error::Refused,
+                hosts::Refused::Full => Error::Full,
+                hosts::Refused::NotBlocked => Error::Empty,
+            })?;
+        self.save_blocks();
+        Ok(())
+    }
+
+    /// Whether the last change of the blocks would survive losing power.
+    pub fn blocks_stored(&self) -> Result<(), Error> {
+        let storage = self.storage.as_ref().filter(|s| s.status().writable);
+        match storage.ok_or(Error::Unavailable)?.progress(Area::Blocks) {
+            Progress::Failed => Err(Error::Unavailable),
+            Progress::Stored if !self.blocks.is_due() => Ok(()),
+            _ => Err(Error::Pending),
+        }
+    }
+
+    /// Returns whether nothing is left to hand to the storage.
+    fn save_blocks(&mut self) -> bool {
+        if self.blocks.is_due() && self.save(Area::Blocks, &self.blocks.encode()) {
+            self.blocks.saved();
+        }
+        !self.blocks.is_due()
+    }
+
+    /// Once a second. Returns whether a block has ended.
+    pub fn look_after_blocks(&mut self, now: u64) -> bool {
+        let seconds = (now - self.counted_until) / 1_000_000;
+        self.counted_until += seconds * 1_000_000;
+        let mut any = false;
+        self.blocks.pass(seconds as u32, |block| {
+            any = true;
+            log!("the block of {} has ended", config::Mac(block.mac));
+        });
+        self.save_blocks();
+        any
     }
 
     fn keyring(&self) -> Option<&[u8]> {
@@ -453,10 +519,18 @@ impl Keeper {
 
     /// Restart the router, after writing what has not been stored yet.
     pub fn restart(&mut self, why: core::fmt::Arguments) -> ! {
-        if let Some(storage) = &mut self.storage {
+        // The time left counts from here.
+        self.blocks.hurry();
+        let end = platform::now_us() + FINISH_LIMIT_US;
+        while platform::now_us() < end {
+            let saved = self.save_blocks();
+            let Some(storage) = &mut self.storage else {
+                break;
+            };
             storage.finish();
-            let end = platform::now_us() + FINISH_LIMIT_US;
-            while storage.poll(platform::now_us()).is_some() && platform::now_us() < end {}
+            if storage.poll(platform::now_us()).is_none() && saved {
+                break;
+            }
         }
         restart::restart(why)
     }

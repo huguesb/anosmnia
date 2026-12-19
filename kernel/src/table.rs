@@ -37,6 +37,7 @@ const ADMIN_FROM_SITE: usize = 26;
 const ADMIN_TO_LAN: usize = 27;
 const ADMIN_TO_HUB: usize = 28;
 const ADMIN_TO_SITE: usize = 29;
+const BLOCKED: usize = 30;
 
 const WAN: usize = 0;
 const LAN: usize = 1;
@@ -130,6 +131,7 @@ pub const QUEUES: &[QueueSpec] = &[
     send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
     send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
     send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
+    queue(2, size_of::<hosts::Mac>() * hosts::BLOCKED, Net::Blocked),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -178,6 +180,7 @@ pub const SERVICES: &[Service] = &[
             Port::Send(NAMES),
             Port::Recv(LEASES_WANTED),
             Port::Send(LEASES),
+            Port::Recv(BLOCKED),
         ],
     },
     Service {
@@ -265,3 +268,4 @@ pub const SERVICES: &[Service] = &[
 
 const SAVED_LEASES: usize = 1 + config::MAX_POOL * dhcp::server::SAVED_LEASE_MAX;
 const _: () = assert!(SAVED_LEASES <= storage::LEASES_SIZE);
+const _: () = assert!(config::MAX_POOL <= hosts::LEASES);

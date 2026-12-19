@@ -131,7 +131,7 @@ extern "C" fn kmain(dtb: usize, started: usize) {
         seeder.poll(platform::now_us());
         let mut keeper = storage::Keeper::open(started);
         let store = config::Store::load(&mut keeper);
-        let net = net::Host::start(store.settings());
+        let net = net::Host::start(store.settings(), keeper.blocks());
         Kernel::new(spaces, SAVED.take(), queues, net, store, seeder, keeper)
     };
     // SAFETY: nothing uses the cell before this returns.

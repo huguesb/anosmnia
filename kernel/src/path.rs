@@ -75,6 +75,7 @@ pub unsafe fn make(
     settings: &Settings,
     macs: [[u8; 6]; 2],
     tunnels: Option<&'static Tunnels>,
+    hosts: &'static hosts::Table,
 ) -> Option<&'static mut Path> {
     // SAFETY: called once.
     let (table, crew, path) = unsafe { (TABLE.take(), CREW.take(), PATH.take()) };
@@ -82,7 +83,14 @@ pub unsafe fn make(
     // ports and slow it down with chosen addresses. It gets a new key when there
     // are some.
     let key = firewall_key().unwrap_or([crate::platform::now_us() as u32, 0]);
-    let Some(router) = Router::new(Firewall::new(table, key), macs, settings, tunnels, crew) else {
+    let Some(router) = Router::new(
+        Firewall::new(table, key),
+        macs,
+        settings,
+        tunnels,
+        crew,
+        hosts::Watch::new(hosts, key),
+    ) else {
         log!("config: the router cannot use it");
         return None;
     };
