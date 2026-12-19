@@ -932,3 +932,94 @@ fn hostile_requests_never_panic() {
     let mut c = b.connect(ADMIN).unwrap();
     assert_eq!(b.fails(&mut c, "GET /nothing", b"").0, 404);
 }
+
+/// The restored config takes the role away from someone in the middle of his request.
+#[test]
+fn a_body_needs_the_role_until_its_end() {
+    let mut b = Bench::new();
+    let new = [(ADMIN, "laptop", "admin"), (READER, "monitor", "admin")];
+    let mut c = b.connect(ADMIN).unwrap();
+    let applied = b.ask(&mut c, "PUT /config?seconds=10", &document_with(2, &new).0);
+    assert_eq!(applied.0, 200);
+    b.server.disconnect(c.id);
+
+    let mut c = b.connect(READER).unwrap();
+    let key = config::Key([7; 32]).to_string();
+    let head = format!("PUT /psk/hub-2 HTTP/1.1\r\n{HOST}Content-Length: 44\r\n\r\n");
+    assert_eq!(b.say(&mut c, head.as_bytes()), "");
+    b.poll(b.now + 11_000);
+    assert_eq!(b.router.restored, 1);
+    let answer = b.say(&mut c, key.as_bytes());
+    assert_eq!(b.router.preshared.len(), 2, "he may only read: {answer}");
+}
+
+/// A part of a preshared key does not stay behind, however its body ends.
+#[test]
+fn a_part_of_a_key_is_erased() {
+    let key = config::Key([7; 32]).to_string();
+    let head = format!("PUT /psk/hub-2 HTTP/1.1\r\n{HOST}Content-Length: 44\r\n\r\n");
+    let begin = head + &key[..30];
+    let has_part = |b: &Bench| b.server.buffer().starts_with(&key.as_bytes()[..30]);
+    for end in 0..3 {
+        let mut b = Bench::new();
+        let mut c = b.connect(ADMIN).unwrap();
+        assert_eq!(b.say(&mut c, begin.as_bytes()), "");
+        assert!(has_part(&b));
+        match end {
+            0 => b.server.disconnect(c.id),
+            1 => assert!(b.say(&mut c, &[b'x'; 15]).starts_with("HTTP/1.1 4")),
+            _ => assert!(
+                b.say(&mut c, &key.as_bytes()[30..])
+                    .starts_with("HTTP/1.1 200")
+            ),
+        }
+        assert!(b.server.buffer().iter().all(|byte| *byte == 0), "{end}");
+    }
+}
+
+/// Whoever sends a byte now and then does not keep others from changing something.
+#[test]
+fn a_body_has_to_end() {
+    for (what, len, seconds) in [("/psk/hub-2", 44, 60), ("/image", 1 << 20, 600)] {
+        let mut b = Bench::new();
+        let mut c = b.connect(ADMIN).unwrap();
+        let start = b.now;
+        let head = format!("PUT {what} HTTP/1.1\r\n{HOST}Content-Length: {len}\r\n\r\n");
+        assert_eq!(b.say(&mut c, head.as_bytes()), "");
+        while b.now + 20_000 < start + seconds * 1000 {
+            b.poll(b.now + 20_000);
+            assert_eq!(b.say(&mut c, b"x"), "");
+            assert!(b.server.is_open(c.id), "{what} after {} ms", b.now - start);
+        }
+        b.poll(start + seconds * 1000);
+        assert!(!b.server.is_open(c.id), "{what}");
+        let mut c = b.connect(ADMIN).unwrap();
+        let key = config::Key([7; 32]).to_string();
+        assert_eq!(b.ask(&mut c, "PUT /psk/hub-2", key.as_bytes()).0, 200);
+    }
+}
+
+/// The same for someone who takes an answer slowly, perhaps with a key that is not in
+/// the config any more.
+#[test]
+fn an_answer_has_to_end() {
+    let mut b = Bench::new();
+    b.router.log = vec![b'x'; 100_000];
+    let mut c = b.connect(READER).unwrap();
+    let start = b.now;
+    let request = format!("GET /logs HTTP/1.1\r\n{HOST}\r\n");
+    c.tls.writer().write_all(request.as_bytes()).unwrap();
+    let mut bytes = output(&mut c.tls);
+    let mut out = [0; MAX_OUT];
+    for n in 0.. {
+        if !b.server.is_open(c.id) {
+            break;
+        }
+        assert!(n < 7, "still open");
+        let step = b.server.step(c.id, b.now, &bytes, &mut b.router, &mut out);
+        bytes.drain(..step.used);
+        assert!(step.reply > 0 && !step.close);
+        b.poll(b.now + 20_000);
+    }
+    assert_eq!(b.now - start, 120_000);
+}

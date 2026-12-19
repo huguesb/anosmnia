@@ -88,7 +88,7 @@ pub struct Context<'a> {
 pub struct Work {
     upload: Option<(u32, Upload)>,
     /// The document being sent, or the first block of an image.
-    buffer: [u8; MAX_DOCUMENT],
+    pub buffer: [u8; MAX_DOCUMENT],
     trial: Option<Trial>,
     /// Who applied the stored config, if we know.
     applied_by: Option<Name>,
@@ -147,7 +147,16 @@ impl Work {
     }
 
     pub fn disconnect(&mut self, client: u32) {
-        self.upload.take_if(|(sender, _)| *sender == client);
+        if self.upload.as_ref().is_some_and(|(s, _)| *s == client) {
+            self.end_upload();
+        }
+    }
+
+    /// Nothing is left of a secret, also if only a part of it has arrived.
+    fn end_upload(&mut self) {
+        if let Some((_, Upload::Preshared { .. })) = self.upload.take() {
+            self.buffer.zeroize();
+        }
     }
 
     /// When `poll` has something to do next.
@@ -292,7 +301,7 @@ impl Work {
             .ok_or(Refusal::WrongLength)?;
         let result = self.part(context, data, router);
         if !matches!(result, Ok(None)) {
-            self.upload = None;
+            self.end_upload();
         }
         result
     }
@@ -331,10 +340,9 @@ impl Work {
                 if !collect(&mut self.buffer, received, *len, data)? {
                     return Ok(None);
                 }
-                let place = self.buffer.get_mut(..*len).unwrap_or_default();
-                let key = core::str::from_utf8(place);
+                let text = self.buffer.get(..*len).unwrap_or_default();
+                let key = core::str::from_utf8(text);
                 let key = key.ok().and_then(|k| k.trim_end().parse::<Key>().ok());
-                place.zeroize();
                 let mut key = key.ok_or(Refusal::Preshared(PresharedRefusal::BadName))?;
                 let result = router.change_preshared(PresharedChange::Add { name, key: &key.0 });
                 key.0.zeroize();

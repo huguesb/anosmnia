@@ -170,3 +170,62 @@ fn eight_clients_fit() {
     println!("{worst} of {HEAP}");
     assert!(worst < HEAP * 7 / 10);
 }
+
+/// A hello of 4 KB with one extension that has as many entries as possible.
+fn greedy(kind: u16, entry: &[u8], lengths: usize) -> Vec<u8> {
+    let mut list = entry.repeat(3700 / entry.len());
+    for _ in 0..lengths {
+        list.splice(0..0, (list.len() as u16).to_be_bytes());
+    }
+    let mut extensions = vec![0, 43, 0, 3, 2, 3, 4];
+    extensions.extend(kind.to_be_bytes());
+    extensions.extend((list.len() as u16).to_be_bytes());
+    extensions.extend(list);
+    let mut body = [&[3, 3][..], &[1; 32], &[0, 0, 2, 0x13, 3, 1, 0]].concat();
+    body.extend((extensions.len() as u16).to_be_bytes());
+    body.extend(extensions);
+    let mut record = vec![22, 3, 1];
+    record.extend((body.len() as u16 + 4).to_be_bytes());
+    record.extend([1, 0]);
+    record.extend((body.len() as u16).to_be_bytes());
+    record.extend(body);
+    record
+}
+
+#[test]
+fn a_greedy_hello_needs_little() {
+    let mut router = Fake::default();
+    let (provider, key) = (provider(), secret(ROUTER));
+    let mut server: Box<Server<CLIENTS>> = Box::new(counted(|| {
+        Server::new(0, provider, key, false, &mut router)
+    }));
+    for (what, kind, entry, lengths) in [
+        ("shares", 51, &[0x11, 0xec, 0, 1, 7][..], 1),
+        ("protocols", 16, &[1, b'x'], 1),
+        ("groups", 10, &[0x12, 0x34], 1),
+        ("schemes", 13, &[0x12, 0x34], 1),
+        ("cookies", 44, &[7], 1),
+        ("names", 0, &[0, 0, 1, b'a'], 1),
+        ("unknown", 0x1234, &[7], 0),
+    ] {
+        let hello = greedy(kind, entry, lengths);
+        assert!(hello.len() < 4096);
+        let before = USED.get();
+        PEAK.set(before);
+        let ids: Vec<_> = (0..CLIENTS)
+            .map(|_| {
+                let id = counted(|| server.connect(0, HERE)).unwrap();
+                counted(|| server.step(id, 0, &hello, &mut router, &mut [0; MAX_OUT]));
+                id
+            })
+            .collect();
+        println!(
+            "{what}: {} for all, {} at most",
+            USED.get().wrapping_sub(before) as isize,
+            PEAK.get() - before
+        );
+        assert!(PEAK.get() - before < 200 << 10, "{what}");
+        ids.into_iter()
+            .for_each(|id| counted(|| server.disconnect(id)));
+    }
+}

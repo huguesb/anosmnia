@@ -15,6 +15,11 @@ use crate::work::{Context, Router, Work};
 /// A client must prove who he is in this time.
 const HANDSHAKE_MS: u64 = 5_000;
 const IDLE_MS: u64 = 60_000;
+/// Time for all of an image, for any other body, and for an answer. Only one client at a
+/// time can send a body, and one whose key was removed still gets his last answer.
+const IMAGE_MS: u64 = 600_000;
+const BODY_MS: u64 = 60_000;
+const ANSWER_MS: u64 = 120_000;
 
 /// Someone who was silent for this long gets a line in the log when he comes back. curl
 /// makes a connection for each request, and a line for each would push out the others.
@@ -68,8 +73,9 @@ struct Session {
     records: Vec<u8>,
     /// What has arrived of the head of a request.
     head: Zeroizing<Vec<u8>>,
-    /// The body of a request is arriving. Afterwards the connection may have to end.
-    body: Option<Then>,
+    /// The body of a request is arriving. It must be complete at some time. Afterwards
+    /// the connection may have to end.
+    body: Option<(Then, u64)>,
     answer: Option<Outgoing>,
 }
 
@@ -79,6 +85,8 @@ struct Outgoing {
     body: Vec<u8>,
     sent: usize,
     then: Then,
+    /// It must have been taken by then.
+    until_ms: u64,
 }
 
 /// What follows an answer.
@@ -90,12 +98,13 @@ enum Then {
 }
 
 impl Outgoing {
-    fn new(answer: Answer, then: Then) -> Self {
+    fn new(now_ms: u64, answer: Answer, then: Then) -> Self {
         Self {
             head: answer.head(then == Then::Close),
             body: answer.body,
             sent: 0,
             then,
+            until_ms: now_ms.saturating_add(ANSWER_MS),
         }
     }
 
@@ -183,6 +192,12 @@ impl<const N: usize> Server<N> {
             answer: None,
         });
         Some(self.last_id)
+    }
+
+    /// Where bodies arrive.
+    #[cfg(test)]
+    pub fn buffer(&self) -> &[u8] {
+        &self.work.buffer
     }
 
     fn session(&self, id: u32) -> Option<&Session> {
@@ -353,7 +368,7 @@ impl<const N: usize> Server<N> {
         let session = self.sessions.iter_mut().flatten().find(|s| s.id == id)?;
         if let Some(step) = session.send(out)? {
             if session.rank > Rank::New {
-                session.deadline_ms = now_ms.saturating_add(IDLE_MS);
+                session.prolong(now_ms);
             }
             return Some(step);
         }
@@ -380,7 +395,7 @@ impl<const N: usize> Server<N> {
                 Role::Admin => Rank::Essential,
             };
             if used > 0 {
-                session.deadline_ms = now_ms.saturating_add(IDLE_MS);
+                session.prolong(now_ms);
             }
             let limit = match who.role {
                 Role::Read => ANSWERS_MAX / 2,
@@ -410,6 +425,14 @@ impl<const N: usize> Server<N> {
 }
 
 impl Session {
+    /// The client is still there. What he is doing has to end all the same.
+    fn prolong(&mut self, now_ms: u64) {
+        let body = self.body.map(|(_, until)| until);
+        let answer = self.answer.as_ref().map(|a| a.until_ms);
+        let ends = body.into_iter().chain(answer);
+        self.deadline_ms = ends.fold(now_ms.saturating_add(IDLE_MS), u64::min);
+    }
+
     fn has_output(&self) -> bool {
         !self.records.is_empty() || self.answer.is_some()
     }
@@ -459,7 +482,13 @@ impl Session {
         work: &mut Work,
         router: &mut impl Router,
     ) {
-        let (result, then) = if let Some(then) = self.body {
+        let now_ms = context.now_ms;
+        let (result, then) = if let Some((then, _)) = self.body {
+            // His role may be another one since the request began.
+            if context.who.role < Role::Admin {
+                work.disconnect(context.client);
+                return self.refuse(now_ms, &Refusal::Denied, Then::Close);
+            }
             (work.receive(context, data, router), then)
         } else {
             self.head.extend_from_slice(data);
@@ -469,29 +498,34 @@ impl Session {
                 if head.len() < MAX_HEAD {
                     self.head = head;
                 } else {
-                    self.refuse(&Refusal::LongHead, Then::Close);
+                    self.refuse(now_ms, &Refusal::LongHead, Then::Close);
                 }
                 return;
             };
             let (request, length, waits, then) = match admit(head, rest, context.who.role, is_host)
             {
                 Ok(admitted) => admitted,
-                Err((refusal, then)) => return self.refuse(&refusal, then),
+                Err((refusal, then)) => return self.refuse(now_ms, &refusal, then),
             };
             if let Some(change) = request.change() {
                 router.log(format_args!("{} asks to {change}", context.who.name));
             }
             if request.has_body() {
                 if let Err(refusal) = work.begin(context.client, &request, length) {
-                    return self.refuse(&refusal, Then::Close);
+                    return self.refuse(now_ms, &refusal, Then::Close);
                 }
-                self.body = Some(then);
+                let time = match request {
+                    Request::Install { .. } => IMAGE_MS,
+                    _ => BODY_MS,
+                };
+                self.body = Some((then, now_ms.saturating_add(time)));
                 if waits && rest.is_empty() {
                     self.answer = Some(Outgoing {
                         head: CONTINUE.to_vec(),
                         body: Vec::new(),
                         sent: 0,
                         then: Then::Next,
+                        until_ms: now_ms.saturating_add(ANSWER_MS),
                     });
                     return;
                 }
@@ -509,21 +543,21 @@ impl Session {
         match result {
             Ok(Some(answer)) => {
                 self.body = None;
-                self.answer = Some(Outgoing::new(answer, then));
+                self.answer = Some(Outgoing::new(now_ms, answer, then));
             }
             Ok(None) => {}
             // More of the body may follow, which nobody would read.
-            Err(refusal) if self.body.is_some() => self.refuse(&refusal, Then::Close),
-            Err(refusal) => self.refuse(&refusal, then),
+            Err(refusal) if self.body.is_some() => self.refuse(now_ms, &refusal, Then::Close),
+            Err(refusal) => self.refuse(now_ms, &refusal, then),
         }
     }
 
-    fn refuse(&mut self, refusal: &Refusal, then: Then) {
+    fn refuse(&mut self, now_ms: u64, refusal: &Refusal, then: Then) {
         let mut error = alloc::string::String::new();
         let _ = core::fmt::write(&mut error, format_args!("{refusal}"));
         let answer = Answer::json(refusal.code(), &Problem { error });
         self.body = None;
-        self.answer = Some(Outgoing::new(answer, then));
+        self.answer = Some(Outgoing::new(now_ms, answer, then));
     }
 }
 

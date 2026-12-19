@@ -879,3 +879,57 @@ fn no_key_stays_in_the_buffers() {
     assert_eq!(storage.secrets(), Secrets::Stored);
     assert_eq!(storage.area_block, [0; BLOCK]);
 }
+
+/// Changes at any time, also right after a start that found two different copies, and
+/// power that fails at any time. A key that was reported as stored never gets lost, and
+/// one that was reported as gone never returns.
+#[test]
+fn many_changes_and_losses_of_power_keep_what_was_reported() {
+    let mut state = 7u32;
+    let mut random = |below: u32| {
+        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (state >> 8) % below
+    };
+    let disk = installed();
+    let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().preshared;
+    for i in region.first..region.first + region.blocks {
+        disk.0.borrow_mut().blocks[i as usize] = [0; BLOCK];
+    }
+    // What may be found: the last one that was reported, and all since then.
+    let mut possible: Vec<Option<[u8; keyring::SIZE]>> = vec![None];
+    let (mut cuts, mut reports) = (0, 0);
+    for _ in 0..3000 {
+        let mut storage = open(&disk, Some(A));
+        let found = storage
+            .read(Area::Preshared)
+            .map(|r| *r.as_array().unwrap());
+        assert!(possible.contains(&found));
+        assert_ne!(storage.preshared(), Secrets::Damaged);
+        possible = vec![found];
+        disk.set_power(random(40));
+        for _ in 0..random(4) {
+            let new = ring(&[("a", 1 + random(200) as u8), ("b", 1 + random(200) as u8)]);
+            if storage.change_preshared(&new, false).is_ok() {
+                possible.push(Some(new));
+            }
+            let mut now = 0;
+            if random(3) > 0 {
+                run(&mut storage, &disk, &mut now);
+            } else {
+                for _ in 0..random(30) {
+                    storage.poll(now);
+                    now += 50;
+                }
+            }
+            if storage.preshared() == Secrets::Stored && possible.len() > 1 {
+                possible = vec![Some(
+                    *storage.read(Area::Preshared).unwrap().as_array().unwrap(),
+                )];
+                reports += 1;
+            }
+        }
+        cuts += u32::from(disk.is_off());
+        disk.restart(if random(2) == 0 { Cut::Kept } else { Cut::Lost });
+    }
+    assert!(cuts > 100 && reports > 100, "{cuts} {reports}");
+}
