@@ -20,11 +20,17 @@ host=$(rustc -vV | sed -n 's/^host: //p')
 objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
 # Its own folder, so that other builds do not have to wait.
 export CARGO_TARGET_DIR=target/loader
+# Tests build this at the same time. One after the other, and each file appears complete.
+mkdir -p target
+exec 9> target/build-loader.lock
+flock 9
 cargo build --release -p loader --target "$target" --features "$features"
 programs="loader testsystem ramboot disktest"
 [[ "$features" != *write* ]] || programs+=" writetest"
 for name in $programs; do
-  cp "$CARGO_TARGET_DIR/$target/release/$name" "target/$name-$p.elf"
-  "$objcopy" -O binary "target/$name-$p.elf" "target/$name-$p.bin"
+  cp "$CARGO_TARGET_DIR/$target/release/$name" "target/$name-$p.elf.new"
+  "$objcopy" -O binary "target/$name-$p.elf.new" "target/$name-$p.bin.new"
+  mv "target/$name-$p.elf.new" "target/$name-$p.elf"
+  mv "target/$name-$p.bin.new" "target/$name-$p.bin"
   stat -c '%n %s bytes' "target/$name-$p.bin"
 done
