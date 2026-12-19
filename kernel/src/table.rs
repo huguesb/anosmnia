@@ -1,48 +1,89 @@
-//! The services of the router. (For now only the two demonstration services.)
+//! The services of the router.
 
-use super::{Filter, Net, Port, QueueSpec, Service, service_image};
+use super::{Endpoint, Net, Port, QueueSpec, Service, service_image};
 
-const DEMO_IN: usize = 0;
-const DEMO_OUT: usize = 1;
+const TUNNEL_REPORTS: usize = 0;
+const HANDSHAKES_IN: usize = 1;
+const HANDSHAKES_OUT: usize = 2;
+const LOOKUP_IN: usize = 3;
+const LOOKUP_OUT: usize = 4;
+const DNS_IN: usize = 5;
+const DNS_OUT: usize = 6;
+
+/// Where answers to peer lookups arrive.
+const LOOKUP: Endpoint = Endpoint::Udp(5454);
+/// Room for handshake and lookup messages, with their headers.
+const SMALL: usize = 256;
+
+const fn queue(slots: usize, size: usize, net: Net) -> QueueSpec {
+    QueueSpec {
+        slots,
+        size,
+        net: Some(net),
+    }
+}
 
 pub const QUEUES: &[QueueSpec] = &[
-    QueueSpec {
-        slots: 32,
-        size: 1514,
-        net: Some(Net::From {
-            dev: 0,
-            filter: Filter::EtherType(0x88b5), // reserved for local experiments
-        }),
-    },
-    QueueSpec {
-        slots: 32,
-        size: 1514,
-        net: Some(Net::To {
-            dev: 0,
-            per_second: 10_000,
-        }),
-    },
+    queue(8, wg::REPORT_LEN, Net::Reports),
+    queue(64, SMALL, Net::Receive(Endpoint::Tunnel)),
+    queue(
+        16,
+        SMALL,
+        Net::Send {
+            from: Endpoint::Tunnel,
+            per_second: 1_000,
+        },
+    ),
+    queue(4, SMALL, Net::Receive(LOOKUP)),
+    queue(
+        4,
+        SMALL,
+        Net::Send {
+            from: LOOKUP,
+            per_second: 10,
+        },
+    ),
+    queue(16, 600, Net::Receive(Endpoint::Udp(53))),
+    queue(
+        16,
+        600,
+        Net::Send {
+            from: Endpoint::Udp(53),
+            per_second: 1_000,
+        },
+    ),
 ];
 
 pub const SERVICES: &[Service] = &[
+    // Stands in for the DHCP client and the DNS server.
     Service {
-        name: "ticker",
-        image: service_image!("ticker"),
+        name: "standin",
+        image: service_image!("standin"),
         arg: 0,
         ram: 16 << 10,
         stack: 16 << 10,
         cpu_us: 5_000,
         reboot: false,
-        ports: &[],
+        lease: true,
+        tunnel: false,
+        ports: &[Port::Recv(DNS_IN), Port::Send(DNS_OUT)],
     },
     Service {
-        name: "echo",
-        image: service_image!("echo"),
+        name: "tunnel",
+        image: service_image!("tunnel"),
         arg: 0,
-        ram: 64 << 10,
-        stack: 16 << 10,
-        cpu_us: 20_000,
+        ram: 128 << 10,
+        stack: 256 << 10,
+        cpu_us: 30_000,
         reboot: false,
-        ports: &[Port::Recv(DEMO_IN), Port::Send(DEMO_OUT)],
+        lease: false,
+        tunnel: true,
+        ports: &[
+            Port::Recv(TUNNEL_REPORTS),
+            Port::Recv(HANDSHAKES_IN),
+            Port::Send(HANDSHAKES_OUT),
+            Port::Recv(LOOKUP_IN),
+            Port::Send(LOOKUP_OUT),
+        ],
     },
 ];

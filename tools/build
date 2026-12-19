@@ -2,6 +2,11 @@
 # Build the services and the kernel for one platform:
 #   tools/build omnia|virt [selftest]
 # RELEASE=1 leaves out development aids (restart on console input).
+# For now the image contains the configuration. Set these, or the router stays
+# idle; they do not apply to selftest:
+#   CONFIG=FILE.toml    see crates/config
+#   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
+#   WAN=ADDRESS/PREFIX,GATEWAY
 # Produces target/kernel-<platform>[-selftest].{elf,bin}
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
@@ -11,10 +16,12 @@ target=armv7a-none-eabi
 features="$p"
 [ -n "${RELEASE:-}" ] || features+=",dev"
 name="kernel-$p"
-packages=(selftest) # add the packages of real services here
+packages=(standin tunnel) # add the packages of real services here
 case "${2:-}" in
   "") ;;
-  selftest) features+=",selftest"; name+=-selftest ;;
+  selftest)
+    features+=",selftest"; name+=-selftest; packages=(selftest)
+    unset CONFIG TUNNEL_KEY WAN ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 
@@ -24,6 +31,18 @@ objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
 # Each service becomes a flat file, which the kernel's service table includes.
 export SERVICE_DIR="$PWD/target/services"
 mkdir -p "$SERVICE_DIR"
+export BUILD_TIME=$(date +%s)
+: >"$SERVICE_DIR/config.bin"
+(umask 077; if [ -n "${TUNNEL_KEY:-}" ]; then base64 -d "$TUNNEL_KEY"; fi >"$SERVICE_DIR/tunnel.key")
+if [ -n "${CONFIG:-}" ]; then
+  cargo run -q --release -p config --example pack -- "$CONFIG" "$SERVICE_DIR/config.bin"
+fi
+if [[ "${WAN:-}" =~ ^([0-9.]+)/([0-9]+),([0-9.]+)$ ]]; then
+  octets="${BASH_REMATCH[1]}.${BASH_REMATCH[3]}.${BASH_REMATCH[2]}"
+  printf "$(printf '\\x%02x' ${octets//./ })"
+elif [ -n "${WAN:-}" ]; then
+  echo "WAN: expected ADDRESS/PREFIX,GATEWAY" >&2; exit 2
+fi >"$SERVICE_DIR/wan.bin"
 for package in "${packages[@]}"; do
   cargo build --release -p "$package" --target "$target"
   # A package has one program (src/main.rs) or several (src/bin/NAME.rs).

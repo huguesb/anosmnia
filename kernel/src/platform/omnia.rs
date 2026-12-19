@@ -8,16 +8,18 @@ use arch_armv7::gic::Gic;
 use arch_armv7::{cpu, read, write};
 use core::mem::MaybeUninit;
 use hal::{Buf, NetDev};
+use plat_omnia::i2c::I2c;
 use plat_omnia::link::Link;
 use plat_omnia::mbus::{self, DmaWindows};
 use plat_omnia::mdio::Mdio;
 use plat_omnia::mvneta::{Mvneta, Port, Rings};
-use plat_omnia::{dt, phy, switch::Switch};
+use plat_omnia::{dt, mcu, phy, switch::Switch};
 
 pub const NAME: &str = "omnia";
 
 const L2_CACHE: usize = 0xf100_8000; // PL310
 const PERIPH: usize = 0xf100_c000; // Cortex-A9 private peripherals
+const I2C: usize = 0xf101_1000;
 const UART0: usize = 0xf101_2000; // 16550, 4-byte stride, baud set by U-Boot
 const SYSTEM: usize = 0xf101_8000;
 const TIMERS: usize = 0xf102_0000; // also watchdog and CPU reset
@@ -28,6 +30,7 @@ const MDIO: usize = 0xf107_2000;
 pub const DEVICES: &[(usize, usize)] = &[
     (L2_CACHE, 0x1000),
     (PERIPH, 0x2000),
+    (I2C, 0x1000),
     (UART0, 0x1000),
     (SYSTEM, 0x1000),
     (TIMERS, 0x1000),
@@ -66,6 +69,16 @@ pub fn timer_start(us: u64) {
 
 pub fn timer_stop() {
     A9.disarm();
+}
+
+/// Random bytes of the board's microcontroller.
+pub const SEED_LEN: usize = 64;
+
+pub fn entropy(out: &mut [u8; SEED_LEN]) -> bool {
+    // SAFETY: mapped strongly ordered as part of DEVICES, and only used here,
+    // by the first core.
+    let mut i2c = unsafe { I2c::new() };
+    mcu::entropy(&mut i2c, out).is_ok()
 }
 
 pub fn uart_write(bytes: &[u8]) -> usize {

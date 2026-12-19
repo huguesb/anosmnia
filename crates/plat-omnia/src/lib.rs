@@ -18,8 +18,10 @@
 
 pub mod dt;
 pub mod emmc;
+pub mod i2c;
 pub mod link;
 pub mod mbus;
+pub mod mcu;
 pub mod mdio;
 mod mmio;
 pub mod mvneta;

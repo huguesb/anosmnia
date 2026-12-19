@@ -15,10 +15,20 @@ selftest = []
 
 [dependencies]
 abi = { path = "../crates/abi" }
+aead = { package = "omnia-aead", path = "../crates/aead" }
 arch-armv7 = { path = "../crates/arch-armv7" }
+config = { path = "../crates/config" }
 fdt = { path = "../crates/fdt" }
+fw = { path = "../crates/fw" }
 hal = { path = "../crates/hal" }
+heapless = { version = "0.9", default-features = false }
+noise = { path = "../crates/noise" }
 plat-omnia = { path = "../crates/plat-omnia", optional = true }
+route = { path = "../crates/route" }
+router = { path = "../crates/router" }
+wg = { path = "../crates/wg" }
+wire = { path = "../crates/wire" }
+zeroize = { version = "1", default-features = false }
 
 [lints]
 workspace = true

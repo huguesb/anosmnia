@@ -1,0 +1,17 @@
+[package]
+name = "standin"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+wire = { path = "../../crates/wire" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "standin"
+test = false
+bench = false

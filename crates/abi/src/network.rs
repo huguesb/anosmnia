@@ -1,0 +1,155 @@
+//! What the kernel and services tell each other about the network and about
+//! services, as bytes.
+
+use core::net::Ipv4Addr;
+
+/// Where a packet came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[allow(missing_docs)]
+pub enum Interface {
+    Wan = 0,
+    Lan = 1,
+    /// The tunnel to the hub.
+    Hub = 2,
+    /// The tunnel to the other site.
+    Site = 3,
+}
+
+impl Interface {
+    /// From the first byte of a received message.
+    pub fn from_number(n: u8) -> Option<Self> {
+        [Self::Wan, Self::Lan, Self::Hub, Self::Site]
+            .into_iter()
+            .find(|i| *i as u8 == n)
+    }
+}
+
+/// The WAN address, as assigned by the ISP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(missing_docs)]
+pub struct Lease {
+    pub address: Ipv4Addr,
+    /// Length of the subnet's prefix.
+    pub prefix: u8,
+    pub gateway: Ipv4Addr,
+}
+
+impl Lease {
+    /// Length of the encoded form.
+    pub const LEN: usize = 9;
+
+    /// Address, gateway, prefix length.
+    pub fn encode(&self) -> [u8; Self::LEN] {
+        let mut out = [0; Self::LEN];
+        out[..4].copy_from_slice(&self.address.octets());
+        out[4..8].copy_from_slice(&self.gateway.octets());
+        out[8] = self.prefix;
+        out
+    }
+
+    /// The reverse. It does not check whether the values make sense.
+    pub fn decode(b: &[u8; Self::LEN]) -> Self {
+        Self {
+            address: Ipv4Addr::new(b[0], b[1], b[2], b[3]),
+            gateway: Ipv4Addr::new(b[4], b[5], b[6], b[7]),
+            prefix: b[8],
+        }
+    }
+}
+
+/// Length of an encoded [`Network`].
+pub const NETWORK_LEN: usize = 12;
+
+/// State of the network.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    /// Whether the cable of the WAN port is connected.
+    pub wan_link: bool,
+    /// The same for the way to the LAN switch.
+    pub lan_link: bool,
+    /// The address in use, if there is one.
+    pub lease: Option<Lease>,
+}
+
+impl Network {
+    /// Flags, two zero bytes, the lease.
+    pub fn encode(&self) -> [u8; NETWORK_LEN] {
+        let mut out = [0; NETWORK_LEN];
+        out[0] = u8::from(self.wan_link)
+            | u8::from(self.lan_link) << 1
+            | u8::from(self.lease.is_some()) << 2;
+        if let Some(lease) = self.lease {
+            out[3..].copy_from_slice(&lease.encode());
+        }
+        out
+    }
+
+    /// The reverse.
+    pub fn decode(b: &[u8; NETWORK_LEN]) -> Self {
+        let mut lease = [0; Lease::LEN];
+        lease.copy_from_slice(&b[3..]);
+        Self {
+            wan_link: b[0] & 1 != 0,
+            lan_link: b[0] & 2 != 0,
+            lease: (b[0] & 4 != 0).then(|| Lease::decode(&lease)),
+        }
+    }
+}
+
+/// Length of an encoded [`ServiceStatus`].
+pub const SERVICE_LEN: usize = 28;
+
+/// What a service is doing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ServiceState {
+    /// It runs, or waits for something to do.
+    Running = 0,
+    /// It failed and will be started again.
+    Failed = 1,
+    /// Its program cannot run.
+    Unusable = 2,
+}
+
+/// State of one service.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ServiceStatus {
+    /// Padded with zeros; long names are cut off.
+    pub name: [u8; 16],
+    /// What it is doing now.
+    pub state: ServiceState,
+    /// Failures since boot.
+    pub failures: u32,
+    /// Seconds since it was last started.
+    pub running_secs: u32,
+}
+
+impl ServiceStatus {
+    /// Name, state, three zero bytes, and the numbers with the low byte first.
+    pub fn encode(&self) -> [u8; SERVICE_LEN] {
+        let mut out = [0; SERVICE_LEN];
+        out[..16].copy_from_slice(&self.name);
+        out[16] = self.state as u8;
+        out[20..24].copy_from_slice(&self.failures.to_le_bytes());
+        out[24..].copy_from_slice(&self.running_secs.to_le_bytes());
+        out
+    }
+
+    /// The reverse.
+    pub fn decode(b: &[u8; SERVICE_LEN]) -> Self {
+        let mut name = [0; 16];
+        name.copy_from_slice(&b[..16]);
+        let word = |at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+        Self {
+            name,
+            state: match b[16] {
+                0 => ServiceState::Running,
+                1 => ServiceState::Failed,
+                _ => ServiceState::Unusable,
+            },
+            failures: word(20),
+            running_secs: word(24),
+        }
+    }
+}

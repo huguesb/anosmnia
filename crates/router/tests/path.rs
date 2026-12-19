@@ -633,6 +633,27 @@ fn a_peer_only_sends_from_its_own_addresses() {
 }
 
 #[test]
+fn services_only_send_from_our_own_addresses() {
+    let mut a = site(1);
+    for (from, ok) in [
+        ("0.0.0.0", true),
+        ("10.1.0.1", true),
+        (HOST, false),
+        (REMOTE, false),
+    ] {
+        a.send(&udp(
+            &format!("{from}:53"),
+            &format!("{NAS}:5000"),
+            b"answer",
+        ));
+        if ok {
+            a.output(LAN);
+        }
+        a.silent();
+    }
+}
+
+#[test]
 fn an_endpoint_inside_the_tunnel_goes_nowhere() {
     let mut a = site(1);
     a.install(

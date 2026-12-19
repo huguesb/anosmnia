@@ -267,7 +267,8 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         let mut ip = Ipv4Mut::parse(packet)?;
         let (src, dst, proto) = (ip.view().src(), ip.view().dst(), ip.view().proto());
         if !src.is_unspecified() {
-            return Some(());
+            // Nobody else's address.
+            return self.addrs.contains(&Some(src)).then_some(());
         }
         let hop = self.fw.routes().lookup(dst)?.hop(dst)?;
         let new = (*self.addrs.get(usize::from(hop.iface.0))?)?;

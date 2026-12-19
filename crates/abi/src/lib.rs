@@ -94,6 +94,51 @@
 //! | [`sys::RECV`] | port, buffer, capacity | length, `Empty` or `TooLong` |
 //! | [`sys::EXIT`] | reason text, length | does not return |
 //! | [`sys::REBOOT`] | | does not return; needs permission |
+//! | [`sys::RANDOM`] | buffer, length up to [`MAX_RANDOM`] | 0 or `Unavailable` |
+//! | [`sys::SET_LEASE`] | [`Lease`] or null, length | 0 or `Refused`; needs permission |
+//! | [`sys::NETWORK`] | buffer of [`NETWORK_LEN`] bytes, length | 0 |
+//! | [`sys::SERVICE`] | number, buffer of [`SERVICE_LEN`] bytes, length | 0, or `Empty` if there is no such service |
+//! | [`sys::TUNNEL_COMMAND`] | encoded `wg::Command`, length | 0, `Refused` or `Unavailable`; needs permission |
+//! | [`sys::TUNNEL_REPORT`] | peer, buffer, length | 0, `Empty` if there is no such peer; needs permission |
+//!
+//! # Randomness
+//!
+//! [`random`] gives bytes fit for keys. The kernel seeds a ChaCha20 generator
+//! once at boot: on the Omnia with 64 bytes from the hardware generator of the
+//! board's microcontroller, in QEMU with the seed that QEMU takes from its host
+//! and puts into the device tree. The generator replaces its key after every
+//! call, so earlier output cannot be computed from its state. Without a seed
+//! every call returns `Unavailable`, until the next boot: there is no weaker
+//! source to fall back to.
+//!
+//! # Network
+//!
+//! A service sees the network through queues, in one of two forms.
+//!
+//! *Packets* go through the router like everyone's: firewall, routes, tunnels.
+//! The kernel's table names the protocol and port that belong to the service.
+//! A message received is one byte with the interface it came from (see
+//! [`Interface`]), three zero bytes, then an unfragmented IPv4 packet. A message
+//! sent is just an IPv4 packet from that port. With the source address 0.0.0.0,
+//! the kernel fills in the address of the interface that the packet leaves
+//! through.
+//!
+//! *Frames* go straight to and from one Ethernet device, past the router. They
+//! are for what comes before addresses, such as DHCP.
+//!
+//! The service that is entitled to it, the DHCP client, reports the WAN address
+//! with [`set_lease`]. It stays in use when that service fails, until another
+//! call changes it.
+//!
+//! # WireGuard
+//!
+//! Handshakes and long-term keys belong to the tunnel service, data packets to
+//! the kernel; crate `wg` describes the split. The kernel checks each command
+//! and carries it out before [`tunnel_command`] returns, so a packet sent after
+//! that cannot overtake the session it belongs to. Commands are not queued,
+//! which leaves no copies of keys behind. Reports that need attention arrive on
+//! a queue; [`tunnel_report`] reads the state of a peer at any time, which is
+//! how a restarted service picks up where the last one stopped.
 #![no_std]
 #![warn(clippy::undocumented_unsafe_blocks, missing_docs)]
 
@@ -107,6 +152,12 @@ pub mod sys {
     pub const RECV: u32 = 4;
     pub const EXIT: u32 = 5;
     pub const REBOOT: u32 = 6;
+    pub const RANDOM: u32 = 7;
+    pub const SET_LEASE: u32 = 8;
+    pub const NETWORK: u32 = 9;
+    pub const SERVICE: u32 = 10;
+    pub const TUNNEL_COMMAND: u32 = 11;
+    pub const TUNNEL_REPORT: u32 = 12;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -120,7 +171,22 @@ pub enum Error {
     /// Sending: the message exceeds the queue's slot size and was not sent.
     /// Receiving: it exceeds the buffer, and was dropped.
     TooLong = -3,
+    /// The kernel lacks what this needs: a source of randomness, or a
+    /// configuration with tunnels.
+    Unavailable = -4,
+    /// The kernel cannot use these values.
+    Refused = -5,
 }
+
+mod network;
+pub use network::{
+    Interface, Lease, NETWORK_LEN, Network, SERVICE_LEN, ServiceState, ServiceStatus,
+};
+
+/// Bytes in front of a received packet.
+pub const PACKET_HEADER: usize = 4;
+/// Most bytes that one call for randomness returns.
+pub const MAX_RANDOM: usize = 256;
 
 /// Longest log line; the rest is cut off.
 pub const MAX_LOG: usize = 200;

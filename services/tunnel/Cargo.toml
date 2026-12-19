@@ -1,0 +1,20 @@
+[package]
+name = "tunnel"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+config = { path = "../../crates/config" }
+peerlookup = { path = "../../crates/peerlookup" }
+wg = { path = "../../crates/wg" }
+wire = { path = "../../crates/wire" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "tunnel"
+test = false
+bench = false

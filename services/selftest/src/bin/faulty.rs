@@ -148,6 +148,10 @@ fn main(env: Env) -> ! {
                 abi::wait(3, None);
             }
         }
+        26 => syscall(abi::sys::SET_LEASE, [0; 3]),
+        27 => syscall(abi::sys::TUNNEL_COMMAND, [main as *const () as u32, 96, 0]),
+        // Have the kernel write random bytes to our own text.
+        28 => syscall(abi::sys::RANDOM, [main as *const () as u32, 16, 0]),
         n => panic!("unknown mode {n}"),
     }
     panic!("mode {} was not stopped", env.arg)

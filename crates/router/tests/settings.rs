@@ -146,3 +146,22 @@ fn shaping_classes_have_priorities_and_shares() {
     let first = s.policy.rules[0];
     assert_eq!((first.class, first.action), (Some(1), None));
 }
+
+#[test]
+fn the_isp_cannot_take_over_our_networks() {
+    let s = translate(&ingress()).unwrap();
+    let lease = |address: &str, prefix, gateway: &str| router::Lease {
+        address: address.parse().unwrap(),
+        prefix,
+        gateway: gateway.parse().unwrap(),
+    };
+    assert!(s.allows(&lease("198.51.100.10", 24, "198.51.100.1")));
+    assert!(s.allows(&lease("192.168.1.10", 24, "192.168.1.1")));
+    // Our LAN, a part of it, the other site, a tunnel, and all of them.
+    assert!(!s.allows(&lease("10.1.0.77", 24, "10.1.0.78")));
+    assert!(!s.allows(&lease("10.1.0.130", 25, "10.1.0.129")));
+    assert!(!s.allows(&lease("10.2.0.9", 24, "10.2.0.1")));
+    assert!(!s.allows(&lease("10.99.0.9", 28, "10.99.0.10")));
+    assert!(!s.allows(&lease("10.200.0.9", 8, "10.200.0.1")));
+    assert!(!s.allows(&lease("198.51.100.10", 24, "192.0.2.1")));
+}

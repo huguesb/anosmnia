@@ -4,18 +4,24 @@
 //! else as part of the first core's event loop. A `Host` is the first core's
 //! end. The two exchange packet buffers through a pair of queues.
 
+use crate::path::{self, Path, Tunnels};
 use crate::platform::{self, GIC, NetDevice};
 use crate::queue::Queue;
-use crate::services::{Net, QUEUES};
+use crate::services::{Endpoint, Net, QUEUES};
 use crate::sync::{Lock, Once};
+use abi::{Error, PACKET_HEADER};
 use arch_armv7::cpu;
+use core::net::SocketAddrV4;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
 use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc};
+use heapless::Vec;
+use route::Iface;
+use router::{Io, Lease, PEERS, Settings};
+use wire::ipv4::Ipv4;
 
 pub const DEVICES: usize = 2;
-/// Fills the receive rings of both devices four times over. Four times their
-/// total size is also what link.ld aligns them to: 8 MiB.
-pub const BUFFERS: usize = 4096;
+/// Their total size is also what link.ld aligns them to: 16 MiB.
+pub const BUFFERS: usize = 8192;
 /// Buffers that received frames cannot use up, so that sending still works.
 pub const RESERVE: usize = 64;
 const BATCH: usize = 32;
@@ -23,6 +29,10 @@ const BATCH: usize = 32;
 /// instead of being interrupted for each.
 const POLL_US: u64 = 250;
 const LINK_CHECK_US: u64 = 200_000;
+/// The timers of the tunnels are looked at this often, and when traffic waits
+/// for one of them, not more often than this.
+const TUNNEL_US: u64 = 250_000;
+const TUNNEL_SOON_US: u64 = 10_000;
 
 /// Transmit slots of a device that services leave free for forwarded traffic.
 const FORWARD_SLOTS: usize = 32;
@@ -33,16 +43,24 @@ const BURST: u64 = 32;
 const MAX_IDLE_INTERRUPTS: u32 = 1000;
 
 const RING: usize = 256;
-/// A frame, with the number of the device it goes to or the queue it is for.
-type Item = (usize, Buf);
-type Ring = Spsc<Item, RING>;
+/// A message, with the number of the queue it is for.
+type Incoming = (usize, Buf);
+
+enum Outgoing {
+    /// For a device, past the router.
+    Frame(usize, Buf),
+    /// From one of the services, through the router.
+    Packet(Buf),
+    /// A WireGuard message to a peer.
+    Sealed(Buf, SocketAddrV4),
+}
 
 /// The place of each queue's share of the ring to the first core, so that a
 /// flood for one service cannot push out frames for another.
 const SHARE: usize = {
     let (mut n, mut i) = (0, 0);
     while i < QUEUES.len() {
-        n += matches!(QUEUES[i].net, Some(Net::From { .. })) as usize;
+        n += matches!(QUEUES[i].net, Some(Net::From { .. } | Net::Receive(_))) as usize;
         i += 1;
     }
     match RING.checked_div(n) {
@@ -50,24 +68,40 @@ const SHARE: usize = {
         None => RING,
     }
 };
+/// Where the tunnel service gets its reports.
+const REPORTS: Option<usize> = {
+    let mut i = 0;
+    while i < QUEUES.len() && !matches!(QUEUES[i].net, Some(Net::Reports)) {
+        i += 1;
+    }
+    if i < QUEUES.len() { Some(i) } else { None }
+};
 /// Frames in the ring to the first core, by queue.
 static UNDERWAY: [AtomicUsize; QUEUES.len()] = [const { AtomicUsize::new(0) }; QUEUES.len()];
 
 // Even if every place that can hold buffers is full, there are some to receive
 // with. No service or idle link can use them all.
-const _: () = assert!(DEVICES * (512 + 512) + 2 * RING + RESERVE + 1024 <= BUFFERS);
+const _: () =
+    assert!(DEVICES * (512 + 512) + 2 * RING + RESERVE + path::MAX_HELD + 1024 <= BUFFERS);
 
 #[unsafe(link_section = ".dma.pool")]
 static MEMORY: PoolMemory<BUFFERS> = PoolMemory::new();
 // SAFETY: this is the only pool using this memory.
 pub static POOL: Pool<BUFFERS> = unsafe { Pool::new(&MEMORY) };
-static TO_HOST: Once<Ring> = Once::new(Spsc::new());
-static FROM_HOST: Once<Ring> = Once::new(Spsc::new());
+static TO_HOST: Once<Spsc<Incoming, RING>> = Once::new(Spsc::new());
+static FROM_HOST: Once<Spsc<Outgoing, RING>> = Once::new(Spsc::new());
 
 /// Where the second core picks up its work.
 static HANDOVER: Lock<Option<Forwarder>> = Lock::new(None);
 /// Set while the first core polls and needs no interrupt.
 static HOST_POLLS: AtomicBool = AtomicBool::new(false);
+/// The WAN address in use.
+static LEASE: Lock<Option<Lease>> = Lock::new(None);
+/// Tells the forwarder that there is a new address or tunnel session.
+static NEWS: AtomicBool = AtomicBool::new(false);
+/// Tells the first core that traffic waits for a tunnel.
+static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
+static LINKS: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES];
 /// Counts rounds of the second core.
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
@@ -84,61 +118,158 @@ pub fn receive_buffer() -> Option<Buf> {
 }
 
 pub struct Forwarder {
-    devices: [Option<NetDevice>; DEVICES],
-    links: [bool; DEVICES],
+    ports: Ports,
+    router: Option<&'static mut Path>,
+    /// When the router has something to do, in milliseconds.
+    router_due: u64,
     next_link_check: u64,
     /// Some device has no interrupt, so somebody has to keep looking.
     polled: bool,
     irqs: [Option<u32>; DEVICES],
     monitor: Monitor,
-    to_host: Producer<'static, Item, RING>,
-    from_host: Consumer<'static, Item, RING>,
+    from_host: Consumer<'static, Outgoing, RING>,
+}
+
+/// Where the forwarder's packets go.
+struct Ports {
+    devices: [Option<NetDevice>; DEVICES],
+    links: [bool; DEVICES],
+    to_host: Producer<'static, Incoming, RING>,
+    /// Something is new in `to_host`.
+    delivered: bool,
+    tunnel_port: u16,
+}
+
+impl Ports {
+    /// Pass a message on to the first core, for a queue.
+    fn enqueue(&mut self, q: usize, message: Buf) {
+        if UNDERWAY[q].load(Ordering::Relaxed) < SHARE {
+            UNDERWAY[q].fetch_add(1, Ordering::Relaxed);
+            // Cannot be full, since the shares add up to its size.
+            self.delivered |= self.to_host.push((q, message)).is_ok();
+        }
+    }
+
+    /// Transmit a frame if that leaves `reserve` slots of the device free.
+    /// While the link is down or the device busy, it is dropped.
+    fn transmit(&mut self, i: usize, frame: Buf, reserve: usize) {
+        if let Some(Some(device)) = self.devices.get_mut(i)
+            && self.links[i]
+            && (reserve == 0 || device.transmit_room() > reserve)
+        {
+            let _ = device.transmit(frame);
+        }
+    }
+}
+
+impl Io for Ports {
+    fn alloc(&mut self) -> Option<Buf> {
+        POOL.alloc(0)
+    }
+
+    #[inline]
+    fn transmit(&mut self, to: Iface, frame: Buf) {
+        Ports::transmit(self, to.0.into(), frame, 0);
+    }
+
+    fn deliver(&mut self, from: Iface, mut packet: Buf) -> Option<Buf> {
+        // The destination port follows the source port, for UDP and TCP.
+        let found = Ipv4::parse(&packet).and_then(|ip| {
+            let &[_, _, a, b] = ip.payload().first_chunk()?;
+            let (proto, port) = (ip.proto(), u16::from_be_bytes([a, b]));
+            QUEUES.iter().position(|q| match q.net {
+                Some(Net::Receive(at)) => at.is(proto, port, self.tunnel_port),
+                _ => false,
+            })
+        });
+        let Some(q) = found else { return Some(packet) };
+        if packet.grow_front(PACKET_HEADER).is_some() {
+            packet[..PACKET_HEADER].copy_from_slice(&[from.0, 0, 0, 0]);
+            self.enqueue(q, packet);
+        }
+        None
+    }
+
+    fn tunnel_wanted(&mut self) {
+        if !TUNNEL_WANTED.swap(true, Ordering::Relaxed) {
+            GIC.wake(0);
+        }
+    }
 }
 
 impl Forwarder {
     /// Handle up to a batch of frames per direction and device. Returns whether
     /// there was anything to do.
     fn poll(&mut self) -> bool {
+        let now_us = platform::now_us();
+        let now = now_us / 1000;
         let mut busy = false;
-        let mut delivered = false;
-        self.check_links();
+        self.check_links(now_us);
         #[cfg(feature = "selftest")]
-        crate::selftest::break_device(&mut self.devices);
-        for (i, device) in self.devices.iter_mut().enumerate() {
-            let Some(device) = device else { continue };
-            device.ack_interrupt();
-            let received = device.receive(BATCH, |frame| {
-                if let Some(q) = receiver(i, &frame)
-                    && UNDERWAY[q].load(Ordering::Relaxed) < SHARE
-                {
-                    UNDERWAY[q].fetch_add(1, Ordering::Relaxed);
-                    // Cannot be full, since the shares add up to its size.
-                    delivered |= self.to_host.push((q, frame)).is_ok();
+        crate::selftest::break_device(&mut self.ports.devices);
+        if NEWS.swap(false, Ordering::Acquire)
+            && let Some(router) = &mut self.router
+        {
+            router.set_lease(*LEASE.lock());
+            self.router_due = 0;
+        }
+        for i in 0..DEVICES {
+            let mut frames = Vec::<Buf, BATCH>::new();
+            if let Some(device) = &mut self.ports.devices[i] {
+                device.ack_interrupt();
+                let received = device.receive(BATCH, |frame| {
+                    // No more than a batch arrives.
+                    let _ = frames.push(frame);
+                });
+                busy |= received > 0;
+            }
+            for frame in frames {
+                if let Some(q) = receiver(i, &frame) {
+                    self.ports.enqueue(q, frame);
+                } else if let Some(router) = &mut self.router {
+                    router.receive(&mut self.ports, Iface(i as u8), frame, now);
                 }
-            });
-            busy |= received > 0;
+            }
         }
         for _ in 0..BATCH {
-            let Some((i, frame)) = self.from_host.pop() else {
+            let Some(outgoing) = self.from_host.pop() else {
                 break;
             };
             busy = true;
-            // While the link is down or the device busy, the frame is dropped.
-            if let Some(Some(device)) = self.devices.get_mut(i)
-                && self.links[i]
-                && device.transmit_room() > FORWARD_SLOTS
-            {
-                let _ = device.transmit(frame);
+            match (outgoing, &mut self.router) {
+                (Outgoing::Frame(i, frame), _) => self.ports.transmit(i, frame, FORWARD_SLOTS),
+                (Outgoing::Packet(packet), Some(router)) => {
+                    router.send(&mut self.ports, packet, now);
+                }
+                (Outgoing::Sealed(message, to), Some(router)) => {
+                    router.send_sealed(&mut self.ports, message, to, now);
+                }
+                _ => {}
             }
         }
-        self.devices.iter_mut().flatten().for_each(NetDev::flush);
-        if delivered {
+        if let Some(router) = &mut self.router
+            && (busy || self.router_due <= now)
+        {
+            self.router_due = router.poll(&mut self.ports, now);
+        }
+        self.ports
+            .devices
+            .iter_mut()
+            .flatten()
+            .for_each(NetDev::flush);
+        if core::mem::take(&mut self.ports.delivered) {
             fence(Ordering::SeqCst);
             if !HOST_POLLS.load(Ordering::Relaxed) {
                 GIC.wake(0);
             }
         }
         busy
+    }
+
+    /// When to call `poll` at the latest.
+    fn deadline(&self) -> u64 {
+        let router = self.router_due.saturating_mul(1000);
+        self.next_link_check.min(router)
     }
 }
 
@@ -147,7 +278,9 @@ impl Forwarder {
     /// a poll finds nothing to do, so this ends even if one is stuck.
     fn interrupts(&mut self) {
         while let Some(taken) = GIC.take() {
-            if self.irqs.contains(&Some(taken.irq())) {
+            if taken.irq() == platform::TIMER_IRQ {
+                platform::timer_stop();
+            } else if self.irqs.contains(&Some(taken.irq())) {
                 GIC.disable(taken.irq());
                 self.monitor.interrupted = true;
             }
@@ -159,19 +292,20 @@ impl Forwarder {
     fn idle(&mut self) -> bool {
         if !self.polled {
             self.irqs.iter().flatten().for_each(|&i| GIC.enable(i, 1));
+            platform::timer_start(self.deadline().saturating_sub(platform::now_us()));
         }
         !self.polled
     }
 
-    fn check_links(&mut self) {
-        let now = platform::now_us();
+    fn check_links(&mut self, now: u64) {
         if now < self.next_link_check {
             return;
         }
         self.next_link_check = now + LINK_CHECK_US;
-        for (i, device) in self.devices.iter_mut().enumerate() {
+        for (i, device) in self.ports.devices.iter_mut().enumerate() {
             let up = device.as_mut().is_some_and(NetDev::link_up);
-            if core::mem::replace(&mut self.links[i], up) != up {
+            if core::mem::replace(&mut self.ports.links[i], up) != up {
+                LINKS[i].store(up, Ordering::Relaxed);
                 crate::log!("net{i}: link {}", if up { "up" } else { "down" });
             }
         }
@@ -186,6 +320,19 @@ fn receiver(device: usize, frame: &[u8]) -> Option<usize> {
     })
 }
 
+/// Whether a service that owns `endpoint` may send this packet. The router
+/// checks the source address.
+fn is_from(packet: &[u8], endpoint: Endpoint, tunnel_port: u16) -> bool {
+    Ipv4::parse(packet).is_some_and(|ip| {
+        ip.total_len() == packet.len()
+            && !ip.is_fragment()
+            && ip
+                .payload()
+                .first_chunk()
+                .is_some_and(|port| endpoint.is(ip.proto(), u16::from_be_bytes(*port), tunnel_port))
+    })
+}
+
 /// The second core's work. Does not return.
 pub fn run_second_core() -> ! {
     let forwarder = HANDOVER.lock().take();
@@ -195,6 +342,7 @@ pub fn run_second_core() -> ! {
             cpu::wait_for_interrupt();
         }
     };
+    GIC.enable(platform::TIMER_IRQ, 1);
     ROUNDS.store(1, Ordering::Release);
     loop {
         forwarder.interrupts();
@@ -210,8 +358,8 @@ pub fn run_second_core() -> ! {
 }
 
 pub struct Host {
-    to_forwarder: Producer<'static, Item, RING>,
-    from_forwarder: Consumer<'static, Item, RING>,
+    to_forwarder: Producer<'static, Outgoing, RING>,
+    from_forwarder: Consumer<'static, Incoming, RING>,
     /// The devices, if this core has to run them itself.
     local: Option<Forwarder>,
     polled: bool,
@@ -221,6 +369,10 @@ pub struct Host {
     allowances: [Allowance; QUEUES.len()],
     monitor: Monitor,
     last_rounds: u32,
+    settings: Option<&'static Settings>,
+    tunnels: Option<&'static Tunnels>,
+    tunnel_port: u16,
+    tunnels_polled: u64,
 }
 
 /// Notices an interrupt line that stays on although there is nothing to do.
@@ -282,7 +434,7 @@ impl Host {
     ///
     /// # Safety
     /// Must be called once, on the first core, with the final page tables.
-    pub unsafe fn start() -> Self {
+    pub unsafe fn start(settings: Option<&'static Settings>) -> Self {
         // SAFETY: called once.
         let (to_host, from_host) = unsafe {
             POOL.fill();
@@ -308,14 +460,30 @@ impl Host {
             .zip(&irqs)
             .any(|(d, i)| d.is_some() && i.is_none());
 
+        let macs = devices
+            .each_ref()
+            .map(|d| d.as_ref().map_or([0; 6], NetDev::mac));
+        // SAFETY: called once.
+        let made = settings.and_then(|s| unsafe { path::make(s, macs) });
+        let (router, tunnels) = made.unzip();
+        let tunnels = tunnels.flatten();
+        let tunnel_port = settings
+            .and_then(|s| s.tunnel.as_ref())
+            .map_or(0, |t| t.port);
         *HANDOVER.lock() = Some(Forwarder {
-            devices,
-            links: [false; DEVICES],
+            ports: Ports {
+                devices,
+                links: [false; DEVICES],
+                to_host,
+                delivered: false,
+                tunnel_port,
+            },
+            router,
+            router_due: if settings.is_some() { 0 } else { u64::MAX },
             next_link_check: 0,
             polled,
             irqs,
             monitor: Monitor::new(),
-            to_host,
             from_host,
         });
         // SAFETY: the entry point and its stack are reserved for that core.
@@ -342,6 +510,10 @@ impl Host {
             allowances: [Allowance { full_at: 0 }; QUEUES.len()],
             monitor: Monitor::new(),
             last_rounds: 0,
+            settings,
+            tunnels,
+            tunnel_port,
+            tunnels_polled: 0,
         }
     }
 
@@ -359,9 +531,8 @@ impl Host {
     /// Move frames in both directions. Returns when to call this again.
     pub fn poll(&mut self, now: u64, queues: &mut [Queue; QUEUES.len()]) -> u64 {
         let send_again = self.send(queues, now);
-        if let Some(at) = self.next_poll
-            && at <= now
-        {
+        let due = |local: &Option<Forwarder>| local.as_ref().map_or(u64::MAX, Forwarder::deadline);
+        if self.next_poll.is_some_and(|at| at <= now) || due(&self.local) <= now {
             HOST_POLLS.store(true, Ordering::Relaxed);
             let mut busy = self.local.as_mut().is_some_and(Forwarder::poll);
             for _ in 0..BATCH {
@@ -386,7 +557,114 @@ impl Host {
                 }
             }
         }
-        self.next_poll.unwrap_or(u64::MAX).min(send_again)
+        let tunnels = self.poll_tunnels(now, queues);
+        self.next_poll
+            .unwrap_or(u64::MAX)
+            .min(due(&self.local))
+            .min(send_again)
+            .min(tunnels)
+    }
+
+    /// Run the timers of the tunnels if it is time. Returns when to come back.
+    fn poll_tunnels(&mut self, now: u64, queues: &mut [Queue; QUEUES.len()]) -> u64 {
+        let Some(tunnels) = self.tunnels else {
+            return u64::MAX;
+        };
+        let wait = match TUNNEL_WANTED.load(Ordering::Relaxed) {
+            true => TUNNEL_SOON_US,
+            false => TUNNEL_US,
+        };
+        if now < self.tunnels_polled + wait {
+            return self.tunnels_polled + wait;
+        }
+        self.tunnels_polled = now;
+        TUNNEL_WANTED.store(false, Ordering::Relaxed);
+        for peer in 0..PEERS as u8 {
+            let due = tunnels.poll(now / 1000, peer);
+            if due.keepalive {
+                self.send_keepalive(tunnels, peer, now / 1000);
+            }
+            if let (Some(report), Some(q)) = (due.report, REPORTS) {
+                // They are repeated while they matter.
+                let _ = queues[q].push(&report.encode());
+            }
+        }
+        now + TUNNEL_US
+    }
+
+    fn send_keepalive(&mut self, tunnels: &Tunnels, peer: u8, now: u64) {
+        let Some(mut message) = POOL.alloc(0) else {
+            return;
+        };
+        if message.set_len(tunnels.sealed_len(0)).is_some()
+            && let Ok(sealed) = tunnels.seal(now, peer, &mut message, 0)
+            && message.set_len(sealed.len).is_some()
+        {
+            // If the ring is full, there is traffic, and no need for this.
+            let _ = self.to_forwarder.push(Outgoing::Sealed(message, sealed.to));
+            self.wake_forwarder();
+        }
+    }
+
+    fn wake_forwarder(&mut self) {
+        match &self.local {
+            Some(_) => self.next_poll = Some(0),
+            None => GIC.wake(1),
+        }
+    }
+
+    /// Change the router's WAN address.
+    pub fn set_lease(&mut self, lease: Option<abi::Lease>) -> Result<(), Error> {
+        let settings = self.settings.ok_or(Error::Unavailable)?;
+        let lease = lease.map(|l| Lease {
+            address: l.address,
+            prefix: l.prefix,
+            gateway: l.gateway,
+        });
+        if lease.is_some_and(|l| !settings.allows(&l)) {
+            return Err(Error::Refused);
+        }
+        *LEASE.lock() = lease;
+        self.tell_forwarder();
+        Ok(())
+    }
+
+    fn tell_forwarder(&mut self) {
+        NEWS.store(true, Ordering::Release);
+        self.wake_forwarder();
+    }
+
+    /// Carry out a command from the tunnel service, before returning to it.
+    pub fn tunnel_command(&mut self, now: u64, bytes: &[u8]) -> Result<(), Error> {
+        let tunnels = self.tunnels.ok_or(Error::Unavailable)?;
+        // The command erases its keys when dropped, and is not copied.
+        let bytes = bytes.try_into().map_err(|_| Error::Refused)?;
+        let command = wg::Command::decode(bytes).ok_or(Error::Refused)?;
+        tunnels
+            .apply(now / 1000, &command)
+            .map_err(|_| Error::Refused)?;
+        // A new session needs a keepalive, and packets may be waiting for it.
+        self.tunnels_polled = 0;
+        self.tell_forwarder();
+        Ok(())
+    }
+
+    pub fn tunnel_report(&self, now: u64, peer: u32) -> Option<[u8; wg::REPORT_LEN]> {
+        let peer = u8::try_from(peer).ok()?;
+        Some(self.tunnels?.report(now / 1000, peer)?.encode())
+    }
+
+    pub fn status(&self) -> abi::Network {
+        let [wan_link, lan_link] = LINKS.each_ref().map(|l| l.load(Ordering::Relaxed));
+        abi::Network {
+            wan_link,
+            lan_link,
+            lease: LEASE.lock().map(|l| abi::Lease {
+                address: l.address,
+                prefix: l.prefix,
+                gateway: l.gateway,
+            }),
+        }
     }
 
     /// Pass frames from services on to the devices, one from each queue in
@@ -399,13 +677,18 @@ impl Host {
             let mut any = false;
             let allowances = &mut self.allowances;
             for ((queue, spec), allowance) in queues.iter_mut().zip(QUEUES).zip(allowances) {
-                let Some(Net::To { dev, per_second }) = spec.net else {
+                let Some(net) = spec.net else { continue };
+                let (Net::To { per_second, .. } | Net::Send { per_second, .. }) = net else {
                     continue;
                 };
                 let Some(message) = queue.front() else {
                     continue;
                 };
-                if message.len() < MIN_FRAME {
+                let valid = match net {
+                    Net::Send { from, .. } => is_from(message, from, self.tunnel_port),
+                    _ => message.len() >= MIN_FRAME,
+                };
+                if !valid {
                     queue.pop();
                     any = true;
                     continue;
@@ -420,7 +703,11 @@ impl Host {
                 };
                 if frame.set_len(message.len()).is_some() {
                     frame.copy_from_slice(message);
-                    if self.to_forwarder.push((dev, frame)).is_err() {
+                    let outgoing = match net {
+                        Net::To { dev, .. } => Outgoing::Frame(dev, frame),
+                        _ => Outgoing::Packet(frame),
+                    };
+                    if self.to_forwarder.push(outgoing).is_err() {
                         blocked = true;
                         break;
                     }
@@ -434,10 +721,7 @@ impl Host {
             }
         }
         if sent {
-            match &mut self.local {
-                Some(_) => self.next_poll = Some(0),
-                None => GIC.wake(1),
-            }
+            self.wake_forwarder();
         }
         if blocked { now + POLL_US } else { again }
     }

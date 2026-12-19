@@ -79,6 +79,8 @@ const fn faulty(name: &'static str, mode: u32, ports: &'static [Port]) -> Servic
         stack: 8 << 10,
         cpu_us: 1_500,
         reboot: false,
+        lease: false,
+        tunnel: false,
         ports,
     }
 }
@@ -92,6 +94,8 @@ pub const SERVICES: &[Service] = &[
         stack: 16 << 10,
         cpu_us: 5_000,
         reboot: false,
+        lease: false,
+        tunnel: false,
         ports: &[],
     },
     Service {
@@ -102,6 +106,8 @@ pub const SERVICES: &[Service] = &[
         stack: 16 << 10,
         cpu_us: 10_000,
         reboot: false,
+        lease: false,
+        tunnel: false,
         ports: &[Port::Recv(NET_IN), Port::Send(NET_OUT)],
     },
     faulty("panic", 0, &[]),
@@ -148,4 +154,7 @@ pub const SERVICES: &[Service] = &[
         25,
         &[Port::Send(NET_FLOOD), Port::Send(NET_FLOOD + 1)],
     ),
+    faulty("lease", 26, &[]),
+    faulty("tunnel", 27, &[]),
+    faulty("bad-random", 28, &[]),
 ];

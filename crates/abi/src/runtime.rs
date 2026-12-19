@@ -1,6 +1,8 @@
 //! The user-mode side: start-up, panics and system call wrappers.
 
-use crate::{Error, MAX_LOG, sys};
+use crate::{
+    Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SERVICE_LEN, ServiceStatus, sys,
+};
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 
@@ -74,6 +76,8 @@ fn result(r0: u32) -> Result<usize, Error> {
         -1 => Err(Error::Full),
         -2 => Err(Error::Empty),
         -3 => Err(Error::TooLong),
+        -4 => Err(Error::Unavailable),
+        -5 => Err(Error::Refused),
         _ => Ok(r0 as usize),
     }
 }
@@ -164,6 +168,62 @@ pub fn reboot() -> ! {
     // SAFETY: no pointers involved.
     unsafe { call(sys::REBOOT, [0; 4]) };
     unreachable!()
+}
+
+/// Have the kernel fill `out`, whose length is part of the call's contract.
+fn fetch(number: u32, first: Option<u32>, out: &mut [u8]) -> Result<(), Error> {
+    let (at, len) = (out.as_mut_ptr() as u32, out.len() as u32);
+    let args = match first {
+        Some(n) => [n, at, len, 0],
+        None => [at, len, 0, 0],
+    };
+    // SAFETY: the kernel writes at most `len` bytes at `at`.
+    result(unsafe { call(number, args) }.0).map(|_| ())
+}
+
+/// Fill `out` with random bytes that are fit for keys.
+pub fn random(out: &mut [u8]) -> Result<(), Error> {
+    out.chunks_mut(MAX_RANDOM)
+        .try_for_each(|part| fetch(sys::RANDOM, None, part))
+}
+
+/// Change the router's WAN address, or remove it. Only for the service with
+/// that permission.
+pub fn set_lease(lease: Option<&Lease>) -> Result<(), Error> {
+    let bytes = lease.map(Lease::encode);
+    let args = match &bytes {
+        Some(b) => [b.as_ptr() as u32, b.len() as u32, 0, 0],
+        None => [0; 4],
+    };
+    // SAFETY: the kernel only reads the bytes.
+    result(unsafe { call(sys::SET_LEASE, args) }.0).map(|_| ())
+}
+
+/// State of the network.
+pub fn network() -> Network {
+    let mut bytes = [0; NETWORK_LEN];
+    // Cannot fail: everyone may ask.
+    let _ = fetch(sys::NETWORK, None, &mut bytes);
+    Network::decode(&bytes)
+}
+
+/// State of the service with this number, counting from zero.
+pub fn service(number: u32) -> Option<ServiceStatus> {
+    let mut bytes = [0; SERVICE_LEN];
+    fetch(sys::SERVICE, Some(number), &mut bytes).ok()?;
+    Some(ServiceStatus::decode(&bytes))
+}
+
+/// Carry out an encoded `wg::Command`. Only for the tunnel service.
+pub fn tunnel_command(command: &[u8]) -> Result<(), Error> {
+    let args = [command.as_ptr() as u32, command.len() as u32, 0, 0];
+    // SAFETY: the kernel only reads the command.
+    result(unsafe { call(sys::TUNNEL_COMMAND, args) }.0).map(|_| ())
+}
+
+/// Read an encoded `wg::PeerReport` about a peer. Only for the tunnel service.
+pub fn tunnel_report(peer: u8, out: &mut [u8]) -> Result<(), Error> {
+    fetch(sys::TUNNEL_REPORT, Some(peer.into()), out)
 }
 
 /// Text formatted on the stack; what does not fit is cut off.

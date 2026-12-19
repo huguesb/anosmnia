@@ -26,6 +26,10 @@ pub struct Service {
     pub cpu_us: u32,
     /// Whether it may restart the router.
     pub reboot: bool,
+    /// Whether it may set the WAN address.
+    pub lease: bool,
+    /// Whether it runs the WireGuard handshakes.
+    pub tunnel: bool,
     /// Queue ends it may use. It refers to them by position in this list.
     pub ports: &'static [Port],
 }
@@ -41,17 +45,46 @@ pub struct QueueSpec {
     pub slots: usize,
     /// Largest message in bytes.
     pub size: usize,
-    /// Set if one end is a network device instead of a service.
+    /// Set if one end is the network instead of a service.
     pub net: Option<Net>,
 }
 
 #[derive(Clone, Copy)]
+#[allow(dead_code)] // each table uses some of them
 pub enum Net {
     /// Receives the frames from device `dev` that match the filter.
     From { dev: usize, filter: Filter },
     /// Frames put in here are transmitted by device `dev`, at most
     /// `per_second` of them. More have to wait, but short bursts pass at once.
     To { dev: usize, per_second: u32 },
+    /// Receives packets for the router, behind a header of
+    /// `abi::PACKET_HEADER` bytes.
+    Receive(Endpoint),
+    /// Packets put in here are sent by the router, if they come from the given
+    /// endpoint. The rate is limited as for frames.
+    Send { from: Endpoint, per_second: u32 },
+    /// Receives `wg::PeerReport`s.
+    Reports,
+}
+
+/// A port of the router, for all of its addresses.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // each table uses some of them
+pub enum Endpoint {
+    Udp(u16),
+    Tcp(u16),
+    /// The UDP port that the configuration gives to WireGuard.
+    Tunnel,
+}
+
+impl Endpoint {
+    pub fn is(self, proto: u8, port: u16, tunnel_port: u16) -> bool {
+        match self {
+            Endpoint::Udp(p) => proto == wire::proto::UDP && port == p,
+            Endpoint::Tcp(p) => proto == wire::proto::TCP && port == p,
+            Endpoint::Tunnel => proto == wire::proto::UDP && port == tunnel_port,
+        }
+    }
 }
 
 /// Selects the frames a service gets to see.
@@ -162,8 +195,8 @@ const fn check() {
     let mut q = 0;
     while q < QUEUES.len() {
         let (mut senders, mut receivers) = match QUEUES[q].net {
-            Some(Net::From { .. }) => (1, 0),
-            Some(Net::To { .. }) => (0, 1),
+            Some(Net::From { .. } | Net::Receive(_) | Net::Reports) => (1, 0),
+            Some(Net::To { .. } | Net::Send { .. }) => (0, 1),
             None => (0, 0),
         };
         let mut i = 0;
@@ -180,7 +213,7 @@ const fn check() {
             i += 1;
         }
         assert!(QUEUES[q].slots > 0, "empty queue");
-        if let Some(Net::To { per_second, .. }) = QUEUES[q].net {
+        if let Some(Net::To { per_second, .. } | Net::Send { per_second, .. }) = QUEUES[q].net {
             assert!(per_second > 0 && per_second <= 1_000_000, "frame rate");
         }
         assert!(

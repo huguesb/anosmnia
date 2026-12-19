@@ -49,6 +49,9 @@ FAILURES = {
     "debug-channel": "undefined instruction",
     "exit": "exit",
     "write-const": "permission denied, writing 0x0001",
+    "lease": "forbidden system call",
+    "tunnel": "forbidden system call",
+    "bad-random": "forbidden pointer",
 }
 # These misbehave within their rights and must simply keep running.
 HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival", "short-frames", "net-flood"]
@@ -275,7 +278,8 @@ def isolation(name, cores):
                     m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" b"\x88\xb6" + bytes(1400))
             lost += m.ping(2000 + i) is None
         check(lost == 0, f"{lost} of 200 frames lost to those for another service")
-        m.wait_uptime(12, 30)
+        # "Hung" takes a second of CPU time, for which several services compete.
+        m.wait_uptime(18, 40)
         # Generous, because the host may delay QEMU itself.
         result = check_isolation(m.log(), 50_000, 4)
         return f"{result}; flood of {sent}, then echo in {rtt:.0f} us"

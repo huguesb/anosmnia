@@ -9,9 +9,10 @@ use crate::mem::Space;
 use crate::net::Host;
 use crate::platform;
 use crate::queue::Queue;
+use crate::random;
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
 use abi::image::STACK_TOP;
-use abi::{Error, MAX_LOG, MAX_RUN_MS, sys};
+use abi::{Error, Lease, MAX_LOG, MAX_RANDOM, MAX_RUN_MS, ServiceState, ServiceStatus, sys};
 use arch_armv7::{cpu, mmu};
 
 /// Budgets are granted anew at this interval.
@@ -104,6 +105,7 @@ struct Process {
     started: u64,
     /// Failures since it last ran stably.
     failures: u32,
+    failures_ever: u32,
     log_credit: u32,
     log_dropped: u32,
 }
@@ -132,6 +134,7 @@ impl Process {
             last_ran: 0,
             started: 0,
             failures: 0,
+            failures_ever: 0,
             log_credit: LOG_BURST,
             log_dropped: 0,
         }
@@ -142,6 +145,23 @@ impl Process {
         *tickets += 1;
         self.ticket = *tickets;
         self.turn = 0;
+    }
+
+    fn status(&self, now: u64) -> ServiceStatus {
+        let mut name = [0; 16];
+        name.iter_mut()
+            .zip(self.service.name.bytes())
+            .for_each(|(to, b)| *to = b);
+        ServiceStatus {
+            name,
+            state: match self.state {
+                State::Failed(_) => ServiceState::Failed,
+                State::Unusable => ServiceState::Unusable,
+                _ => ServiceState::Running,
+            },
+            failures: self.failures_ever,
+            running_secs: ((now - self.started) / 1_000_000) as u32,
+        }
     }
 
     /// Clear the next part of the memory, and become ready after the last.
@@ -178,6 +198,7 @@ impl Process {
         }
         let delay = (FIRST_RESTART_MS << self.failures.min(16)).min(LAST_RESTART_MS);
         self.failures += 1;
+        self.failures_ever = self.failures_ever.wrapping_add(1);
         self.state = State::Failed(now + delay * 1000);
 
         let name = self.service.name;
@@ -455,7 +476,12 @@ impl Kernel {
         event = event.min(self.next_check);
 
         #[cfg(feature = "dev")]
-        crate::log::watch_console();
+        crate::log::watch_console(|name| {
+            let found = |p: &&mut Process| p.service.name.as_bytes() == name;
+            if let Some(p) = self.processes.iter_mut().find(found) {
+                p.fail(Failure::Exit(b"stopped on the console"), now);
+            }
+        });
         if crate::log::flush() {
             event = event.min(now + 1_000);
         }
@@ -508,8 +534,14 @@ impl Kernel {
 
     fn call(&mut self, current: usize) {
         let now = platform::now_us();
+        let frame = &self.processes[current].frame;
+        let status = match frame.r[12] {
+            sys::SERVICE => self.processes.get(frame.r[0] as usize),
+            _ => None,
+        };
+        let status = status.map(|p| p.status(now));
         let p = &mut self.processes[current];
-        match system_call(p, &mut self.queues, now) {
+        match system_call(p, &mut self.queues, &mut self.net, status, now) {
             Ok(Outcome::Return(value)) => p.frame.r[0] = value,
             Ok(Outcome::Done) => {}
             Err(what) => p.fail(Failure::Forbidden(what), now),
@@ -522,6 +554,8 @@ impl Kernel {
 fn system_call(
     p: &mut Process,
     queues: &mut [Queue; QUEUES.len()],
+    net: &mut Host,
+    status: Option<ServiceStatus>,
     now: u64,
 ) -> Result<Outcome, &'static str> {
     const BAD_POINTER: &str = "pointer";
@@ -529,6 +563,10 @@ fn system_call(
     let space = p.space.as_mut().ok_or("call without memory")?;
     let port = p.service.ports.get(a0 as usize).copied();
     let error = |e: Error| Ok(Outcome::Return(e as i32 as u32));
+    let done = |result: Result<(), Error>| {
+        let code = result.map_or_else(|e| e as i32 as u32, |()| 0);
+        Ok(Outcome::Return(code))
+    };
 
     match p.frame.r[12] {
         sys::LOG => {
@@ -603,6 +641,46 @@ fn system_call(
         sys::REBOOT if p.service.reboot => {
             crate::log::emergency(format_args!("restart requested by {}", p.service.name));
             platform::reset()
+        }
+        sys::RANDOM => {
+            if a1 > MAX_RANDOM as u32 {
+                return Err("length");
+            }
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            done(random::fill(out).then_some(()).ok_or(Error::Unavailable))
+        }
+        sys::SET_LEASE if p.service.lease => {
+            let lease = match a0 {
+                0 => None,
+                _ => {
+                    let bytes = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+                    Some(Lease::decode(bytes.try_into().map_err(|_| "length")?))
+                }
+            };
+            done(net.set_lease(lease))
+        }
+        sys::NETWORK => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let status = net.status().encode();
+            let out: &mut [u8; abi::NETWORK_LEN] = out.try_into().map_err(|_| "length")?;
+            *out = status;
+            Ok(Outcome::Return(0))
+        }
+        sys::SERVICE => {
+            let out = space.writable(a1, a2).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; abi::SERVICE_LEN] = out.try_into().map_err(|_| "length")?;
+            let status = status.map(|s| *out = s.encode());
+            done(status.ok_or(Error::Empty))
+        }
+        sys::TUNNEL_COMMAND if p.service.tunnel => {
+            let command = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            done(net.tunnel_command(now, command))
+        }
+        sys::TUNNEL_REPORT if p.service.tunnel => {
+            let out = space.writable(a1, a2).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; wg::REPORT_LEN] = out.try_into().map_err(|_| "length")?;
+            let report = net.tunnel_report(now, a0).map(|r| *out = r);
+            done(report.ok_or(Error::Empty))
         }
         _ => Err("system call"),
     }

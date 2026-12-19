@@ -571,9 +571,19 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "arch-armv7",
+ "config",
  "fdt",
+ "fw",
  "hal",
+ "heapless 0.9.4",
+ "noise",
+ "omnia-aead",
  "plat-omnia",
+ "route",
+ "router",
+ "wg",
+ "wire",
+ "zeroize",
 ]
 
 [[package]]
@@ -912,6 +922,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
+name = "standin"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "wire",
+]
+
+[[package]]
 name = "store"
 version = "0.1.0"
 dependencies = [
@@ -1023,6 +1041,17 @@ name = "toml_writer"
 version = "1.2.0+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
+
+[[package]]
+name = "tunnel"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "config",
+ "peerlookup",
+ "wg",
+ "wire",
+]
 
 [[package]]
 name = "typenum"

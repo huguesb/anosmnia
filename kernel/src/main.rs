@@ -6,11 +6,14 @@
 
 #[macro_use]
 mod log;
+mod config;
 mod mem;
 mod net;
+mod path;
 mod platform;
 mod process;
 mod queue;
+mod random;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod services;
@@ -114,7 +117,9 @@ extern "C" fn kmain(dtb: usize) {
                 .expect("sized for all queues");
             queue::Queue::new(own, spec.size)
         });
-        Kernel::new(spaces, queues, net::Host::start())
+        random::init();
+        let settings = config::load();
+        Kernel::new(spaces, queues, net::Host::start(settings))
     };
     // SAFETY: nothing uses the cell before this returns.
     unsafe { *KERNEL.0.get() = Some(kernel) };

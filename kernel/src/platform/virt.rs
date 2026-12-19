@@ -1,8 +1,10 @@
 //! QEMU `virt` machine with a Cortex-A15.
 
+use crate::sync::Lock;
 use arch_armv7::gic::Gic;
 use arch_armv7::{read, write};
 use core::arch::asm;
+use zeroize::Zeroizing;
 
 pub use super::virtio::NetDevice;
 
@@ -33,8 +35,24 @@ pub fn init() {}
 
 pub fn init_caches() {}
 
-/// All devices are at fixed places.
-pub fn read_device_tree(_blob: &[u8]) {}
+/// QEMU puts random bytes from its host into the device tree, different ones at
+/// each start.
+pub const SEED_LEN: usize = 32;
+static SEED: Lock<Option<Zeroizing<[u8; SEED_LEN]>>> = Lock::new(None);
+
+/// All devices are at fixed places, so this only takes the seed.
+pub fn read_device_tree(blob: &[u8]) {
+    let seed = fdt::Fdt::new(blob)
+        .and_then(|tree| tree.prop("chosen", "rng-seed"))
+        .and_then(|seed| seed.first_chunk::<SEED_LEN>());
+    *SEED.lock() = seed.map(|s| Zeroizing::new(*s));
+}
+
+/// Works once.
+pub fn entropy(out: &mut [u8; SEED_LEN]) -> bool {
+    let seed = SEED.lock().take();
+    seed.map(|s| *out = *s).is_some()
+}
 
 fn timer_khz() -> u32 {
     let hz: u32;

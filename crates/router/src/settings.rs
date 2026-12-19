@@ -2,7 +2,7 @@
 //! adds the rules that the configuration leaves out because every router needs
 //! them.
 
-use crate::{LAN, SITE, WAN};
+use crate::{LAN, Lease, SITE, WAN};
 use config::{Config, Rule, State, Verdict};
 use core::net::Ipv4Addr;
 use fw::policy::{
@@ -70,6 +70,19 @@ impl Settings {
         tunnel: None,
         shape: None,
     };
+
+    /// Whether the WAN may have this address. Networks that are ours already
+    /// must not be cut off by what the ISP hands out.
+    pub fn allows(&self, lease: &Lease) -> bool {
+        let wan = Prefix::new(lease.address, lease.prefix);
+        let tunnel = self.tunnel.iter().flat_map(|t| t.hub.iter().chain(&t.site));
+        let mut own = tunnel
+            .map(|c| (c.address, c.prefix))
+            .chain([self.lan])
+            .filter_map(|(a, len)| Prefix::new(a, len));
+        let overlap = |a: Prefix, b: Prefix| a.contains(b.network()) || b.contains(a.network());
+        lease.is_valid() && wan.is_some_and(|w| !own.any(|o| overlap(o, w)))
+    }
 
     /// Replaces everything. After an error, the contents are of no use.
     pub fn translate(&mut self, config: &Config) -> Result<(), Error> {

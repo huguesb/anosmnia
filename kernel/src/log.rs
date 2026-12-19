@@ -109,10 +109,10 @@ pub fn flush() -> bool {
     ring.len > 0
 }
 
-/// Act on lines typed on the console: "reboot", and in selftest builds
-/// "fault=NAME".
+/// Act on lines typed on the console: "reboot", "stop SERVICE", for which it
+/// calls `stop`, and in selftest builds "fault=NAME".
 #[cfg(feature = "dev")]
-pub fn watch_console() {
+pub fn watch_console(mut stop: impl FnMut(&[u8])) {
     static LINE: Lock<([u8; 32], usize)> = Lock::new(([0; 32], 0));
     let mut guard = LINE.lock();
     let (line, len) = &mut *guard;
@@ -127,6 +127,9 @@ pub fn watch_console() {
         if text == b"reboot" {
             emergency(format_args!("restart requested on the console"));
             platform::reset();
+        }
+        if let Some(name) = text.strip_prefix(b"stop ") {
+            stop(name);
         }
         #[cfg(feature = "selftest")]
         crate::selftest::configure(str::from_utf8(text).unwrap_or(""));
