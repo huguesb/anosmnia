@@ -51,7 +51,9 @@ FAILURES = {
     "write-const": "permission denied, writing 0x0001",
 }
 # These misbehave within their rights and must simply keep running.
-HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival"]
+HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival", "short-frames", "net-flood"]
+# Frames per second that net-flood may send to each device.
+FLOOD_RATE = 1000
 
 # Fault provoked in the kernel: what it must report.
 KERNEL_FAULTS = {
@@ -81,7 +83,8 @@ def check(condition, message):
 
 
 class Machine:
-    """A running QEMU with its serial log, and optionally a network link."""
+    """A running QEMU with its serial log, and optionally two network links.
+    Nobody reads from the second, so that its device cannot send."""
 
     def __init__(self, name, *options, cores=2, net=False):
         self.dir = tempfile.mkdtemp(prefix="test-kernel-")
@@ -102,6 +105,15 @@ class Machine:
                 "-netdev", f"dgram,id=n0,local.type=unix,local.path={guest},"
                            f"remote.type=unix,remote.path={host}",
                 "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:00:01",
+            ]
+            other = f"{self.dir}/other"
+            self.other = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self.other.bind(other)
+            command += [
+                "-netdev", f"dgram,id=n1,local.type=unix,local.path={guest}1,"
+                           f"remote.type=unix,remote.path={other}",
+                "-device", "virtio-net-device,netdev=n1,id=nic1,mac=52:54:00:00:01:01",
+                "-qmp", f"unix:{self.dir}/qmp,server=on,wait=off",
             ]
         self.process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
 
@@ -132,6 +144,33 @@ class Machine:
             check(self.process.poll() is None, "QEMU ended early")
             time.sleep(0.1)
 
+    def set_link(self, up):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(f"{self.dir}/qmp")
+            for command in ['{"execute": "qmp_capabilities"}',
+                            '{"execute": "set_link", "arguments": {"name": "nic1", "up": %s}}'
+                            % str(up).lower()]:
+                s.recv(4096)
+                s.send(command.encode())
+            check(b"error" not in s.recv(4096), "set_link failed")
+
+    def count(self, kind, seconds):
+        """Frames of an Ethernet type that arrive within a time."""
+        self.drain()
+        self.link.settimeout(0.05)
+        count, end = 0, time.monotonic() + seconds
+        while time.monotonic() < end:
+            with contextlib.suppress(TimeoutError):
+                count += self.link.recv(2048)[12:14] == kind
+        return count
+
+    def check_echo(self, when):
+        # The device may hold frames that we did not read in time.
+        self.count(b"", 0.5)
+        times = [self.ping(i) for i in range(200)]
+        check(None not in times, f"{times.count(None)} of 200 frames lost {when}")
+        return sorted(times)[100] * 1e6
+
     def send(self, frame):
         self.link.sendto(frame, self.guest)
 
@@ -141,15 +180,16 @@ class Machine:
         me, it = b"\x52\x54\0\0\0\x02", b"\x52\x54\0\0\0\x01"
         start = time.monotonic()
         self.send(it + me + body)
-        self.link.settimeout(1)
         try:
-            while True:
+            while (left := start + 1 - time.monotonic()) > 0:
+                self.link.settimeout(left)
                 frame = self.link.recv(2048)
                 if frame[12:18] == body[:6]:
                     check(frame == me + it + body, "echoed frame is damaged")
                     return time.monotonic() - start
         except TimeoutError:
-            return None
+            pass
+        return None
 
     def drain(self):
         self.link.setblocking(False)
@@ -206,15 +246,16 @@ def isolation(name, cores):
         handler = "core 1" if cores == 2 else "core 0"
         m.wait_log(f"packets are handled by {handler}", 10)
         m.wait_uptime(1, 10)
-        before = [m.ping(i) for i in range(200)]
-        check(None not in before, f"{before.count(None)} of 200 frames lost")
+        m.check_echo("at the start")
+        flood = m.count(b"\x88\xb7", 2) / 2
+        check(FLOOD_RATE * 0.5 < flood < FLOOD_RATE * 1.1, f"service sends {flood}/s")
 
         m.link.setblocking(False)
         sent = 0
         end = time.monotonic() + 4
         while time.monotonic() < end:
             # Every other frame is one that no service wants.
-            kind = b"\x88\xb5" if sent % 2 else b"\x08\x06"
+            kind = b"\x88\xb5" if sent % 2 else b"\x08\x07"
             try:
                 m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" + kind + bytes(1400))
                 sent += 1
@@ -224,12 +265,19 @@ def isolation(name, cores):
                 m.drain()
         time.sleep(0.5)
         m.drain()
-        after = [m.ping(1000 + i) for i in range(200)]
-        check(None not in after, f"{after.count(None)} of 200 frames lost after flood")
+        rtt = m.check_echo("after the flood")
+        # Frames for a service that reads none must not push out the others.
+        lost = 0
+        for i in range(200):
+            for _ in range(20):
+                with contextlib.suppress(BlockingIOError):
+                    m.link.setblocking(False)
+                    m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" b"\x88\xb6" + bytes(1400))
+            lost += m.ping(2000 + i) is None
+        check(lost == 0, f"{lost} of 200 frames lost to those for another service")
         m.wait_uptime(12, 30)
         # Generous, because the host may delay QEMU itself.
         result = check_isolation(m.log(), 50_000, 4)
-        rtt = sorted(after)[100] * 1e6
         return f"{result}; flood of {sent}, then echo in {rtt:.0f} us"
 
 
@@ -249,6 +297,33 @@ def short_frames(name, cores):
         for name in HEALTHY:
             check(f"service {name} failed" not in log, f"{name} failed")
         return "network still works"
+
+
+def stuck_line(name, cores):
+    """An interrupt that a device never takes back must not stop the rest."""
+    with Machine(name, "-append", "fault=stuck-line", cores=cores, net=True) as m:
+        m.other.settimeout(0.1)
+        while "breaking net1" not in m.log():
+            with contextlib.suppress(TimeoutError):
+                m.other.recv(2048)  # until then the device must keep sending
+        m.wait_log("interrupt is stuck, polling instead", 5)
+        rtt = m.check_echo("while a line is stuck")
+        m.wait_uptime(8, 30)
+        return f"{check_isolation(m.log(), 50_000, 3)}; echo in {rtt:.0f} us"
+
+
+def link_down(name, cores):
+    """Frames sent to a device without a link must not use up the buffers."""
+    with Machine(name, cores=cores, net=True) as m:
+        m.wait_uptime(1, 10)
+        m.set_link(False)
+        m.wait_log("net1: link down", 5)
+        m.wait_uptime(5, 20)  # net-flood sends enough to fill any ring
+        rtt = m.check_echo("while net1 is down")
+        m.set_link(True)
+        m.wait_uptime(uptime(m.log()) + 2, 20)
+        check(m.log().count("net1: link up") == 2, "link did not come back")
+        return f"echo in {rtt:.0f} us"
 
 
 def timing(name, cores):
@@ -351,17 +426,14 @@ def hardware(router, case, name):
 CASES = {
     "isolation": lambda n: isolation(n, 2),
     "isolation-one-core": lambda n: isolation(n, 1),
+    "stuck-line": lambda n: stuck_line(n, 2),
+    "stuck-line-one-core": lambda n: stuck_line(n, 1),
+    "link-down": lambda n: link_down(n, 2),
+    "short-frames": lambda n: short_frames(n, 2),
+    "short-frames-one-core": lambda n: short_frames(n, 1),
     "timing": lambda n: timing(n, 2),
     "timing-one-core": lambda n: timing(n, 1),
     **{f"kernel-{f}": lambda n, f=f: kernel_fault(n, f) for f in KERNEL_FAULTS},
-}
-
-
-# Known to fail; run only when named. The kernel passes frames of any length on
-# to the driver. Move these to CASES once it refuses short ones.
-PENDING = {
-    "short-frames": lambda n: short_frames(n, 2),
-    "short-frames-one-core": lambda n: short_frames(n, 1),
 }
 
 
@@ -373,21 +445,21 @@ def run(case, round_, router):
     if router:
         name = f"hw-{router}-{name}"
     try:
-        return True, hardware(router, case, name) if router else (CASES | PENDING)[case](name)
+        return True, hardware(router, case, name) if router else CASES[case](name)
     except (Failed, subprocess.TimeoutExpired) as e:
         return False, f"{e} (see target/test-kernel/{name}.log)"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join([*CASES, *PENDING]))
+    parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(CASES))
     parser.add_argument("--repeat", type=int, default=1, metavar="N")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--hardware", choices=["a", "b"])
     args = parser.parse_args()
     router = args.hardware
     cases = HARDWARE_CASES if router else list(CASES)
-    unknown = set(args.cases) - set(cases) - set(() if router else PENDING)
+    unknown = set(args.cases) - set(cases)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
     if not args.no_build:

@@ -191,6 +191,9 @@ pub struct NetDevice {
 /// page tables.
 pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
     let port = *[Port::Wan, Port::Lan].get(index)?;
+    if index == 0 {
+        mbus::stop_unused_devices();
+    }
     let Some(mac) = MACS.lock()[index] else {
         crate::log!("net{index}: no MAC address in the device tree");
         return None;
@@ -251,6 +254,10 @@ impl NetDev for NetDevice {
 
     fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize {
         self.port.receive(budget, sink)
+    }
+
+    fn transmit_room(&mut self) -> usize {
+        self.port.transmit_room()
     }
 
     fn transmit(&mut self, frame: Buf) -> Result<(), Buf> {

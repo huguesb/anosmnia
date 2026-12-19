@@ -47,6 +47,40 @@ pub fn enable_sync_barrier() {
     MBUS.write(UNIT_SYNC_BARRIER, UNIT_SYNC_ALL);
 }
 
+/// Stop devices the router does not use from reaching memory, whatever the boot
+/// loader left them doing. Call before giving any device work.
+///
+/// Their clocks go off, as Linux does for devices without a driver. A driver
+/// that turns one on again must set its address windows first. The first
+/// Ethernet controller keeps its clock because the MDIO bus is part of it, but
+/// loses its windows.
+pub fn stop_unused_devices() {
+    const CLOCK_GATES: usize = 0x1_8220;
+    // Audio, PCIe 1-3 and 0, USB 3 (two hosts, device), buffer manager, crypto,
+    // SATA 0, SD/eMMC, USB 2, XOR 0, TDM, XOR 1, SATA 1.
+    const UNUSED: u32 = 1
+        | 0xf << 5
+        | 7 << 9
+        | 1 << 13
+        | 1 << 14
+        | 1 << 15
+        | 1 << 16
+        | 1 << 17
+        | 1 << 18
+        | 1 << 21
+        | 1 << 22
+        | 1 << 23
+        | 1 << 25
+        | 1 << 28
+        | 1 << 30;
+    const ETH0_WINDOW_DISABLE: usize = 0x7_2290;
+    // SAFETY: turning off clocks and closing windows only takes access away,
+    // and nothing here uses these devices.
+    let soc = unsafe { Regs::new(crate::INTERNAL_REGS) };
+    soc.write(ETH0_WINDOW_DISABLE, 0x3f);
+    soc.modify(CLOCK_GATES, UNUSED, 0);
+}
+
 /// Values for one device window.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Window {

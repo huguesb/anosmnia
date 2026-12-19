@@ -49,8 +49,9 @@ pub struct QueueSpec {
 pub enum Net {
     /// Receives the frames from device `dev` that match the filter.
     From { dev: usize, filter: Filter },
-    /// Frames put in here are transmitted by device `dev`.
-    To { dev: usize },
+    /// Frames put in here are transmitted by device `dev`, at most
+    /// `per_second` of them. More have to wait, but short bursts pass at once.
+    To { dev: usize, per_second: u32 },
 }
 
 /// Selects the frames a service gets to see.
@@ -132,7 +133,7 @@ pub const QUEUE_STORAGE: usize = {
 
 /// CPU time a process gets before it is the turn of the next, in microseconds.
 /// Short enough for everyone to have a turn within `abi::MAX_DELAY_MS`.
-pub const TURN_US: u32 = 200;
+pub const TURN_US: u32 = 150;
 
 const _: () = check();
 
@@ -179,6 +180,9 @@ const fn check() {
             i += 1;
         }
         assert!(QUEUES[q].slots > 0, "empty queue");
+        if let Some(Net::To { per_second, .. }) = QUEUES[q].net {
+            assert!(per_second > 0 && per_second <= 1_000_000, "frame rate");
+        }
         assert!(
             senders == 1 && receivers == 1,
             "a queue has one sender and one receiver"

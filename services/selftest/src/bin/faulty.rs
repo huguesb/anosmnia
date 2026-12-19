@@ -129,6 +129,25 @@ fn main(env: Env) -> ! {
                 abi::wait(0, 0);
             }
         },
+        // Too short for an Ethernet header.
+        24 => loop {
+            for len in [0, 1, 13] {
+                let _ = abi::send(Port(0), &[0; 13][..len]);
+            }
+            abi::sleep_ms(1);
+        },
+        // Send frames to nobody through two queues as fast as possible.
+        25 => {
+            let mut frame = [0; 1514];
+            frame[0] = 2;
+            frame[12..14].copy_from_slice(&[0x88, 0xb7]);
+            loop {
+                for port in [Port(0), Port(1)] {
+                    while abi::send(port, &frame).is_ok() {}
+                }
+                abi::wait(3, None);
+            }
+        }
         n => panic!("unknown mode {n}"),
     }
     panic!("mode {} was not stopped", env.arg)

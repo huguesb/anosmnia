@@ -324,6 +324,7 @@ impl Kernel {
             if taken.irq() == platform::TIMER_IRQ {
                 platform::timer_stop();
             } else {
+                // Turns the line off, so this loop ends even if one is stuck.
                 self.net.interrupt(taken.irq());
             }
             platform::GIC.end(taken);

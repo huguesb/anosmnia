@@ -9,6 +9,12 @@ mod spsc;
 pub use buf::{BUF_SIZE, Buf, HEADROOM, Pool, PoolMemory};
 pub use spsc::{Consumer, Producer, Spsc};
 
+/// Length of an Ethernet header, and so of the shortest frame a device accepts.
+/// Devices pad short frames themselves.
+pub const MIN_FRAME: usize = 14;
+/// Longest frame a device accepts: a full packet with a VLAN tag.
+pub const MAX_FRAME: usize = 1518;
+
 /// An Ethernet device.
 ///
 /// Frames start at the destination address and carry no frame check sequence.
@@ -26,7 +32,12 @@ pub trait NetDev {
     /// buffers. Returns the number of frames; `budget` means there may be more.
     fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize;
 
-    /// Queue a frame for transmission. A full ring hands the frame back.
+    /// How many frames `transmit` would accept now.
+    fn transmit_room(&mut self) -> usize;
+
+    /// Queue a frame for transmission. A full ring hands the frame back, and so
+    /// does one that cannot be sent: shorter than an Ethernet header, or too
+    /// long.
     fn transmit(&mut self, frame: Buf) -> Result<(), Buf>;
 
     /// Tell the device about the frames queued since the last call.

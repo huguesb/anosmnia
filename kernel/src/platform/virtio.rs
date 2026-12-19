@@ -5,7 +5,7 @@ use crate::net::{DEVICES, receive_buffer};
 use crate::sync::Once;
 use arch_armv7::cpu::dmb;
 use arch_armv7::{read, write};
-use hal::{Buf, NetDev};
+use hal::{Buf, MAX_FRAME, MIN_FRAME, NetDev};
 
 const MAGIC: usize = 0x00;
 const VERSION: usize = 0x04;
@@ -32,7 +32,7 @@ const DRIVER: u32 = 2;
 const DRIVER_OK: u32 = 4;
 const FEATURES_OK: u32 = 8;
 /// Feature words 0 and 1.
-const FEATURES: [u32; 2] = [1 << 5, 1]; // MAC address; version 1
+const FEATURES: [u32; 2] = [1 << 5 | 1 << 16, 1]; // MAC address, link status; version 1
 
 const RX: usize = 0;
 const TX: usize = 1;
@@ -218,7 +218,13 @@ impl NetDevice {
                 base,
                 mac,
                 queues: [RX, TX].map(|q| Queue {
-                    shared: SHARED[index][q].take(),
+                    shared: {
+                        let shared = SHARED[index][q].take();
+                        // No interrupt for sent frames. They are taken back
+                        // when there is something new to send.
+                        shared.avail.flags = (q == TX) as u16;
+                        shared
+                    },
                     buffers: BUFFERS[index][q].take(),
                     avail: 0,
                     used: 0,
@@ -265,13 +271,28 @@ impl NetDevice {
     }
 }
 
+#[cfg(feature = "selftest")]
+impl NetDevice {
+    /// Do what `transmit` refuses to: send an empty frame. The device stops
+    /// working and its interrupt stays asserted.
+    pub fn break_device(&mut self) {
+        if let Some(mut buf) = crate::net::receive_buffer() {
+            let _ = buf.set_len(0);
+            let _ = self.queues[TX].add(buf, 0, 0);
+            self.flush();
+        }
+    }
+}
+
 impl NetDev for NetDevice {
     fn mac(&self) -> [u8; 6] {
         self.mac
     }
 
     fn link_up(&mut self) -> bool {
-        true
+        // SAFETY: the status field of this device's configuration.
+        let status = unsafe { ((self.base + CONFIG + 6) as *const u16).read_volatile() };
+        status & 1 != 0
     }
 
     fn receive(&mut self, budget: usize, mut sink: impl FnMut(Buf)) -> usize {
@@ -292,8 +313,17 @@ impl NetDev for NetDevice {
         count
     }
 
+    fn transmit_room(&mut self) -> usize {
+        while self.queues[TX].reclaim().is_some() {}
+        let buffers = &self.queues[TX].buffers;
+        buffers.iter().filter(|b| b.is_none()).count()
+    }
+
     fn transmit(&mut self, mut frame: Buf) -> Result<(), Buf> {
         while self.queues[TX].reclaim().is_some() {}
+        if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) {
+            return Err(frame);
+        }
         if frame.grow_front(HEADER).is_none() {
             return Err(frame);
         }

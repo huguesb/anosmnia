@@ -48,7 +48,7 @@
 //!   pages on both sides. Address zero is unmapped, text and constants are
 //!   read-only, and nothing writable is executable.
 //! - **CPU time** has a budget per 100 ms. Within it, services take turns of
-//!   0.2 ms, so one that wakes up waits for at most one turn of each other
+//!   0.15 ms, so one that wakes up waits for at most one turn of each other
 //!   service. The build fails if that can exceed [`MAX_DELAY_MS`]. The kernel's
 //!   own work comes on top: moving frames, and clearing the memory of services
 //!   that restart. Beyond its budget, a service only gets time that nobody

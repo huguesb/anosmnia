@@ -8,7 +8,7 @@
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 
-use hal::{BUF_SIZE, Buf, HEADROOM, NetDev, Pool};
+use hal::{BUF_SIZE, Buf, HEADROOM, MAX_FRAME, MIN_FRAME, NetDev, Pool};
 
 use crate::link::{Link, Speed};
 use crate::mbus::DmaWindows;
@@ -708,7 +708,18 @@ impl<const N: usize> NetDev for Mvneta<N> {
         count
     }
 
+    fn transmit_room(&mut self) -> usize {
+        // Frames already sent are only counted when the ring looks full.
+        if self.tx_pending >= TX_RING / 2 {
+            self.sync_transmit();
+        }
+        TX_RING - 1 - self.tx_pending
+    }
+
     fn transmit(&mut self, frame: Buf) -> Result<(), Buf> {
+        if !(MIN_FRAME..=MAX_FRAME).contains(&frame.len()) {
+            return Err(frame);
+        }
         if self.tx_pending == TX_RING - 1 {
             self.sync_transmit();
             if self.tx_pending == TX_RING - 1 {

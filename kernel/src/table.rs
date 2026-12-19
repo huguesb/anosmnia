@@ -17,7 +17,10 @@ pub const QUEUES: &[QueueSpec] = &[
     QueueSpec {
         slots: 32,
         size: 1514,
-        net: Some(Net::To { dev: 0 }),
+        net: Some(Net::To {
+            dev: 0,
+            per_second: 10_000,
+        }),
     },
 ];
 

@@ -24,6 +24,7 @@ enum Fault {
     Hang,
     PanicSecond,
     HangSecond,
+    StuckLine,
 }
 
 static CHOSEN: Lock<Option<Fault>> = Lock::new(None);
@@ -47,6 +48,7 @@ pub fn configure(command_line: &str) {
         Some("hang") => Fault::Hang,
         Some("panic-second") => Fault::PanicSecond,
         Some("hang-second") => Fault::HangSecond,
+        Some("stuck-line") => Fault::StuckLine,
         _ => return,
     };
     *CHOSEN.lock() = Some(fault);
@@ -76,7 +78,7 @@ fn recurse(n: u32) -> u32 {
 pub fn run(now: u64) {
     let Some(fault) = due(now) else { return };
     match fault {
-        Fault::PanicSecond | Fault::HangSecond => return,
+        Fault::PanicSecond | Fault::HangSecond | Fault::StuckLine => return,
         Fault::Hang => {
             crate::log!("selftest: hanging the kernel");
             while crate::log::flush() {}
@@ -111,5 +113,19 @@ pub fn run_second_core() {
             core::hint::spin_loop();
         },
         _ => {}
+    }
+}
+
+/// Make the second network device fail in the way an empty frame once did: its
+/// interrupt line stays on for good.
+#[cfg_attr(feature = "omnia", allow(unused_variables))]
+pub fn break_device(devices: &mut [Option<platform::NetDevice>]) {
+    #[cfg(feature = "virt")]
+    if due(platform::now_us()) == Some(Fault::StuckLine)
+        && let Some(Some(device)) = devices.get_mut(1)
+    {
+        *CHOSEN.lock() = None;
+        crate::log!("selftest: breaking net1");
+        device.break_device();
     }
 }

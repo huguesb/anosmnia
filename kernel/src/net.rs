@@ -9,8 +9,8 @@ use crate::queue::Queue;
 use crate::services::{Net, QUEUES};
 use crate::sync::{Lock, Once};
 use arch_armv7::cpu;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
-use hal::{Buf, Consumer, NetDev, Pool, PoolMemory, Producer, Spsc};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering, fence};
+use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc};
 
 pub const DEVICES: usize = 2;
 /// Fills the receive rings of both devices four times over. Four times their
@@ -24,10 +24,38 @@ const BATCH: usize = 32;
 const POLL_US: u64 = 250;
 const LINK_CHECK_US: u64 = 200_000;
 
+/// Transmit slots of a device that services leave free for forwarded traffic.
+const FORWARD_SLOTS: usize = 32;
+/// Frames a service may send at once after a pause.
+const BURST: u64 = 32;
+/// With this many interrupts within 100 ms that bring no work, the line is taken
+/// to be stuck, and the devices are polled instead.
+const MAX_IDLE_INTERRUPTS: u32 = 1000;
+
 const RING: usize = 256;
-/// A frame, with the number of the device it came from or goes to.
+/// A frame, with the number of the device it goes to or the queue it is for.
 type Item = (usize, Buf);
 type Ring = Spsc<Item, RING>;
+
+/// The place of each queue's share of the ring to the first core, so that a
+/// flood for one service cannot push out frames for another.
+const SHARE: usize = {
+    let (mut n, mut i) = (0, 0);
+    while i < QUEUES.len() {
+        n += matches!(QUEUES[i].net, Some(Net::From { .. })) as usize;
+        i += 1;
+    }
+    match RING.checked_div(n) {
+        Some(share) => share,
+        None => RING,
+    }
+};
+/// Frames in the ring to the first core, by queue.
+static UNDERWAY: [AtomicUsize; QUEUES.len()] = [const { AtomicUsize::new(0) }; QUEUES.len()];
+
+// Even if every place that can hold buffers is full, there are some to receive
+// with. No service or idle link can use them all.
+const _: () = assert!(DEVICES * (512 + 512) + 2 * RING + RESERVE + 1024 <= BUFFERS);
 
 #[unsafe(link_section = ".dma.pool")]
 static MEMORY: PoolMemory<BUFFERS> = PoolMemory::new();
@@ -61,6 +89,8 @@ pub struct Forwarder {
     next_link_check: u64,
     /// Some device has no interrupt, so somebody has to keep looking.
     polled: bool,
+    irqs: [Option<u32>; DEVICES],
+    monitor: Monitor,
     to_host: Producer<'static, Item, RING>,
     from_host: Consumer<'static, Item, RING>,
 }
@@ -72,13 +102,18 @@ impl Forwarder {
         let mut busy = false;
         let mut delivered = false;
         self.check_links();
+        #[cfg(feature = "selftest")]
+        crate::selftest::break_device(&mut self.devices);
         for (i, device) in self.devices.iter_mut().enumerate() {
             let Some(device) = device else { continue };
             device.ack_interrupt();
             let received = device.receive(BATCH, |frame| {
-                if wanted(i, &frame) {
-                    // When the queue is full, the frame is dropped.
-                    delivered |= self.to_host.push((i, frame)).is_ok();
+                if let Some(q) = receiver(i, &frame)
+                    && UNDERWAY[q].load(Ordering::Relaxed) < SHARE
+                {
+                    UNDERWAY[q].fetch_add(1, Ordering::Relaxed);
+                    // Cannot be full, since the shares add up to its size.
+                    delivered |= self.to_host.push((q, frame)).is_ok();
                 }
             });
             busy |= received > 0;
@@ -88,8 +123,11 @@ impl Forwarder {
                 break;
             };
             busy = true;
-            if let Some(Some(device)) = self.devices.get_mut(i) {
-                // When the device is saturated, the frame is dropped.
+            // While the link is down or the device busy, the frame is dropped.
+            if let Some(Some(device)) = self.devices.get_mut(i)
+                && self.links[i]
+                && device.transmit_room() > FORWARD_SLOTS
+            {
                 let _ = device.transmit(frame);
             }
         }
@@ -105,6 +143,26 @@ impl Forwarder {
 }
 
 impl Forwarder {
+    /// Handle interrupts on the second core. Each device's line stays off until
+    /// a poll finds nothing to do, so this ends even if one is stuck.
+    fn interrupts(&mut self) {
+        while let Some(taken) = GIC.take() {
+            if self.irqs.contains(&Some(taken.irq())) {
+                GIC.disable(taken.irq());
+                self.monitor.interrupted = true;
+            }
+            GIC.end(taken);
+        }
+    }
+
+    /// Called when a poll found nothing. Returns whether to sleep.
+    fn idle(&mut self) -> bool {
+        if !self.polled {
+            self.irqs.iter().flatten().for_each(|&i| GIC.enable(i, 1));
+        }
+        !self.polled
+    }
+
     fn check_links(&mut self) {
         let now = platform::now_us();
         if now < self.next_link_check {
@@ -118,11 +176,6 @@ impl Forwarder {
             }
         }
     }
-}
-
-/// Whether some service receives this frame.
-fn wanted(device: usize, frame: &[u8]) -> bool {
-    receiver(device, frame).is_some()
 }
 
 /// The queue for a frame from `device`: the first with a matching filter.
@@ -144,19 +197,13 @@ pub fn run_second_core() -> ! {
     };
     ROUNDS.store(1, Ordering::Release);
     loop {
-        while let Some(taken) = GIC.take() {
-            // Handled by the poll below, which every interrupt leads to.
-            forwarder
-                .devices
-                .iter_mut()
-                .flatten()
-                .for_each(NetDev::ack_interrupt);
-            GIC.end(taken);
-        }
+        forwarder.interrupts();
         ROUNDS.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "selftest")]
         crate::selftest::run_second_core();
-        if !forwarder.poll() && !forwarder.polled {
+        let busy = forwarder.poll();
+        forwarder.polled |= forwarder.monitor.is_stuck(busy);
+        if !busy && forwarder.idle() {
             cpu::wait_for_interrupt();
         }
     }
@@ -171,7 +218,63 @@ pub struct Host {
     irqs: [Option<u32>; DEVICES],
     /// When to poll next. `None`: when interrupted.
     next_poll: Option<u64>,
+    allowances: [Allowance; QUEUES.len()],
+    monitor: Monitor,
     last_rounds: u32,
+}
+
+/// Notices an interrupt line that stays on although there is nothing to do.
+struct Monitor {
+    interrupted: bool,
+    idle: u32,
+    until: u64,
+}
+
+impl Monitor {
+    const fn new() -> Self {
+        Self {
+            interrupted: false,
+            idle: 0,
+            until: 0,
+        }
+    }
+
+    /// Call after each poll. True once, when it finds the line stuck.
+    fn is_stuck(&mut self, busy: bool) -> bool {
+        if !core::mem::take(&mut self.interrupted) || busy {
+            return false;
+        }
+        let now = platform::now_us();
+        if now >= self.until {
+            (self.idle, self.until) = (0, now + 100_000);
+        }
+        self.idle += 1;
+        let stuck = self.idle == MAX_IDLE_INTERRUPTS;
+        if stuck {
+            crate::log!("network interrupt is stuck, polling instead");
+        }
+        stuck
+    }
+}
+
+/// What a queue may still send, as the time its frames take at its rate.
+#[derive(Clone, Copy)]
+struct Allowance {
+    /// When all credit will have been earned back.
+    full_at: u64,
+}
+
+impl Allowance {
+    /// Take one frame's worth, or return when there will be one.
+    fn take(&mut self, per_second: u32, now: u64) -> Result<(), u64> {
+        let cost = (1_000_000 / u64::from(per_second)).max(1);
+        let full_at = self.full_at.max(now) + cost;
+        if full_at > now + BURST * cost {
+            return Err(full_at - BURST * cost);
+        }
+        self.full_at = full_at;
+        Ok(())
+    }
 }
 
 impl Host {
@@ -210,6 +313,8 @@ impl Host {
             links: [false; DEVICES],
             next_link_check: 0,
             polled,
+            irqs,
+            monitor: Monitor::new(),
             to_host,
             from_host,
         });
@@ -234,39 +339,42 @@ impl Host {
             local,
             irqs,
             next_poll: Some(0),
+            allowances: [Allowance { full_at: 0 }; QUEUES.len()],
+            monitor: Monitor::new(),
             last_rounds: 0,
         }
     }
 
     /// An interrupt other than the timer: look for frames right away.
     pub fn interrupt(&mut self, irq: u32) {
-        if self.irqs.contains(&Some(irq)) {
-            // Off until a poll finds nothing, so that a flood of frames cannot
-            // turn into a flood of interrupts.
+        // Off until a poll finds nothing, so that a flood of frames cannot turn
+        // into a flood of interrupts. The first 16 come from other cores.
+        if irq >= 16 {
             GIC.disable(irq);
+            self.monitor.interrupted = true;
         }
         self.next_poll = Some(0);
     }
 
     /// Move frames in both directions. Returns when to call this again.
     pub fn poll(&mut self, now: u64, queues: &mut [Queue; QUEUES.len()]) -> u64 {
-        let blocked = self.send(queues);
+        let send_again = self.send(queues, now);
         if let Some(at) = self.next_poll
             && at <= now
         {
             HOST_POLLS.store(true, Ordering::Relaxed);
             let mut busy = self.local.as_mut().is_some_and(Forwarder::poll);
             for _ in 0..BATCH {
-                let Some((device, frame)) = self.from_forwarder.pop() else {
+                let Some((q, frame)) = self.from_forwarder.pop() else {
                     break;
                 };
                 busy = true;
-                if let Some(q) = receiver(device, &frame) {
-                    // When the queue is full, the frame is dropped and counted.
-                    let _ = queues[q].push(&frame);
-                }
+                UNDERWAY[q].fetch_sub(1, Ordering::Relaxed);
+                // When the queue is full, the frame is dropped and counted.
+                let _ = queues[q].push(&frame);
             }
             self.next_poll = Some(now + POLL_US);
+            self.polled |= self.monitor.is_stuck(busy);
             if !busy && !self.polled {
                 HOST_POLLS.store(false, Ordering::Relaxed);
                 fence(Ordering::SeqCst);
@@ -278,27 +386,34 @@ impl Host {
                 }
             }
         }
-        match self.next_poll {
-            Some(at) => at,
-            None if blocked => now + POLL_US,
-            None => u64::MAX,
-        }
+        self.next_poll.unwrap_or(u64::MAX).min(send_again)
     }
 
     /// Pass frames from services on to the devices, one from each queue in
-    /// turn. Returns whether some had to stay behind.
-    fn send(&mut self, queues: &mut [Queue; QUEUES.len()]) -> bool {
+    /// turn. Returns when to try again with those that had to stay behind.
+    fn send(&mut self, queues: &mut [Queue; QUEUES.len()], now: u64) -> u64 {
         let mut sent = false;
         let mut blocked = false;
+        let mut again = u64::MAX;
         for _ in 0..BATCH {
             let mut any = false;
-            for (queue, spec) in queues.iter_mut().zip(QUEUES) {
-                let Some(Net::To { dev }) = spec.net else {
+            let allowances = &mut self.allowances;
+            for ((queue, spec), allowance) in queues.iter_mut().zip(QUEUES).zip(allowances) {
+                let Some(Net::To { dev, per_second }) = spec.net else {
                     continue;
                 };
                 let Some(message) = queue.front() else {
                     continue;
                 };
+                if message.len() < MIN_FRAME {
+                    queue.pop();
+                    any = true;
+                    continue;
+                }
+                if let Err(at) = allowance.take(per_second, now) {
+                    again = again.min(at);
+                    continue;
+                }
                 let Some(mut frame) = POOL.alloc(0) else {
                     blocked = true;
                     break;
@@ -324,7 +439,7 @@ impl Host {
                 None => GIC.wake(1),
             }
         }
-        blocked
+        if blocked { now + POLL_US } else { again }
     }
 
     /// Whether the second core has made progress since the last call. Also
