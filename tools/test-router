@@ -48,7 +48,7 @@ HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
 ROUTER_KEYS = {}
 ROUTERS = {}
-SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "tunnel")
+SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "telemetry", "tunnel")
 SITES = {
     "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
     "b": {"lan": "10.2.0", "wan": "203.0.113", "tunnel": "10.99.0.3"},
@@ -943,6 +943,11 @@ def updates():
     tunnels_up()
 
 
+# A section that is newer than the rest of the config.
+LABELS = 'labels = [{ name = "house", value = "mine" }]'
+TELEMETRY = f'[telemetry]\nserver = "10.1.0.10:8428"\n{LABELS}\n\n'
+
+
 def older_system():
     """After an update, a config is stored that the system in the other slot cannot
     read. When the loader goes back to that one, it must have the same config."""
@@ -975,9 +980,11 @@ def older_system():
         check(f"{version} in slot" in out, f"version {version} runs" if f"{version} in slot" in out else out)
         name = lambda: (on("a-pc", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "stored.a.home.arpa") or "").strip()
         until(f"its config has the address {address}", 10, lambda: name() == address)
+        if version != "2.0.0" or address != "10.1.0.71":
+            check('house="mine"' in admin("a-pc", lan, "metrics")[1], "and the telemetry section")
 
     def config(name, address, tool):
-        record = f'[[dns.record]]\nname = "stored"\naddress = "{address}"\n\n[tunnel]'
+        record = f'[[dns.record]]\nname = "stored"\naddress = "{address}"\n\n{TELEMETRY}[tunnel]'
         ok, out = admin("a-pc", lan, "config", "apply", changed(name, ("[tunnel]", record)), tool=tool)
         check(ok, f"a config with the address {address} is stored{'' if ok else ': ' + out}")
 
@@ -996,7 +1003,7 @@ def older_system():
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\2", b"\2"], f"both copies are in the new schema: {found}")
+    check(found == [b"\3", b"\3"], f"both copies are in the new schema: {found}")
     shutil.copy(f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
@@ -1070,7 +1077,7 @@ def config_cuts():
     until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
     first, answered = generation("a-pc", lan), []
     for n in (71, 72, 73):
-        record = f'[[dns.record]]\nname = "stored"\naddress = "10.1.0.{n}"\n\n[tunnel]'
+        record = f'[[dns.record]]\nname = "stored"\naddress = "10.1.0.{n}"\n\n{TELEMETRY}[tunnel]'
         ok, out = admin("a-pc", lan, "config", "apply", changed("cuts", ("[tunnel]", record)))
         check(ok, f"a config is confirmed{'' if ok else ': ' + out}")
         answered.append(len(tests.recorded_writes(writes)))
@@ -1661,6 +1668,156 @@ def hosts():
     server.terminate(), server.wait()
 
 
+# Takes samples. How it behaves is in a file, and what comes goes into another one.
+COLLECTOR = """
+import http.server, json, sys, time
+mode, out = sys.argv[1:]
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self):
+        text = self.rfile.read(int(self.headers["Content-Length"])).decode()
+        how = open(mode).read().strip()
+        with open(out, "a") as f:
+            f.write(json.dumps([time.time(), how, self.path, self.client_address, text]) + "\\n")
+        if how == "silent":
+            time.sleep(60)
+        self.send_response(int(how) if how.isdigit() else 204)
+        self.end_headers()
+    def log_message(self, *args):
+        pass
+http.server.ThreadingHTTPServer(("0.0.0.0", 8428), Handler).serve_forever()
+"""
+
+
+def telemetry():
+    """Router a sends numbers to a server in the LAN, at the hub or at the other site,
+    and does its other work as before when that fails."""
+    lan, log = "10.1.0.1", f"{OUT}/a.log"
+    mode, out, servers = f"{OUT}/collector", f"{OUT}/samples", []
+    curl_key("curl", "laptop")
+
+    def serve(node):
+        servers.append(subprocess.Popen([*LAB, "exec", node, sys.executable, "-c", COLLECTOR, mode, out]))
+        until(f"{node} listens", 5, lambda: tcp(node, "127.0.0.1", 8428) == "open")
+
+    def behave(how):
+        with open(mode, "w") as f:
+            f.write(how)
+
+    def samples():
+        if not os.path.exists(out):
+            return []
+        # The last line may still be written.
+        return [json.loads(line) for line in open(out).read().split("\n")[:-1]]
+
+    def new(what, limit=12, good=lambda s: True):
+        """Waits for another sample."""
+        before = len(samples())
+        until(what, limit, lambda: any(map(good, samples()[before:])))
+        return samples()[-1]
+
+    def metrics():
+        ended, code, text = curl("a-pc", lan, "/metrics")
+        if code != 200:
+            raise Failed(f"GET /metrics: {code}, {text[-300:]}")
+        return read(text)
+
+    def read(text):
+        found = {}
+        for line in text.splitlines():
+            if line and not line.startswith("#"):
+                name, value = re.fullmatch(r'(\w+\{(?:\w+="[^"\\]*",?)*\}) ([0-9.]+)', line).groups()
+                assert name not in found, name
+                found[name.replace('instance="a-ingress",', "").replace('instance="a-ingress"', "").replace('house="mine",', "").replace('house="mine"', "")] = float(value)
+        return found
+
+    def lost():
+        return metrics()['omnia_telemetry_samples_total{result="lost"}']
+
+    def apply(server, more=""):
+        section = f'[telemetry]\nserver = "{server}:8428"\ninterval_secs = 5\n{more}{LABELS}\n\n[tunnel]'
+        ok, text = admin("a-pc", lan, "config", "apply", changed("telemetry", ("[tunnel]", section)))
+        check(ok, f"a config with the server {server}{'' if ok else ': ' + text}")
+
+    if os.path.exists(out):
+        os.unlink(out)
+    behave("204")
+    serve("a-nas")
+    idle = metrics()
+    check(idle["omnia_wan_up{}"] == 1 and idle['omnia_tunnel_up{tunnel="site"}'] == 1, f"GET /metrics has {len(idle)} series without a server")
+    check("telemetry: idle: not configured" in open(log).read(), "nothing is sent without a section in the config")
+    ok, text = admin("a-pc", lan, "metrics")
+    check(ok and set(read(text)) == set(idle), "omniactl prints the same")
+
+    try:
+        apply("10.1.0.10", "hosts = 8\n")
+        at, _, path, _, text = new("a sample comes")
+        check(path == "/api/v1/import/prometheus" and 'instance="a-ingress",house="mine"' in text, "at the right path, with its labels")
+        first, asked = read(text), metrics()
+        check(set(first) == set(asked), f"with the same {len(first)} series as GET /metrics")
+        nas = [k for k in first if 'name="nas"' in k]
+        check(len(nas) == 4 and sum(k.startswith("omnia_host") for k in first) <= 32, "the NAS has numbers of its own")
+        check(ping("a-pc", WEB) and speed("a-pc", pc("b"), seconds=2) > 5 and dns("a-pc", lan), "the LAN is busy")
+        new("another sample comes")
+        last = read(new("and another one")[4])
+        for name in ('omnia_port_bytes_total{port="lan",direction="in"}', 'omnia_tunnel_bytes_total{tunnel="site",direction="out"}',
+                     'omnia_dns_answers_total{result="success"}', 'omnia_cpu_seconds_total{core="0",use="dns"}',
+                     'omnia_cpu_seconds_total{core="0",use="idle"}'):
+            check(last[name] > first[name], f"{name} grows by {last[name] - first[name]:g}")
+        both = last["omnia_uptime_seconds{}"] - first["omnia_uptime_seconds{}"]
+        used = lambda use, core=0: last[f'omnia_cpu_seconds_total{{core="{core}",use="{use}"}}'] - first[f'omnia_cpu_seconds_total{{core="{core}",use="{use}"}}']
+        total = sum(used(u) for u in (*SERVICES, "idle", "cipher"))
+        check(total <= both * 1.01 and used("idle", 1) <= both * 1.01, f"no core has more time than there is: {total:.2f} and {used('idle', 1):.2f} of {both:.2f} s")
+        each = used("telemetry") / (last['omnia_telemetry_samples_total{result="sent"}'] - first['omnia_telemetry_samples_total{result="sent"}'])
+        check(each < 0.1, f"a sample takes {1000 * each:.1f} ms of CPU time")
+
+        # The server has trouble.
+        for how, why in (("silent", "no answer in time"), ("500", "status 500"), ("401", "status 401")):
+            before = lost()
+            behave(how)
+            until(f"{how}: samples are lost", 25, lambda: lost() > before)
+            check(why in open(log).read(), f"the log says: {why}")
+        servers[0].terminate(), servers[0].wait()
+        until("without a server, the connection is refused", 15, lambda: "are lost: no connection" in open(log).read())
+        lines = open(log).read().count("telemetry: samples for")
+        on("a-nas", "tc", "qdisc", "add", "dev", "eth0", "root", "netem", "loss", "100%", root=True)
+        before = lost()
+        until("without that computer, samples are lost too", 40, lambda: lost() > before + 1)
+        check(open(log).read().count("telemetry: samples for") <= lines + 1, "the log is not filled")
+        check(ping("a-pc", WEB) and ping("a-pc", pc("b")) and dns("a-pc", lan), "everything else works")
+        on("a-nas", "tc", "qdisc", "del", "dev", "eth0", "root", root=True)
+        behave("204")
+        serve("a-nas")
+        there = time.time()
+        text = new("the server is back, and a sample comes", 30)[4]
+        fresh = [s for s in samples() if s[0] > there]
+        check(len(fresh) <= 2 and read(text)["omnia_uptime_seconds{}"] > last["omnia_uptime_seconds{}"] + 20, "only a new one, not those that were lost")
+
+        stop_service("a", "telemetry")
+        text = new("after a failure of the service, another sample comes", 15)[4]
+        check(read(text)['omnia_service_failures_total{service="telemetry"}'] == 1, "it says so")
+        stop_service("a", "telemetry", "busy")
+        new("the same after it has used all the time that it could get", 25)
+        check(tcp("a-pc", lan, 15500) != "open", "nobody can connect to the service")
+
+        # Through the tunnels.
+        servers.pop().terminate()
+        for server, node, source in ((HUB, "hub", "10.99.0.2"), (pc("b"), "b-pc", "10.99.0.2")):
+            serve(node)
+            apply(server)
+            came = new(f"a sample comes to {node}", 15, lambda s: s[3][0] == source)
+            check(not any("omnia_host" in k for k in read(came[4])), f"from {came[3][0]}, without numbers for each host")
+            servers.pop().terminate()
+        ok, text = admin("a-pc", lan, "config", "apply", changed("telemetry", ("[tunnel]", f'[telemetry]\nserver = "{WEB}:8428"\n\n[tunnel]')))
+        check(not ok and "telemetry.server" in text, f"a server on the internet is refused: {text.strip().splitlines()[-1]}")
+        ok, _ = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+        seen = len(samples())
+        time.sleep(7)
+        check(ok and len(samples()) == seen, "without the section, nothing is sent any more")
+    finally:
+        for server in servers:
+            server.terminate()
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -1673,7 +1830,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, hosts, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, hosts, telemetry, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -1692,6 +1849,7 @@ GROUPS = (
     ("remember",),
     ("https",),
     ("hosts",),
+    ("telemetry",),
 )
 
 
@@ -1700,7 +1858,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmn'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmno'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:

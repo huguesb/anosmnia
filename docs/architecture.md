@@ -361,7 +361,7 @@ So a longer line costs up to 8%, though NAT also loses 8% there. That was the te
 - **Order.** Packets leave the ring as they entered. The send counter is assigned in step 1, so counters are also in order on the wire. If the job at the front is unfinished, core 1 does other work meanwhile. It waits at most for one packet, 11 us, because a claimed job is never interrupted.
 - **Replay check.** Step 1 makes the cheap test for old counters. The window changes only in step 3, on core 1, after authentication and in order. A forged packet therefore still cannot move it, and a repeat is still accepted once at most. Timers, endpoint changes and the switch to a new session also move to step 3.
 - **Sessions.** A job names its session, and the worker checks that the slot still holds it when copying the key, as now. If the session was replaced meanwhile, core 1 encrypts that packet again with the new one. Before new settings are acknowledged, core 1 empties the ring, which takes less than 1 ms.
-- **Services on core 0.** They come first. Core 0 takes a job only where it would otherwise sleep, when no service can run and no housekeeping is due, and looks for interrupts after each packet. A service thus starts at most one packet, 11 us, later. The time is not charged to any budget. If services use all of their budgets, 85% of core 0, the tunnel falls back towards today's speed, not below it.
+- **Services on core 0.** They come first. Core 0 takes a job only where it would otherwise sleep, when no service can run and no housekeeping is due, and looks for interrupts after each packet. A service thus starts at most one packet, 11 us, later. The time is not charged to any budget. If services use all of their budgets, 87% of core 0, the tunnel falls back towards today's speed, not below it.
 - **Failure domains.** Core 0 runs no new code on network data except the cipher, which has no branches on contents. If the second core does not start, core 0 forwards alone as now, without the ring.
 - **Other traffic.** NAT never enters the ring. A single packet is done by core 1 at once, so small traffic pays no extra delay and does not wake core 0. The ring adds no new place for loss: beyond 64 jobs core 1 encrypts instead of receiving, and the rest of the ring has room for all that one batch can become.
 - **A hang of core 0 in a job.** The job never ends, so the ring fills up and core 1 stops all forwarding, NAT included, until the watchdog resets the board about a minute later. We accept that: the cipher has no loops that depend on data, so this takes a hardware fault. `tools/test-tunnel hang` shows the reset.
@@ -557,6 +557,7 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 | Request | Role | |
 |---|---|---|
 | `GET /status`, `/leases`, `/keys` | read | JSON. The status has version, slot, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state, services, who is connected and who applied the config |
+| `GET /metrics` | read | Numbers about the router as text for Prometheus (section 9.6) |
 | `GET /logs`, `/config` | read | Text. The config as it was written, with its generation in a header; it has no secrets |
 | `PUT /config?seconds=N`, `&without_me=1` | admin | Starts a trial (section 7). Without the second field, a config is refused in which the client's key is no administrator any more (section 9.2). The body is what `omniactl config pack --generation N FILE` prints |
 | `POST /config/confirm?hash=H`, `&force=1` | admin | Over a new connection. curl makes one each time |
@@ -698,7 +699,7 @@ server = "10.1.0.40:8428"
 labels = [{ name = "site", value = "a" }]
 ```
 
-**A failure domain of its own.** The service has fixed memory, no heap, and 2 ms of CPU time promised in each 100 ms. It is in no hurry: a sample may take a second. It can read numbers and send TCP packets from its own ports to one port of one address, and nothing else: no keys, no log, no changes. Nobody waits for it, and nobody receives messages from it. If it hangs or panics, only the numbers are missing.
+**A failure domain of its own.** The service has fixed memory, no heap, and 2 ms of CPU time promised in each 100 ms. It is in no hurry: a sample may take a second. It can read numbers and send TCP packets from its own ports to one port of one address, and nothing else: no keys, no log, no changes. The kernel takes that address from the config and holds the service to it, in both directions. Nobody waits for it, and nobody receives messages from it. If it hangs or panics, only the numbers are missing.
 
 **Sending.** One connection for each sample, which is closed afterwards. A sample is made when it is sent. If the server does not answer within 10 seconds, or before the next sample is due, the connection is dropped and the sample with it. Nothing is queued, so an absent server costs a few packets per interval. Counters go on counting meanwhile, so rates over a gap are still right; only the detail is lost. The log says when sending begins to fail and when it works again, not each time. Of the answer, only the status in the first line is read.
 
@@ -708,19 +709,19 @@ labels = [{ name = "site", value = "a" }]
 
 **What plain HTTP means.** There is no TLS and no password in the first version. Inside the tunnels the text is encrypted up to the hub or the other router. In a LAN, whoever can listen on the way can read it, and whoever can answer in the server's place can swallow it; anyone who reaches the server can also send it false numbers in our name. The text has no keys, addresses or names, except with `hosts`. So it is good for watching, and no decision should rest on it alone. A password would have to be kept like a preshared key (section 6.1.2), as the config must not contain secrets. That can follow if a server needs it.
 
-**What is sent.** Some 150 series. All names begin with `omnia_`, units are seconds and bytes, and what only grows ends in `_total`:
+**What is sent.** About 100 series, 12 KB of text. All names begin with `omnia_`, units are seconds and bytes, and what only grows ends in `_total`:
 
 | About | Series |
 |---|---|
 | CPU | Seconds of core 0 for each service, for the tunnels' cipher and idle; of core 1 idle. The rest of core 0 is the kernel, the rest of core 1 the packet path |
 | Memory | What each service has; heap in use of `admin`, the only one with a heap; free packet buffers |
 | Disk | Blocks read and written, flushes, errors, state |
-| Ports | For WAN and LAN: bytes, packets, errors, and frames dropped for want of a buffer; link speed of each socket |
+| Ports | For WAN and LAN: bytes, frames, errors, and frames dropped for want of room; link speed of each socket |
 | Packet path | Connections in the table, and dropped packets for each reason |
 | Tunnels | For hub and site: up or not, age of the session, bytes |
 | WAN | Whether there is an address, how often it has changed, end of the lease |
-| DNS | Queries by result, questions asked of each kind of server, whether the hub is used |
-| LAN | Leases, blocked hosts |
+| DNS | Answers to clients by result, questions asked of each kind of server, whether the hub is used |
+| LAN | Leases |
 | System | Uptime, version and slot, config generation, trials, restarts of each service |
 | Itself | Samples that arrived, and that did not |
 
@@ -729,9 +730,9 @@ labels = [{ name = "site", value = "a" }]
 - **After a restart** counters begin at zero, which Prometheus's functions expect. Those of a service do so when only that service restarts.
 - **Dropped as "no address".** Packets that arrive on the WAN before the ISP has given an address used to count as spoofed, since no route led back to anyone. This was the case for some two seconds after each start, while the other site kept sending. They are still dropped, but have the reason that applies.
 - **No temperature yet.** The chip has a sensor, which U-Boot starts when it sets up the memory, so the kernel would only have to read a register (0xe4078, with a bit that says whether the value is valid). It is left out until the value has been compared on a router; QEMU has no such sensor.
-- **Not tested with VictoriaMetrics itself.** The tests use a small server of our own, which checks the form of the text. Whether the real one accepts it is still to be shown.
+- **Tested with VictoriaMetrics 1.158.0**, once and by hand: a sample with made-up numbers was imported, and every series came back with its value. The router itself has only talked to a small server of our own, in `tools/test-router`. VictoriaMetrics answers 204 even to lines that it cannot read, so "sent" means that the server took the sample, not that it understood it.
 
-**LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Fixed hosts come first, then those with the most traffic, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
+**LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Hosts with a name in the config come first, then the others in the order of the router's table, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
 
 **Config schema.** This section is the first new field since schema 1, so it makes schema 2. Without it a router sends nothing, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out. That system finds a config that it can use, with everything else in it.
 
