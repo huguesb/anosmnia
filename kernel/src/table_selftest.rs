@@ -75,7 +75,9 @@ const fn faulty(name: &'static str, mode: u32, ports: &'static [Port]) -> Servic
         name,
         image: service_image!("faulty"),
         arg: mode,
-        ram: 64 << 10,
+        // Little, as most of them restart at the same moment, and clearing the
+        // memory of all then delays the others.
+        ram: 16 << 10,
         stack: 8 << 10,
         cpu_us: 1_500,
         reboot: false,
@@ -116,7 +118,10 @@ pub const SERVICES: &[Service] = &[
     faulty("write-text", 3, &[]),
     faulty("exec-data", 4, &[]),
     faulty("stack", 5, &[]),
-    faulty("heap", 6, &[]),
+    Service {
+        ram: 64 << 10,
+        ..faulty("heap", 6, &[])
+    },
     faulty("flood", 7, &[Port::Send(FLOODED)]),
     faulty("reboot", 8, &[]),
     faulty("bad-call", 9, &[]),
