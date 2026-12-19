@@ -7,6 +7,8 @@ const NET_IN: usize = 0;
 const NET_OUT: usize = 1;
 /// Filled by `flood`. Its receiver, `bad-buffer`, never empties it.
 const FLOODED: usize = 2;
+/// From `call-spam` to itself.
+const LOOPED: usize = 3;
 
 pub const QUEUES: &[QueueSpec] = &[
     QueueSpec {
@@ -25,6 +27,11 @@ pub const QUEUES: &[QueueSpec] = &[
     QueueSpec {
         slots: 16,
         size: 64,
+        net: None,
+    },
+    QueueSpec {
+        slots: 1,
+        size: 4,
         net: None,
     },
 ];
@@ -83,7 +90,7 @@ pub const SERVICES: &[Service] = &[
     faulty("exit", 16, &[]),
     faulty("noise", 17, &[]),
     faulty("write-const", 18, &[]),
-    faulty("call-spam", 19, &[]),
+    faulty("call-spam", 19, &[Port::Send(LOOPED), Port::Recv(LOOPED)]),
     faulty("thumbee", 20, &[]),
     faulty("debug-channel", 21, &[]),
 ];

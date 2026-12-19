@@ -99,7 +99,11 @@ impl Space {
     }
 
     /// Memory the process may read, or `None` if any of it is off limits.
+    /// Nothing may be anywhere, as an empty slice in Rust has no real address.
     pub fn readable(&self, addr: u32, len: u32) -> Option<&[u8]> {
+        if len == 0 {
+            return Some(&[]);
+        }
         let (addr, len) = (addr as usize, len as usize);
         let part = |base: usize, mem| <[u8]>::get(mem, range(base, addr, len)?);
         part(BASE, self.image)
@@ -108,7 +112,11 @@ impl Space {
     }
 
     /// Memory the process may write, or `None` if any of it is off limits.
+    /// As for `readable`, nothing may be anywhere.
     pub fn writable(&mut self, addr: u32, len: u32) -> Option<&mut [u8]> {
+        if len == 0 {
+            return Some(&mut []);
+        }
         let (addr, len) = (addr as usize, len as usize);
         let (ram, stack) = (self.ram_base(), STACK_TOP - self.stack.len());
         if let Some(r) = range(ram, addr, len).filter(|r| r.end <= self.ram.len()) {

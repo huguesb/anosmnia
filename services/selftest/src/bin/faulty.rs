@@ -87,10 +87,17 @@ fn main(env: Env) -> ! {
             abi::wait(0, 0);
         },
         18 => poke(&raw const CONSTANT as usize),
-        // Keep calling the kernel without ever using up a time slice.
-        19 => loop {
-            abi::wait(0, 0);
-        },
+        // Keep calling the kernel without ever using up a time slice. Empty
+        // slices have made-up addresses, which must do no harm.
+        19 => {
+            let (empty, nowhere) = (black_box(&[][..]), black_box(&mut [][..]));
+            assert_eq!(abi::send(Port(0), empty), Ok(()));
+            assert_eq!(abi::recv(Port(1), nowhere), Ok(&mut [][..]));
+            syscall(abi::sys::LOG, [0x8000_0000, 0, 0]);
+            loop {
+                abi::wait(0, 0);
+            }
+        }
         // SAFETY: none, as above. TEEHBR, a register that no process owns.
         20 => unsafe { asm!("mcr p14, 6, {}, c1, c0, 0", in(reg) 1) },
         // SAFETY: none, as above. The debug channel's status.
