@@ -1,0 +1,474 @@
+//! Rules that a config must follow beyond having the right shape. They run on
+//! the admin's machine and again on the router.
+
+use core::fmt;
+use core::net::Ipv4Addr;
+
+use crate::schema::*;
+use crate::value::{Key, Net, Ports};
+
+/// The first problem found, and where.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Invalid {
+    pub field: &'static str,
+    /// Position in the list, from 0, if the field is a list.
+    pub index: Option<usize>,
+    pub problem: &'static str,
+}
+
+impl fmt::Display for Invalid {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.field)?;
+        if let Some(index) = self.index {
+            write!(f, " number {}", index.saturating_add(1))?;
+        }
+        write!(f, ": {}", self.problem)
+    }
+}
+
+type Check = Result<(), Invalid>;
+
+fn need(ok: bool, field: &'static str, problem: &'static str) -> Check {
+    need_at(ok, field, None, problem)
+}
+
+fn need_at(
+    ok: bool,
+    field: &'static str,
+    index: impl Into<Option<usize>>,
+    problem: &'static str,
+) -> Check {
+    let index = index.into();
+    if ok {
+        Ok(())
+    } else {
+        Err(Invalid {
+            field,
+            index,
+            problem,
+        })
+    }
+}
+
+/// Position of the first item equal to an earlier one. The lists are short.
+fn duplicate<T: PartialEq>(items: impl Iterator<Item = T> + Clone) -> Option<usize> {
+    items
+        .clone()
+        .enumerate()
+        .position(|(i, item)| items.clone().take(i).any(|earlier| earlier == item))
+}
+
+fn unique<T: PartialEq>(
+    items: impl Iterator<Item = T> + Clone,
+    field: &'static str,
+    problem: &'static str,
+) -> Check {
+    let found = duplicate(items);
+    need_at(found.is_none(), field, found, problem)
+}
+
+fn is_label(text: &str) -> bool {
+    let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
+    (1..=63).contains(&text.len())
+        && text.bytes().all(plain)
+        && !text.starts_with('-')
+        && !text.ends_with('-')
+}
+
+fn is_domain(text: &str) -> bool {
+    text.split('.').all(is_label)
+}
+
+fn is_public(address: Ipv4Addr) -> bool {
+    !(address.is_private()
+        || address.is_unspecified()
+        || address.is_loopback()
+        || address.is_link_local()
+        || address.is_multicast()
+        || address.is_broadcast())
+}
+
+const LABEL: &str = "use only lower-case letters, digits and inner hyphens";
+const DOMAIN: &str = "not a valid lower-case DNS name";
+const NOT_IN_LAN: &str = "the address is not a usable address in the LAN";
+const NO_SET: &str = "there is no address set with this name";
+
+impl Config {
+    pub fn check(&self) -> Check {
+        need(is_label(&self.hostname), "hostname", LABEL)?;
+        let mtu_ok = (1280..=1500).contains(&self.wan.mtu);
+        need(mtu_ok, "wan.mtu", "must be from 1280 to 1500")?;
+        self.check_lan()?;
+        self.check_names()?;
+        if let Some(tunnel) = &self.tunnel {
+            self.check_tunnel(tunnel)?;
+        }
+        self.check_nas()?;
+        self.check_firewall()?;
+        self.check_forwards()?;
+        self.check_masquerades()?;
+        if let Some(shaping) = &self.shaping {
+            check_shaping(shaping)?;
+        }
+        self.check_admin()
+    }
+
+    /// A LAN address that a device other than the router can have.
+    fn is_device(&self, address: Ipv4Addr) -> bool {
+        let lan = &self.lan.address;
+        lan.contains_host(address) && address != lan.address()
+    }
+
+    fn check_lan(&self) -> Check {
+        let lan = &self.lan.address;
+        let size_ok = (8..=30).contains(&lan.prefix());
+        need(size_ok, "lan.address", "the prefix must be from /8 to /30")?;
+        let own = lan.address();
+        need(own.is_private(), "lan.address", "must be a private address")?;
+        need(
+            lan.contains_host(own),
+            "lan.address",
+            "not a usable address in its network",
+        )?;
+
+        let dhcp = &self.dhcp;
+        need(self.is_device(dhcp.first), "dhcp.first", NOT_IN_LAN)?;
+        need(self.is_device(dhcp.last), "dhcp.last", NOT_IN_LAN)?;
+        need(
+            dhcp.first <= dhcp.last,
+            "dhcp.last",
+            "comes before dhcp.first",
+        )?;
+        let clear = !(dhcp.first..=dhcp.last).contains(&own);
+        need(
+            clear,
+            "dhcp.first",
+            "the range contains the router's own address",
+        )?;
+        let lease_ok = (120..=604_800).contains(&dhcp.lease_secs);
+        need(lease_ok, "dhcp.lease_secs", "must be from 120 to 604800")?;
+        for (i, lease) in dhcp.fixed.iter().enumerate() {
+            need_at(self.is_device(lease.address), "dhcp.fixed", i, NOT_IN_LAN)?;
+        }
+        let fixed = dhcp.fixed.iter();
+        unique(
+            fixed.clone().map(|l| l.address),
+            "dhcp.fixed",
+            "the address is used twice",
+        )?;
+        unique(
+            fixed.map(|l| l.mac),
+            "dhcp.fixed",
+            "the Ethernet address is used twice",
+        )
+    }
+
+    fn check_names(&self) -> Check {
+        let dns = &self.dns;
+        need(is_domain(&dns.suffix), "dns.suffix", DOMAIN)?;
+        for (i, suffix) in dns.hub_only.iter().enumerate() {
+            need_at(is_domain(suffix), "dns.hub_only", i, DOMAIN)?;
+        }
+        need(
+            !dns.public.is_empty(),
+            "dns.public",
+            "needs at least one resolver",
+        )?;
+        for (i, server) in dns.public.iter().enumerate() {
+            need_at(
+                is_public(*server),
+                "dns.public",
+                i,
+                "must be a public address",
+            )?;
+        }
+
+        for (i, lease) in self.dhcp.fixed.iter().enumerate() {
+            need_at(is_label(&lease.name), "dhcp.fixed", i, LABEL)?;
+        }
+        for (i, record) in dns.record.iter().enumerate() {
+            need_at(is_label(&record.name), "dns.record", i, LABEL)?;
+        }
+        let taken = "the name is already used";
+        let fixed = self.dhcp.fixed.iter().map(|l| &l.name);
+        let hosts = core::iter::once(&self.hostname).chain(fixed);
+        unique(hosts.clone(), "dhcp.fixed", taken).map_err(|e| Invalid {
+            index: e.index.and_then(|i| i.checked_sub(1)),
+            ..e
+        })?;
+        let records = dns.record.iter().map(|r| &r.name);
+        unique(records.clone(), "dns.record", taken)?;
+        let clash = records.clone().position(|r| hosts.clone().any(|h| h == r));
+        need_at(clash.is_none(), "dns.record", clash, taken)?;
+
+        let site = self.tunnel.as_ref().and_then(|t| t.site.as_ref());
+        let suffixes = [Some(&dns.suffix), site.map(|s| &s.suffix)];
+        let all = suffixes.into_iter().flatten().chain(&dns.hub_only);
+        let twice = duplicate(all).is_some();
+        need(
+            !twice,
+            "dns.suffix",
+            "the same suffix has two owners (local, site or hub)",
+        )
+    }
+
+    fn check_tunnel(&self, tunnel: &Tunnel) -> Check {
+        let lan = &self.lan.address;
+        let outside = !lan.contains(tunnel.address);
+        need(outside, "tunnel.address", "must not be inside the LAN")?;
+        need(tunnel.port != 0, "tunnel.port", "must not be 0")?;
+        let room = self.wan.mtu.saturating_sub(60);
+        let mtu_ok = (1280.min(room)..=room).contains(&tunnel.mtu);
+        need(
+            mtu_ok,
+            "tunnel.mtu",
+            "must be at least 1280 and 60 less than the WAN MTU",
+        )?;
+
+        let hub = &tunnel.hub;
+        need(hub.key != Key([0; 32]), "tunnel.hub.key", "missing")?;
+        need(is_domain(&hub.host), "tunnel.hub.host", DOMAIN)?;
+        need(hub.port != 0, "tunnel.hub.port", "must not be 0")?;
+        check_networks(&hub.networks, "tunnel.hub.networks")?;
+        let in_hub = |a| hub.networks.iter().any(|n| n.contains(a));
+        need(
+            in_hub(hub.dns),
+            "tunnel.hub.dns",
+            "not in tunnel.hub.networks",
+        )?;
+        let lookup_ok = hub.lookup.is_none_or(|l| in_hub(*l.ip()) && l.port() != 0);
+        need(lookup_ok, "tunnel.hub.lookup", "not in tunnel.hub.networks")?;
+        // A wider network is fine: the most specific route wins.
+        let takes = |own: &Net| {
+            let inside = |n: &Net| n.prefix() >= own.prefix() && own.contains(n.network());
+            hub.networks.iter().position(inside)
+        };
+        let field = "tunnel.hub.networks";
+        let index = takes(lan);
+        need_at(index.is_none(), field, index, "takes addresses of the LAN")?;
+
+        let Some(site) = &tunnel.site else {
+            return Ok(());
+        };
+        need(!site.name.is_empty(), "tunnel.site.name", "missing")?;
+        need(site.key != Key([0; 32]), "tunnel.site.key", "missing")?;
+        need(
+            site.key != hub.key,
+            "tunnel.site.key",
+            "is the same as the hub's key",
+        )?;
+        need(
+            hub.lookup.is_some(),
+            "tunnel.hub.lookup",
+            "needed to find the other site",
+        )?;
+        let address_ok = !lan.contains(site.address) && site.address != tunnel.address;
+        need(
+            address_ok,
+            "tunnel.site.address",
+            "must differ from ours, outside the LAN",
+        )?;
+        need(is_domain(&site.suffix), "tunnel.site.suffix", DOMAIN)?;
+        check_networks(&site.networks, "tunnel.site.networks")?;
+        let in_site = |a| site.networks.iter().any(|n| n.contains(a));
+        need(
+            in_site(site.dns),
+            "tunnel.site.dns",
+            "not in tunnel.site.networks",
+        )?;
+        for (i, network) in site.networks.iter().enumerate() {
+            let field = "tunnel.site.networks";
+            need_at(!network.overlaps(lan), field, i, "overlaps the LAN")?;
+            let taken = takes(network).is_some();
+            need_at(!taken, field, i, "the hub also claims these addresses")?;
+        }
+        Ok(())
+    }
+
+    fn check_nas(&self) -> Check {
+        let Some(nas) = &self.nas else {
+            return Ok(());
+        };
+        let site = self.tunnel.as_ref().and_then(|t| t.site.as_ref());
+        let known = site.is_some_and(|s| s.networks.iter().any(|n| n.contains(*nas.remote.ip())));
+        need(known, "nas.remote", "not in tunnel.site.networks")?;
+        need(self.is_device(*nas.local.ip()), "nas.local", NOT_IN_LAN)?;
+        need(nas.local.port() != 0, "nas.local", "the port must not be 0")?;
+        need(
+            nas.remote.port() != 0,
+            "nas.remote",
+            "the port must not be 0",
+        )?;
+        let used = self
+            .tunnel
+            .as_ref()
+            .is_some_and(|t| t.port == nas.local.port());
+        need(!used, "nas.local", "the port is the same as tunnel.port")
+    }
+
+    fn has_set(&self, name: &Option<Name>) -> bool {
+        name.as_ref()
+            .is_none_or(|n| self.firewall.set.iter().any(|s| s.name == *n))
+    }
+
+    fn check_firewall(&self) -> Check {
+        let firewall = &self.firewall;
+        for (i, set) in firewall.set.iter().enumerate() {
+            need_at(is_label(&set.name), "firewall.set", i, LABEL)?;
+            check_networks(&set.networks, "firewall.set").map_err(|e| Invalid {
+                index: Some(i),
+                ..e
+            })?;
+        }
+        let names = firewall.set.iter().map(|s| &s.name);
+        unique(names, "firewall.set", "the name is already used")?;
+
+        for (i, rule) in firewall.rule.iter().enumerate() {
+            let need = |ok, problem| need_at(ok, "firewall.rule", i, problem);
+            need(is_label(&rule.name), LABEL)?;
+            need(
+                self.has_set(&rule.source) && self.has_set(&rule.destination),
+                NO_SET,
+            )?;
+            let has_ports = matches!(rule.protocol, Some(Protocol::Tcp | Protocol::Udp));
+            need(
+                rule.ports.is_empty() || has_ports,
+                "ports need protocol tcp or udp",
+            )?;
+            need(rule.per_second != Some(0), "per_second must not be 0")?;
+            if let Some(class) = &rule.class {
+                let accept = rule.verdict == Verdict::Accept;
+                need(accept, "only an accept rule can have a class")?;
+                let classes = self.shaping.as_ref().map(|s| &s.class);
+                let known = classes.is_some_and(|c| c.iter().any(|c| c.name == *class));
+                need(known, "there is no shaping class with this name")?;
+            }
+        }
+        let names = firewall.rule.iter().map(|r| &r.name);
+        unique(names, "firewall.rule", "the name is already used")
+    }
+
+    fn check_forwards(&self) -> Check {
+        let forwards = &self.nat.forward;
+        for (i, forward) in forwards.iter().enumerate() {
+            let need = |ok, problem| need_at(ok, "nat.forward", i, problem);
+            need(is_label(&forward.name), LABEL)?;
+            need(self.is_device(forward.to), NOT_IN_LAN)?;
+            need(self.has_set(&forward.source), NO_SET)?;
+            need(
+                forward.protocol != Protocol::Icmp,
+                "the protocol must be tcp or udp",
+            )?;
+            let ports = &forward.ports;
+            let extra = ports.last().saturating_sub(ports.first());
+            let start = forward.to_port.unwrap_or(ports.first());
+            let fits = start != 0 && start.checked_add(extra).is_some();
+            need(fits, "to_port is 0 or leaves too few ports")?;
+            let same = |f: &&Forward| f.protocol == forward.protocol && f.ports.overlaps(ports);
+            need(
+                forwards.iter().take(i).find(same).is_none(),
+                "the ports are already forwarded",
+            )?;
+            if forward.protocol == Protocol::Udp {
+                need(
+                    !self.uses_udp(ports),
+                    "the router uses one of these ports itself",
+                )?;
+            }
+        }
+        let names = forwards.iter().map(|f| &f.name);
+        unique(names, "nat.forward", "the name is already used")
+    }
+
+    fn check_masquerades(&self) -> Check {
+        let masquerades = &self.nat.masquerade;
+        for (i, m) in masquerades.iter().enumerate() {
+            let need = |ok, problem| need_at(ok, "nat.masquerade", i, problem);
+            need(is_label(&m.name), LABEL)?;
+            need(self.has_set(&m.source), NO_SET)?;
+            need(m.to != Zone::Wan, "always happens towards the WAN")?;
+            let router = m.from == Zone::Router || m.to == Zone::Router;
+            need(!router, "does not apply to the router itself")?;
+        }
+        let names = masquerades.iter().map(|m| &m.name);
+        unique(names, "nat.masquerade", "the name is already used")
+    }
+
+    /// Whether the WAN side already uses one of these UDP ports.
+    fn uses_udp(&self, ports: &Ports) -> bool {
+        const DHCP_CLIENT: u16 = 68;
+        let tunnel = self.tunnel.as_ref().map(|t| t.port);
+        let nas = self.nas.as_ref().map(|n| n.local.port());
+        [Some(DHCP_CLIENT), tunnel, nas]
+            .into_iter()
+            .flatten()
+            .any(|p| ports.contains(p))
+    }
+
+    fn check_admin(&self) -> Check {
+        let admin = &self.admin;
+        let someone = admin.key.iter().any(|k| k.role == Role::Admin);
+        need(
+            someone,
+            "admin.key",
+            "at least one key needs the role admin",
+        )?;
+        for (i, key) in admin.key.iter().enumerate() {
+            need_at(is_label(&key.name), "admin.key", i, LABEL)?;
+            need_at(key.key != Key([0; 32]), "admin.key", i, "missing key")?;
+        }
+        unique(
+            admin.key.iter().map(|k| k.key),
+            "admin.key",
+            "the key is listed twice",
+        )?;
+        let time_ok = (10..=600).contains(&admin.confirm_secs);
+        need(time_ok, "admin.confirm_secs", "must be from 10 to 600")
+    }
+}
+
+fn check_networks(networks: &[Net], field: &'static str) -> Check {
+    need(!networks.is_empty(), field, "needs at least one network")?;
+    for (i, network) in networks.iter().enumerate() {
+        let clean = network.address() == network.network();
+        need_at(
+            clean,
+            field,
+            i,
+            "the address has bits set beyond its prefix",
+        )?;
+        need_at(
+            network.prefix() >= 8,
+            field,
+            i,
+            "the prefix must be /8 or longer",
+        )?;
+    }
+    Ok(())
+}
+
+fn check_shaping(shaping: &Shaping) -> Check {
+    let rate_ok = (64..=1_000_000).contains(&shaping.rate_kbit);
+    need(rate_ok, "shaping.rate_kbit", "must be from 64 to 1000000")?;
+    for (i, class) in shaping.class.iter().enumerate() {
+        need_at(is_label(&class.name), "shaping.class", i, LABEL)?;
+    }
+    let names = shaping.class.iter().map(|c| &c.name);
+    unique(names.clone(), "shaping.class", "the name is already used")?;
+    need(
+        names.clone().any(|n| *n == shaping.default),
+        "shaping.default",
+        "no such class",
+    )?;
+    let guaranteed = shaping
+        .class
+        .iter()
+        .map(|c| u64::from(c.guaranteed_kbit))
+        .sum::<u64>();
+    let fits = guaranteed <= shaping.rate_kbit.into();
+    need(
+        fits,
+        "shaping.class",
+        "the guarantees add up to more than rate_kbit",
+    )
+}

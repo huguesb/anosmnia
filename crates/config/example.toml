@@ -1,0 +1,105 @@
+# Example for site a. Every address, name and key here is made up.
+hostname = "router"
+
+[lan]
+address = "10.1.0.1/24"
+
+[dhcp]
+first = "10.1.0.100"
+last = "10.1.0.199"
+lease_secs = 43200
+
+[[dhcp.fixed]]
+name = "nas"
+mac = "02:00:00:00:01:10"
+address = "10.1.0.10"
+
+[dns]
+suffix = "a.home.arpa"
+public = ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+hub_only = ["vpn.example"]
+
+[[dns.record]]
+name = "printer"
+address = "10.1.0.20"
+
+[tunnel]
+address = "10.99.0.2"
+port = 51900
+
+[tunnel.hub]
+key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+host = "hub.example.net"
+port = 51820
+networks = ["10.99.0.0/24"]
+dns = "10.99.0.1"
+lookup = "10.99.0.1:5454"
+
+[tunnel.site]
+name = "b"
+key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+address = "10.99.0.3"
+networks = ["10.2.0.0/24"]
+suffix = "b.home.arpa"
+dns = "10.2.0.1"
+
+# The NAS boxes' own encrypted tunnel, sent past the site tunnel.
+[nas]
+local = "10.1.0.10:51821"
+remote = "10.2.0.10:51821"
+
+[[firewall.set]]
+name = "guests"
+networks = ["10.1.0.192/26"]
+
+[[firewall.rule]]
+name = "guests-stay-out"
+from = "lan"
+to = "site"
+source = "guests"
+verdict = "reject"
+
+[[firewall.rule]]
+name = "lan-to-internet"
+from = "lan"
+to = "wan"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "lan-to-site"
+from = "lan"
+to = "site"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "site-to-nas"
+from = "site"
+to = "lan"
+protocol = "tcp"
+ports = ["22", "8000-8010"]
+verdict = "accept"
+class = "bulk"
+
+[[nat.forward]]
+name = "web"
+protocol = "tcp"
+ports = "8443"
+to = "10.1.0.10"
+to_port = 443
+
+[shaping]
+rate_kbit = 900000
+default = "normal"
+
+[[shaping.class]]
+name = "normal"
+guaranteed_kbit = 500000
+
+[[shaping.class]]
+name = "bulk"
+guaranteed_kbit = 100000
+
+[[admin.key]]
+name = "laptop"
+key = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+role = "admin"

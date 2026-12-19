@@ -1,0 +1,360 @@
+use super::*;
+
+const EXAMPLE: &str = include_str!("../example.toml");
+
+fn example() -> Config {
+    toml::from_str(EXAMPLE).unwrap()
+}
+
+fn document(config: &Config) -> Vec<u8> {
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = Document::write(7, config, EXAMPLE, &mut out).unwrap();
+    out.truncate(len);
+    out
+}
+
+/// Replaces the hash at the end, as an attacker with a valid key could.
+fn rehash(bytes: &mut [u8]) {
+    let (signed, hash) = bytes.split_last_chunk_mut::<HASH>().unwrap();
+    hash.copy_from_slice(&Sha256::digest(signed));
+}
+
+#[test]
+fn a_document_survives_the_trip() {
+    let bytes = document(&example());
+    let read = Document::parse(&bytes).unwrap();
+    assert_eq!(read.generation, 7);
+    assert_eq!(read.config, example());
+    assert_eq!(read.text, EXAMPLE);
+}
+
+#[test]
+fn damaged_documents_are_refused_without_panic() {
+    let good = document(&example());
+    for len in 0..good.len() {
+        assert!(Document::parse(&good[..len]).is_err());
+    }
+    for i in 0..good.len() {
+        let mut bad = good.clone();
+        bad[i] ^= 0x10;
+        assert!(Document::parse(&bad).is_err(), "byte {i}");
+    }
+}
+
+#[test]
+fn hostile_binary_parts_never_panic() {
+    let good = document(&example());
+    let body = good.len() - EXAMPLE.len() - HASH;
+    let mut accepted = 0;
+    for i in 0..body {
+        for v in [0, 1, 0x7f, 0x80, 0xff, good[i] ^ 1] {
+            let mut bad = good.clone();
+            bad[i] = v;
+            rehash(&mut bad);
+            accepted += u32::from(Document::parse(&bad).is_ok());
+        }
+    }
+    assert!(accepted > 0); // some changes, such as a letter in a name, are harmless
+}
+
+#[test]
+fn another_schema_is_named() {
+    let mut bytes = document(&example());
+    bytes[4] = 9;
+    rehash(&mut bytes);
+    assert_eq!(Document::parse(&bytes), Err(Error::UnknownSchema(9)));
+}
+
+#[test]
+fn the_ingress_policy_is_valid() {
+    let config: Config = toml::from_str(include_str!("../ingress.toml")).unwrap();
+    config.check().unwrap();
+}
+
+/// Edits the example text and returns the problem found, with its place.
+fn problem(from: &str, to: &str) -> String {
+    assert!(EXAMPLE.contains(from), "{from}");
+    let config: Config = toml::from_str(&EXAMPLE.replacen(from, to, 1)).unwrap();
+    match config.check() {
+        Ok(()) => "no problem".into(),
+        Err(invalid) => invalid.to_string(),
+    }
+}
+
+#[test]
+fn each_rule_is_enforced() {
+    example().check().unwrap();
+    let key = |n: u8| Key([n; 32]).to_string();
+    let record = "[[dns.record]]\nname = \"nas\"\naddress = \"10.1.0.21\"\n\n[tunnel]";
+    let rule = "[[firewall.rule]]\nname = \"extra\"\nverdict = \"accept\"\n";
+    let with_rule = |extra: &str| format!("{rule}{extra}\n[[nat.forward]]");
+    let forward = |extra: &str| {
+        format!("[[nat.forward]]\nname = \"extra\"\nto = \"10.1.0.10\"\n{extra}\n[shaping]")
+    };
+    let masquerade = |to: &str, extra: &str| {
+        format!(
+            "[[nat.masquerade]]\nname = \"extra\"\nfrom = \"hub\"\nto = \"{to}\"\n{extra}\n[shaping]"
+        )
+    };
+    let cases = [
+        ("\"router\"", "\"Router\"", "hostname: use only"),
+        ("[lan]", "[wan]\nmtu = 9000\n[lan]", "wan.mtu"),
+        ("10.1.0.1/24", "10.1.0.0/24", "lan.address: not a usable"),
+        (
+            "10.1.0.1/24",
+            "192.0.2.1/24",
+            "lan.address: must be a private",
+        ),
+        ("10.1.0.1/24", "10.1.0.1/31", "lan.address: the prefix"),
+        (
+            "10.1.0.1/24",
+            "10.1.0.150/24",
+            "dhcp.first: the range contains",
+        ),
+        ("10.1.0.199", "10.1.0.99", "dhcp.last: comes before"),
+        ("10.1.0.199", "10.1.0.255", "dhcp.last: the address"),
+        ("43200", "5", "dhcp.lease_secs"),
+        (
+            "address = \"10.1.0.10\"",
+            "address = \"10.3.0.10\"",
+            "dhcp.fixed number 1: the address",
+        ),
+        (
+            "name = \"nas\"",
+            "name = \"router\"",
+            "dhcp.fixed number 1: the name",
+        ),
+        ("[tunnel]", record, "dns.record number 2: the name"),
+        (
+            "[\"1.1.1.1\", \"8.8.8.8\", \"9.9.9.9\"]",
+            "[]",
+            "dns.public: needs",
+        ),
+        ("8.8.8.8", "192.168.1.1", "dns.public number 2"),
+        ("vpn.example", "a.home.arpa", "dns.suffix: the same"),
+        ("b.home.arpa", "a.home.arpa", "dns.suffix: the same"),
+        ("10.99.0.2", "10.1.0.2", "tunnel.address"),
+        ("port = 51900", "port = 51900\nmtu = 1480", "tunnel.mtu"),
+        (
+            "dns = \"10.99.0.1\"",
+            "dns = \"10.98.0.1\"",
+            "tunnel.hub.dns",
+        ),
+        (
+            "lookup = \"10.99.0.1:5454\"",
+            "",
+            "tunnel.hub.lookup: needed",
+        ),
+        (
+            "10.99.0.0/24",
+            "10.99.0.0/8",
+            "tunnel.hub.networks number 1: the address",
+        ),
+        (
+            "[\"10.99.0.0/24\"]",
+            "[\"10.99.0.0/24\", \"10.1.0.0/25\"]",
+            "tunnel.hub.networks number 2: takes",
+        ),
+        (
+            "[\"10.99.0.0/24\"]",
+            "[\"10.99.0.0/24\", \"10.2.0.0/24\"]",
+            "tunnel.site.networks number 1: the hub",
+        ),
+        (
+            "[\"10.99.0.0/24\"]",
+            "[\"0.0.0.0/0\"]",
+            "tunnel.hub.networks number 1: the prefix",
+        ),
+        (
+            "[\"10.2.0.0/24\"]",
+            "[\"10.2.0.0/24\", \"10.1.0.0/16\"]",
+            "tunnel.site.networks number 2: overlaps",
+        ),
+        (&key(2), &key(1), "tunnel.site.key: is the same"),
+        (&key(1), &key(0), "tunnel.hub.key: missing"),
+        ("remote = \"10.2.0.10", "remote = \"10.9.0.10", "nas.remote"),
+        (
+            "local = \"10.1.0.10:51821\"",
+            "local = \"10.1.0.10:51900\"",
+            "nas.local: the port is",
+        ),
+        ("10.1.0.192/26", "10.1.0.193/26", "firewall.set number 1"),
+        (
+            "source = \"guests\"",
+            "source = \"nobody\"",
+            "firewall.rule number 1: there is no address",
+        ),
+        (
+            "protocol = \"tcp\"\nports = [",
+            "ports = [",
+            "firewall.rule number 4: ports need",
+        ),
+        (
+            "[[nat.forward]]",
+            &with_rule("per_second = 0"),
+            "firewall.rule number 5: per_second",
+        ),
+        (
+            "class = \"bulk\"",
+            "class = \"none\"",
+            "firewall.rule number 4: there is no shaping",
+        ),
+        (
+            "[shaping]",
+            &forward("protocol = \"icmp\"\nports = \"1\""),
+            "nat.forward number 2: the protocol",
+        ),
+        (
+            "[shaping]",
+            &forward("protocol = \"tcp\"\nports = \"8000-9000\""),
+            "nat.forward number 2: the ports",
+        ),
+        (
+            "[shaping]",
+            &forward("protocol = \"udp\"\nports = \"51821\""),
+            "nat.forward number 2: the router",
+        ),
+        (
+            "[shaping]",
+            &forward("protocol = \"tcp\"\nports = \"1-9\"\nto_port = 65530"),
+            "nat.forward number 2: to_port",
+        ),
+        (
+            "to = \"10.1.0.10\"",
+            "to = \"10.1.0.1\"",
+            "nat.forward number 1: the address",
+        ),
+        (
+            "default = \"normal\"",
+            "default = \"other\"",
+            "shaping.default",
+        ),
+        ("500000", "850000", "shaping.class: the guarantees"),
+        ("role = \"admin\"", "role = \"read\"", "admin.key: at least"),
+        (
+            "[[admin.key]]",
+            "[admin]\nconfirm_secs = 5\n[[admin.key]]",
+            "admin.confirm_secs",
+        ),
+        ("[shaping]", &masquerade("lan", ""), "no problem"),
+        (
+            "[shaping]",
+            &masquerade("wan", ""),
+            "nat.masquerade number 1: always",
+        ),
+        (
+            "[shaping]",
+            &masquerade("self", ""),
+            "nat.masquerade number 1: does not",
+        ),
+        (
+            "[shaping]",
+            &masquerade("lan", "source = \"nobody\""),
+            "nat.masquerade number 1: there is no address",
+        ),
+    ];
+    for (from, to, expected) in cases {
+        let got = problem(from, to);
+        assert!(
+            got.starts_with(expected),
+            "{to}: got '{got}', expected '{expected}'"
+        );
+    }
+}
+
+#[test]
+fn the_text_form_is_strict() {
+    for (from, to) in [
+        ("hostname", "hostnam"),
+        ("10.1.0.1/24", "10.1.0.1"),
+        ("10.1.0.1/24", "10.1.0.1/33"),
+        ("8000-8010", "8010-8000"),
+        ("8000-8010", "0"),
+        ("02:00:00:00:01:10", "02:00:00:00:01"),
+        ("AQEB", "AQE"),
+        ("\"reject\"", "\"refuse\""),
+    ] {
+        let text = EXAMPLE.replacen(from, to, 1);
+        assert_ne!(text, EXAMPLE);
+        assert!(toml::from_str::<Config>(&text).is_err(), "{to}");
+    }
+}
+
+/// The largest config that the schema can hold must fit the promised limit.
+#[test]
+fn sizes_stay_within_their_limits() {
+    fn fill<T: Clone, const N: usize>(list: &mut heapless::Vec<T, N>, item: T) {
+        list.clear();
+        while list.push(item.clone()).is_ok() {}
+    }
+    fn long<const N: usize>() -> heapless::String<N> {
+        "x".repeat(N).as_str().try_into().unwrap()
+    }
+    let mut c = example();
+    let net: Net = "255.255.255.255/32".parse().unwrap();
+    let ip = net.address();
+    fill(
+        &mut c.dhcp.fixed,
+        FixedLease {
+            name: long(),
+            mac: Mac([255; 6]),
+            address: ip,
+        },
+    );
+    fill(
+        &mut c.dns.record,
+        Record {
+            name: long(),
+            address: ip,
+        },
+    );
+    fill(&mut c.dns.hub_only, long());
+    let mut set = AddressSet {
+        name: long(),
+        networks: heapless::Vec::new(),
+    };
+    fill(&mut set.networks, net);
+    fill(&mut c.firewall.set, set);
+    let mut rule = Rule {
+        name: long(),
+        from: Some(Zone::Router),
+        to: Some(Zone::Router),
+        source: Some(long()),
+        destination: Some(long()),
+        protocol: Some(Protocol::Icmp),
+        ports: heapless::Vec::new(),
+        state: Some(State::Invalid),
+        per_second: Some(u32::MAX),
+        verdict: Verdict::Reject,
+        class: Some(long()),
+    };
+    fill(&mut rule.ports, Ports::new(65535, 65535).unwrap());
+    fill(&mut c.firewall.rule, rule);
+    let mut forward = c.nat.forward[0].clone();
+    (forward.name, forward.source) = (long(), Some(long()));
+    fill(&mut c.nat.forward, forward);
+    fill(
+        &mut c.nat.masquerade,
+        Masquerade {
+            name: long(),
+            from: Zone::Router,
+            to: Zone::Router,
+            source: Some(long()),
+        },
+    );
+    fill(
+        &mut c.admin.key,
+        AdminKey {
+            name: long(),
+            key: Key([255; 32]),
+            role: Role::Admin,
+        },
+    );
+
+    let binary = postcard::to_stdvec(&c).unwrap().len();
+    // The tunnel and shaping parts of the example are not at their limit; they
+    // can grow by less than 1 KiB.
+    println!("largest binary {binary}, in memory {}", size_of::<Config>());
+    assert!(binary + 1024 <= 32 * 1024);
+    assert!(size_of::<Config>() <= 40 * 1024);
+}

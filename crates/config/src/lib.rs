@@ -1,0 +1,195 @@
+//! The router's configuration: schema, checks, and the form in which it is
+//! sent and stored (docs/architecture.md, section 7).
+//!
+//! The admin writes TOML. `omniactl` reads it into [`Config`] and sends a
+//! [`Document`]: the typed binary form together with the original text. The
+//! router repeats every check and never parses the text.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+
+mod check;
+mod schema;
+mod value;
+
+use sha2::{Digest, Sha256};
+
+pub use check::Invalid;
+pub use schema::*;
+pub use value::{Key, Mac, Net, Ports};
+
+/// The schema this code reads and writes. Schema 1 is the first one; from the
+/// second on, the previous one must be readable too.
+pub const SCHEMA: u16 = 1;
+/// Upper limit for a whole document. The binary part alone cannot exceed
+/// 32 KiB, whatever the config contains.
+pub const MAX_DOCUMENT: usize = 64 * 1024;
+
+pub type Hash = [u8; 32];
+
+const MAGIC: &[u8; 4] = b"OMCF";
+const HEADER: usize = 20;
+const HASH: usize = 32;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Error {
+    /// Damaged, cut short, or not a config at all.
+    Malformed,
+    /// Written for a schema that this software does not know.
+    UnknownSchema(u16),
+    TooLarge,
+    Invalid(Invalid),
+}
+
+impl From<Invalid> for Error {
+    fn from(invalid: Invalid) -> Self {
+        Self::Invalid(invalid)
+    }
+}
+
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Malformed => f.write_str("not a valid config document"),
+            Self::UnknownSchema(n) => write!(f, "config schema {n} is not supported"),
+            Self::TooLarge => f.write_str("the config is too large"),
+            Self::Invalid(invalid) => invalid.fmt(f),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
+
+/// A checked config with its version and the text it was made from.
+///
+/// | Offset | Size | Field (integers are little-endian) |
+/// |---|---|---|
+/// | 0 | 4 | "OMCF" |
+/// | 4 | 2 | schema |
+/// | 6 | 2 | zero |
+/// | 8 | 4 | generation |
+/// | 12 | 4 | length of the binary part |
+/// | 16 | 4 | length of the text |
+/// | 20 | | binary part (`postcard`), then the text (UTF-8) |
+/// | end | 32 | SHA-256 of everything before it |
+#[derive(Clone, PartialEq, Debug)]
+pub struct Document<'a> {
+    /// Counts up by one with every config that is confirmed.
+    pub generation: u32,
+    pub config: Config,
+    pub text: &'a str,
+    pub hash: Hash,
+}
+
+impl<'a> Document<'a> {
+    /// Reads and checks a whole document. Nothing in it is trusted.
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, Error> {
+        if bytes.len() > MAX_DOCUMENT {
+            return Err(Error::TooLarge);
+        }
+        let (rest, hash) = bytes.split_last_chunk::<HASH>().ok_or(Error::Malformed)?;
+        let (header, rest) = rest.split_first_chunk::<HEADER>().ok_or(Error::Malformed)?;
+        let [
+            m0,
+            m1,
+            m2,
+            m3,
+            s0,
+            s1,
+            z0,
+            z1,
+            g0,
+            g1,
+            g2,
+            g3,
+            b0,
+            b1,
+            b2,
+            b3,
+            t0,
+            t1,
+            t2,
+            t3,
+        ] = *header;
+        if [m0, m1, m2, m3] != *MAGIC || [z0, z1] != [0, 0] {
+            return Err(Error::Malformed);
+        }
+        let schema = u16::from_le_bytes([s0, s1]);
+        if schema != SCHEMA {
+            return Err(Error::UnknownSchema(schema));
+        }
+        let size = |b| usize::try_from(u32::from_le_bytes(b)).map_err(|_| Error::Malformed);
+        let (body, text) = rest
+            .split_at_checked(size([b0, b1, b2, b3])?)
+            .ok_or(Error::Malformed)?;
+        let signed = bytes.get(..bytes.len().saturating_sub(HASH));
+        let whole = signed.is_some_and(|s| Sha256::digest(s).as_slice() == hash);
+        if text.len() != size([t0, t1, t2, t3])? || !whole {
+            return Err(Error::Malformed);
+        }
+        let (config, extra) =
+            postcard::take_from_bytes::<Config>(body).map_err(|_| Error::Malformed)?;
+        if !extra.is_empty() {
+            return Err(Error::Malformed);
+        }
+        config.check()?;
+        Ok(Self {
+            generation: u32::from_le_bytes([g0, g1, g2, g3]),
+            config,
+            text: core::str::from_utf8(text).map_err(|_| Error::Malformed)?,
+            hash: *hash,
+        })
+    }
+
+    /// Checks a config and writes it as a document into `out`, which should be
+    /// [`MAX_DOCUMENT`] long. Returns the length used.
+    pub fn write(
+        generation: u32,
+        config: &Config,
+        text: &str,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
+        config.check()?;
+        let end = out.len().min(MAX_DOCUMENT);
+        let out = out.get_mut(..end).ok_or(Error::TooLarge)?;
+        let (header, rest) = out
+            .split_first_chunk_mut::<HEADER>()
+            .ok_or(Error::TooLarge)?;
+        let body = postcard::to_slice(config, rest)
+            .map_err(|_| Error::TooLarge)?
+            .len();
+        let used = body.checked_add(text.len()).ok_or(Error::TooLarge)?;
+        rest.get_mut(body..used)
+            .ok_or(Error::TooLarge)?
+            .copy_from_slice(text.as_bytes());
+        let size = |n: usize| u32::try_from(n).map_err(|_| Error::TooLarge);
+        let fields: [&[u8]; 6] = [
+            MAGIC,
+            &SCHEMA.to_le_bytes(),
+            &[0, 0],
+            &generation.to_le_bytes(),
+            &size(body)?.to_le_bytes(),
+            &size(text.len())?.to_le_bytes(),
+        ];
+        let bytes = fields.iter().flat_map(|f| f.iter());
+        header.iter_mut().zip(bytes).for_each(|(o, b)| *o = *b);
+
+        let start = used.checked_add(HEADER).ok_or(Error::TooLarge)?;
+        let (signed, rest) = out.split_at_mut_checked(start).ok_or(Error::TooLarge)?;
+        let hash = rest.first_chunk_mut::<HASH>().ok_or(Error::TooLarge)?;
+        hash.copy_from_slice(&Sha256::digest(signed));
+        start.checked_add(HASH).ok_or(Error::TooLarge)
+    }
+}
+
+#[cfg(test)]
+mod tests;

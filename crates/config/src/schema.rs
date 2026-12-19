@@ -1,0 +1,329 @@
+//! The configuration as the admin writes it. Field names here are the TOML keys.
+
+use core::net::{Ipv4Addr, SocketAddrV4};
+
+use heapless::{String, Vec};
+use serde::{Deserialize, Serialize};
+
+use crate::value::{Key, Mac, Net, Ports};
+
+/// Names things inside the config, and in logs and counters.
+pub type Name = String<32>;
+/// One label of a DNS name.
+pub type Label = String<63>;
+/// A DNS name without the final dot.
+pub type Domain = String<128>;
+
+fn wan_mtu() -> u16 {
+    1500
+}
+
+fn tunnel_mtu() -> u16 {
+    1420
+}
+
+fn confirm_secs() -> u16 {
+    120
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Config {
+    pub hostname: Label,
+    #[serde(default)]
+    pub wan: Wan,
+    pub lan: Lan,
+    pub dhcp: Dhcp,
+    pub dns: Dns,
+    #[serde(default)]
+    pub tunnel: Option<Tunnel>,
+    #[serde(default)]
+    pub nas: Option<NasFlow>,
+    #[serde(default)]
+    pub firewall: Firewall,
+    #[serde(default)]
+    pub nat: Nat,
+    #[serde(default)]
+    pub shaping: Option<Shaping>,
+    pub admin: Admin,
+}
+
+/// The address always comes from the ISP's DHCP server.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Wan {
+    #[serde(default = "wan_mtu")]
+    pub mtu: u16,
+}
+
+impl Default for Wan {
+    fn default() -> Self {
+        Self { mtu: wan_mtu() }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Lan {
+    /// The router's own address, with the prefix of the LAN.
+    pub address: Net,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dhcp {
+    pub first: Ipv4Addr,
+    pub last: Ipv4Addr,
+    pub lease_secs: u32,
+    #[serde(default)]
+    pub fixed: Vec<FixedLease, 64>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedLease {
+    pub name: Label,
+    pub mac: Mac,
+    pub address: Ipv4Addr,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Dns {
+    /// Names of LAN clients end in this. It is answered here and nowhere else.
+    pub suffix: Domain,
+    /// Used only while the hub is down, and to find the hub.
+    pub public: Vec<Ipv4Addr, 4>,
+    /// Suffixes that only the hub may be asked about.
+    #[serde(default)]
+    pub hub_only: Vec<Domain, 8>,
+    #[serde(default)]
+    pub record: Vec<Record, 64>,
+}
+
+/// An extra name under the local suffix.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Record {
+    pub name: Label,
+    pub address: Ipv4Addr,
+}
+
+/// WireGuard. The router's private key is not part of the config.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Tunnel {
+    pub address: Ipv4Addr,
+    pub port: u16,
+    #[serde(default = "tunnel_mtu")]
+    pub mtu: u16,
+    pub hub: Hub,
+    #[serde(default)]
+    pub site: Option<Site>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Hub {
+    pub key: Key,
+    pub host: Domain,
+    pub port: u16,
+    /// Tried when the host name cannot be resolved.
+    #[serde(default)]
+    pub fallback: Option<Ipv4Addr>,
+    pub networks: Vec<Net, 8>,
+    pub dns: Ipv4Addr,
+    /// Where hubd listens. Needed to find the other site.
+    #[serde(default)]
+    pub lookup: Option<SocketAddrV4>,
+}
+
+/// The other site. Its endpoint is found through the hub.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Site {
+    /// The name hubd knows it by.
+    pub name: String<16>,
+    pub key: Key,
+    /// Its address inside the tunnel.
+    pub address: Ipv4Addr,
+    pub networks: Vec<Net, 8>,
+    pub suffix: Domain,
+    pub dns: Ipv4Addr,
+}
+
+/// Backup traffic that is already encrypted and skips the site tunnel: UDP
+/// between these two endpoints (docs/architecture.md, section 6.1.1).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NasFlow {
+    pub local: SocketAddrV4,
+    pub remote: SocketAddrV4,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Zone {
+    Wan,
+    Lan,
+    Hub,
+    Site,
+    #[serde(rename = "self")]
+    Router,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Protocol {
+    Tcp,
+    Udp,
+    Icmp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum State {
+    New,
+    Established,
+    Invalid,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Verdict {
+    Accept,
+    Drop,
+    Reject,
+}
+
+/// The first matching
+/// rule decides; a packet that matches none is dropped.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Firewall {
+    #[serde(default)]
+    pub set: Vec<AddressSet, 16>,
+    #[serde(default)]
+    pub rule: Vec<Rule, 64>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressSet {
+    pub name: Name,
+    pub networks: Vec<Net, 16>,
+}
+
+/// Every condition that is present must hold.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    pub name: Name,
+    #[serde(default)]
+    pub from: Option<Zone>,
+    #[serde(default)]
+    pub to: Option<Zone>,
+    /// Name of an address set.
+    #[serde(default)]
+    pub source: Option<Name>,
+    #[serde(default)]
+    pub destination: Option<Name>,
+    #[serde(default)]
+    pub protocol: Option<Protocol>,
+    #[serde(default)]
+    pub ports: Vec<Ports, 8>,
+    #[serde(default)]
+    pub state: Option<State>,
+    /// Matches at most this many packets per second.
+    #[serde(default)]
+    pub per_second: Option<u32>,
+    pub verdict: Verdict,
+    /// Name of a shaping class for accepted traffic.
+    #[serde(default)]
+    pub class: Option<Name>,
+}
+
+/// Traffic leaving through the WAN always gets the WAN address.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Nat {
+    #[serde(default)]
+    pub forward: Vec<Forward, 32>,
+    #[serde(default)]
+    pub masquerade: Vec<Masquerade, 8>,
+}
+
+/// Gives connections from one zone to another the router's own address there,
+/// for devices that would not send their answers back through the router.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Masquerade {
+    pub name: Name,
+    pub from: Zone,
+    pub to: Zone,
+    /// Name of the address set it applies to; everyone if absent.
+    #[serde(default)]
+    pub source: Option<Name>,
+}
+
+/// Sends connections from the WAN to a LAN device, and allows them.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Forward {
+    pub name: Name,
+    pub protocol: Protocol,
+    pub ports: Ports,
+    pub to: Ipv4Addr,
+    /// The first port on the device; the same as outside if absent.
+    #[serde(default)]
+    pub to_port: Option<u16>,
+    /// Name of the address set that may connect; anyone if absent.
+    #[serde(default)]
+    pub source: Option<Name>,
+}
+
+/// Limits what is sent to the WAN, so that queues form here and not at the ISP.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Shaping {
+    pub rate_kbit: u32,
+    pub class: Vec<Class, 4>,
+    /// The class of traffic that no rule assigns.
+    pub default: Name,
+}
+
+/// Classes are served in the order they are listed, each up to its guarantee
+/// first, then sharing what is left in the same order.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Class {
+    pub name: Name,
+    pub guaranteed_kbit: u32,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Admin {
+    pub key: Vec<AdminKey, 8>,
+    /// Also listen on the site tunnel. The WAN is never an option.
+    #[serde(default)]
+    pub from_site: bool,
+    /// How long a new config runs before it is taken back, unless confirmed.
+    #[serde(default = "confirm_secs")]
+    pub confirm_secs: u16,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AdminKey {
+    pub name: Name,
+    pub key: Key,
+    pub role: Role,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    Read,
+    Admin,
+}

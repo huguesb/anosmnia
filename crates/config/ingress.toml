@@ -1,0 +1,162 @@
+# The policy of the current OpenWrt ingress routers, in our format. Addresses,
+# names and keys are made up.
+#
+# Not listed because the router adds them itself: replies to accepted
+# connections, its DHCP client, the WireGuard port, masquerading towards the WAN
+# and TCP segment size clamping.
+hostname = "ingress"
+
+[lan]
+address = "10.1.0.1/24"
+
+[dhcp]
+first = "10.1.0.100"
+last = "10.1.0.199"
+lease_secs = 43200
+
+[[dhcp.fixed]]
+name = "nas"
+mac = "02:00:00:00:01:40"
+address = "10.1.0.40"
+
+[dns]
+suffix = "a.home.arpa"
+public = ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
+
+[tunnel]
+address = "10.99.0.2"
+port = 51900
+
+[tunnel.hub]
+key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+host = "hub.example.net"
+port = 51820
+networks = ["10.99.0.0/24"]
+dns = "10.99.0.1"
+lookup = "10.99.0.1:5454"
+
+[tunnel.site]
+name = "b"
+key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+address = "10.99.0.3"
+networks = ["10.2.0.0/24"]
+suffix = "b.home.arpa"
+dns = "10.2.0.1"
+
+[nas]
+local = "10.1.0.40:51821"
+remote = "10.2.0.40:51821"
+
+[[firewall.set]]
+name = "nas"
+networks = ["10.1.0.40/32"]
+
+[[firewall.set]]
+name = "hub-server"
+networks = ["10.99.0.1/32"]
+
+# The router itself.
+[[firewall.rule]]
+name = "router-out"
+from = "self"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "lan-to-router"
+from = "lan"
+to = "self"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "hub-to-router"
+from = "hub"
+to = "self"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "site-to-router"
+from = "site"
+to = "self"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "ping"
+from = "wan"
+to = "self"
+protocol = "icmp"
+per_second = 20
+verdict = "accept"
+
+# The LAN reaches the internet and the other site, but only the NAS reaches the
+# hub, on one port.
+[[firewall.rule]]
+name = "lan-to-internet"
+from = "lan"
+to = "wan"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "lan-to-site"
+from = "lan"
+to = "site"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "nas-to-hub-tcp"
+from = "lan"
+to = "hub"
+source = "nas"
+destination = "hub-server"
+protocol = "tcp"
+ports = ["443"]
+verdict = "accept"
+
+[[firewall.rule]]
+name = "nas-to-hub-udp"
+from = "lan"
+to = "hub"
+source = "nas"
+destination = "hub-server"
+protocol = "udp"
+ports = ["443"]
+verdict = "accept"
+
+[[firewall.rule]]
+name = "hub-to-lan"
+from = "hub"
+to = "lan"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "site-to-lan"
+from = "site"
+to = "lan"
+verdict = "accept"
+
+# The other site may use this site's internet connection.
+[[firewall.rule]]
+name = "site-to-internet"
+from = "site"
+to = "wan"
+verdict = "accept"
+
+# Everything else: silence towards the internet, a quick answer for ourselves.
+[[firewall.rule]]
+name = "wan-drop"
+from = "wan"
+verdict = "drop"
+
+[[firewall.rule]]
+name = "others-reject"
+verdict = "reject"
+
+# LAN devices see connections from the hub as coming from the router.
+[[nat.masquerade]]
+name = "hub-to-lan"
+from = "hub"
+to = "lan"
+
+[[admin.key]]
+name = "laptop"
+key = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+role = "admin"
