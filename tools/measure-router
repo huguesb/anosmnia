@@ -10,7 +10,7 @@ If a LAN port is on the same network, there is a real LAN host too. Then WAN,
 LAN and this machine's one adapter share a wire, which limits those results.
 
 --admin tries the admin service from the LAN instead of measuring: a good config,
-one that locks the administrator out, and a restart. The image has no code to
+one that locks the administrator out, and a restart. It also times logins. The image has no code to
 write to the eMMC, so the router must run the good one but refuse to keep it.
 """
 import argparse
@@ -67,6 +67,7 @@ def build(platform="omnia"):
     text = test.config("a", {"hub": {"key": keys["hub"]}, "sites": {n: {"key": keys[n], "nas_mac": "02:00:00:00:01:10"} for n in "ab"}})
     text = text.replace("192.0.2.10", "10.77.0.4")  # there is no hub
     text = identity.administrator(text, identity.ssh(f"{OUT}/laptop"))
+    text += f'\n[[admin.key]]\nssh = "{identity.ssh(f"{OUT}/p256", "ecdsa")}"\nrole = "read"\n'
     text += '\n[private]\nwan = ["10.77.0.0/24"]\n'  # the network of the bench
     # Only for this: route from the WAN back to the WAN.
     text = text.replace('[[firewall.rule]]\nname = "wan-drop"',
@@ -153,6 +154,11 @@ def administration(name, router):
     test.check(ok, f"leases:\n{out}")
     ok, out = tool("config", "get")
     test.check(ok and open(f"{OUT}/a.toml").read() in out, "the config comes back as it was written")
+    for kind, ssh_key in (("Ed25519", "laptop"), ("P-256", "p256")):
+        test.curl_key(f"curl-{ssh_key}", ssh_key)
+        folder = f"{OUT}/curl-{ssh_key}"
+        print(f"{kind}: " + root(sys.executable, "-B", f"{ROOT}/tools/handshake.py", "10.1.0.1",
+                                f"{folder}/omnia.crt", f"{folder}/omnia.key", ns=LAN).strip(), flush=True)
     for to in (router, "10.1.0.1", "10.99.0.2"):
         if to != router:
             root("ip", "route", "replace", to, "via", router, ns=HOST)

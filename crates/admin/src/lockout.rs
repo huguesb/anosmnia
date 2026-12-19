@@ -909,3 +909,29 @@ fn whoever_comes_too_often_waits() {
     }
     assert_eq!(ways, [true; 2]);
 }
+
+/// Someone who sends the end of the handshake, his only request and that it is the last
+/// one in a single segment is no stranger when the connection ends.
+#[test]
+fn a_quick_client_gets_the_whole_answer() {
+    let mut s = Service::new();
+    let from = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 1);
+    let got = s.round(SECOND, LAN, &[segment(from, 1, 0, flags::SYN, &[])]);
+    let mut peer = Peer {
+        from,
+        direction: LAN,
+        seq: 2,
+        ack: answers(&got, from)[0].1,
+        tls: client(ADMIN),
+    };
+    peer.exchange(&mut s, SECOND).unwrap();
+    let request = b"GET /logs HTTP/1.1\r\nHost: router\r\nConnection: close\r\n\r\n";
+    peer.tls.writer().write_all(request).unwrap();
+    let last = peer.segment();
+    let got = s.round(SECOND, LAN, &[last]);
+    let kinds: Vec<_> = answers(&got, from).iter().map(|(kind, _)| *kind).collect();
+    assert!(kinds.iter().all(|kind| kind & flags::RST == 0), "{kinds:?}");
+    assert!(kinds.iter().any(|kind| kind & flags::FIN != 0), "{kinds:?}");
+    peer.hear(&got);
+    assert!(peer.read().ends_with("log text"));
+}

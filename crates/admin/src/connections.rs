@@ -215,7 +215,7 @@ impl<const N: usize> Connections<N> {
             .server
             .step(client.number, now_ms, input, router, &mut out);
         // The rank decides how a connection ends, so it comes first.
-        if let Some(rank) = self.server.rank(client.number) {
+        if let Some(rank) = step.rank {
             self.tcp.set_rank(id, rank);
         }
         self.tcp.consume(id, step.used, io);

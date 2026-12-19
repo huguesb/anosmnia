@@ -34,6 +34,8 @@ pub struct Step {
     pub close: bool,
     /// Restart the router after sending.
     pub reboot: bool,
+    /// What the client is worth, also if this was his last step. `None` if unknown.
+    pub rank: Option<Rank>,
 }
 
 /// The router's side of the admin interface for up to `N` connections. It is large,
@@ -245,10 +247,11 @@ impl<const N: usize> Server<N> {
         out: &mut [u8],
     ) -> Step {
         let step = self.advance(id, now_ms, input, router, out);
-        let step = step.unwrap_or(Step {
+        let mut step = step.unwrap_or(Step {
             close: true,
             ..Step::default()
         });
+        step.rank = self.rank(id);
         if step.close {
             self.disconnect(id);
         }
@@ -358,6 +361,7 @@ impl Session {
             reply,
             close: then == Then::Close,
             reboot: then == Then::Reboot,
+            rank: None,
         }))
     }
 

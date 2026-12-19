@@ -520,7 +520,7 @@ Counted in emulated ARM instructions, with an estimate from the 2.0 ms that chec
 | Complete login, Ed25519 | 12.5 | 9 ms |
 | Complete login, P-256 | 19.5 | 14 ms |
 
-**Not yet measured on the hardware.** The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN should cost 65 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share.
+**Not yet measured on the hardware.** `tools/measure-router ROUTER --admin` does that, with the image in RAM. The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN should cost 65 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share.
 
 ## 10. Storage, boot and rollback
 
