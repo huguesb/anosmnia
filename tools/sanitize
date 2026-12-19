@@ -63,7 +63,9 @@ def cargo(name, *arguments, folder, **env):
     log = f"{OUT}/{re.sub('[^a-z0-9]+', '-', name)}.log"
     os.makedirs(OUT, exist_ok=True)
     start = time.monotonic()
-    env = {"CARGO_TARGET_DIR": f"{OUT}/{folder}", "CARGO_BUILD_JOBS": str(CORES), **env}
+    env = {"CARGO_TARGET_DIR": f"{OUT}/{folder}", "CARGO_BUILD_JOBS": str(CORES),
+           # Enough for the place of an error. More would take gigabytes.
+           "CARGO_PROFILE_DEV_DEBUG": "line-tables-only", **env}
     with open(log, "w") as f:
         good = subprocess.run(["rustup", "run", NIGHTLY, "cargo", *arguments], cwd=ROOT, stdout=f, stderr=f,
                               env={**os.environ, **env}).returncode == 0

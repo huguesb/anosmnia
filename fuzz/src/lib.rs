@@ -7,6 +7,10 @@ mod dhcp;
 mod dns;
 mod firewall;
 mod input;
+mod packets;
+mod router;
+mod tcp;
+mod wg;
 mod wire;
 
 pub struct Target {
@@ -25,9 +29,12 @@ macro_rules! targets {
 pub const TARGETS: &[Target] = targets! {
     "wire" wire::run, wire::seeds;
     "firewall" firewall::run, firewall::seeds;
+    "router" router::run, router::seeds;
+    "wg" wg::run, wg::seeds;
     "dhcp_client" dhcp::client, dhcp::client_seeds;
     "dhcp_server" dhcp::server, dhcp::server_seeds;
     "dns" dns::run, dns::seeds;
+    "tcp" tcp::run, tcp::seeds;
 };
 
 /// Before the fuzzer starts. Writes the first inputs of a target into a folder if

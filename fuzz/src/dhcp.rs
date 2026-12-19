@@ -1,6 +1,6 @@
 //! The DHCP client on the WAN, and the server in the LAN.
 #[path = "../../crates/dhcp/tests/fuzz.rs"]
-#[allow(dead_code)]
+#[allow(dead_code, unused_imports)]
 mod test;
 
 pub fn client(data: &[u8]) {

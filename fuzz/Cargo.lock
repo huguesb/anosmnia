@@ -682,6 +682,7 @@ version = "0.0.0"
 dependencies = [
  "abi",
  "admin",
+ "blake2",
  "config",
  "dhcp",
  "dns",

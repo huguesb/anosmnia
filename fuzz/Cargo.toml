@@ -18,6 +18,7 @@ fuzz = ["dep:libfuzzer-sys"]
 abi = { path = "../crates/abi" }
 admin = { path = "../crates/admin" }
 aead = { package = "omnia-aead", path = "../crates/aead" }
+blake2 = "0.11"
 config = { path = "../crates/config" }
 dhcp = { path = "../crates/dhcp" }
 dns = { path = "../crates/dns" }
@@ -52,6 +53,13 @@ test = false
 doc = false
 
 [[bin]]
+name = "router"
+path = "fuzz_targets/router.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
 name = "dhcp_client"
 path = "fuzz_targets/dhcp_client.rs"
 required-features = ["fuzz"]
@@ -68,6 +76,20 @@ doc = false
 [[bin]]
 name = "dns"
 path = "fuzz_targets/dns.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "wg"
+path = "fuzz_targets/wg.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "tcp"
+path = "fuzz_targets/tcp.rs"
 required-features = ["fuzz"]
 test = false
 doc = false
