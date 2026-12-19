@@ -62,6 +62,7 @@ SLOT_BLOCKS = 65536
 END = AREA + 176128
 SECRETS = AREA + 2048, AREA + 3072  # both copies
 CONFIG = AREA + 4096
+OLDER_CONFIG = AREA + 14336
 TIME_MARK = AREA + 12288
 SPARE = (4_400_000, 4_500_000)
 UPDATE = SPARE[0]  # as in loader/src/platform/omnia.rs
@@ -258,8 +259,9 @@ class Router:
 
     def prepare(self, a, b=None, update=None):
         """Slot A is confirmed, and slot B not known to the loader."""
-        # Also what the kernel stores: both copies of its config and its time mark.
-        for block in (CONFIG, CONFIG + 4096, TIME_MARK, TIME_MARK + 512):
+        # Also what the kernel stores: both copies of its config, in both forms, and
+        # its time mark.
+        for block in (CONFIG, CONFIG + 4096, OLDER_CONFIG, OLDER_CONFIG + 4096, TIME_MARK, TIME_MARK + 512):
             self.clear(block, 1)
         self.clear(AREA, 1024)
         self.fill(AREA, "state")

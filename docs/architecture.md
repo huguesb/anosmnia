@@ -331,10 +331,12 @@ A crash or power cut during the trial also returns to the old config, because th
 **Going back to an older system.** The loader may start the other slot long after an update was confirmed, when the new system fails three times or its image is damaged. The system there may know only the previous schema. So the kernel stores every config twice: as it is, and in the previous schema, in an area of its own. The rules:
 
 - Both have the same generation and the same text. What is new in the schema is left out of the older form, so the older system has the current keys, rules and tunnels, not those from before the update. A config counts as stored when both are on the card.
-- At every start the kernel compares the two and writes what is missing, so this also holds after an update or a power cut.
-- A system that cannot read the config uses the other copy, says so in the log, and leaves both alone until an administrator applies a new config.
-- If leaving something out would allow more than the config says, the older form must have something stricter instead (`Document::write_previous`). Schema 1 has no `[private]`. Software for it never had those protections, so nothing can be done there.
-- Only one step back is possible: a system whose schema is two older finds no config. An update cannot get there, because no system reads a config that is two schemas older either.
+- The older form is written first. If the power fails in between, it has a higher generation, but nobody was told that this config is stored. So the kernel uses the other one, and makes both the same again at the start.
+- Only if the newest record of the config is damaged, an older form with a higher generation is used: that config was confirmed, or may have been. Then, and when a system cannot read the config, both stay as they are until an administrator applies a new one. The log says so.
+- An older system that starts right after such a power cut may use a config whose confirmation was not answered. The administrator had asked for it, and it had passed its trial.
+- If leaving something out would allow more than the config says, the older form must have something stricter instead (`Document::write_previous`). A test has to show this for every field that is left out.
+- Only one step back is possible: a system whose schema is two older finds no config.
+- There is only schema 1 so far. Until there is another, both forms are the same, and the second one helps against damage. The tests use a build that pretends to have schema 2.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 
@@ -392,7 +394,17 @@ Readable time for logs comes from SNTP through the hub tunnel. It is kept separa
 - **Listening.** LAN and the hub tunnel. Never WAN. The site tunnel is off by default, so that one compromised site does not expose the other's admin port.
 - **Messages.** Length-prefixed `postcard` with a protocol version and a fixed maximum size.
 - **Limits.** Eight connections, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
-- **Floods.** New connections are limited for each address and each direction, since a handshake costs milliseconds. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub. A LAN host that sends tens of thousands of packets per second to the admin port does keep out others in the LAN.
+- **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is a hash, with a secret that changes every minute, of who asked (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction, since a handshake costs milliseconds. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
+
+  Measured in QEMU with `omniactl status`, ten times each, which says little about the CPU of the Omnia. The last three rows were measured once, and their rates are what the sender aimed for:
+
+  | A LAN host sends | Another LAN host gets in | Through the hub |
+  |---|---|---|
+  | real connections and junk from 20 addresses, as many as it can hold | 10 of 10, 1.6 s at most | |
+  | 300 requests a second from invented addresses | 10 of 10, 0.2 s at most | |
+  | 10,000 a second | 10 of 10, 1.2 s at most | |
+  | 30,000 a second | 8 of 10 | 10 of 10 |
+  | segments as fast as it can, about 50,000 a second | 0 of 10 | 10 of 10 |
 
 | Command | Role | Effect |
 |---|---|---|

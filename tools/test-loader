@@ -63,6 +63,7 @@ BLOCK = 512
 AREA = 262144
 STATE = AREA
 CONFIG = AREA + 4096
+OLDER_CONFIG = AREA + 14336
 # Space behind all partitions, for updates.
 SPARE = 440000
 SPARE_STEP = 8192
@@ -346,14 +347,14 @@ def k_trial(t):
     return "back to the old version"
 
 
-def config_file(t, name):
+def config_file(t, name, generation):
     """A config with this host name, as the image contains it."""
     source = open(f"{ROOT}/crates/config/example.toml").read()
     path = f"{t.dir}/config.toml"
     with open(path, "w") as f:
         f.write(re.sub(r'(?m)^hostname = .*', f'hostname = "{name}"', source, count=1))
     run("cargo", "run", "-q", "--release", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "config",
-        "--example", "pack", "--", path, path + ".bin")
+        "--example", "pack", "--", path, path + ".bin", str(generation))
     with open(path + ".bin", "rb") as f:
         return f.read()
 
@@ -364,34 +365,56 @@ def record(sequence, data):
     return (prefix + hashlib.sha256(prefix + data).digest()).ljust(BLOCK, b"\0") + data
 
 
+def resign(body):
+    return body + hashlib.sha256(body).digest()
+
+
 def k_config(t):
     disk = kernel_disk(t)
-    old, new = config_file(t, "older"), config_file(t, "newer")
+    old, new = config_file(t, "older", 1), config_file(t, "newer", 2)
     patch(disk, CONFIG, record(1, old))
     patch(disk, CONFIG + 4096, record(2, new))
-    def router(name):
+    def router(name, until="packets are handled by"):
         with boot_kernel(t, disk, name) as m:
-            log = m.wait("packets are handled by")
+            log = m.wait(until)
         healthy(log)
         return re.search(r"config[^,\n]*", log)[0]
-    check(router("both") == "config stored: router newer", "not the latest")
+    check(router("both", "all is well") == "config stored: router newer", "not the latest")
+    # That has also stored the form for older systems.
     patch(disk, CONFIG + 4096 + 1, b"x")
-    check(router("one") == "config stored: router older", "not the older one")
-    patch(disk, CONFIG, b"x")
-    # The one for older systems is as good.
-    check("config stored for older systems: router" in router("spare"), "not the one for older systems")
+    check(router("one") == "config stored for older systems: router newer", "a config was lost")
     for half in (0, 4096):
-        patch(disk, CONFIG + 10240 + half, b"x")
+        patch(disk, OLDER_CONFIG + half, b"x")
+    check(router("other") == "config stored: router older", "not the older one")
+    patch(disk, CONFIG, b"x")
+    for half in (0, 4096):
+        patch(disk, OLDER_CONFIG + half, b"x")
     # Whether the image has one depends on who built it.
     check(re.match("config(: none| from the image)", router("none")), "not the one from the image")
-    # One that is intact, but no use to this version.
-    patch(disk, CONFIG, record(3, b"from the future"))
-    with boot_kernel(t, disk, "future") as m:
-        m.wait("config stored: ")
-        time.sleep(2)
-        check("all is well" not in m.log(), "a system that cannot read its config is not healthy")
+    # Some that are intact, but no use to this version: of a later schema, and what
+    # test routers have from before the first release, with less in it.
+    text = int.from_bytes(new[16:20], "little") + 32
+    unsigned = new[:12] + struct.pack("<I", int.from_bytes(new[12:16], "little") - 2) + new[16:-text - 2] + new[-text:-32]
+    useless = {"future": b"from the future", "schema": resign(new[:4] + b"\x09" + new[5:-32]), "early": resign(unsigned)}
+    def refused(name):
+        own = copy(disk, f"{t.dir}/{name}.disk")
+        for i, area in enumerate((CONFIG, CONFIG + 4096, OLDER_CONFIG, OLDER_CONFIG + 4096)):
+            patch(own, area, record(3 + i, useless[name]))
+        with boot_kernel(t, own, name) as m:
+            m.wait("config stored: ")
+            time.sleep(2)
+            check("all is well" not in m.log(), "a system that cannot read its config is not healthy")
+        return own
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        disk = list(pool.map(refused, useless))[-1]
+    # As tools/test-storage prepares a router.
+    for area in (CONFIG, CONFIG + 4096, OLDER_CONFIG, OLDER_CONFIG + 4096):
+        patch(disk, area, bytes(BLOCK))
+    check(re.match("config(: none| from the image)", router("clear")), "something is left")
+    patch(disk, CONFIG, record(1, old))
+    check(router("again") == "config stored: router older", "not the new one")
     patch(disk, CONFIG, bytes(BLOCK))
-    return "latest, older, the one for older systems, none"
+    return "latest, the one for older systems, older, none"
 
 
 def k_broken(t):

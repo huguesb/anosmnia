@@ -212,6 +212,12 @@ impl Keeper {
         self.storage.as_ref()?.read(area)
     }
 
+    /// Whether a config that was confirmed later may be lost.
+    pub fn is_config_outdated(&self) -> bool {
+        let storage = self.storage.as_ref();
+        storage.is_some_and(|s| s.is_outdated(Area::Config))
+    }
+
     /// This system cannot use the stored config.
     pub fn refuse_config(&mut self) {
         self.config_refused = true;

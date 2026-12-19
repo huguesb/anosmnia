@@ -13,6 +13,9 @@ import argparse
 import binascii
 import concurrent.futures
 import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -23,6 +26,7 @@ import struct
 import subprocess
 import sys
 import time
+import types
 import zlib
 
 sys.dont_write_bytecode = True
@@ -161,8 +165,9 @@ def build(site, info):
         shutil.copy(f"{BUILD}/kernel-virt.bin", f"{OUT}/{site}.bin")
 
 
-def start(site, info, cores=2, installed=None):
-    """With `installed`, a kernel command line, the loader starts it from its disk."""
+def start(site, info, cores=2, installed=None, writes=None):
+    """With `installed`, a kernel command line, the loader starts it from its disk.
+    `writes` is a file for all that is written there."""
     log = f"{OUT}/{site}.log"
     disk = f"{OUT}/{site}.disk"
     first = ["-kernel", f"{OUT}/{site}.bin"]
@@ -174,13 +179,17 @@ def start(site, info, cores=2, installed=None):
         with open(disk, "wb") as f:
             f.write(bytes(446 + 2 * 16) + entry + bytes(16) + b"\x55\xaa")
             f.truncate(256 << 20)
+    drive = ["-drive", f"file={disk},format=raw,if=none,id=disk"]
+    if writes:
+        open(writes, "w").close()
+        drive = ["-blockdev", f"driver=blklogwrites,node-name=disk,file.driver=file,file.filename={disk},log.driver=file,log.filename={writes}"]
     command = [
         *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", cores,
         "-m", "256M", "-display", "none", "-monitor", "none", *first,
         "-chardev", f"socket,id=c,path={OUT}/{site}.sock,server=on,wait=off,logfile={log}", "-serial", "chardev:c",
         "-global", "virtio-mmio.force-legacy=false",
         *info["sites"][site]["qemu"].split(),
-        "-drive", f"file={disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk",
+        *drive, "-device", "virtio-blk-device,drive=disk",
     ]
     return subprocess.Popen([str(c) for c in command], start_new_session=True)
 
@@ -415,13 +424,23 @@ def administration():
 # get either says nothing or sends what looks like a handshake. With "flood" it also
 # sends other segments for the port as fast as it can.
 ATTACK = r"""
-import os, select, socket, struct, sys
+import os, select, socket, struct, sys, time
 router, sources, held = sys.argv[1], [f"10.1.0.{n}" for n in range(200, 220)], {}
 raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
 raw.setblocking(False)
 segment = struct.pack("!HHIIBBHHH", 9999, 4747, 1, 0, 5 << 4, 2, 1000, 0, 0)
 header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 0, 0, 64, 6, 0, socket.inet_aton(sources[0]), socket.inet_aton(router))
 n = 0
+while "invented" in sys.argv and not os.path.exists(sys.argv[3]):
+    # 300 packets per second that ask for a connection, from 170 addresses in turn.
+    n += 1
+    source = socket.inet_aton(f"10.1.0.{30 + n * 7919 % 170}")
+    segment = struct.pack("!HHIIBBHHH", 1024 + n % 60000, 4747, 1, 0, 5 << 4, 2, 1000, 0, 0)
+    total = sum(struct.unpack("!16H", source + socket.inet_aton(router) + struct.pack("!HH", 6, 20) + segment))
+    total = (total & 0xffff) + (total >> 16)
+    total = ~((total & 0xffff) + (total >> 16)) & 0xffff
+    raw.sendto(header[:12] + source + header[16:] + segment[:16] + struct.pack("!H", total) + segment[18:], (router, 0))
+    time.sleep(1 / 300)
 while not os.path.exists(sys.argv[3]):
     while len(held) < 60:
         n += 1
@@ -461,7 +480,7 @@ def attack():
     for n in range(200, 220):
         on("a-pc", "ip", "addr", "add", f"10.1.0.{n}/32", "dev", dev, root=True)
     # Nothing helps the LAN against a flood of packets, but the hub has its own queues.
-    for node, address, how, least in (("hub", hub, "flood", 10), ("a-nas", lan, "connections", 3)):
+    for node, address, how, least in (("hub", hub, "flood", 10), ("a-nas", lan, "connections", 9), ("a-nas", lan, "invented", 9)):
         stop = f"{OUT}/attack-{how}-ends"
         if os.path.exists(stop):
             os.unlink(stop)
@@ -671,7 +690,7 @@ def older_system():
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\3", b"\3"], f"both copies are in the new schema: {found}")
+    check(found == [b"\2", b"\2"], f"both copies are in the new schema: {found}")
     shutil.copy(f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
@@ -697,6 +716,96 @@ def older_system():
     restart()
     runs("1.0.0", "10.1.0.74")
     tunnels_up()
+
+
+def newest(disk, area):
+    """The generation of the newest valid config in an area, the block of its record,
+    and whether there may have been a newer one. As in crates/store."""
+    found, worst = (0, None, -1), -1
+    for at in (262144 + area, 262144 + area + 4096):
+        with open(disk, "rb") as f:
+            f.seek(at * 512)
+            head = f.read(512)
+            size, number = struct.unpack_from("<IQ", head, 4)
+            data = f.read(size if size <= 65536 else 0)
+        if head[:4] == b"OREC" and hashlib.sha256(head[:16] + data).digest() == head[16:48]:
+            if number > found[2]:
+                found = struct.unpack_from("<I", data, 8)[0], at, number
+        elif any(head):
+            worst = max(worst, number if head[:4] == b"OREC" else 1 << 64)
+    return found[0], found[1], worst >= found[2] >= 0
+
+
+def config_cuts():
+    """Power is cut after every write while configs are confirmed. The router never
+    goes back behind one whose confirmation was answered, and both forms of the
+    config become the same again, so that either may be damaged later."""
+    source = importlib.machinery.SourceFileLoader("loader_tests", f"{ROOT}/tools/test-loader")
+    tests = importlib.util.module_from_spec(importlib.util.spec_from_loader("loader_tests", source))
+    source.exec_module(tests)
+    lan, info, writes = "10.1.0.1", json.loads(lab("info")), f"{OUT}/writes"
+    config, older = 4096, 14336
+    if sh("cargo", "build", "--release", "-p", "mkdisk", cwd=ROOT).returncode or sh(f"{ROOT}/tools/build-loader", "virt").returncode:
+        raise Failed("mkdisk or the loader does not build")
+    done = sh(OMNIACTL, "image", "sign", "--platform", "virt", "--version", "1.0.0", "--signing-key",
+              f"{ROOT}/target/test-keys/one.key", f"{OUT}/a.bin", f"{OUT}/1.0.0.img")
+    check(done.returncode == 0, f"an image is signed{done.stderr}")
+    cut_power("a")
+    done = sh(f"{ROOT}/target/release/mkdisk", f"{OUT}/a.disk", "--loader", f"{ROOT}/target/loader-virt.bin", "--slot-a", f"{OUT}/1.0.0.img")
+    check(done.returncode == 0, f"a disk is made{done.stderr}")
+    base = tests.copy(f"{OUT}/a.disk", f"{OUT}/base.disk")
+    ROUTERS["a"] = start("a", info, installed="", writes=writes)
+    until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
+    first, answered = generation("a-pc", lan), []
+    for n in (71, 72, 73):
+        record = f'[[dns.record]]\nname = "stored"\naddress = "10.1.0.{n}"\n\n[tunnel]'
+        ok, out = admin("a-pc", lan, "config", "apply", changed("cuts", ("[tunnel]", record)))
+        check(ok, f"a config is confirmed{'' if ok else ': ' + out}")
+        answered.append(len(tests.recorded_writes(writes)))
+    cut_power("a")
+    steps = tests.recorded_writes(writes)
+
+    def boot(disk, name):
+        with tests.Machine(f"{OUT}/{name}", disk, watchdog=False, cores=2, console=True, extra=("-append", "healthy=99")) as m:
+            log = m.wait(r"config.*: router .*generation")
+            now = int(re.search(r"config.*generation (\d+)", log)[1])
+            end = time.monotonic() + 10
+            same = lambda: newest(disk, config)[0] == newest(disk, older)[0] == now
+            # What is written for older systems only stays as it is.
+            while "config stored:" in log and not same() and time.monotonic() < end:
+                time.sleep(0.05)
+            return now, "config stored:" in log, same()
+
+    def after(n, lost):
+        name, disk = tests.cut_disk(types.SimpleNamespace(dir=OUT), base, steps, n, lost)
+        least = first + sum(n >= at for at in answered)
+        before, other = newest(disk, config), newest(disk, older)
+        now, usual, same = boot(disk, name)
+        where = f"{name}: generation {now}, {before} and {other} on the disk"
+        if not least <= now <= least + 1 or before[0] and not (usual and same):
+            raise Failed(where)
+        between = other[0] > before[0] > 0 and not before[2]
+        if between and now != before[0]:
+            raise Failed(f"{where}: nobody was told that this is stored")
+        if before[0]:
+            # Later, the newest record of one form is damaged.
+            area = older if n % 2 else config
+            with open(disk, "r+b") as f:
+                f.seek((newest(disk, area)[1] + 1) * 512)
+                f.write(b"damage")
+            again, usual, _ = boot(disk, name)
+            if again != now or usual != (area == older):
+                raise Failed(f"{where}, but {again} after damage at {area}")
+        os.unlink(disk)
+        os.unlink(f"{OUT}/{name}")
+        return between
+
+    jobs = [(n, lost) for n in range(answered[0] - 3, len(steps) + 1) for lost in (False, True) if not lost or steps[n - 1] is not None]
+    with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() // 2)) as pool:
+        between = list(pool.map(lambda job: after(*job), jobs))
+    check(any(between), f"{len(jobs)} cuts, {sum(between)} of them between the two forms: always the right config")
+    ROUTERS["a"] = start("a", info, installed="")
+    until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
 
 
 def first_start():
@@ -818,7 +927,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, first_start, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -831,6 +940,7 @@ GROUPS = (
     ("first_start",),
     ("attack", "trial_and_lease"),
     ("older_system",),
+    ("config_cuts",),
 )
 
 
@@ -839,7 +949,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefgh'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghi'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:

@@ -2,7 +2,11 @@
 //! They differ while a new one is on trial.
 //!
 //! The stored one is on the disk twice: as it is, and in the previous schema, for an
-//! older system in the other slot. The loader may start that one at any time.
+//! older system in the other slot. The loader may start that one at any time. The
+//! older form is written first, and a config is confirmed once both are stored. So
+//! if the older form has a higher generation, either the power failed in between and
+//! nobody was told that the config is stored, or the newest record of the other form
+//! is damaged. Only then the older form is the one to use.
 
 use crate::net::Host;
 use crate::storage::Keeper;
@@ -20,6 +24,12 @@ type Documents = [[u8; MAX_DOCUMENT]; 4];
 #[unsafe(link_section = ".noinit")]
 static DOCUMENTS: Once<Documents> = Once::new([[0; MAX_DOCUMENT]; 4]);
 static SETTINGS: Once<Settings> = Once::new(Settings::NONE);
+
+/// The generation of a document that this system can read.
+#[inline(never)] // it needs much of the stack
+fn generation(document: Option<&[u8]>) -> Option<u32> {
+    Some(Document::parse(document?).ok()?.generation)
+}
 
 pub struct Store {
     /// One place for each document, one for the next, and one for the copy in the
@@ -56,17 +66,26 @@ impl Store {
             changed: false,
             settings,
         };
-        let stored = keeper.config(Area::Config);
-        if stored.is_some_and(|c| store.begin(c, " stored")) {
-            // A newer system may have written it, or this one is new.
-            store.replacing = true;
-            return store;
+        let (stored, older) = (
+            keeper.config(Area::Config),
+            keeper.config(Area::OlderConfig),
+        );
+        let lost = keeper.is_config_outdated() && generation(older) > generation(stored);
+        let mut places = [
+            (Area::Config, stored, " stored"),
+            (Area::OlderConfig, older, " stored for older systems"),
+        ];
+        if lost {
+            places.reverse();
         }
-        // The other copy stays on the disk until there is a new config, since the
-        // newer system may return.
-        let older = keeper.config(Area::OlderConfig);
-        if older.is_some_and(|c| store.begin(c, " stored for older systems")) {
-            return store;
+        for (area, document, origin) in places {
+            if document.is_some_and(|d| store.begin(d, origin)) {
+                // Make the other one the same. But if this is not the usual one, the
+                // disk stays as it is until there is a new config: a newer system may
+                // return, or the damaged record be readable again.
+                store.replacing = area == Area::Config && !lost;
+                return store;
+            }
         }
         if stored.or(older).is_some() {
             keeper.refuse_config();
@@ -138,7 +157,7 @@ impl Store {
     /// `Ok`, and then it would survive losing power.
     pub fn keep(&mut self, keeper: &mut Keeper) -> Result<(), Error> {
         self.replacing = true;
-        // This one first: when the other is stored, all is done.
+        // This one first; see above.
         keeper.keep_config(Area::OlderConfig, self.in_previous_schema(self.running)?)?;
         keeper.keep_config(Area::Config, self.running())?;
         self.replacing = false;

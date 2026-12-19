@@ -313,13 +313,15 @@ class PowerCuts:
     def neighbours(self, all_of_it):
         """Checksums of what no operation writes: all of it, which takes a while, or
         the 4 MiB next to what is written."""
-        area, config, slots, state = self.bench.AREA, self.bench.CONFIG, self.bench.SLOTS, {}
+        area, config, older, slots, state = self.bench.AREA, self.bench.CONFIG, self.bench.OLDER_CONFIG, self.bench.SLOTS, {}
         for name, block, count in (
             ("before our partition", 0, area),
             ("after the boot state, and the secrets", area + 1024, 3072),
             ("behind the first copy of the config", config + 1024, 3072),
             ("behind the second copy of the config", config + 4096 + 1024, 3072),
-            ("not in use", area + 14_336, 45_056 - 14_336),
+            ("behind the first copy of the older config", older + 1024, 3072),
+            ("behind the second copy of the older config", older + 4096 + 1024, 3072),
+            ("not in use", area + 22_528, 45_056 - 22_528),
             ("behind the image in slot A", slots["A"] + 20_480, 45_056),
             ("behind the image in slot B", slots["B"] + 20_480, 45_056),
             ("behind our partition", self.bench.END, 8192),
@@ -359,13 +361,13 @@ class PowerCuts:
         try:
             self.bench.hwboot.stop_autoboot(self.con)
             found = self.neighbours(all_of_it)
-            torn = [self.is_torn(self.bench.CONFIG + at) for at in (0, 4096)]
+            torn, older = ([self.is_torn(form + at) for at in (0, 4096)] for form in (self.bench.CONFIG, self.bench.OLDER_CONFIG))
         except self.bench.hwboot.Failure:
             raise Gone from None
         for name, value in found.items():
             self.check(value == self.before[name], f"the area {name} has changed")
-        self.check(not all(torn), "both copies of the config are damaged")
-        if any(torn):
+        self.check(not all(torn) and not all(older), "both copies of the config are damaged")
+        if any(torn) or any(older):
             print("    one copy of the config was only partly written, the other one is good", flush=True)
             self.results["the good one of two copies of the config, the other being torn"] += 1
         self.con.mark()
