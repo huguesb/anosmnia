@@ -108,6 +108,18 @@ impl<const FLOWS: usize, const LINES: usize> Model<'_, FLOWS, LINES> {
             .unwrap()
     }
 
+    /// Whether a packet can have come from there, going by its source.
+    fn belongs(&self, from: Iface, p: &Ipv4) -> bool {
+        let at = |i: Iface, own: [u8; 4]| from == i && p.src().octets() != own;
+        match p.src().octets() {
+            [192, 168, 1, 255] => false,
+            [192, 168, 1, _] => at(LAN, [192, 168, 1, 1]),
+            [192, 168, 2, _] => from == SITE,
+            [10, 9, 0, _] => at(HUB, [10, 9, 0, 1]),
+            _ => from == WAN && p.src() != self.wan_address(),
+        }
+    }
+
     /// Holds for all that leaves.
     fn check_egress(&self, from: Iface, buf: &[u8], e: &Egress, intact: bool) {
         let p = Ipv4::parse(&buf[..e.len]).expect("a valid packet");
@@ -222,6 +234,16 @@ impl<const FLOWS: usize, const LINES: usize> Model<'_, FLOWS, LINES> {
             let special = [68, DIRECT_PORT, WIREGUARD_PORT].contains(&t.dst.1);
             (fresh && !special).then_some(*s)
         });
+        if let (Some(b), true) = (&before, from != SELF)
+            && !self.belongs(from, b)
+        {
+            // No answer either: it would go to someone else.
+            assert!(
+                matches!(verdict, Verdict::Drop(_)),
+                "{} came in at {from:?}",
+                describe(p)
+            );
+        }
         match verdict {
             Verdict::Send(e) => {
                 self.check_egress(from, &buf, &e, intact);

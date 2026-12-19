@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 use std::net::SocketAddrV4;
 
-use ::wg::{Cidr, HEADER_LEN, PublicKey};
+use ::wg::{Cidr, Command, HEADER_LEN, PublicKey};
 use blake2::digest::{Digest, KeyInit, Mac, consts::U16};
 use common::*;
 
@@ -152,6 +152,17 @@ fn attack(i: &mut Input) {
                         assert!(p.iter().zip(inner.iter().chain(zeros)).all(|(a, b)| a == b));
                     }
                 }
+            }
+            31 => {
+                // The peer's name has another address, which proves nothing.
+                let endpoint = addr("192.0.2.66:666");
+                if let Some(c) = &mut a.net.nodes[node].control {
+                    c.set_endpoint(0, endpoint);
+                }
+                let command = Command::SetEndpoint { peer: 0, endpoint };
+                let now = a.net.time;
+                a.net.nodes[node].data.apply(now, &command).unwrap();
+                a.moved = true;
             }
             _ => {
                 // One of the messages seen, as it was or changed, to either node.

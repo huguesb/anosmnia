@@ -313,6 +313,11 @@ pub fn run(data: &[u8]) {
         if from == SELF {
             src.0 = own(i.below(2)).unwrap();
         }
+        // Now and then with an address from elsewhere.
+        let home = if i.u8() < 32 { i.below(4) } else { from };
+        if from != SELF && home != from {
+            src.0 = i.pick(&HOSTS[home]).into();
+        }
         let side = i.below(5);
         let dst = end(&mut i, side);
         let f = Flow {
@@ -368,7 +373,8 @@ pub fn run(data: &[u8]) {
                     || ip.proto() == proto::TCP && b[13] & 4 != 0);
             (!refusal).then_some((to, (ip.src(), ends.0), (ip.dst(), ends.1), class))
         });
-        let mut wanted = way(&policy, f);
+        let forged = from != SELF && home != from;
+        let mut wanted = way(&policy, f).filter(|_| !forged);
         if let Some((SELF, .., class)) = &mut wanted {
             *class = 0;
         }

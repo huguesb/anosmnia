@@ -134,15 +134,16 @@ def failures(target):
     return [p for p in os.listdir(folder(target, "failures")) if not p.startswith(".")]
 
 
-def forgive(target):
-    """Removes the inputs that took long only because the process stood still."""
+def forgive(target, all_of_them=False):
+    """Puts aside the inputs that took long only because the process stood still. At the
+    start also those that this program handles, because it is a newer one."""
     for f in failures(target):
-        if f.startswith(("timeout-", "slow-unit-")):
+        if all_of_them or f.startswith(("timeout-", "slow-unit-")):
             path = f"{folder(target, 'failures')}/{f}"
             with contextlib.suppress(subprocess.TimeoutExpired, FileNotFoundError):
                 if subprocess.run([f"{STATE}/{target}/program", *options(target), path], stdout=subprocess.DEVNULL,
                                   stderr=subprocess.DEVNULL, timeout=5).returncode == 0:
-                    os.remove(path)
+                    os.replace(path, f"{folder(target, 'fixed')}/{f}")
 
 
 def speed_test():
@@ -240,7 +241,7 @@ def work(targets, seconds, jobs):
 
     signal.signal(signal.SIGTERM, stop)
     for t in targets:
-        forgive(t)
+        forgive(t, all_of_them=True)
     # Time that it stands still does not count.
     while seconds > 0:
         if speed_test() != still:

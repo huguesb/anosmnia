@@ -165,7 +165,7 @@ impl World {
                     assert_eq!(validate(&inner[..ip.total_len()]), Ok(()), "in the tunnel");
                 }
             }
-            Err(e) => assert!(self.renewed, "{e:?}"),
+            Err(e) => assert!(self.renewed, "{e:?} {:02x?}", &u.payload()[..16]),
         }
     }
 }
@@ -546,6 +546,10 @@ fn step(s: &mut Site, i: &mut Input, fixed: &Fixed) {
             // elsewhere never reach it.
             let inner = inside(&[HUB_NET, SITE_NET, LAN_NET], ip.src());
             if inner && !inside(&[HUB_NET, SITE_NET, LAN_NET], ip.dst()) {
+                return;
+            }
+            // Nor does one send copies of the tunnel's messages.
+            if ip.proto() == proto::UDP && ip.payload().starts_with(&TUNNEL_PORT.to_be_bytes()) {
                 return;
             }
             let Some(mut buf) = s.io.alloc() else { return };

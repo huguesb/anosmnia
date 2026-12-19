@@ -28,15 +28,20 @@ struct Bench {
     clients: Vec<Client>,
 }
 
-/// Documents of the generations 1 to 4: with both keys, with both, without the
-/// reader, and with another administrator.
-static DOCUMENTS: LazyLock<[Vec<u8>; 4]> = LazyLock::new(|| {
+/// Documents: with both keys, with both, without the reader, with another
+/// administrator, and with another one while the first may only read.
+static DOCUMENTS: LazyLock<[Vec<u8>; 5]> = LazyLock::new(|| {
     let [admin, reader] = KEYS;
     [
         document(1).0,
         document(2).0,
         document_with(2, &[admin]).0,
         document_with(2, &[(STRANGER, "other", "admin"), reader]).0,
+        document_with(
+            2,
+            &[(STRANGER, "other", "admin"), (ADMIN, "laptop", "read")],
+        )
+        .0,
     ]
 });
 
@@ -189,7 +194,7 @@ fn request(i: &mut Input, router: &Fake) -> Vec<u8> {
             (format!("GET /{what}"), vec![])
         }
         5..9 => {
-            let mut body = DOCUMENTS[i.below(4)].clone();
+            let mut body = DOCUMENTS[i.below(5)].clone();
             i.damage(&mut body);
             let query = i.pick(&[
                 "",
@@ -202,7 +207,7 @@ fn request(i: &mut Input, router: &Fake) -> Vec<u8> {
         9..13 => {
             let hash = match i.u8() {
                 0..200 => hash(&router.running),
-                _ => hash(&DOCUMENTS[i.below(4)]),
+                _ => hash(&DOCUMENTS[i.below(5)]),
             };
             let force = i.pick(&["", "&force=1"]);
             (format!("POST /config/confirm?hash={hash}{force}"), vec![])
