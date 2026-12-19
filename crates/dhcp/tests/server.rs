@@ -292,6 +292,36 @@ fn decline_and_release() {
 }
 
 #[test]
+fn a_blocked_client_loses_its_lease_and_nobody_gets_the_address() {
+    let mut b = Bench::new();
+    let address = b.join(1, "tv");
+    b.join(2, "pc");
+    let before = b.server.revision();
+    b.server.set_blocked(b.now, &[mac(1), mac(9)]);
+    assert_ne!(b.server.revision(), before);
+    assert_eq!(b.names(), [("pc".to_string(), 2)]);
+    // Neither at once nor much later, also if somebody asks for it.
+    for _ in 0..3 {
+        assert_eq!(b.request(3, address, "").kind, NAK);
+        b.now += 100_000 * S;
+        b.server.poll(b.now, &mut b.out);
+        b.server.set_blocked(b.now, &[mac(1), mac(9)]);
+    }
+    b.join(3, "");
+    b.join(4, "");
+    b.receive(Msg::new(1, DISCOVER, 1, mac(5)));
+    assert_eq!(b.server.leases().count(), 2);
+    let mut saved = [0; 1 + N * SAVED_LEASE_MAX];
+    let len = b.server.save(b.now, &mut saved).unwrap();
+    let all: Vec<_> = dhcp::server::saved_leases(&saved[..len]).collect();
+    assert_eq!(all.len(), 2);
+    assert!(all.contains(&mac(3)) && all.contains(&mac(4)));
+
+    b.server.set_blocked(b.now, &[]);
+    assert_eq!(b.request(1, address, "tv").kind, ACK);
+}
+
+#[test]
 fn inform_assigns_nothing() {
     let mut b = Bench::new();
     let mut inform = Msg::new(1, INFORM, 1, mac(1));

@@ -23,6 +23,27 @@ const SAVED_VERSION: u8 = 1;
 /// adds one byte for the whole.
 pub const SAVED_LEASE_MAX: usize = 4 + 6 + 4 + 1 + 63;
 
+/// Who had a lease when this was written by [`Server::save`].
+pub fn saved_leases(saved: &[u8]) -> impl Iterator<Item = HwAddr> {
+    let mut rest = saved.strip_prefix(&[SAVED_VERSION]).unwrap_or_default();
+    let mut next = move || {
+        let (_, after) = rest.split_first_chunk::<4>()?;
+        let (hwaddr, after) = after.split_first_chunk::<6>()?;
+        let (left, after) = after.split_first_chunk::<4>()?;
+        let (name_len, after) = after.split_first()?;
+        rest = after.get(usize::from(*name_len)..)?;
+        Some((*hwaddr, *left != [0; 4]))
+    };
+    core::iter::from_fn(move || {
+        loop {
+            // Each round takes at least 15 bytes.
+            if let (hwaddr, true) = next()? {
+                return Some(hwaddr);
+            }
+        }
+    })
+}
+
 /// An address, and optionally a name, reserved for one client.
 #[derive(Clone, Copy, Debug)]
 pub struct Fixed<'a> {
@@ -81,13 +102,16 @@ enum State {
     Expired,
     /// In use by a host that did not get it from us.
     Conflict,
+    /// The host with this address was blocked. It may go on using the address, and would
+    /// not answer a probe, so nobody else gets it.
+    Blocked,
 }
 
 #[derive(Clone, Copy)]
 struct Entry {
     state: State,
     hwaddr: HwAddr,
-    /// End of the current state, unless free or expired; for the latter, when
+    /// End of the current state, unless free, blocked or expired; for the last, when
     /// it expired.
     until_ms: u64,
     name: Label,
@@ -174,7 +198,7 @@ impl<'a, const N: usize> Server<'a, N> {
     pub fn deadline(&self) -> u64 {
         self.entries
             .iter()
-            .filter(|e| !e.available())
+            .filter(|e| !e.available() && e.state != State::Blocked)
             .map(|e| e.until_ms)
             .min()
             .unwrap_or(u64::MAX)
@@ -199,7 +223,7 @@ impl<'a, const N: usize> Server<'a, N> {
         for (i, e) in self.entries.iter().enumerate() {
             let left = match e.state {
                 State::Bound => e.until_ms.saturating_sub(now_ms).div_ceil(SECOND),
-                State::Expired => 0,
+                State::Expired | State::Blocked => 0,
                 _ => continue,
             };
             let name = e.name.as_str().as_bytes();
@@ -249,6 +273,23 @@ impl<'a, const N: usize> Server<'a, N> {
             };
         }
         Some(rest)
+    }
+
+    /// Ends the leases of these clients, and keeps their addresses for them until they
+    /// are no longer named here. The router drops their messages, so none arrive.
+    pub fn set_blocked(&mut self, now_ms: u64, blocked: &[HwAddr]) {
+        for e in &mut self.entries {
+            let state = match (e.state, blocked.contains(&e.hwaddr)) {
+                (State::Bound | State::Expired, true) => State::Blocked,
+                (State::Probing { .. } | State::Offered, true) => State::Free,
+                (State::Blocked, false) => State::Expired,
+                _ => continue,
+            };
+            if e.state == State::Bound {
+                self.revision = self.revision.wrapping_add(1);
+            }
+            (e.state, e.until_ms) = (state, now_ms);
+        }
     }
 
     /// Handles a UDP payload received on port 67 of the LAN.
@@ -523,7 +564,7 @@ impl<'a, const N: usize> Server<'a, N> {
                     self.revision = self.revision.wrapping_add(1);
                 }
                 State::Offered | State::Conflict => *e = Entry::FREE,
-                State::Free | State::Expired | State::Probing { .. } => {}
+                State::Free | State::Expired | State::Blocked | State::Probing { .. } => {}
             }
         }
     }
