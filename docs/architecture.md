@@ -462,7 +462,7 @@ There is room for eight keys, one for each computer, so one that is lost can be 
 
 **Removing a key** ends its connections as soon as the config runs, once the answer has been sent. A config in which the key that sends it is no administrator is refused, so that nobody locks himself out by mistake. Whoever wants that says `omniactl config apply FILE --confirm-with OTHER-KEY`. The router then takes the config, and `omniactl` confirms it with the other key, which shows that somebody can still get in. If that fails, the old config returns. With curl it is `?without_me=1`, and the confirm needs the other key in any case.
 
-The client shows a self-signed certificate. The router looks only at its public key and refuses keys that are not in the list, before it checks the signature that TLS demands. Name, validity, issuer and extensions are ignored, so there is no CA and no clock.
+The client shows a self-signed certificate. The router looks only at its public key, checks the signature that TLS demands, and then whether the key is in the list. Whoever cannot sign gets the same answer after the same work for any key, so he does not learn whose public keys the router knows. The only one who learns that a key is unknown is its owner. Name, validity, issuer and extensions are ignored, so there is no CA and no clock.
 
 | SSH key | |
 |---|---|
@@ -515,6 +515,8 @@ Signatures stay classical, because SSH keys are. That matters only once an attac
 - **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is his plus a hash of who he is, with a secret that changes every minute (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
 - **Memory.** The admin service has a heap of 1280 KiB in its own memory; no other service has one. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
 - **Stack.** 1 MB. A config takes 37 KB in memory, and reading one some 300 KB of stack. The connections take 213 KB, for as long as the service runs.
+- **Long requests.** Only one client at a time can send a body. It must be complete after a minute, and an image after ten. An answer must have been taken after two minutes, also by a client whose key was removed in the meantime. The role counts for each part of a body, not only when the request begins.
+- **Secrets in memory.** The libraries erase their keys, but not every copy: rustls leaves one secret of its key schedule in memory that it has freed. So the heap of this service erases whatever is freed (`crates/erase`), some 60 KB for each login, which should cost about 1% of its time (estimated, not measured), and a body with a preshared key is erased however it ends. Copies on the stack last until something else is written there. Only this service could read any of it.
 - **Failures.** If the heap is full or anything panics, only this service starts again, which takes 0.1 s. A config on trial goes on: the kernel keeps its deadline and restores the old one when that has passed. The service does not confirm it either; that takes an administrator with a new connection. If the service fails three times in a row, the kernel restores the old config at once, as it may be the reason.
 
 Measured in QEMU, which says little about the CPU of the Omnia. A LAN host with 20 addresses attacks, and an administrator logs in ten times with `omniactl status`, a new connection each time:
@@ -529,11 +531,11 @@ Nothing helps the LAN itself against packets as fast as an attacker there can se
 
 ### 9.5 CPU time
 
-Measured with `tools/measure-router ROUTER --admin` on 2026-12-19, from a host in the LAN. Medians of 40, without the 0.5 ms that a packet takes there and back; both routers agree within 0.5 ms. The estimate came from counting instructions in QEMU.
+Measured with `tools/measure-router ROUTER --admin` on 2026-12-19, from a host in the LAN. Medians of 40, without the 0.5 ms that a packet takes there and back; both routers agree within 0.5 ms. The estimate came from counting instructions in QEMU. Since then, the router also checks the signature of a client whose key it does not know. So the first line is for a stranger who sends nothing after his first message. One who shows a certificate costs almost as much as a login, as anyone who has the public key of an administrator could cause before.
 
 | | Measured | Longest | Estimate |
 |---|---|---|---|
-| All that a stranger can cause, one first message | 6.2 ms | 8.0 ms | 6.5 ms |
+| One first message of a stranger | 6.2 ms | 8.0 ms | 6.5 ms |
 | Complete login with an answer, Ed25519 | 8.8 ms | 11 ms | 9 ms |
 | Complete login with an answer, P-256 | 12.2 ms | 15 ms | 14 ms |
 
