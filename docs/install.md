@@ -1,10 +1,34 @@
 # Installing on a router
 
-Status: carried out once, on 2026-12-19, on the test router on serial line b, with a small test system in slot A. OpenWrt 25.12.6 was freshly installed there. `tools/test-storage` tests updates, rollback, damaged images, rescue and resets during writes on that router. Any other router needs the owner's approval first, and the open points at the end settled.
+Status: carried out twice on 2026-12-19. On the test router on serial line b, next to a fresh OpenWrt 25.12.6; `tools/test-storage` tests updates, rollback, damaged images, rescue and resets during writes there. And on the one on line a, in place of OpenWrt (next section). Any other router needs the owner's approval first.
 
 The steps around it, for replacing a router at a site, are in [migration.md](migration.md).
 
 Block numbers count 512-byte blocks from the start of the eMMC. They hold for OpenWrt's official image; check each router before relying on them.
+
+There are two ways. The rest of this page is about the first, which keeps OpenWrt. The first start, and what the system writes, are the same in both.
+
+## In place of OpenWrt
+
+This erases OpenWrt and everything else in the first 214 MiB of the eMMC, which is all that OpenWrt's image uses. It needs no OpenWrt that works, only the serial console and the network adapter of the lab:
+
+```
+mkdisk DISK --loader target/loader-omnia.bin --slot-a IMAGE --slot-b IMAGE --config FIRST.toml
+tools/install-router a DISK --unit-file FILE
+```
+
+FILE holds the router's serial number, as `printenv serial#` shows it in U-Boot. Keep it outside the repository. The tool stops if the router has another one. U-Boot writes the disk, with the workaround for its clock ("What the running system writes"), and then the tool reads all of it back. That takes less than two minutes. Then the router starts by itself.
+
+What differs from the way that keeps OpenWrt:
+
+- **The partition table** has only our entries 1 and 3. Partition 1 is new, and has nothing but `boot.scr` and `loader.bin`. No file of OpenWrt is left, so it cannot start by accident, and `openwrt.scr` is not there to go back to.
+- **An interruption** leaves a card without a partition table. U-Boot then finds nothing on it and tries the next targets, at last the network. Do it again.
+- **Both slots** have the same image, so a damaged one does not matter.
+- **U-Boot's settings** stay as they are. If `boot_targets` has more than `mmc0`, a router whose card fails still tries the network (architecture, section 2.2).
+
+**Back to OpenWrt.** Load OpenWrt's initramfs image into RAM at U-Boot's prompt and start it with `bootm`. Then write OpenWrt's image for the eMMC to `/dev/mmcblk0` from there, not with U-Boot. It brings its own partition table, so nothing of ours starts any more. Our area stays on the card beyond it, with the router's private keys: write zeros to blocks 263168 to 266239 if the router is given away. This way back was not tried after our installation; it needs nothing but U-Boot, which the installation does not touch.
+
+Tested on router a: five restarts, a config changed and confirmed, an update to slot B confirmed, and three more restarts, each without a key pressed. It answered over HTTPS after each one.
 
 ## What is there now
 
@@ -141,5 +165,7 @@ source 0x1800000
 
 ## Open points
 
-- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. Neither QEMU nor a reset can show whether that works: a reset leaves the card powered. `tools/test-storage b --unit-file FILE power` tests it with someone who pulls the plug when asked, or with a switchable plug: `--off COMMAND --on COMMAND --cuts 300`, about a minute for each cut. The commands must fail if the plug does not answer. Every cut comes at a random moment and lasts 3 to 15 seconds. If the router goes on running or does not come back, the test ends with an error. Either way it switches the plug on at the end; only if this computer or the test itself is killed (SIGKILL) can it stay off. Not done yet.
-- Router a. Nothing has been tested there.
+- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. Neither QEMU nor a reset can show whether that works: a reset leaves the card powered. `tools/test-storage b --unit-file FILE power` tests it with someone who pulls the plug when asked, or with a switchable plug: `--off COMMAND --on COMMAND --cuts 300`, about a minute for each cut. The commands must fail if the plug does not answer. Every cut comes at a random moment and lasts 3 to 15 seconds. If the router goes on running or does not come back, the test ends with an error. Either way it switches the plug on at the end; only if this computer or the test itself is killed (SIGKILL) can it stay off. 
+  **Done by hand** on 2026-12-19 on router b, with the system of commit acaf6fa: 25 cuts, 1184 configs stored, and all checks passed. The cuts came while an update waited to be confirmed (9), the last config was stored again and again (6), the router restarted with an update (5), a config was stored (3), an update was checked (1) and a large update was written (1). Afterwards the router ran the version before (12), the config before (9), the good one of two copies of the config, the other being torn (6), or the new version on trial (4). Nothing next to our areas had changed.
+
+  **What that does not show:** only one cut fell into the writing of an update, and 25 cuts cannot exclude faults that are rare. A run of some hundreds with a switchable plug is planned.

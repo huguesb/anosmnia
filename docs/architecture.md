@@ -529,16 +529,28 @@ Nothing helps the LAN itself against packets as fast as an attacker there can se
 
 ### 9.5 CPU time
 
-Counted in emulated ARM instructions, with an estimate from the 2.0 ms that checking an image's signature takes on router b:
+Measured with `tools/measure-router ROUTER --admin` on 2026-12-19, from a host in the LAN. Medians of 40, without the 0.5 ms that a packet takes there and back; both routers agree within 0.5 ms. The estimate came from counting instructions in QEMU.
 
-| | Million instructions | Estimate |
-|---|---|---|
-| X25519 and ML-KEM-768 | 6.3 | 4.4 ms |
-| All that a stranger can cause | 9.3 | 6.5 ms |
-| Complete login, Ed25519 | 12.5 | 9 ms |
-| Complete login, P-256 | 19.5 | 14 ms |
+| | Measured | Longest | Estimate |
+|---|---|---|---|
+| All that a stranger can cause, one first message | 6.2 ms | 8.0 ms | 6.5 ms |
+| Complete login with an answer, Ed25519 | 8.8 ms | 11 ms | 9 ms |
+| Complete login with an answer, P-256 | 12.2 ms | 15 ms | 14 ms |
 
-**Not yet measured on the hardware.** `tools/measure-router ROUTER --admin` does that, with the image in RAM. The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN should cost 65 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share.
+The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN costs 62 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share.
+
+The attacks of section 9.4 on the hardware, with the attacker in the LAN. Both routers, ten logins each, the worse one:
+
+| The attacker sends | Administrator | Logs in | One who is logged in waits |
+|---|---|---|---|
+| nothing | either | 10 of 10, 0.03 s at most | 3 ms at most |
+| packets as fast as its adapter takes them, with first messages and silent connections | through the hub | 10 of 10, 0.04 s | 3 ms |
+| first messages and silent connections | through the hub | 10 of 10, 0.04 s | 7 ms |
+| the same | in the LAN | 10 of 10, 1.5 s | 7 ms |
+| 300 requests a second from invented addresses | in the LAN | 10 of 10, 0.03 s | 1 ms |
+| packets as fast as its adapter takes them | in the LAN | 1 of 10 | loses the connection |
+
+The last row is as expected: nothing helps the LAN against that, and the way through the hub stays open.
 
 ## 10. Storage, boot and rollback
 

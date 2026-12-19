@@ -10,7 +10,7 @@ The two present routers run OpenWrt. Each is replaced by another Omnia that was 
 
 Do not start while one of these is open:
 
-- [ ] The power cut test on real flash has passed ([install.md](install.md), "Open points").
+- [ ] The power cut test on real flash has passed with some hundreds of cuts from a switchable plug. 25 by hand have passed, which is too few to exclude rare faults ([install.md](install.md), "Open points").
 - [ ] Both new routers have run on the bench for the agreed time, against a test hub, with no reset. **Owner:** how long.
 - [ ] Going back to the old router (section 6) was practised on the bench once.
 - [ ] **Owner:** two Omnias for the new system, besides the two in use. If there are none to spare, a router in use would have to be converted in place. Going back then needs the serial console, and this plan does not cover it.
