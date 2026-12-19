@@ -846,3 +846,98 @@ fn a_full_table_takes_from_those_who_have_the_most() {
     let left = b.replies();
     assert!(left.iter().any(|r| r.0.address == lan(251, 1).address));
 }
+
+/// A name of the internet that leads into the LAN lets a web page reach what is
+/// there.
+#[test]
+fn public_names_do_not_lead_into_the_lan() {
+    let mut b = Bench::new();
+    for address in [[192, 168, 10, 5], [192, 168, 20, 5], [127, 0, 0, 1]] {
+        let name = format!("x{}.example.com", address[2]);
+        b.query(lan(2, 1000), &Msg::query(1, &name, A));
+        let up = b.only_upstream();
+        b.answer(&up, &up.msg.answer(OK, &[record(&name, A, 60, &address)]));
+        let got = b.only_reply().addresses();
+        assert!(got.is_empty(), "{name} is {got:?}");
+    }
+}
+
+/// Whether an answer with this record reaches a client.
+fn passes(b: &mut Bench, name: &str, kind: u16, data: &[u8]) -> bool {
+    b.query(lan(2, 1000), &Msg::query(1, name, kind));
+    let up = b.only_upstream();
+    // One good address does not help.
+    let records = [a(name, 60), record(name, kind, 60, data)];
+    b.answer(&up, &up.msg.answer(OK, &records));
+    let reply = b.only_reply();
+    assert_eq!(reply.rcode(), OK);
+    let count = reply.sections[0].len();
+    assert!(count == 0 || count == 2);
+    // What was held back is not in the cache either.
+    b.query(lan(3, 1000), &Msg::query(1, name, kind));
+    assert_eq!(b.upstream().is_empty(), count == 2);
+    b.wait(20_000);
+    b.replies();
+    b.upstream();
+    count == 2
+}
+
+#[test]
+fn which_addresses_a_public_name_can_have() {
+    let v6 = |s: &str| s.parse::<std::net::Ipv6Addr>().unwrap().octets();
+    let mut b = Bench::new();
+    let mut n = 0;
+    let mut check = |kind, data: &[u8], good| {
+        n += 1;
+        let name = format!("n{n}.example.com");
+        assert_eq!(passes(&mut b, &name, kind, data), good, "{kind} {data:?}");
+    };
+    for (address, good) in [
+        ("10.1.2.3", false),
+        ("172.31.0.1", false),
+        ("172.32.0.1", true),
+        ("169.254.1.1", false),
+        ("100.64.0.1", false),
+        ("100.128.0.1", true),
+        ("127.8.0.1", false),
+        ("0.0.0.0", false),
+        ("192.0.2.7", true),
+    ] {
+        check(A, &ip(address).octets(), good);
+    }
+    for (address, good) in [
+        ("::", false),
+        ("::1", false),
+        ("fe80::1", false),
+        ("fd00::1", false),
+        ("::ffff:192.168.10.5", false),
+        ("::ffff:192.0.2.7", true),
+        ("64:ff9b::10.0.0.1", false),
+        ("2001:db8::a00:1", true),
+    ] {
+        check(AAAA, &v6(address), good);
+    }
+    // Priority, target "h.", then a list of protocols and address hints.
+    let service = |hint: &[u8]| {
+        let start = [0, 1, 1, b'h', 0, 0, 1, 0, 3, 2, b'h', b'2'];
+        [&start, hint].concat()
+    };
+    const HTTPS: u16 = 65;
+    let two = [0, 4, 0, 8, 192, 0, 2, 7, 10, 0, 0, 1];
+    check(HTTPS, &service(&two), false);
+    check(HTTPS, &service(&[0, 4, 0, 4, 192, 0, 2, 7]), true);
+    let hint = [&[0, 6, 0, 16][..], &v6("fd00::1")].concat();
+    check(HTTPS, &service(&hint), false);
+    check(HTTPS, &service(&[]), true);
+}
+
+#[test]
+fn private_names_may_have_private_addresses() {
+    let mut b = Bench::new();
+    let address = [192, 168, 77, 5];
+    // The first one while the hub is still up.
+    for name in ["db.vpn.example.net", "inside.example", "nas.inside.example"] {
+        assert!(passes(&mut b, name, A, &address), "{name}");
+    }
+    assert!(!passes(&mut b, "notinside.example", A, &address));
+}

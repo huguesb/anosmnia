@@ -337,6 +337,9 @@ impl Config {
 
     /// The exceptions must not include what belongs to the LAN or a tunnel.
     fn check_private(&self) -> Check {
+        for (i, name) in self.private.names.iter().enumerate() {
+            need_at(is_domain(name), "private.names", i, DOMAIN)?;
+        }
         let field = "private.wan";
         let networks = self.private.wan.as_deref().unwrap_or_default();
         if networks.is_empty() {

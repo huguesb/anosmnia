@@ -46,6 +46,19 @@ const PRIVATE_NETWORKS: [Network; 6] = [
     Network::new(Ipv4Addr::new(127, 0, 0, 0), 8),
 ];
 
+/// Whether no host on the internet can have this address.
+pub(crate) fn is_private(address: Ipv4Addr) -> bool {
+    // Many systems take 0.0.0.0 for themselves.
+    let this = Network::new(Ipv4Addr::UNSPECIFIED, 8);
+    this.contains(address) || PRIVATE_NETWORKS.iter().any(|n| n.contains(address))
+}
+
+/// Whether a name is one of these suffixes or below one.
+pub(crate) fn is_below(name: &[u8], suffixes: &[&str]) -> bool {
+    let mut names = core::iter::successors(Some(name), |n| parent(n));
+    names.any(|n| suffixes.iter().any(|s| is_name(n, s)))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
     pub address: Ipv4Addr,
@@ -217,6 +230,7 @@ mod tests {
             public: &[],
             hub_name: "hub.example.net",
             hub_only: &["vpn.example.net", "x.a.example.net"],
+            private_names: &[],
         };
         use Route::{Default, HubOnly, Local, Peer as ToPeer};
         for (name, kind, want) in [

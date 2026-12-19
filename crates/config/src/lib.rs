@@ -34,7 +34,7 @@ pub use value::{Key, Mac, Net, Ports};
 pub const SCHEMA: u16 = 2;
 /// Bytes at the end of the binary part that schema 1 does not have yet. Zeros
 /// stand for the defaults: an absent value or an empty list.
-const NOT_IN_SCHEMA_1: usize = 1;
+const NOT_IN_SCHEMA_1: usize = 2;
 /// Upper limit for a whole document. The binary part alone cannot exceed
 /// 32 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;

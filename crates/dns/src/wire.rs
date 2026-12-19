@@ -4,6 +4,8 @@
 //! not followed at all. The one name we interpret is that of the question,
 //! which is first in the message and has nothing to point to.
 
+use crate::route::is_private;
+
 /// Largest message handled, without our own OPT record. Longer answers, which
 /// can only arrive over TCP, are treated as a failure of the server.
 pub const MAX_MESSAGE: usize = 4096;
@@ -23,7 +25,10 @@ pub(crate) mod qtype {
     pub const PTR: u16 = 12;
     pub const OPT: u16 = 41;
     pub const DS: u16 = 43;
+    pub const AAAA: u16 = 28;
     pub const DNSKEY: u16 = 48;
+    pub const SVCB: u16 = 64;
+    pub const HTTPS: u16 = 65;
     pub const ANY: u16 = 255;
 }
 pub(crate) const CLASS_IN: u16 = 1;
@@ -354,6 +359,64 @@ pub(crate) struct Answer {
     pub lifetime: u32,
     /// The first address in the answer section.
     pub address: Option<[u8; 4]>,
+    /// Whether any record has an address that is not one of the internet.
+    pub private: bool,
+}
+
+/// Whether the data of a record has a private address.
+fn has_private(kind: u16, data: &[u8]) -> bool {
+    match kind {
+        qtype::A => data.try_into().is_ok_and(is_private_v4),
+        qtype::AAAA => data.try_into().is_ok_and(is_private_v6),
+        qtype::SVCB | qtype::HTTPS => has_private_hint(data).unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn is_private_v4(address: [u8; 4]) -> bool {
+    is_private(address.into())
+}
+
+fn is_private_v6(address: [u8; 16]) -> bool {
+    let (net, v4) = address.split_at(12);
+    // Mapped (RFC 4291) and translated (RFC 6052) addresses; the first also
+    // stands for "::" and "::1", which are 0.0.0.0 and 0.0.0.1 here.
+    let embedded = matches!(
+        net,
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            | [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff]
+            | [0, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0]
+    );
+    let [a, b, ..] = address;
+    // Unique local, link-local and the old site-local addresses.
+    let local = a & 0xfe == 0xfc || (a == 0xfe && b & 0x80 != 0);
+    local || (embedded && v4.try_into().is_ok_and(is_private_v4))
+}
+
+/// Looks at the address hints of a service record (RFC 9460 section 2.2).
+fn has_private_hint(data: &[u8]) -> Option<bool> {
+    const IPV4: u16 = 4;
+    const IPV6: u16 = 6;
+    // After the priority comes the name of the target, never compressed.
+    let mut rest = data.get(2..)?;
+    while first_label(rest).is_some() {
+        rest = parent(rest)?;
+    }
+    rest = rest.get(1..)?;
+    while !rest.is_empty() {
+        let (key, len) = (u16_at(rest, 0)?, u16_at(rest, 2)?);
+        let (value, next) = rest.get(4..)?.split_at_checked(len.into())?;
+        let found = match key {
+            IPV4 => value.as_chunks().0.iter().any(|&a| is_private_v4(a)),
+            IPV6 => value.as_chunks().0.iter().any(|&a| is_private_v6(a)),
+            _ => false,
+        };
+        if found {
+            return Some(true);
+        }
+        rest = next;
+    }
+    Some(false)
 }
 
 const MAX_LIFETIME: u32 = 86_400;
@@ -380,6 +443,7 @@ impl Answer {
             truncated: flags & flag::TRUNCATED != 0,
             lifetime: 0,
             address: None,
+            private: false,
         };
         msg.get_mut(HEADER_LEN..answer.len)?
             .copy_from_slice(question.wire());
@@ -408,6 +472,7 @@ impl Answer {
                     let data = msg.get(r.data..r.end)?;
                     answer.address = answer.address.or(data.try_into().ok());
                 }
+                answer.private |= has_private(r.kind, msg.get(r.data..r.end)?);
                 if section == 1 && r.kind == qtype::SOA {
                     negative = u32_at(msg, r.end.checked_sub(4)?);
                 }

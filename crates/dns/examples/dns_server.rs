@@ -211,6 +211,7 @@ fn main() -> io::Result<()> {
         public: &[[1, 1, 1, 1], [8, 8, 8, 8], [9, 9, 9, 9]].map(Ipv4Addr::from),
         hub_name: option("--hub-name").unwrap_or(""),
         hub_only: &options("--hub-only"),
+        private_names: &options("--private-name"),
     };
 
     let listen = (needed("--listen").parse::<Ipv4Addr>().expect("address"), 53);

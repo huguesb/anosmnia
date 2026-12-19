@@ -3,7 +3,7 @@
 use crate::cache::Cache;
 use crate::health::Health;
 use crate::local::{self, Host, Names};
-use crate::route::{Network, Route, route};
+use crate::route::{Network, Route, is_below, route};
 use crate::wire;
 use crate::wire::{
     Answer, Asker, BadQuery, CLASS_IN, MAX_MESSAGE, Query, Question, Response, Writer, flag, qtype,
@@ -56,6 +56,8 @@ pub struct Config<'a> {
     pub hub_name: &'a str,
     /// Suffixes that must never go to a public resolver.
     pub hub_only: &'a [&'a str],
+    /// Suffixes of other names that may have private addresses.
+    pub private_names: &'a [&'a str],
 }
 
 /// The other site.
@@ -436,6 +438,18 @@ impl<'a> Server<'a> {
         if public && failure && p.attempts < DEFAULT_ATTEMPTS {
             self.public = self.public.wrapping_add(1);
             self.transmit(i, now_ms, io);
+            return;
+        }
+        // A name of the internet must not lead a browser to devices here. Names
+        // that the hub or the other site answers for have another route. Single
+        // records cannot be cut out, as others may refer to names in them.
+        if answer.private
+            && route == Route::Default
+            && !is_below(p.question.name(), self.config.private_names)
+        {
+            response.set_empty(&p.question, rcode::OK);
+            self.respond(i, &mut response, io, |_| true);
+            self.release(i);
             return;
         }
         response.set_answer(answer.len, answer.rcode, answer.truncated);

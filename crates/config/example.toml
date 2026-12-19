@@ -108,3 +108,6 @@ role = "admin"
 # for the other site never leaves there. This one is the provider's modem.
 [private]
 wan = ["192.168.100.0/24"]
+# Public names that may have private addresses. Such answers for others are
+# dropped, because a web page could use them to reach devices in the LAN.
+names = ["nas.example.com"]

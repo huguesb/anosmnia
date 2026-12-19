@@ -64,6 +64,11 @@ pub struct Private {
     /// says so.
     #[serde(default)]
     pub wan: Option<Vec<Net, 8>>,
+    /// Public names, with all below them, that may have private addresses. For
+    /// others such an answer counts as empty. Local names, those of the other
+    /// site and those in `dns.hub_only` need no exception.
+    #[serde(default)]
+    pub names: Vec<Domain, 16>,
 }
 
 /// The address always comes from the ISP's DHCP server.

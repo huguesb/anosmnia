@@ -150,6 +150,11 @@ fn each_rule_is_enforced() {
     let cases = [
         ("\"router\"", "\"Router\"", "hostname: use only"),
         (
+            "nas.example.com",
+            "nas..com",
+            "private.names number 1: not a valid",
+        ),
+        (
             "192.168.100.0/24",
             "198.51.100.0/24",
             "private.wan number 1: is not a private",
@@ -427,6 +432,7 @@ fn sizes_stay_within_their_limits() {
         },
     );
 
+    fill(&mut c.private.names, long());
     fill(c.private.wan.insert(heapless::Vec::new()), net);
 
     let binary = postcard::to_stdvec(&c).unwrap().len();

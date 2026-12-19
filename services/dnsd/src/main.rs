@@ -47,6 +47,7 @@ fn main(mut env: Env) -> ! {
 
     let hosts = hosts(c);
     let hub_only: Vec<&str, 8> = c.dns.hub_only.iter().map(|s| &**s).collect();
+    let private: Vec<&str, 16> = c.private.names.iter().map(|s| &**s).collect();
     let tunnel = c.tunnel.as_ref();
     let config = dns::Config {
         suffix: &c.dns.suffix,
@@ -57,6 +58,7 @@ fn main(mut env: Env) -> ! {
         public: &c.dns.public,
         hub_name: tunnel.map_or("", |t| &t.hub.host),
         hub_only: &hub_only,
+        private_names: &private,
     };
     let mut server = Server::new(&config, env.heap, abi::now_ms());
     let mut net = Net::new();
