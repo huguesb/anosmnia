@@ -138,6 +138,10 @@ impl<const N: usize> Connections<N> {
         }
         for client in self.clients.iter().flatten().copied() {
             let id = client.connection;
+            // He may still need the last answer, and its rank says nothing any more.
+            if self.tcp.is_closing(id) {
+                continue;
+            }
             let finished = self.tcp.is_finished(id)
                 && self.tcp.received(id).is_empty()
                 && !self.server.has_output(client.number);

@@ -936,6 +936,38 @@ fn a_quick_client_gets_the_whole_answer() {
     assert!(peer.read().ends_with("log text"));
 }
 
+/// Someone whose upload is refused goes on sending for a while. A reset would keep him from
+/// reading why, above all if the answer was lost and has to be sent again.
+#[test]
+fn the_last_answer_arrives_while_the_client_still_sends() {
+    let mut s = Service::new();
+    let from = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 1);
+    let mut now = SECOND;
+    let mut peer = Peer::enter(&mut s, &mut now, ADMIN, from, LAN).unwrap();
+    let head = b"PUT /config HTTP/1.1\r\nHost: router\r\nContent-Length: 999999999\r\n\r\n";
+    peer.tls.writer().write_all(head).unwrap();
+    let first = peer.segment();
+    let lost = s.round(now, LAN, &[first]);
+    assert!(
+        answers(&lost, from)
+            .iter()
+            .any(|(kind, _)| kind & flags::FIN != 0)
+    );
+    let mut got = vec![];
+    for _ in 0..20 {
+        now += 100;
+        peer.tls.writer().write_all(&[b'x'; 1000]).unwrap();
+        let more = peer.segment();
+        got.extend(s.round(now, LAN, &[more]));
+    }
+    let kinds: Vec<_> = answers(&got, from).iter().map(|(kind, _)| *kind).collect();
+    assert!(kinds.iter().all(|kind| kind & flags::RST == 0), "{kinds:?}");
+    let again = got.iter().find(|p| p.len() > 60).expect("the answer again");
+    peer.hear(std::slice::from_ref(again));
+    let text = peer.read();
+    assert!(text.starts_with("HTTP/1.1 4"), "{text}");
+}
+
 /// A login takes a limited part of what has arrived. If the client has sent all that he
 /// wants to say with it, nothing else will wake us for the rest.
 #[test]
