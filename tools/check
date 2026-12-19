@@ -184,6 +184,11 @@ def main():
         env = {"CARGO_TARGET_DIR": folder, "SERVICE_DIR": f"{folder}/services", "BUILD_TIME": built, **more}
         return f"lint {name}", ["cargo", "clippy", *options, *ARM, *STRICT], env
 
+    def orders(test):
+        """See crates/hal/src/crew.rs."""
+        env = {"RUSTFLAGS": "--cfg loom", "CARGO_TARGET_DIR": f"{ROOT}/target/loom"}
+        return f"all orders of the cores, {test}", ["cargo", "test", "--release", "-p", "hal", "--lib", f"model::{test}"], env
+
     programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")]
     # Each lane that builds has a folder of its own in target/, or they would wait for each other.
     lanes = [
@@ -205,11 +210,13 @@ def main():
           [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]]],
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
+        [orders("owner_and_one_worker")],
     ]
     # Alone, because they measure time and speed.
     alone = []
     if args.full:
-        alone += [("kernel tests, long", ["tools/test-kernel", "--long"]),
+        alone += [orders("owner_and_two_workers"),
+                  ("kernel tests, long", ["tools/test-kernel", "--long"]),
                   ("two routers", ["tools/test-router"]),
                   ("loader and updates", ["tools/test-loader", "--no-build"])]
     if args.router:

@@ -4,9 +4,12 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 mod buf;
+mod crew;
 mod spsc;
+mod sync;
 
 pub use buf::{BUF_SIZE, Buf, HEADROOM, Pool, PoolMemory};
+pub use crew::{Claimed, Crew, Owner, Worker};
 pub use spsc::{Consumer, Producer, Spsc};
 
 /// Length of an Ethernet header, and so of the shortest frame a device accepts.
