@@ -24,7 +24,7 @@ use rustls::{
 
 use zeroize::Zeroize;
 
-use crate::keys::{Known, PrivateKey, SCHEMES, verify};
+use crate::keys::{Known, PrivateKey, SCHEMES, public_of, verify};
 use crate::provider::Provider;
 
 /// Memory for what a stranger sends. The largest message before he has proven who he
@@ -178,7 +178,8 @@ impl Connection {
         self.input.drain(..used.min(self.input.len()));
         if self.client.is_none() && !self.failed && !self.tls.is_handshaking() {
             let certificate = self.tls.peer_certificates().and_then(<[_]>::first);
-            self.client = certificate.and_then(|c| Some(self.known.find(c)?.id()));
+            let key = certificate.and_then(public_of);
+            self.client = key.filter(|k| self.known.has(k)).map(|k| k.id());
             self.failed = self.client.is_none();
         }
         match self.failed {
@@ -250,6 +251,9 @@ impl ResolvesServerCert for Always {
     }
 }
 
+/// Public keys of administrators are no secret, but that they are in our list may be. So
+/// whoever cannot sign for a key gets the same answer after the same work, whether we
+/// know the key or not.
 #[derive(Debug)]
 struct Clients(Arc<Known>);
 
@@ -264,8 +268,8 @@ impl ClientCertVerifier for Clients {
         _: &[CertificateDer<'_>],
         _: UnixTime,
     ) -> Result<ClientCertVerified, Error> {
-        let known = self.0.find(certificate);
-        known.ok_or(CertificateError::ApplicationVerificationFailure)?;
+        // Says nothing yet about who may connect.
+        public_of(certificate).ok_or(CertificateError::ApplicationVerificationFailure)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -284,9 +288,13 @@ impl ClientCertVerifier for Clients {
         certificate: &CertificateDer<'_>,
         signed: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        let key = self.0.find(certificate);
-        key.filter(|key| verify(key, signed.scheme, message, signed.signature()))
+        let key = public_of(certificate)
+            .filter(|key| verify(key, signed.scheme, message, signed.signature()))
             .ok_or(CertificateError::BadSignature)?;
+        if !self.0.has(&key) {
+            // The key is his own.
+            return Err(CertificateError::ApplicationVerificationFailure.into());
+        }
         Ok(HandshakeSignatureValid::assertion())
     }
 

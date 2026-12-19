@@ -6,7 +6,7 @@
 //! - The router proves an Ed25519 key. Its certificate is made anew at each start, and
 //!   clients compare the key with a [`Pin`].
 //! - A client proves one of the SSH keys in the config. Of its certificate only the
-//!   public key counts, and that is compared before any signature is checked.
+//!   public key counts. Those who cannot prove a key do not learn whether we know it.
 //!
 //! [`Server`] and [`Connection`] do no input or output. Feature `client` adds the
 //! other side. Everything here needs an allocator.

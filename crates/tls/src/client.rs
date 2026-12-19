@@ -23,6 +23,16 @@ pub fn connect(
     key: &PrivateKey,
     router: Pin,
 ) -> Result<ClientConnection, Error> {
+    let config = config(provider, key, router)?;
+    let name = ServerName::try_from("router").map_err(|_| Error::General("name".into()))?;
+    ClientConnection::new(Arc::new(config), name)
+}
+
+pub(crate) fn config(
+    provider: &Provider,
+    key: &PrivateKey,
+    router: Pin,
+) -> Result<ClientConfig, Error> {
     let certificate = key.certificate("omniactl", &[], &[]);
     let own = CertifiedKey::new(vec![certificate], Arc::new(key.clone()));
     let mut config = ClientConfig::builder_with_provider(provider.clone())
@@ -32,8 +42,7 @@ pub fn connect(
         .with_client_cert_resolver(Arc::new(Own(Arc::new(own))));
     config.alpn_protocols = vec![crate::HTTP.to_vec()];
     config.enable_sni = false;
-    let name = ServerName::try_from("router").map_err(|_| Error::General("name".into()))?;
-    ClientConnection::new(Arc::new(config), name)
+    Ok(config)
 }
 
 #[derive(Debug)]

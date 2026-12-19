@@ -88,6 +88,11 @@ fn key_of(certificate: &CertificateDer) -> Result<Vec<u8>, Error> {
     Ok(parsed.subject_public_key_info().to_vec())
 }
 
+/// The key in a certificate, if it is of a kind that we can check.
+pub fn public_of(certificate: &CertificateDer) -> Option<PublicKey> {
+    PublicKey::read(&key_of(certificate).ok()?)
+}
+
 /// The key of a router, which has this kind only.
 #[cfg(feature = "client")]
 pub fn ed25519_of(certificate: &CertificateDer) -> Result<PublicKey, Error> {
@@ -105,11 +110,10 @@ impl Known {
         Self(keys.to_vec())
     }
 
-    /// The one that a certificate is for.
-    pub fn find(&self, certificate: &CertificateDer) -> Option<PublicKey> {
-        let key = key_of(certificate).ok()?;
-        let known = self.0.contains(&SshKey::of(&[&key]));
-        PublicKey::read(&key).filter(|_| known)
+    /// Whether this one is among them. It takes the same time for every key.
+    pub fn has(&self, key: &PublicKey) -> bool {
+        let id = key.id();
+        self.0.iter().fold(false, |found, k| found | (*k == id))
     }
 }
 

@@ -219,15 +219,14 @@ fn pins_have_the_form_of_curl() {
 #[test]
 fn damaged_certificates_never_panic() {
     let good = p256().certificate("me", &["10.1.0.1".parse().unwrap()], &["router"]);
-    let known = keys::Known::new(&[p256().public().id()]);
-    assert_eq!(known.find(&good), Some(p256().public()));
+    assert_eq!(keys::public_of(&good), Some(p256().public()));
     for at in 0..good.len() {
         for bit in [1, 0x10, 0x80] {
             let mut bytes = good.to_vec();
             bytes[at] ^= bit;
-            known.find(&bytes.clone().into());
+            keys::public_of(&bytes.clone().into());
             bytes.truncate(at);
-            assert_eq!(known.find(&bytes.into()), None);
+            assert_eq!(keys::public_of(&bytes.into()), None);
         }
     }
 }
@@ -307,4 +306,107 @@ fn an_unfinished_record_does_not_matter_to_our_answer() {
     let mut got = vec![0; sent.len()];
     p.client.reader().read_exact(&mut got).unwrap();
     assert!(got.iter().all(|b| *b == b'x'));
+}
+
+/// Someone who has only the public key of an administrator, which is no secret, must not
+/// learn from the answer whether the router knows it.
+#[test]
+fn a_stranger_does_not_learn_whose_keys_are_known() {
+    use rustls::client::ResolvesClientCert;
+    use rustls::sign::CertifiedKey;
+    use std::sync::Arc;
+
+    #[derive(Debug)]
+    struct Borrowed(Arc<CertifiedKey>);
+    impl ResolvesClientCert for Borrowed {
+        fn resolve(&self, _: &[&[u8]], _: &[rustls::SignatureScheme]) -> Option<Arc<CertifiedKey>> {
+            Some(self.0.clone())
+        }
+        fn has_certs(&self) -> bool {
+            true
+        }
+    }
+
+    let own = PrivateKey::ed25519(&[3; 32]);
+    let answer_to = |whose: PrivateKey| {
+        let certificate = whose.certificate("me", &[], &[]);
+        let key = CertifiedKey::new(vec![certificate], Arc::new(own.clone()));
+        let mut p = Pair::new(&own, router().pin());
+        let config = crate::client::config(&provider(random), &own, router().pin()).unwrap();
+        let mut config = config;
+        config.client_auth_cert_resolver = Arc::new(Borrowed(Arc::new(key)));
+        p.client = ClientConnection::new(Arc::new(config), "router".try_into().unwrap()).unwrap();
+        assert!(!p.run(5000, |_| ()) && p.server.client().is_none());
+        p.client.process_new_packets().unwrap_err().to_string()
+    };
+    let unknown = answer_to(PrivateKey::ed25519(&[4; 32]));
+    assert_eq!(answer_to(ed25519()), unknown);
+}
+
+/// The halves of a share that a stranger can choose badly.
+#[test]
+fn weak_and_damaged_shares_are_refused() {
+    let provider = provider(random);
+    let group = provider.kx_groups[0];
+    let client = group.start().unwrap();
+    let good = client.pub_key().to_vec();
+    assert_eq!(good.len(), 1184 + 32);
+    let answer = group.start_and_complete(&good).unwrap();
+    assert_eq!(answer.pub_key.len(), 1088 + 32);
+    let secret = client.complete(&answer.pub_key).unwrap();
+    assert_eq!(secret.secret_bytes(), answer.secret.secret_bytes());
+    assert_eq!(secret.secret_bytes().len(), 64);
+
+    let refused = |share: &[u8]| group.start_and_complete(share).is_err();
+    for len in [0, 32, 1183, 1184, 1215] {
+        assert!(refused(&good[..len]), "{len}");
+    }
+    assert!(refused(&[&good[..], &[0]].concat()));
+    // A coefficient of 3329 or more.
+    for (at, value) in [(0, [0x01, 0x0d]), (0, [0xff, 0xff]), (1150, [0xff, 0xff])] {
+        let mut bad = good.clone();
+        bad[at..at + 2].copy_from_slice(&value);
+        assert!(refused(&bad), "{at} {value:x?}");
+    }
+    // Points of low order, also in other forms.
+    let low = [
+        [0; 32],
+        std::array::from_fn(|i| u8::from(i == 0)),
+        std::array::from_fn(|i| match i {
+            0 => 0xec,
+            31 => 0x7f,
+            _ => 0xff,
+        }),
+        std::array::from_fn(|i| match i {
+            0 => 0xed,
+            31 => 0x7f,
+            _ => 0xff,
+        }),
+        [
+            0xe0, 0xeb, 0x7a, 0x7c, 0x3b, 0x41, 0xb8, 0xae, 0x16, 0x56, 0xe3, 0xfa, 0xf1, 0x9f,
+            0xc4, 0x6a, 0xda, 0x09, 0x8d, 0xeb, 0x9c, 0x32, 0xb1, 0xfd, 0x86, 0x62, 0x05, 0x16,
+            0x5f, 0x49, 0xb8, 0x00,
+        ],
+        [
+            0x5f, 0x9c, 0x95, 0xbc, 0xa3, 0x50, 0x8c, 0x24, 0xb1, 0xd0, 0xb1, 0x55, 0x9c, 0x83,
+            0xef, 0x5b, 0x04, 0x44, 0x5c, 0xc4, 0x58, 0x1c, 0x8e, 0x86, 0xd8, 0x22, 0x4e, 0xdd,
+            0xd0, 0x9f, 0x11, 0x57,
+        ],
+    ];
+    for point in low {
+        for high in [0, 0x80] {
+            let mut bad = good.clone();
+            bad[1184..].copy_from_slice(&point);
+            bad[1184 + 31] |= high;
+            assert!(refused(&bad), "{point:x?}");
+        }
+    }
+    // A wrong ciphertext gives a different secret, not an error.
+    let client = group.start().unwrap();
+    let answer = group.start_and_complete(client.pub_key()).unwrap();
+    let mut other = answer.pub_key.clone();
+    other[5] ^= 1;
+    let secret = client.complete(&other).unwrap();
+    let (a, b) = (secret.secret_bytes(), answer.secret.secret_bytes());
+    assert!(a[..32] != b[..32] && a[32..] == b[32..]);
 }
