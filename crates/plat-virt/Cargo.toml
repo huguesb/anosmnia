@@ -1,0 +1,11 @@
+[package]
+name = "plat-virt"
+version.workspace = true
+edition.workspace = true
+description = "Devices of QEMU's virt machine: virtio disk, PCI, watchdog"
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+store = { path = "../store" }
+
+[lints]
+workspace = true
