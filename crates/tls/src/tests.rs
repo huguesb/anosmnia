@@ -134,6 +134,27 @@ fn others_are_refused_and_told() {
     assert!(p.server.client().is_none() && p.data.is_empty());
 }
 
+/// A key is looked up twice: with the client's signature, and again after the handshake.
+/// Each of the two refuses a stranger when the other one would let him in.
+#[test]
+fn each_check_alone_refuses_a_stranger() {
+    let stranger = PrivateKey::ed25519(&[3; 32]);
+    let known = [ed25519().public().id()];
+    let all = [known[0], stranger.public().id()];
+    for (during, after) in [(&known[..], &all[..]), (&all[..], &known[..])] {
+        for (key, welcome) in [(ed25519(), true), (stranger.clone(), false)] {
+            let mut p = Pair::new(&key, router().pin());
+            let server = server(&provider(random), during);
+            p.server = server.accept_with(after).unwrap();
+            p.client.writer().write_all(b"hello").unwrap();
+            assert_eq!(p.run(5000, |_| ()), welcome);
+            assert_eq!(p.server.client().is_some(), welcome);
+            // Nor does he get an answer later.
+            assert_eq!(p.server.send(b"x", &mut [0; 100]).is_ok(), welcome);
+        }
+    }
+}
+
 /// He has the certificate of an administrator, but not the key.
 #[test]
 fn a_known_certificate_is_not_enough() {

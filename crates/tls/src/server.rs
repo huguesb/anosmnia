@@ -82,6 +82,16 @@ impl Server {
             failed: false,
         })
     }
+
+    /// With another list for the check after the handshake than for the one in it.
+    #[cfg(test)]
+    pub fn accept_with(&self, known: &[SshKey]) -> Option<Connection> {
+        let known = Arc::new(Known::new(known));
+        Some(Connection {
+            known,
+            ..self.accept()?
+        })
+    }
 }
 
 /// The connection is of no use any more.
