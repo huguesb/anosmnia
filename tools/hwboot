@@ -59,6 +59,7 @@ STATE = os.path.join(
 )
 TFTP_DIR = os.path.join(STATE, "tftp")
 PROMPT = rb"(?:^|[\r\n])=> "
+SPL = b"U-Boot SPL"
 
 
 class Failure(Exception):
@@ -170,27 +171,30 @@ def srecords(image, base):
 
 
 def reboot(con, installed_system=False):
-    """Get the board to restart, whatever it is running now."""
+    """Get the board to restart, whatever it is running now. It may also do so by itself
+    meanwhile, so no output is skipped from the first key on."""
     if con.router in reserved.INSTALLED_SYSTEM_STAYS_OFF and not installed_system:
         raise Failure(11, reserved.WHY.format(con.router))
     con.mark()
-    con.keys("C-c")
-    con.keys("Enter")
-    at_prompt = con.expect(PROMPT + rb"\s*$", 1.0)
-    if at_prompt:
-        con.mark()
-        con.line("reset")
-    else:
-        time.sleep(0.5)  # OpenWrt starts its shell on the first Enter
-        con.mark()
-        con.line("reboot")
     # A hung kernel is reset by the 60 s watchdog; OpenWrt needs about 10 s.
-    if not con.expect(rb"U-Boot SPL", 100):
-        raise Failure(5, "the router did not restart (no 'U-Boot SPL' within 100 s)")
+    end = time.monotonic() + 100
+    while time.monotonic() < end:
+        con.keys("C-c")
+        con.keys("Enter")
+        at_prompt = con.expect(PROMPT + rb"\s*$|" + SPL, 1.0)
+        # OpenWrt starts its shell on the first Enter.
+        if SPL in con.seen or not at_prompt and con.expect(SPL, 0.5):
+            return
+        con.line("reset" if at_prompt else "reboot")
+        if con.expect(SPL, 20):
+            return
+    raise Failure(5, "the router did not restart (no 'U-Boot SPL' within 100 s)")
 
 
 def stop_autoboot(con):
-    con.mark()
+    """After the first message of a restart, which con.seen may still have."""
+    con.poll()
+    con.seen = con.seen[max(0, con.seen.rfind(SPL)) :]
     end = time.monotonic() + 30
     while not con.expect(PROMPT, 0.06, every=0.01):
         if re.search(rb"Starting kernel|Booting Linux", con.seen):
