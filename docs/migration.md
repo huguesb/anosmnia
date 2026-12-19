@@ -20,7 +20,6 @@ Check that nothing at either site depends on what the new system does not have. 
 
 - [ ] The ISP assigns the address by plain DHCP: no PPPoE, no VLAN tag, no login.
 - [ ] The WAN address is public. Otherwise the other site cannot connect directly.
-- [ ] The WireGuard peers for the router have no preshared key. The new system does not support one.
 - [ ] Nothing needs IPv6, Wi-Fi, the SFP or USB ports of the router, a second LAN or VLANs, UPnP, a time server on the router, or SSH to it.
 - [ ] No device needs special DHCP options. The router offers its address, DNS and the local suffix.
 - [ ] No other service or package runs on the old router, such as dynamic DNS or a script.
@@ -44,6 +43,7 @@ One for each site, kept outside the repository. **Owner** provides all of it, mo
 | Network of the provider's modem, if someone uses its web page | `private.wan` |
 | Public names that point to devices in the LAN | `private.names` |
 | The NAS boxes' own tunnel, both ends. Leave it out until both sites have moved | `[nas]` |
+| Names for the preshared keys, such as `hub-1` and `site-1`. Not the keys themselves | `tunnel.hub.preshared_key`, `tunnel.site.preshared_key` |
 | Public keys of the administrators, two at least | `[[admin.key]]` |
 
 Also note for each site:
@@ -101,11 +101,13 @@ The router tells the hub and the other site only its own names: those under its 
 ```
 # forward-SITE
 wg set INTERFACE peer OLD-KEY remove
-wg set INTERFACE peer NEW-KEY allowed-ips ROUTER-TUNNEL/32,SITE-LAN
+wg set INTERFACE peer NEW-KEY preshared-key HUB-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN
 # back-SITE
 wg set INTERFACE peer NEW-KEY remove
-wg set INTERFACE peer OLD-KEY allowed-ips ROUTER-TUNNEL/32,SITE-LAN
+wg set INTERFACE peer OLD-KEY preshared-key OLD-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN
 ```
+
+`peer OLD-KEY remove` also forgets its preshared key, so save it before: `wg show INTERFACE preshared-keys`. Leave the option out for a peer that had none.
 
 - [ ] Compare the `allowed-ips` with the old entry (`wg show INTERFACE allowed-ips`) and keep whatever else is in it, such as a keepalive.
 - [ ] The commands do not survive a restart of the hub. Prepare the same change for its provisioning. Make sure that no automatic run brings the old key back in between.
@@ -124,6 +126,8 @@ wg set INTERFACE peer OLD-KEY allowed-ips ROUTER-TUNNEL/32,SITE-LAN
   omniactl image check --platform omnia --public-key SIGNING-KEY-1 IMAGE
   ```
 
+- [ ] `wg genpsk` once for each new router and the hub, and once for the site tunnel. That one must stay the key which the other site's OpenWrt has now, if it has one: then only the peer's public key changes there. Keep the files as secret as private keys. Bring them to the hub and to the bench over a connection that nobody can record, such as a USB stick: a preshared key protects against a future quantum computer, which could also read an SSH or WireGuard connection of today without one.
+
 ### Each new router, on the bench
 
 - [ ] Never connect it to the real hub with the real key entry while the old router is in use.
@@ -131,6 +135,7 @@ wg set INTERFACE peer OLD-KEY allowed-ips ROUTER-TUNNEL/32,SITE-LAN
 - [ ] The other site's key in it: if that site still has its old router, the old router's key.
 - [ ] Install as in [install.md](install.md), with the image in **both** slots (`mkdisk ... --slot-a IMAGE --slot-b IMAGE --config FILE`). Make a disk of its own for each router.
 - [ ] At the first start copy both public keys from the serial console to the site sheet, and check them with `omniactl keys`. The tunnel key is NEW-KEY above.
+- [ ] From a LAN port: `omniactl psk add NAME FILE` for both names in the config. `omniactl status` then shows "hub uses" and "site uses" with these names, and not "IS NOT STORED".
 - [ ] A computer on a LAN port gets an address in the right range, reaches the internet through the bench network and resolves names. Fixed addresses and forwards work, as far as they can be tried.
 - [ ] Pull the plug and start it again. `omniactl status` still shows a good disk and every service running. Its keys are the same.
 - [ ] Install the same image once with `omniactl flash`, to see that updates work.
@@ -181,7 +186,7 @@ Expect 5 to 15 minutes without internet.
 4. [ ] Open a web page. If this works, the site is usable, and the rest is less urgent.
 5. [ ] On the hub: run `forward-SITE`. Within a minute `omniactl status` shows the hub "up" and DNS "through the hub".
 6. [ ] The other site gets the new key:
-   - **with OpenWrt:** replace the key of the peer for this site, and its endpoint. Remove the old peer rather than leaving it;
+   - **with OpenWrt:** replace the key of the peer for this site, and its endpoint. Set the preshared key of the site tunnel, if it had none. Remove the old peer rather than leaving it;
    - **with the new system:** put NEW-KEY into its `[tunnel.site]` and run `omniactl config apply --allow-loss FILE`, from its LAN or through the hub. The option is needed because the site tunnel may still count as working. It switches off the check of the other connections too, so look at `omniactl status` right after.
 7. [ ] `omniactl status` shows the site "up".
 
@@ -227,6 +232,8 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 | WAN address, but "NOT A PUBLIC ADDRESS" | The ISP or the modem translates addresses | The internet and the hub work. The other site must be reachable instead, or the modem changed to bridge mode |
 | Internet, but the hub is down | `forward-SITE` not run, wrong key, or the hub's provisioning has put the old key back | `wg show` on the hub: is there a handshake for NEW-KEY? |
 | The hub loses the old router while the new one is on the bench | The new key was added early and took the addresses | `back-SITE` |
+| `status` shows "IS NOT STORED", or "PRESHARED KEYS CANNOT BE READ" | The preshared key was never stored, or the disk is damaged | From the LAN: `omniactl psk add`; [install.md](install.md), "The first start" |
+| `status` shows the right names, but the hub or the site never answers a handshake | The preshared keys differ. WireGuard does not say so | `omniactl psk add` under a new name, and a config with that name |
 | Hub up, site down | The other site has the old key; between the moves: OpenWrt's endpoint is wrong; after them: `hubd` does not run, or names differ | Step 6; log of `hubd` |
 | Hub up, but `status` shows "PUBLIC RESOLVERS" | The hub's DNS does not answer through the tunnel | Check its DNS and firewall. Until then names of the hub do not resolve |
 | Tunnel was up and stays down after a restart, handshakes arrive but are refused | The router lost its time mark, so its timestamps look old | Remove its peer entry and add it again, on the hub and at the other site |

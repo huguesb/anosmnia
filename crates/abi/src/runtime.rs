@@ -1,8 +1,9 @@
 //! The user-mode side: start-up, panics and system call wrappers.
 
 use crate::{
-    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SERVICE_LEN, SYSTEM_LEN,
-    ServiceStatus, System, UpdateAnswer, UpdateStep, sys,
+    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, PRESHARED_LEN,
+    Preshared, PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN, ServiceStatus, System,
+    UpdateAnswer, UpdateStep, sys,
 };
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
@@ -281,6 +282,32 @@ pub fn system() -> System {
 /// that it has none. Only for services with that permission.
 pub fn key(out: &mut [u8; 32]) -> Result<(), Error> {
     fetch(sys::KEY, None, out)
+}
+
+/// Fetch the preshared key with this name. `Empty` means that there is none, and
+/// `Unavailable` that the router cannot read its keys. Only for the tunnel service.
+pub fn preshared_key(name: &str, out: &mut [u8; 32]) -> Result<(), Error> {
+    let to = out.as_mut_ptr() as u32;
+    let args = [name.as_ptr() as u32, name.len() as u32, to, 32];
+    // SAFETY: the kernel reads the name and writes at most 32 bytes at `to`.
+    result(unsafe { call(sys::PRESHARED_KEY, args) }.0).map(|_| ())
+}
+
+/// Which preshared keys there are. Only for the admin service.
+pub fn preshared() -> Preshared {
+    let mut bytes = [0; PRESHARED_LEN];
+    // Cannot fail: the length is right.
+    let _ = fetch(sys::PRESHARED_NAMES, None, &mut bytes);
+    Preshared::decode(&bytes)
+}
+
+/// Change the preshared keys; `key` is only used to add one. Only for the admin
+/// service.
+pub fn change_preshared(change: PresharedChange, name: &str, key: &[u8; 32]) -> PresharedAnswer {
+    let (name, len) = (name.as_ptr() as u32, name.len() as u32);
+    let args = [change as u32, name, len, key.as_ptr() as u32];
+    // SAFETY: the kernel only reads the name and the key.
+    PresharedAnswer::from_number(unsafe { call(sys::CHANGE_PRESHARED, args) }.0)
 }
 
 /// Carry out a step of an update. Also returns how many bytes of `data` were

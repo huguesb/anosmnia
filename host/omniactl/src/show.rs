@@ -70,6 +70,30 @@ pub fn status(s: &Status) -> String {
     line("LAN", format!("{} leases", s.lan_leases));
     line("hub", tunnel(s.health.hub, s.hub.as_ref()));
     line("site", tunnel(s.health.site, s.site.as_ref()));
+    let peers = [("hub", &s.hub), ("site", &s.site)];
+    let mut unused = s.preshared.stored.clone();
+    if s.preshared.damaged {
+        line("psk", "THE PRESHARED KEYS CANNOT BE READ".into());
+    }
+    for (peer, tunnel) in peers {
+        let Some(name) = tunnel.as_ref().and_then(|t| t.preshared_key.as_ref()) else {
+            if tunnel.is_some() {
+                line("psk", format!("{peer} has none"));
+            }
+            continue;
+        };
+        let there = unused.contains(name);
+        unused.retain(|n| n != name);
+        let note = if there {
+            ""
+        } else {
+            " IS NOT STORED, so this tunnel stays down"
+        };
+        line("psk", format!("{peer} uses {name}{note}"));
+    }
+    for name in &unused {
+        line("psk", format!("{name} is not used"));
+    }
     line(
         "DNS",
         if s.dns_uses_hub {

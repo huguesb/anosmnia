@@ -42,6 +42,7 @@ fn region(layout: &Layout, area: Area) -> store::Region {
         Area::Config => layout.config,
         Area::OlderConfig => layout.older_config,
         Area::Leases => layout.leases,
+        Area::Preshared => layout.preshared,
         Area::Secrets => layout.secrets,
     }
 }

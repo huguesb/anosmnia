@@ -67,7 +67,8 @@ fn unique<T: PartialEq>(
     need_at(found.is_none(), field, found, problem)
 }
 
-fn is_label(text: &str) -> bool {
+/// Whether this is one part of a lower-case DNS name.
+pub fn is_label(text: &str) -> bool {
     let plain = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-';
     (1..=63).contains(&text.len())
         && text.bytes().all(plain)
@@ -132,7 +133,21 @@ impl Config {
              the WAN, such as the provider's modem. List such networks there, or set it to []";
         let hub = "tunnel.hub.fallback is a private address that is not in private.wan, \
              so it cannot be reached";
-        let all = [(wan.is_none(), missing), (lost, hub)];
+        let [hub_key, site_key] = self
+            .tunnel
+            .as_ref()
+            .map_or([false; 2], |t| t.preshared_keys().map(|n| n.is_none()));
+        let site_key = site_key && self.tunnel.as_ref().is_some_and(|t| t.site.is_some());
+        let no_hub_key = "tunnel.hub.preshared_key is missing: a future quantum computer could \
+             read recorded traffic of this tunnel";
+        let no_site_key = "tunnel.site.preshared_key is missing: a future quantum computer could \
+             read recorded traffic of this tunnel";
+        let all = [
+            (wan.is_none(), missing),
+            (lost, hub),
+            (hub_key, no_hub_key),
+            (site_key, no_site_key),
+        ];
         all.into_iter().filter_map(|(on, text)| on.then_some(text))
     }
 
@@ -258,6 +273,17 @@ impl Config {
         need(hub.key != Key([0; 32]), "tunnel.hub.key", "missing")?;
         need(is_domain(&hub.host), "tunnel.hub.host", DOMAIN)?;
         need(hub.port != 0, "tunnel.hub.port", "must not be 0")?;
+        let fields = ["tunnel.hub.preshared_key", "tunnel.site.preshared_key"];
+        for (name, field) in tunnel.preshared_keys().into_iter().zip(fields) {
+            // This also refuses most keys that somebody puts here by mistake.
+            need(name.is_none_or(|n| is_label(n)), field, LABEL)?;
+        }
+        let shared = duplicate(tunnel.preshared_keys().into_iter().flatten());
+        need(
+            shared.is_none(),
+            "tunnel.site.preshared_key",
+            "is the same as the hub's, who could then read it",
+        )?;
         check_networks(&hub.networks, "tunnel.hub.networks")?;
         let in_hub = |a| hub.networks.iter().any(|n| n.contains(a));
         need(

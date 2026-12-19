@@ -61,6 +61,14 @@ pub fn signing(path: &Path) -> Result<SigningKey> {
     Ok(SigningKey::from_bytes(&read(Kind::Signing, path)?))
 }
 
+/// A key as "wg genpsk" prints it.
+pub fn preshared(path: &Path) -> Result<[u8; 32]> {
+    let text = crate::files::read_text(path, "a key", 1024)?;
+    let key = text.trim().parse::<Key>();
+    let key = key.map_err(|_| format!("{}: not a preshared key", path.display()))?;
+    Ok(key.0)
+}
+
 /// The public key that belongs to a key file of either kind.
 pub fn public(path: &Path) -> Result<Key> {
     match admin(path) {

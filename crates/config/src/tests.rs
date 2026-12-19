@@ -120,6 +120,25 @@ fn a_config_without_exceptions_for_the_wan_gets_a_warning() {
     assert_eq!(count(host, &with("10.77.0.4")), 1);
 }
 
+#[test]
+fn tunnels_should_have_preshared_keys_of_their_own() {
+    let parse = |text: &str| toml::from_str::<Config>(text).unwrap();
+    let hub = "preshared_key = \"hub-1\"";
+    let without = parse(&EXAMPLE.replace(hub, ""));
+    without.check().unwrap();
+    let warning = without.warnings().next().unwrap();
+    assert!(warning.starts_with("tunnel.hub.preshared_key is missing"));
+    let shared = parse(&EXAMPLE.replace("\"hub-1\"", "\"site-1\""));
+    assert_eq!(
+        shared.check().unwrap_err().field,
+        "tunnel.site.preshared_key"
+    );
+    // The key itself does not belong here, and does not even fit.
+    let key = Key([5; 32]).to_string();
+    assert!(toml::from_str::<Config>(&EXAMPLE.replace("hub-1", &key)).is_err());
+    assert!(parse(&EXAMPLE.replace("hub-1", "Hub_1")).check().is_err());
+}
+
 /// The older system runs what `write_previous` leaves.
 #[test]
 fn an_older_system_gets_a_config_that_is_as_strict() {

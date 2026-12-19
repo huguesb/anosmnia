@@ -40,6 +40,7 @@ LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
 BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
 KIND = 0xDA  # of our partition, as in crates/layout
 SECRETS = (262144 + 2048, 262144 + 3072)  # both copies
+PRESHARED = (262144 + 1024, 262144 + 1536)
 WEB = "192.0.2.80"
 HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
@@ -970,6 +971,136 @@ def first_start():
     check(not admin("a-pc", "10.1.0.1", "status", wait=5)[0], "nobody can prove to be this router")
 
 
+def preshared_keys():
+    """Preshared keys for both tunnels, with Linux as the hub. Whatever is wrong with one,
+    its tunnel stays down, and an administrator who comes through the hub gets back in."""
+    lan, tunnel, info = "10.1.0.1", "10.99.0.2", json.loads(lab("info"))
+    keys, said = {}, ""
+
+    def genpsk(name):
+        keys[name] = sh("wg", "genpsk").stdout.strip()
+        with open(f"{OUT}/{name}.psk", "w") as f:
+            f.write(keys[name] + "\n")
+        return f"{OUT}/{name}.psk"
+
+    def ask(*args, node="a-pc", site="a"):
+        nonlocal said
+        address = tunnel if node == "hub" else SITES[site]["lan"] + ".1"
+        ok, out = admin(node, address, *args, site=site)
+        said += out
+        return ok, out
+
+    def hub_key(name, forget=False):
+        """What the hub uses for router a. An old session would go on, unless it forgets it."""
+        peer = ("wg", "set", "wg0", "peer", info["sites"]["a"]["key"])
+        if forget:
+            on("hub", *peer, "remove", root=True)
+            hub_peer("a", info)
+        on("hub", *peer, "preshared-key", f"{OUT}/{name}.psk" if name else "/dev/null", root=True)
+
+    def with_keys(name, hub=None, site=None, router="a"):
+        text = open(f"{OUT}/{router}.toml").read()
+        for key, line in ((hub, '# preshared_key = "hub-1"'), (site, '# preshared_key = "site-1"')):
+            assert line in text
+            text = text.replace(line, f'preshared_key = "{key}"' if key else "")
+        with open(f"{OUT}/{name}.toml", "w") as f:
+            f.write(text)
+        return f"{OUT}/{name}.toml"
+
+    def change_with_hub(file, name):
+        """The administrator is behind the hub, and changes both ends."""
+        command = [*LAB, "exec", "hub", OMNIACTL, "--router", tunnel, "--router-key", ROUTER_KEYS["a"],
+                   "--key", f"{OUT}/laptop", "config", "apply", file, "--seconds", "60"]
+        apply = subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        apply.stdout.readline()  # it runs now
+        hub_key(name)
+        out = apply.communicate()[0]
+        check(apply.returncode == 0, f"through the hub: {name} is in use{'' if apply.returncode == 0 else ': ' + out}")
+
+    def stays_down(what, seconds=12):
+        for _ in range(seconds):
+            if ping("hub", tunnel):
+                raise Failed(f"the hub tunnel works with {what}")
+        print(f"  with {what} the hub tunnel stays down")
+
+    ok, out = ask("status", node="hub")
+    check(ok and "hub has none" in out, "status says that there is no preshared key")
+    first = with_keys("first", hub="hub-1")
+    ok, out = ask("config", "apply", first)
+    check(not ok and "hub-1, which the router does not have" in out, "a config that needs a missing one is refused")
+    check(ask("psk", "add", "hub-1", genpsk("hub-1"), node="hub")[0], "one is stored through the hub")
+    check("hub-1 is not used" in ask("status")[1], "status shows it")
+    ok, out = ask("config", "apply", first, "--seconds", 12, node="hub")
+    check(not ok and "not confirmed" in out, "the hub does not have it, so the config is not kept")
+    until("the administrator behind the hub is back in", 30, lambda: ask("status", node="hub")[0])
+    change_with_hub(first, "hub-1")
+    check("hub uses hub-1" in ask("status", node="hub")[1], "status shows that too")
+
+    check(not ask("psk", "add", "hub-1", genpsk("hub-2"))[0], "another key does not take its place")
+    check(not ask("psk", "remove", "hub-1")[0], "and it cannot be removed")
+    check(ask("psk", "add", "hub-2", f"{OUT}/hub-2.psk", node="hub")[0], "the next one is stored next to it")
+    change_with_hub(with_keys("second", hub="hub-2"), "hub-2")
+    check(ask("psk", "remove", "hub-1", node="hub")[0], "now the first one can go")
+    genpsk("wrong")
+    for name, what in (("wrong", "a wrong key at the hub"), (None, "no key at the hub")):
+        hub_key(name, forget=True)
+        stays_down(what)
+    hub_key("hub-2", forget=True)
+    until("with the right one it works", 30, lambda: ping("hub", tunnel))
+
+    genpsk("site-1")
+    until("the site tunnel works without one", 30, lambda: ping("a-pc", pc("b")))
+    for s in SITES:
+        check(ask("psk", "add", "site-1", f"{OUT}/site-1.psk", node=f"{s}-pc", site=s)[0], f"{s}: a key for the site tunnel")
+        file = with_keys(f"{s}-site", hub="hub-2" if s == "a" else None, site="site-1", router=s)
+        check(ask("config", "apply", file, "--allow-loss", node=f"{s}-pc", site=s)[0], f"{s}: and a config with it")
+        if s == "a":
+            check(not any(ping("a-pc", pc("b")) for _ in range(12)), "while only one end has it, the site tunnel stays down")
+    until("the site tunnel works with it", 60, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
+
+    def copies():
+        with open(f"{OUT}/a.disk", "rb") as f:
+            return [f.seek(block * 512) and f.read(1024) for block in PRESHARED]
+
+    def restart():
+        cut_power("a")
+        os.rename(f"{OUT}/a.log", f"{OUT}/a-before.log")
+        ROUTERS["a"] = start("a", info)
+
+    restart()
+    until("after a loss of power both work again", 60, lambda: ping("hub", tunnel) and ping("a-pc", pc("b")))
+    raw = {name: binascii.a2b_base64(key) for name, key in keys.items()}
+    check(all(raw["hub-2"] in c and raw["site-1"] in c and raw["hub-1"] not in c for c in copies()),
+          "both copies have the keys, and not the one that was removed")
+
+    cut_power("a")
+    with open(f"{OUT}/a.disk", "r+b") as f:
+        for block in PRESHARED:
+            f.seek(block * 512 + 20)
+            f.write(b"damaged")
+    damaged = copies()
+    os.unlink(f"{OUT}/a.log")
+    ROUTERS["a"] = start("a", info)
+    console = lambda: open(f"{OUT}/a.log", errors="replace").read() if os.path.exists(f"{OUT}/a.log") else ""
+    until("a says that they are damaged", 20, lambda: "preshared keys: DAMAGED" in console())
+    until("and which tunnels stay down", 20, lambda: console().count("STAYS DOWN: its preshared key") == 2)
+    until("the LAN has the internet all the same", 30, lambda: ping("a-pc", WEB))
+    check("CANNOT BE READ" in ask("status")[1], "status says it too")
+    hub_key(None, forget=True)
+    stays_down("damaged keys, and none at the hub,")
+    check(not ask("psk", "add", "hub-2", f"{OUT}/hub-2.psk")[0] and copies() == damaged, "the router leaves them as they are")
+    check(ask("psk", "discard-damaged")[0], "until somebody gives them up")
+    stays_down("missing keys, and none at the hub,", 5)
+    hub_key("hub-2", forget=True)
+    for name in ("hub-2", "site-1"):
+        check(ask("psk", "add", name, f"{OUT}/{name}.psk")[0], f"{name} is stored again")
+    until("which is enough for both tunnels", 60, lambda: ping("hub", tunnel) and ping("a-pc", pc("b")))
+
+    said += ask("logs")[1] + ask("config", "get")[1] + console() + open(f"{OUT}/a-before.log", errors="replace").read()
+    forms = [f for name, key in keys.items() for f in (key, raw[name].hex(), raw[name].hex().upper())]
+    check(not any(f in said for f in forms), "no key is on the console or in an answer")
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -982,7 +1113,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -997,6 +1128,7 @@ GROUPS = (
     ("attack", "trial_and_lease"),
     ("older_system",),
     ("config_cuts",),
+    ("preshared_keys",),
 )
 
 

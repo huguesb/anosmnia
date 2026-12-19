@@ -123,6 +123,20 @@ impl Store {
         &self.documents[self.running][..self.lengths[self.running]]
     }
 
+    /// Whether a tunnel needs the preshared key with this name, in the config that is
+    /// running or in the one to go back to.
+    #[inline(never)] // it needs much of the stack
+    pub fn uses(&self, name: &[u8]) -> bool {
+        [self.running, self.stored].into_iter().any(|which| {
+            let document = Document::parse(&self.documents[which][..self.lengths[which]]);
+            let tunnel = document.ok().and_then(|d| d.config.tunnel);
+            tunnel.is_some_and(|t| {
+                let mut names = t.preshared_keys().into_iter().flatten();
+                names.any(|n| n.as_bytes() == name)
+            })
+        })
+    }
+
     pub fn is_on_trial(&self) -> bool {
         self.running != self.stored
     }

@@ -714,6 +714,92 @@ fn secrets_that_exist_are_never_replaced() {
     assert_eq!(open(&disk, Some(A)).secrets(), Secrets::Damaged);
 }
 
+fn ring(keys: &[(&str, u8)]) -> [u8; keyring::SIZE] {
+    let mut ring = keyring::Keyring::default();
+    for (name, key) in keys {
+        ring.add(name.as_bytes(), &[*key; 32]).unwrap();
+    }
+    *ring.bytes()
+}
+
+/// The power fails after any request while a preshared key is added. The one in use is
+/// always there, and one that was reported as stored too, even if a copy is lost later.
+#[test]
+fn preshared_keys_survive_a_change() {
+    let (old, new) = (ring(&[("hub-1", 1)]), ring(&[("hub-1", 1), ("hub-2", 2)]));
+    let (mut kept, mut lost) = (0, 0);
+    for cut in [Cut::Kept, Cut::Lost] {
+        for requests in 0.. {
+            let disk = installed();
+            let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().preshared;
+            for i in region.first..region.first + region.blocks {
+                disk.0.borrow_mut().blocks[i as usize] = [0; BLOCK];
+            }
+            let mut storage = open(&disk, Some(A));
+            assert_eq!(storage.preshared(), Secrets::Blank);
+            storage.change_preshared(&old, false).unwrap();
+            run(&mut storage, &disk, &mut 0);
+            assert_eq!(storage.preshared(), Secrets::Stored);
+
+            disk.set_power(requests);
+            storage.change_preshared(&new, false).unwrap();
+            assert_eq!(storage.preshared(), Secrets::Pending);
+            run(&mut storage, &disk, &mut 0);
+            let told = storage.preshared() == Secrets::Stored;
+            let complete = !disk.is_off();
+            disk.restart(cut);
+
+            let mut storage = open(&disk, Some(A));
+            let found = *storage.read(Area::Preshared).unwrap().as_array().unwrap();
+            assert!(found == new || !told && found == old);
+            *(if found == new { &mut kept } else { &mut lost }) += 1;
+            // Afterwards both copies are the same again, so either may be damaged.
+            run(&mut storage, &disk, &mut 0);
+            assert_eq!(
+                Record::copies(&mut disk.clone(), region, keyring::SIZE),
+                Some(2)
+            );
+            for copy in [region.first, region.first + region.blocks / 2] {
+                disk.0.borrow_mut().bad = vec![copy];
+                assert_eq!(open(&disk, Some(A)).read(Area::Preshared), Some(&found[..]));
+            }
+            if complete {
+                assert!(told);
+                break;
+            }
+        }
+    }
+    assert!(kept > 0 && lost > 0);
+}
+
+#[test]
+fn damaged_preshared_keys_are_only_given_up_on_request() {
+    let disk = installed();
+    let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().preshared;
+    let mut storage = open(&disk, Some(A));
+    storage.change_preshared(&ring(&[("a", 1)]), true).unwrap();
+    run(&mut storage, &disk, &mut 0);
+    let copies = [region.first, region.first + region.blocks / 2];
+    disk.0.borrow_mut().bad = copies.to_vec();
+
+    let mut storage = open(&disk, Some(A));
+    let writes = disk.0.borrow().writes;
+    assert_eq!(storage.preshared(), Secrets::Damaged);
+    assert_eq!(storage.read(Area::Preshared), None);
+    let new = ring(&[("b", 2)]);
+    assert!(storage.change_preshared(&new, false).is_err());
+    assert!(storage.write(Area::Preshared, &new).is_err());
+    run(&mut storage, &disk, &mut 0);
+    assert_eq!(disk.0.borrow().writes, writes);
+
+    disk.0.borrow_mut().bad.clear();
+    storage.change_preshared(&new, true).unwrap();
+    run(&mut storage, &disk, &mut 0);
+    assert_eq!(storage.preshared(), Secrets::Stored);
+    let storage = open(&disk, Some(A));
+    assert_eq!(storage.read(Area::Preshared), Some(&new[..]));
+}
+
 /// A copy that can be read at the second attempt is not given up for an older one,
 /// and if it is lost, that is no secret.
 #[test]

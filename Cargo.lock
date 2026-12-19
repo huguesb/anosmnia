@@ -21,6 +21,7 @@ dependencies = [
  "tcp",
  "toml",
  "wire",
+ "zeroize",
 ]
 
 [[package]]

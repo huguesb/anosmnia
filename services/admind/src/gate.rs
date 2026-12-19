@@ -1,12 +1,12 @@
 //! What the admin protocol may ask of the router.
 
-use abi::{ConfigChange, Error, Network, ServiceState, UpdateAnswer, UpdateStep};
+use abi::{ConfigChange, Error, Network, PresharedAnswer, ServiceState, UpdateAnswer, UpdateStep};
 use admin::{
-    ConfigStatus, Disk, Failed, Health, Keys, Link, Refusal, Router, Service, Status, TunnelStatus,
-    WanLease,
+    ConfigStatus, Disk, Failed, Health, Keys, Link, Preshared, PresharedChange, PresharedRefusal,
+    Refusal, Router, Service, Status, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
-use config::{AdminKey, Document, Key, MAX_POOL, Net, Role};
+use config::{AdminKey, Document, Key, MAX_POOL, Name, Net, Role};
 use core::fmt::Write;
 use core::net::Ipv4Addr;
 use heapless::Vec;
@@ -31,6 +31,8 @@ pub struct Gate {
     /// Who may do what, from the config that is running.
     keys: Vec<AdminKey, 8>,
     pub from_site: bool,
+    /// The preshared keys that the tunnels need, by peer.
+    preshared: [Option<Name>; 2],
     /// Of the stored config.
     generation: u32,
     /// Room for a document.
@@ -80,6 +82,7 @@ impl Gate {
         let mut gate = Self {
             keys: Vec::new(),
             from_site: false,
+            preshared: [None, None],
             generation: 0,
             document,
             log,
@@ -97,6 +100,8 @@ impl Gate {
         let document = Document::parse(&self.document[..len]).ok()?;
         self.keys.clone_from(&document.config.admin.key);
         self.from_site = document.config.admin.from_site;
+        let tunnel = document.config.tunnel.as_ref();
+        self.preshared = tunnel.map_or([None, None], |t| t.preshared_keys().map(|n| n.cloned()));
         // The DHCP service starts again and reports on its new pool only.
         let pool = document.config.dhcp.first..=document.config.dhcp.last;
         for lease in &mut self.leases {
@@ -138,8 +143,9 @@ fn report(peer: u8) -> Option<PeerReport> {
     PeerReport::decode(&bytes)
 }
 
-fn tunnel(peer: u8) -> Option<TunnelStatus> {
+fn tunnel(peer: u8, preshared_key: Option<&Name>) -> Option<TunnelStatus> {
     report(peer).map(|r| TunnelStatus {
+        preshared_key: preshared_key.cloned(),
         endpoint: r.endpoint,
         handshake_age: r.session_age.map(|ms| (ms / 1000) as u32),
         received: r.received_bytes,
@@ -270,8 +276,9 @@ impl Router for Gate {
                 })
                 .collect(),
             lan_leases: published[1] as u16,
-            hub: tunnel(HUB),
-            site: tunnel(SITE),
+            hub: tunnel(HUB, self.preshared[0].as_ref()),
+            site: tunnel(SITE, self.preshared[1].as_ref()),
+            preshared: self.preshared(),
             dns_uses_hub: dns,
             services,
             counters: Vec::new(),
@@ -354,6 +361,62 @@ impl Router for Gate {
         // The kernel sees to it that this works, if need be with a restart.
         let _ = abi::change_config(ConfigChange::Restore, 0);
         let _ = self.load();
+    }
+
+    fn preshared(&mut self) -> Preshared {
+        let there = abi::preshared();
+        let names = there.names.iter().map(|n| text(n));
+        Preshared {
+            stored: names
+                .filter(|n| !n.is_empty())
+                .filter_map(|n| n.try_into().ok())
+                .collect(),
+            damaged: there.damaged,
+        }
+    }
+
+    fn change_preshared(&mut self, change: PresharedChange<'_>) -> Result<(), Refusal> {
+        let (step, name, key) = match change {
+            PresharedChange::Add { name, key } => (abi::PresharedChange::Add, name, key.0),
+            PresharedChange::Remove { name } => (abi::PresharedChange::Remove, name, &[0; 32][..]),
+            PresharedChange::DiscardDamaged => {
+                (abi::PresharedChange::DiscardDamaged, "", &[0; 32][..])
+            }
+        };
+        let bad = Refusal::Preshared(PresharedRefusal::BadName);
+        let known = name.len() <= abi::PRESHARED_NAME && config::is_label(name);
+        if !known && step != abi::PresharedChange::DiscardDamaged {
+            return Err(bad);
+        }
+        let mut answer = abi::change_preshared(step, name, key.try_into().map_err(|_| bad)?);
+        if answer == PresharedAnswer::Wait {
+            let finished = wait_for(STORE_LIMIT_MS, || {
+                let answer = abi::change_preshared(abi::PresharedChange::Finish, "", &[0; 32]);
+                (answer != PresharedAnswer::Wait).then_some(answer)
+            });
+            answer = finished.unwrap_or(PresharedAnswer::Disk);
+        }
+        Err(Refusal::Preshared(match answer {
+            PresharedAnswer::Done => {
+                match change {
+                    PresharedChange::Add { .. } => abi::log!("preshared key {name} is stored"),
+                    PresharedChange::Remove { .. } => abi::log!("preshared key {name} is gone"),
+                    PresharedChange::DiscardDamaged => {
+                        abi::log!("the damaged preshared keys are gone");
+                    }
+                }
+                return Ok(());
+            }
+            PresharedAnswer::CannotStore => return Err(Refusal::CannotStore),
+            PresharedAnswer::Wait | PresharedAnswer::Disk => return Err(Refusal::Storage),
+            PresharedAnswer::Exists => PresharedRefusal::Exists,
+            PresharedAnswer::Full => PresharedRefusal::Full,
+            PresharedAnswer::Unknown => PresharedRefusal::Unknown,
+            PresharedAnswer::InUse => PresharedRefusal::InUse,
+            PresharedAnswer::Damaged => PresharedRefusal::Damaged,
+            PresharedAnswer::NotDamaged => PresharedRefusal::NotDamaged,
+            PresharedAnswer::BadName => PresharedRefusal::BadName,
+        }))
     }
 
     fn flash_begin(&mut self, header: &store::Block, allow_older: bool) -> Result<(), Refusal> {

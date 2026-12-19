@@ -5,7 +5,33 @@ use heapless::{String, Vec};
 use image::{Reject, Slot, Version};
 use serde::{Deserialize, Serialize};
 
-use config::{Hash, Key, Net};
+use config::{Hash, Key, Name, Net};
+
+/// A secret on its way to the router. It never appears in a log.
+#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Secret<'a>(#[serde(borrow)] pub &'a [u8]);
+
+impl fmt::Debug for Secret<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Secret")
+    }
+}
+
+/// A change of the preshared keys. It takes effect when a config names the key, or at
+/// once if the running one already does and the key was missing.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum PresharedChange<'a> {
+    /// Stores a key of 32 bytes. It never replaces another one.
+    Add {
+        name: &'a str,
+        #[serde(borrow)]
+        key: Secret<'a>,
+    },
+    /// Removes a key that neither the running nor the stored config names.
+    Remove { name: &'a str },
+    /// Gives up all of them. Only possible if they cannot be read.
+    DiscardDamaged,
+}
 
 /// What a client may ask. Everything but the first four needs the role admin.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -56,6 +82,8 @@ pub enum Request<'a> {
     /// Keeps the running system.
     FlashConfirm,
     Reboot,
+
+    Preshared(#[serde(borrow)] PresharedChange<'a>),
 }
 
 impl Request<'_> {
@@ -123,6 +151,42 @@ pub enum Refusal {
     CannotStore,
     /// This system cannot be updated.
     Unsupported,
+    /// The config names a preshared key that is not stored.
+    MissingKey(Name),
+    /// About a change of the preshared keys.
+    Preshared(PresharedRefusal),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum PresharedRefusal {
+    /// There is another key with this name.
+    Exists,
+    InUse,
+    Unknown,
+    Full,
+    BadName,
+    Damaged,
+    NotDamaged,
+}
+
+impl PresharedRefusal {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Exists => {
+                "another preshared key has this name: store this one under a new name, then name it in the config"
+            }
+            Self::InUse => "the running or the stored config needs this preshared key",
+            Self::Unknown => "there is no preshared key with this name",
+            Self::Full => "there is no room for another preshared key: remove one that is not used",
+            Self::BadName => {
+                "a preshared key is 32 bytes, and its name has up to 32 lower-case letters, digits and inner hyphens"
+            }
+            Self::Damaged => {
+                "the router cannot read its preshared keys, and keeps them as they are: restart it, and if that does not help, use discard-damaged"
+            }
+            Self::NotDamaged => "the preshared keys are not damaged",
+        }
+    }
 }
 
 impl fmt::Display for Refusal {
@@ -162,8 +226,12 @@ impl fmt::Display for Refusal {
                 "this system cannot be updated: it was not started from a slot, or cannot write to its disk"
             }
             Self::CannotStore => {
-                "the router cannot store anything (no usable disk, or a build that only reads), so the old config is back"
-            },
+                "the router cannot store anything (no usable disk, or a build that only reads); a new config is taken back"
+            }
+            Self::MissingKey(name) => {
+                return write!(f, "the config needs the preshared key {name}, which the router does not have");
+            }
+            Self::Preshared(refusal) => refusal.text(),
         })
     }
 }
@@ -227,9 +295,18 @@ pub struct Status {
     pub lan_leases: u16,
     pub hub: Option<TunnelStatus>,
     pub site: Option<TunnelStatus>,
+    pub preshared: Preshared,
     pub dns_uses_hub: bool,
     pub services: Vec<Service, 16>,
     pub counters: Vec<Counter, 48>,
+}
+
+/// The names of the preshared keys. The keys themselves cannot be read by anyone.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct Preshared {
+    pub stored: Vec<Name, 4>,
+    /// Something is stored, but it cannot be read.
+    pub damaged: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -263,6 +340,8 @@ pub struct Link {
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct TunnelStatus {
+    /// The preshared key that the config asks for.
+    pub preshared_key: Option<Name>,
     pub endpoint: Option<SocketAddrV4>,
     /// Seconds since the last handshake.
     pub handshake_age: Option<u32>,

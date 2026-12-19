@@ -193,6 +193,27 @@ fn a_config_that_breaks_the_hub_tunnel_needs_permission() {
 }
 
 #[test]
+fn a_preshared_key_is_replaced_by_one_with_another_name() {
+    let b = Bench::new();
+    let file = b.dir.path().join("psk");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "not a key\n").unwrap();
+    b.fails(&["psk", "add", "hub-2", path], "not a preshared key");
+    std::fs::write(&file, format!("{}\n", config::Key([5; 32]))).unwrap();
+    b.fails(&["psk", "add", "hub-1", path], "under a new name");
+
+    let new = b.config("\"hub-1\"", "\"hub-2\"");
+    b.fails(&["config", "apply", &new], "preshared key hub-2, which");
+    b.good(&["psk", "add", "hub-2", path]);
+    b.status_has("hub-2 is not used");
+    b.good(&["config", "apply", &new]);
+    b.good(&["psk", "remove", "hub-1"]);
+    let keys = b.router.shared.lock().unwrap().preshared.clone();
+    assert!(keys.contains(&("hub-2".into(), [5; 32])) && keys.len() == 2);
+    b.fails(&["psk", "discard-damaged"], "not damaged");
+}
+
+#[test]
 fn a_power_cut_during_the_trial_returns_to_the_stored_config() {
     let b = Bench::new();
     let away = b.config("10.1.0.1/24", "10.1.0.2/24");

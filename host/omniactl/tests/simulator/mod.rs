@@ -64,6 +64,7 @@ pub struct Shared {
     pub started: Vec<String>,
     /// How many configs were put to the test.
     trials: usize,
+    pub preshared: Vec<(String, [u8; 32])>,
     /// The original LAN address: with any other, the test cannot reach us.
     home: config::Net,
 }
@@ -106,6 +107,7 @@ impl Simulator {
             stop: false,
             started: Vec::new(),
             trials: 0,
+            preshared: ["hub-1", "site-1"].map(|n| (n.into(), [1; 32])).into(),
             home: Document::parse(document).unwrap().config.lan.address,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -259,6 +261,7 @@ impl Router for Kernel {
             lan_leases: 3,
             hub: None,
             site: None,
+            preshared: self.preshared(),
             dns_uses_hub: true,
             services: heapless::Vec::new(),
             counters: heapless::Vec::new(),
@@ -311,6 +314,31 @@ impl Router for Kernel {
     fn restore(&mut self) {
         let document = self.shared().document();
         self.config = Document::parse(&document).unwrap().config;
+    }
+    fn preshared(&mut self) -> admin::Preshared {
+        let shared = self.shared();
+        let names = shared.preshared.iter();
+        admin::Preshared {
+            stored: names.map(|(n, _)| n.as_str().try_into().unwrap()).collect(),
+            damaged: false,
+        }
+    }
+    /// The real rules are in the kernel.
+    fn change_preshared(&mut self, change: PresharedChange) -> Result<(), Refusal> {
+        let keys = &mut self.shared().preshared;
+        match change {
+            PresharedChange::Add { name, key } => {
+                if keys.iter().any(|(n, _)| n == name) {
+                    return Err(Refusal::Preshared(PresharedRefusal::Exists));
+                }
+                keys.push((name.into(), key.0.try_into().unwrap()));
+            }
+            PresharedChange::Remove { name } => keys.retain(|(n, _)| n != name),
+            PresharedChange::DiscardDamaged => {
+                return Err(Refusal::Preshared(PresharedRefusal::NotDamaged));
+            }
+        }
+        Ok(())
     }
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal> {
         let (slot, oldest) = (self.slot, (!allow_older).then_some(self.version));

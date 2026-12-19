@@ -254,16 +254,35 @@ impl Record {
         self.outdated
     }
 
-    /// How many of the two copies are valid, or `None` if nothing was ever written
-    /// here: both headers can be read and are zero.
+    /// How many copies there are of the newest contents, or `None` if nothing was ever
+    /// written here: both headers can be read and are zero.
     pub fn copies<D: BlockDev>(dev: &mut D, region: Region, most: usize) -> Option<u8> {
         let record = Self::empty(region, most);
         let found = [Half::First, Half::Second].map(|half| record.look(dev, half));
         if found.iter().all(|f| matches!(f, Found::Blank)) {
             return None;
         }
-        let valid = found.iter().filter(|f| matches!(f, Found::Valid(_)));
-        u8::try_from(valid.count()).ok()
+        Some(match &found {
+            [Found::Valid(a), Found::Valid(b)] if record.are_alike(dev, a, b) => 2,
+            [Found::Valid(_), _] | [_, Found::Valid(_)] => 1,
+            _ => 0,
+        })
+    }
+
+    /// Whether two valid copies have the same contents.
+    fn are_alike<D: BlockDev>(&self, dev: &mut D, a: &Stored, b: &Stored) -> bool {
+        // They may be secret.
+        let mut blocks = Zeroizing::new([[0; BLOCK]; 2]);
+        let [one, two] = &mut *blocks;
+        let mut read = |half, n, block: &mut Block| {
+            let at = self.at(half, n);
+            at.is_some_and(|at| dev.read(at, block).is_ok())
+        };
+        a.len == b.len
+            && (0..a.len.div_ceil(BLOCK as u32)).all(|n| {
+                let n = n.saturating_add(1);
+                read(a.half, n, one) && read(b.half, n, two) && one == two
+            })
     }
 
     /// The most data one write can store.

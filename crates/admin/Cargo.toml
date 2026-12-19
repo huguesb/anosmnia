@@ -16,6 +16,7 @@ postcard = { version = "1", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive"] }
 store = { path = "../store" }
 tcp = { path = "../tcp" }
+zeroize = { version = "1.9", default-features = false }
 
 [dev-dependencies]
 toml = "0.9"

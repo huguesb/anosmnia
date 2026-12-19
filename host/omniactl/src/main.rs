@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use admin::Request;
+use admin::{PresharedChange, Request, Secret};
 use clap::{Args, Parser, Subcommand};
 use config::{Document, Key};
 use image::Version;
@@ -83,6 +83,9 @@ enum Command {
     /// Check, read and change the config.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Store and remove preshared keys for the tunnels, which the config names.
+    #[command(subcommand)]
+    Psk(PskCommand),
     /// Show how the router is doing.
     Status,
     /// Show the router's public keys, which the hub and the other site need.
@@ -130,6 +133,19 @@ enum ImageCommand {
         public_key: String,
         image: PathBuf,
     },
+}
+
+#[derive(Subcommand)]
+enum PskCommand {
+    /// Store the key in FILE, as made by "wg genpsk". To replace one, add the new key
+    /// under a new name and apply a config with that name. Do this from the LAN, or
+    /// through a tunnel that has a preshared key: elsewhere, the connection itself may
+    /// be recorded and read by a future quantum computer.
+    Add { name: String, file: PathBuf },
+    /// Remove a key that no config needs any more.
+    Remove { name: String },
+    /// Give up all keys, if the router cannot read them any more.
+    DiscardDamaged,
 }
 
 #[derive(Subcommand)]
@@ -232,6 +248,28 @@ fn run(cli: Cli) -> Result<()> {
         Command::Config(ConfigCommand::Revert) => {
             target.connect()?.done(&Request::ConfigRevert)?;
             println!("the stored config runs again");
+        }
+
+        Command::Psk(command) => {
+            let (key, text);
+            let change = match &command {
+                PskCommand::Add { name, file } => {
+                    key = keys::preshared(file)?;
+                    text = format!("{name} is stored");
+                    let key = Secret(&key);
+                    PresharedChange::Add { name, key }
+                }
+                PskCommand::Remove { name } => {
+                    text = format!("{name} is gone");
+                    PresharedChange::Remove { name }
+                }
+                PskCommand::DiscardDamaged => {
+                    text = "the router has no preshared keys now".into();
+                    PresharedChange::DiscardDamaged
+                }
+            };
+            target.connect()?.done(&Request::Preshared(change))?;
+            println!("{text}");
         }
 
         Command::Status => print!("{}", show::status(&target.connect()?.status()?)),

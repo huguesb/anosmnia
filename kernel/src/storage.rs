@@ -5,10 +5,11 @@ use crate::platform::{self, Disk};
 use crate::random;
 use crate::restart::{self, Previous, Text};
 use crate::sync::{Lock, Once};
-use abi::{Error, UpdateAnswer, UpdateStep};
+use abi::{Error, PresharedAnswer, PresharedChange, UpdateAnswer, UpdateStep};
 use core::fmt::Write;
 use image::{Reject, Slot, Started, Trust};
 use noise::SecretKey;
+use storage::keyring::{self, Keyring, Refused};
 use storage::{Area, MEMORY, Progress, Refusal, SECRETS_SIZE, Secrets, Storage, Update};
 use zeroize::Zeroizing;
 
@@ -118,6 +119,7 @@ impl Keeper {
                 Area::Config,
                 Area::OlderConfig,
                 Area::Leases,
+                Area::Preshared,
                 Area::Secrets,
             ] {
                 if storage.is_outdated(area) {
@@ -142,8 +144,88 @@ impl Keeper {
         if keeper.secrets() == Some(Secrets::Damaged) {
             log!("keys: DAMAGED. They stay as they are; see docs/install.md");
         }
+        if keeper.preshared().damaged {
+            log!("preshared keys: DAMAGED. They stay as they are; see docs/install.md");
+        }
         keeper.announce_keys();
         keeper
+    }
+
+    fn keyring(&self) -> Option<&[u8]> {
+        self.storage.as_ref()?.read(Area::Preshared)
+    }
+
+    /// The preshared key with this name. It must only go to the tunnel service.
+    pub fn preshared_key(&self, name: &[u8]) -> Result<&[u8; 32], Error> {
+        if self.storage.is_none() || self.preshared().damaged {
+            return Err(Error::Unavailable);
+        }
+        let key = self.keyring().and_then(|ring| keyring::find(ring, name));
+        key.ok_or(Error::Empty)
+    }
+
+    /// Which preshared keys there are.
+    pub fn preshared(&self) -> abi::Preshared {
+        let names = self.keyring().and_then(keyring::names);
+        let state = self.storage.as_ref().map(Storage::preshared);
+        let readable = names.is_some() || matches!(state, None | Some(Secrets::Blank));
+        let mut out = abi::Preshared {
+            damaged: !readable,
+            names: [[0; abi::PRESHARED_NAME]; _],
+        };
+        let places = out.names.iter_mut();
+        places
+            .zip(names.into_iter().flatten())
+            .for_each(|(to, name)| *to = *name);
+        out
+    }
+
+    /// Begin a change of the preshared keys, or ask how far it is. `used` is whether a
+    /// config needs the one with this name.
+    pub fn change_preshared(
+        &mut self,
+        change: u32,
+        name: &[u8],
+        key: &[u8; 32],
+        used: bool,
+    ) -> PresharedAnswer {
+        const ADD: u32 = PresharedChange::Add as u32;
+        const REMOVE: u32 = PresharedChange::Remove as u32;
+        const DISCARD: u32 = PresharedChange::DiscardDamaged as u32;
+        let damaged = self.preshared().damaged;
+        let Some(storage) = self.storage.as_mut().filter(|s| s.status().writable) else {
+            return PresharedAnswer::CannotStore;
+        };
+        let pending = storage.preshared() == Secrets::Pending;
+        let mut ring = match storage.read(Area::Preshared).and_then(Keyring::parse) {
+            Some(ring) => ring,
+            None if damaged && matches!(change, ADD | REMOVE) => return PresharedAnswer::Damaged,
+            None => Keyring::default(),
+        };
+        let changed = match change {
+            ADD | REMOVE | DISCARD if pending => return PresharedAnswer::Disk,
+            ADD => ring.add(name, key),
+            REMOVE if used => return PresharedAnswer::InUse,
+            REMOVE => ring.remove(name),
+            DISCARD if !damaged => return PresharedAnswer::NotDamaged,
+            DISCARD => Ok(()),
+            _ if storage.progress(Area::Preshared) == Progress::Failed => {
+                return PresharedAnswer::Disk;
+            }
+            _ if pending => return PresharedAnswer::Wait,
+            _ => return PresharedAnswer::Done,
+        };
+        match changed {
+            Ok(()) => {}
+            Err(Refused::BadName) => return PresharedAnswer::BadName,
+            Err(Refused::Exists) => return PresharedAnswer::Exists,
+            Err(Refused::Full) => return PresharedAnswer::Full,
+            Err(Refused::Unknown) => return PresharedAnswer::Unknown,
+        }
+        match storage.change_preshared(ring.bytes(), change == DISCARD) {
+            Ok(()) => PresharedAnswer::Wait,
+            Err(_) => PresharedAnswer::Disk,
+        }
     }
 
     fn secrets(&self) -> Option<Secrets> {
@@ -227,6 +309,9 @@ impl Keeper {
     /// done, which means that the config would survive losing power.
     pub fn keep_config(&mut self, area: Area, document: &[u8]) -> Result<(), Error> {
         let storage = self.storage.as_mut().ok_or(Error::Unavailable)?;
+        if storage.preshared() == Secrets::Pending {
+            return Err(Error::Pending); // this config may need the new key
+        }
         if storage.is_stored(area, document) {
             self.config_refused &= area != Area::Config;
             return Ok(());

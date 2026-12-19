@@ -4,8 +4,9 @@ use config::{Document, MAX_DOCUMENT, Role};
 use heapless::String;
 use store::Block;
 use tcp::Rank;
+use zeroize::Zeroize;
 
-use crate::message::{Health, Refusal, Reply, Request, Status};
+use crate::message::{Health, Preshared, PresharedChange, Refusal, Reply, Request, Status};
 use crate::secure::{Channel, Listener, MESSAGE1};
 use crate::trial::Trial;
 use crate::{MAX_DATA, MAX_FRAME};
@@ -49,6 +50,11 @@ pub trait Router {
     fn store(&mut self, document: &[u8]) -> Result<(), Refusal>;
     /// Runs the config that is stored.
     fn restore(&mut self);
+
+    /// Which preshared keys are stored.
+    fn preshared(&mut self) -> Preshared;
+    /// Afterwards it is stored for good.
+    fn change_preshared(&mut self, change: PresharedChange<'_>) -> Result<(), Refusal>;
 
     /// These follow `image::BootState` and `image::Update`.
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal>;
@@ -317,6 +323,8 @@ impl<L: Listener, const N: usize> Server<L, N> {
                 _ => Reply::Refused(Refusal::Malformed),
             };
             let plain = postcard::to_slice(&reply, body).ok()?.len();
+            // The request may have had a secret in it.
+            session.frame.zeroize();
             peer.channel.seal(body, plain)?
         } else {
             // Do not spend time on what cannot be one. There is only one attempt for
@@ -438,6 +446,8 @@ impl Core {
                 self.system_deadline_ms = None;
             }
             Request::Reboot => {}
+
+            Request::Preshared(change) => router.change_preshared(change)?,
         }
         Ok(Reply::Done)
     }
@@ -515,6 +525,12 @@ impl Core {
         let seconds = seconds
             .unwrap_or(document.config.admin.confirm_secs)
             .clamp(*TRIAL_SECONDS.start(), *TRIAL_SECONDS.end());
+        let tunnel = document.config.tunnel.as_ref();
+        let mut needed = tunnel.into_iter().flat_map(|t| t.preshared_keys());
+        let stored = router.preshared().stored;
+        if let Some(name) = needed.find_map(|n| n.filter(|n| !stored.contains(n))) {
+            return Err(Refusal::MissingKey(name.clone()));
+        }
         let baseline = router.health();
         if router.apply(&document, bytes).is_err() {
             router.restore();

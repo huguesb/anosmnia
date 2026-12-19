@@ -9,10 +9,13 @@
 
 use abi::{Env, Port};
 use common::{Datagram, any, random, send};
-use config::Config;
+use config::{Config, Name as KeyName};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use peerlookup::{Client, Name};
-use wg::{Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, SecretKey, Timestamps};
+use wg::{
+    Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, PublicKey, Secret, SecretKey,
+    Timestamps,
+};
 use zeroize::Zeroizing;
 
 abi::entry!(main);
@@ -29,6 +32,7 @@ const INPUTS: u32 = REPORTS.mask() | HANDSHAKES_IN.mask() | LOOKUP_IN.mask() | H
 
 const HUB: u8 = 0;
 const SITE: u8 = 1;
+const PEERS: [&str; 2] = ["the hub", "the other site"];
 const LOOKUP_PORT: u16 = 5454;
 /// Messages taken per round, so that a flood does not hold up the timers.
 const BATCH: usize = 8;
@@ -44,8 +48,18 @@ const BUILD_TIME: &str = env!("BUILD_TIME");
 /// While a new mark is on its way to the disk, look this often.
 const MARK_MS: u64 = 5;
 
+/// A peer whose preshared key is not there. The handshakes know nothing about it, so
+/// there is no way to have a session without the key.
+struct Waiting {
+    public_key: [u8; 32],
+    preshared_key: KeyName,
+    endpoint: Option<SocketAddrV4>,
+}
+
 struct Tunnel {
     handshaker: Handshaker<2>,
+    waiting: [Option<Waiting>; 2],
+    next_key_check: u64,
     /// A mark for the handshake timestamps that is not on the disk yet.
     new_mark: Option<u64>,
     port: u16,
@@ -76,6 +90,7 @@ fn main(mut env: Env) -> ! {
         let next = next.into_iter().flatten().fold(now + CHECK_MS, u64::min);
         abi::wait(INPUTS, next);
         tunnel.store_mark();
+        tunnel.look_for_keys(abi::now_ms());
         tunnel.receive();
         tunnel.poll();
     }
@@ -114,21 +129,46 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         .hub
         .fallback
         .map(|a| SocketAddrV4::new(a, config.hub.port));
-    let identity = |key: &config::Key, endpoint| PeerIdentity {
-        public_key: wg::PublicKey(key.0),
-        preshared_key: None,
-        endpoint,
-    };
     let site = config.site.as_ref();
-    let peers = [
-        Some(identity(&config.hub.key, hub)),
-        site.map(|s| identity(&s.key, None)),
-    ];
     let secret = SecretKey::from_bytes(*key);
-    let handshaker =
-        Handshaker::new(secret, timestamps, peers.into_iter().flatten()).expect("peers");
+    let mut handshaker = Handshaker::new(secret, timestamps, []).expect("peers");
+    let [hub_key, site_key] = config.preshared_keys();
+    let mut add = |peer: u8, public_key: &config::Key, name: Option<&KeyName>, endpoint| {
+        let preshared_key = match name {
+            None => None,
+            Some(name) => match preshared_key(name) {
+                Ok(key) => Some(key),
+                Err(e) => {
+                    let why = match e {
+                        abi::Error::Empty => "is not stored on this router",
+                        _ => "CANNOT BE READ",
+                    };
+                    let who = PEERS[usize::from(peer)];
+                    abi::log!("the tunnel to {who} STAYS DOWN: its preshared key {name} {why}");
+                    return Some(Waiting {
+                        public_key: public_key.0,
+                        preshared_key: name.clone(),
+                        endpoint,
+                    });
+                }
+            },
+        };
+        let identity = PeerIdentity {
+            public_key: PublicKey(public_key.0),
+            preshared_key,
+            endpoint,
+        };
+        handshaker.add(peer.into(), identity).expect("peer");
+        None
+    };
+    let waiting = [
+        add(HUB, &config.hub.key, hub_key, hub),
+        site.and_then(|s| add(SITE, &s.key, site_key, None)),
+    ];
     let mut tunnel = Tunnel {
         handshaker,
+        waiting,
+        next_key_check: 0,
         new_mark: None,
         port: config.port,
         hub_port: config.hub.port,
@@ -149,7 +189,39 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
     Some(tunnel)
 }
 
+fn preshared_key(name: &str) -> Result<Secret, abi::Error> {
+    let mut key = Zeroizing::new([0; 32]);
+    abi::preshared_key(name, &mut key)?;
+    Ok(Secret::from_bytes(*key))
+}
+
 impl Tunnel {
+    /// An administrator may store a missing key at any time.
+    fn look_for_keys(&mut self, now: u64) {
+        if self.next_key_check > now {
+            return;
+        }
+        self.next_key_check = now + CHECK_MS;
+        for (peer, place) in (0..).zip(&mut self.waiting) {
+            let Some(waiting) = place else { continue };
+            let Ok(key) = preshared_key(&waiting.preshared_key) else {
+                continue;
+            };
+            let who = PEERS[usize::from(peer)];
+            abi::log!("the preshared key of the tunnel to {who} is there now");
+            let identity = PeerIdentity {
+                public_key: PublicKey(waiting.public_key),
+                preshared_key: Some(key),
+                endpoint: waiting.endpoint,
+            };
+            self.handshaker.add(peer.into(), identity).expect("peer");
+            *place = None;
+            if let Some(report) = report(peer) {
+                self.handshaker.resume(now, &report);
+            }
+        }
+    }
+
     /// Handshakes wait until a mark ahead of their timestamps is on the disk.
     fn store_mark(&mut self) {
         let timestamps = self.handshaker.timestamps();
@@ -165,6 +237,9 @@ impl Tunnel {
     }
 
     fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
+        if let Some(waiting) = &mut self.waiting[usize::from(peer)] {
+            waiting.endpoint = Some(endpoint);
+        }
         self.handshaker.set_endpoint(peer, endpoint);
         command(&Command::SetEndpoint { peer, endpoint });
     }
@@ -215,10 +290,7 @@ impl Tunnel {
             if !command(c) {
                 return;
             }
-            abi::log!(
-                "session with {}",
-                ["the hub", "the other site"][usize::from(c.peer() & 1)]
-            );
+            abi::log!("session with {}", PEERS[usize::from(c.peer() & 1)]);
         }
         if let Some((to, len)) = reply.send {
             send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);

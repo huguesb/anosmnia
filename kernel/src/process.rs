@@ -929,6 +929,26 @@ fn system_call(
             let out: &mut [u8; 32] = out.try_into().map_err(|_| "length")?;
             done(keeper.key(which).map(|key| *out = *key))
         }
+        sys::PRESHARED_KEY if p.service.tunnel => {
+            let name = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            let key = keeper.preshared_key(name);
+            let out = space.writable(a2, a3).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; 32] = out.try_into().map_err(|_| "length")?;
+            done(key.map(|key| *out = *key))
+        }
+        sys::PRESHARED_NAMES if p.service.admin => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; abi::PRESHARED_LEN] = out.try_into().map_err(|_| "length")?;
+            *out = keeper.preshared().encode();
+            Ok(Outcome::Return(0))
+        }
+        sys::CHANGE_PRESHARED if p.service.admin => {
+            let name = space.readable(a1, a2).ok_or(BAD_POINTER)?;
+            let key = space.readable(a3, 32).ok_or(BAD_POINTER)?;
+            let key = key.try_into().map_err(|_| "length")?;
+            let answer = keeper.change_preshared(a0, name, key, store.uses(name));
+            Ok(Outcome::Return(answer as u32))
+        }
         sys::READ_LOG if p.service.admin => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))

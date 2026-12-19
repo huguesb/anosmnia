@@ -91,6 +91,7 @@ With no valid config, the router offers only LAN addressing and the admin port. 
 
 - The WireGuard and admin identity keys are generated on the router and never leave it. No answer contains them; `omniactl keys` and the console show the public keys. The kernel gives each key only to the one service that uses it.
 - They are made at the first start, once the random generator is seeded, and are not used before both copies are on the eMMC. They are only made if the area was never written: if it is damaged or cannot be read, after three attempts, the router works without tunnels and admin access, says so on the console, and leaves the area alone. If only one copy is good, the other is written again.
+- The preshared keys of the tunnels come from an administrator, and are the only secrets that he can change (section 6.1.2).
 - So one image fits every router. Only builds for tests, and for a router that must not store anything, may contain keys; `RELEASE=1` refuses that.
 - Secrets live in a separate store on eMMC, in plain text. Encrypting them would need a key held on the same board, which gives little against the only attacker it concerns.
 - Key types erase themselves on drop (`zeroize`) and compare in constant time (`subtle`).
@@ -225,6 +226,19 @@ Each router has one key pair and one UDP port, with two peers. This keeps the en
 Backup replication between the two sites already runs in its own WireGuard tunnel between the NAS devices. Sending it through the site tunnel would encrypt it twice and reduce its packet size. Instead, a config rule names that one UDP flow (NAS address and port at each end). The router sends it directly to the other site's current WAN address, and the other router restores the original addresses, so neither NAS changes its configuration. Only packets from the other site's current WAN address match. If the direct path is not available, the flow uses the site tunnel. That is also so if the hub names a private address for the other site which is not in `private.wan`.
 
 This makes replication plain packet forwarding for the routers. The site tunnel's own speed is still a priority for all other traffic.
+
+### 6.1.2 Preshared keys
+
+WireGuard's key exchange uses X25519 only. Someone who records traffic now could read it once there is a large quantum computer. A preshared key, known to both ends, prevents that, so the owner wants one for the hub and another for the other site.
+
+- **In the config** is only a name: `preshared_key = "hub-1"` in `[tunnel.hub]` and `[tunnel.site]`. Whoever has the role `read` sees that. `omniactl config check` warns about a tunnel without a preshared key, and refuses one name for both tunnels, since the hub would then know the key between the sites.
+- **The key** is sent with `omniactl psk add NAME FILE` and never comes back: the admin service can only write keys, and only the tunnel service can read one whose name it knows. `omniactl status` shows which names are stored and used.
+- **A key is never replaced.** A new one gets a new name, next to the old one (there is room for four), and then a config with that name goes through its usual trial. If the key is wrong, the hub tunnel does not come up, nobody can confirm through it, and the router returns to the old config, whose key is still there. The same holds if the power fails. The router refuses to remove a key that the running or the stored config names. So there is no second kind of trial.
+- **Without its key a tunnel stays down.** If the key is missing or cannot be read, the tunnel service does not tell the handshake code about that peer at all, so there is no way to a session. The log and `omniactl status` say why. The other tunnel is not affected. A config that names a missing key is refused; only the first config on a new disk can do so. As soon as the key is stored, the tunnel starts.
+- **On the disk** the keys have an area next to the router's own. A change counts as stored when both copies have it, and a config is not stored before that. So either copy alone has every key that an administrator was told about. If neither can be read, the area is left alone until `omniactl psk discard-damaged`, which works for nothing else.
+- **How a key gets here matters.** The admin connection is protected by X25519 too. A key that is sent through a tunnel without a preshared key may be read from a recording later, and is then worthless. The first keys must therefore be stored from the LAN, best before the router leaves the bench. Later ones can go through a tunnel that already has one. The same goes for the copy on the hub.
+
+`preshared_keys` in `tools/test-router` tries all of this against Linux: right, wrong and missing keys at either end, a change through the hub, loss of power, and damage.
 
 ### 6.2 Measuring throughput early
 
@@ -430,6 +444,7 @@ Readable time for logs comes from SNTP through the hub tunnel. It is kept separa
 | `logs` | read | Recent entries from the memory log |
 | `config get` | read | Config text, generation and hash; no secrets |
 | `config apply`, `confirm`, `revert` | admin | Section 7 |
+| `psk add`, `remove`, `discard-damaged` | admin | Section 6.1.2 |
 | `flash`, `flash confirm` | admin | Section 10 |
 | `reboot` | admin | Clean restart |
 
@@ -445,8 +460,9 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 |---|---|---|
 | FAT partition (existing) | 16 MB | `boot.scr`, loader, device tree; OpenWrt's files while it is still in use |
 | OpenWrt root (existing) | about 104 MB | Kept as a fallback until the last milestone |
-| Boot state | 1 MB | Two alternating records of slot status and attempts left |
-| Secrets | 1 MB | Two alternating records |
+| Boot state | 0.5 MB | Two alternating records of slot status and attempts left |
+| Preshared keys | 0.5 MB | Two records with the same contents |
+| Secrets | 1 MB | Two records with the same contents |
 | Config | 4 MB | Two alternating records |
 | Time mark | 0.5 MB | Two alternating records, section 8.3 |
 | Leases | 0.5 MB | Two alternating records |

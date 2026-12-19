@@ -144,10 +144,26 @@ pub struct Tunnel {
     pub site: Option<Site>,
 }
 
+impl Tunnel {
+    /// The names of the preshared keys that the hub and the other site need.
+    pub fn preshared_keys(&self) -> [Option<&Name>; 2] {
+        let site = self.site.as_ref();
+        [
+            self.hub.preshared_key.as_ref(),
+            site.and_then(|s| s.preshared_key.as_ref()),
+        ]
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Hub {
     pub key: Key,
+    /// Name of the preshared key that the hub also has. The key itself is stored
+    /// apart from the config, with `omniactl psk`. If the router does not have it,
+    /// the tunnel stays down.
+    #[serde(default)]
+    pub preshared_key: Option<Name>,
     pub host: Domain,
     pub port: u16,
     /// Tried when the host name cannot be resolved.
@@ -167,6 +183,9 @@ pub struct Site {
     /// The name hubd knows it by.
     pub name: String<16>,
     pub key: Key,
+    /// As for the hub.
+    #[serde(default)]
+    pub preshared_key: Option<Name>,
     /// Its address inside the tunnel.
     pub address: Ipv4Addr,
     pub networks: Vec<Net, 8>,

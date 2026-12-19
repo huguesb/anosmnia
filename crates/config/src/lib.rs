@@ -23,7 +23,7 @@ mod value;
 
 use sha2::{Digest, Sha256};
 
-pub use check::Invalid;
+pub use check::{Invalid, is_label};
 pub use schema::*;
 pub use value::{Key, Mac, Net, Ports};
 

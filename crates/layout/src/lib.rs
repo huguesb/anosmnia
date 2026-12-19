@@ -6,7 +6,7 @@
 //! | From | Size | Contents |
 //! |---|---|---|
 //! | 0 | 512 KiB | which slot to start, a [`store::Record`] |
-//! | 1024 | 512 KiB | not used |
+//! | 1024 | 512 KiB | preshared keys of the tunnels |
 //! | 2048 | 1 MiB | secrets |
 //! | 4096 | 4 MiB | config |
 //! | 12288 | 16 MiB | runtime state: time mark, DHCP leases, and from 14336 on 4 MiB for the config in the previous schema; the rest is not used |
@@ -64,6 +64,8 @@ pub fn partitions(first: &Block) -> Option<[Partition; 4]> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Layout {
     pub boot_state: Region,
+    /// The preshared keys of the tunnels, which an administrator can change.
+    pub preshared: Region,
     pub secrets: Region,
     pub config: Region,
     /// The mark of the time stamps in WireGuard handshakes.
@@ -96,6 +98,7 @@ impl Layout {
         };
         Some(Self {
             boot_state: area(0, 1024)?,
+            preshared: area(1024, 1024)?,
             secrets: area(2048, 2048)?,
             config: area(4096, 8192)?,
             time_mark: area(12_288, 1024)?,
@@ -138,6 +141,7 @@ mod tests {
         let layout = Layout::find(&table).unwrap();
         let areas = [
             layout.boot_state,
+            layout.preshared,
             layout.secrets,
             layout.config,
             layout.time_mark,
@@ -150,7 +154,7 @@ mod tests {
         for pair in areas.windows(2) {
             assert!(pair[0].first + pair[0].blocks <= pair[1].first);
         }
-        assert_eq!(areas[7].first + areas[7].blocks, first + BLOCKS);
+        assert_eq!(areas[8].first + areas[8].blocks, first + BLOCKS);
         assert_eq!(layout.slot_a.blocks as usize * BLOCK, SLOT_SIZE);
     }
 

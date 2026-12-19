@@ -29,6 +29,7 @@ port = 51900
 
 [tunnel.hub]
 key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+# preshared_key = "hub-1"  # stored on the router with "omniactl psk add"
 host = "hub.example.net"
 port = 51820
 networks = ["10.99.0.0/24"]
@@ -38,6 +39,7 @@ lookup = "10.99.0.1:5454"
 [tunnel.site]
 name = "b"
 key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+# preshared_key = "site-1"
 address = "10.99.0.3"
 networks = ["10.2.0.0/24"]
 suffix = "b.home.arpa"

@@ -20,6 +20,7 @@
 mod area;
 #[cfg(feature = "fetch")]
 mod fetch;
+pub mod keyring;
 #[cfg(test)]
 mod tests;
 
@@ -43,11 +44,13 @@ pub enum Area {
     /// The same config for an older system in the other slot.
     OlderConfig,
     Leases,
+    /// The [`keyring`] for the tunnels; see [`Storage::change_preshared`].
+    Preshared,
     /// The router's own keys. Written once; see [`Storage::create_secrets`].
     Secrets,
 }
 
-const AREAS: usize = 6;
+const AREAS: usize = 7;
 /// Most bytes in each of them.
 const SIZES: [usize; AREAS] = [
     BootState::SIZE,
@@ -55,6 +58,7 @@ const SIZES: [usize; AREAS] = [
     CONFIG_SIZE,
     CONFIG_SIZE,
     LEASES_SIZE,
+    keyring::SIZE,
     SECRETS_SIZE,
 ];
 pub const CONFIG_SIZE: usize = 64 << 10;
@@ -62,12 +66,13 @@ pub const LEASES_SIZE: usize = 96 << 10;
 pub const SECRETS_SIZE: usize = 65;
 /// Shortest time between two writes in microseconds. Leases change often, and
 /// writes wear out the card.
-const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 0, 300_000_000, 0];
+const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 0, 300_000_000, 0, 0];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
 
 /// Memory that a [`Storage`] needs.
-pub const MEMORY: usize = SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + SIZES[4] + SIZES[5] + INPUT;
+pub const MEMORY: usize =
+    SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + SIZES[4] + SIZES[5] + SIZES[6] + INPUT;
 
 /// How often to look whether the disk has finished, in microseconds.
 const POLL_US: u64 = 50;
@@ -105,18 +110,62 @@ pub enum Refusal {
     NoUpdate,
 }
 
-/// Whether there are secrets. Damaged ones are never replaced: the disk may only be
-/// hard to read this time.
+/// Whether there are secrets of one kind. Damaged ones are never replaced unless
+/// somebody asks for that: the disk may only be hard to read this time.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Secrets {
     /// There were never any here.
     Blank,
-    /// They are being written for the first time.
+    /// They are being written.
     Pending,
     /// Both copies have been written, or one was found at the start.
     Stored,
     /// Something is there, but it cannot be read.
     Damaged,
+}
+
+/// Secrets of one kind, which only count as stored once there are two copies.
+struct Twice {
+    state: Secrets,
+    /// Copies known to be good, of two.
+    copies: u8,
+}
+
+impl Twice {
+    /// What was found at the start: the number of copies, and whether one was read.
+    fn found(copies: Option<u8>, read: bool) -> Self {
+        let state = match copies {
+            _ if read => Secrets::Stored,
+            Some(_) => Secrets::Damaged,
+            None => Secrets::Blank,
+        };
+        let copies = copies.unwrap_or(0);
+        Self { state, copies }
+    }
+
+    const NEW: Self = Self {
+        state: Secrets::Pending,
+        copies: 0,
+    };
+
+    /// Counts the copies, and writes one that is missing.
+    fn look_after(&mut self, area: &mut Stored) {
+        if self.copies >= 2 || area.progress() != Progress::Stored {
+            return;
+        }
+        match self.state {
+            Secrets::Blank | Secrets::Damaged => return,
+            // The write that was asked for has ended.
+            Secrets::Pending => self.copies = self.copies.saturating_add(1),
+            // One was found. The other is written again.
+            Secrets::Stored => self.copies = 2,
+        }
+        if self.state == Secrets::Stored || self.copies < 2 {
+            area.repeat();
+        } else {
+            self.state = Secrets::Stored;
+        }
+    }
 }
 
 /// Why an update has ended without a new image.
@@ -187,9 +236,8 @@ pub struct Storage<'m, D> {
     /// What the loader should find, and whether we had a reason to change it.
     boot: BootState,
     boot_changed: bool,
-    secrets: Secrets,
-    /// Copies of the secrets known to be good, of two.
-    copies: u8,
+    secrets: Twice,
+    preshared: Twice,
 
     stage: Stage,
     image_block: Block,
@@ -232,9 +280,11 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.config,
             layout.older_config,
             layout.leases,
+            layout.preshared,
             layout.secrets,
         ];
-        let copies = Record::copies(&mut disk, layout.secrets, SECRETS_SIZE);
+        let secrets = Record::copies(&mut disk, layout.secrets, SECRETS_SIZE);
+        let preshared = Record::copies(&mut disk, layout.preshared, keyring::SIZE);
         let mut rest = memory;
         let areas = core::array::from_fn(|i| {
             let size = SIZES.get(i).copied().unwrap_or(0);
@@ -258,8 +308,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
             versions,
             boot: BootState::UNKNOWN,
             boot_changed: false,
-            secrets: Secrets::Blank,
-            copies: copies.unwrap_or(0),
+            secrets: Twice::NEW,
+            preshared: Twice::NEW,
             stage: Stage::None,
             image_block: [0; BLOCK],
             input: rest,
@@ -275,11 +325,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if let Some(state) = storage.read(Area::Boot).and_then(BootState::decode) {
             storage.boot = state;
         }
-        if storage.read(Area::Secrets).is_some() {
-            storage.secrets = Secrets::Stored;
-        } else if copies.is_some() {
-            storage.secrets = Secrets::Damaged;
-        }
+        storage.secrets = Twice::found(secrets, storage.read(Area::Secrets).is_some());
+        storage.preshared = Twice::found(preshared, storage.read(Area::Preshared).is_some());
         Ok(storage)
     }
 
@@ -296,7 +343,33 @@ impl<'m, D: StepDev> Storage<'m, D> {
     }
 
     pub fn secrets(&self) -> Secrets {
-        self.secrets
+        self.secrets.state
+    }
+
+    /// About the keyring in [`Area::Preshared`].
+    pub fn preshared(&self) -> Secrets {
+        self.preshared.state
+    }
+
+    /// Replaces the keyring, twice. Until [`Storage::preshared`] says that it is
+    /// stored, losing power may bring back the one before. One that cannot be read is
+    /// only given up if `discard_damaged` says so.
+    pub fn change_preshared(
+        &mut self,
+        data: &[u8; keyring::SIZE],
+        discard_damaged: bool,
+    ) -> Result<(), Refusal> {
+        self.check_writable()?;
+        if self.preshared.state == Secrets::Damaged && !discard_damaged {
+            return Err(Refusal::ReadOnly);
+        }
+        let [.., area, _] = &mut self.areas;
+        if area.data() == Some(data) {
+            return Ok(());
+        }
+        area.replace(data)?;
+        self.preshared = Twice::NEW;
+        Ok(())
     }
 
     /// Stores the first and only secrets of this router, twice. They must not be
@@ -304,31 +377,19 @@ impl<'m, D: StepDev> Storage<'m, D> {
     pub fn create_secrets(&mut self, data: &[u8; SECRETS_SIZE]) -> Result<(), Refusal> {
         self.check_writable()?;
         let [.., area] = &mut self.areas;
-        if self.secrets != Secrets::Blank {
+        if self.secrets.state != Secrets::Blank {
             return Err(Refusal::ReadOnly);
         }
         area.replace(data)?;
-        self.secrets = Secrets::Pending;
+        self.secrets = Twice::NEW;
         Ok(())
     }
 
-    /// Counts the copies of the secrets, and writes one that is missing.
     fn look_after_secrets(&mut self) {
-        let [.., area] = &mut self.areas;
-        if !self.writable || self.copies >= 2 || area.progress() != Progress::Stored {
-            return;
-        }
-        match self.secrets {
-            Secrets::Blank | Secrets::Damaged => return,
-            // The write that was asked for has ended.
-            Secrets::Pending => self.copies = self.copies.saturating_add(1),
-            // One was found. The other is written again.
-            Secrets::Stored => self.copies = 2,
-        }
-        if self.secrets == Secrets::Stored || self.copies < 2 {
-            area.repeat();
-        } else {
-            self.secrets = Secrets::Stored;
+        if self.writable {
+            let [.., preshared, secrets] = &mut self.areas;
+            self.preshared.look_after(preshared);
+            self.secrets.look_after(secrets);
         }
     }
 
@@ -336,7 +397,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
     /// they are limited, and only the latest contents are written.
     pub fn write(&mut self, area: Area, data: &[u8]) -> Result<(), Refusal> {
         self.check_writable()?;
-        if area == Area::Secrets {
+        if matches!(area, Area::Preshared | Area::Secrets) {
             return Err(Refusal::ReadOnly);
         }
         let area = self.areas.get_mut(area as usize).ok_or(Refusal::TooLong)?;

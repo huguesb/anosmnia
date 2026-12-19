@@ -39,6 +39,7 @@ pub struct Fake {
     refuse_store: bool,
     restored: u32,
     flash: Vec<String>,
+    preshared: Preshared,
 }
 
 impl Router for Fake {
@@ -64,6 +65,7 @@ impl Router for Fake {
             lan_leases: 0,
             hub: None,
             site: None,
+            preshared: self.preshared.clone(),
             dns_uses_hub: true,
             services: heapless::Vec::new(),
             counters: heapless::Vec::new(),
@@ -115,6 +117,20 @@ impl Router for Fake {
         self.restored += 1;
         self.running = Some(self.generation);
     }
+    fn preshared(&mut self) -> Preshared {
+        self.preshared.clone()
+    }
+    fn change_preshared(&mut self, change: PresharedChange) -> Result<(), Refusal> {
+        let PresharedChange::Add { name, key } = change else {
+            return Err(Refusal::Preshared(PresharedRefusal::Unknown));
+        };
+        assert_eq!(key.0, [7; 32]);
+        self.preshared
+            .stored
+            .push(name.try_into().unwrap())
+            .unwrap();
+        Ok(())
+    }
     fn flash_begin(&mut self, _: &Block, allow_older: bool) -> Result<(), Refusal> {
         self.flash.push(format!("begin {allow_older}"));
         Ok(())
@@ -163,6 +179,10 @@ impl Bench {
                     wan: true,
                     hub: true,
                     site: false,
+                },
+                preshared: Preshared {
+                    stored: ["hub-1", "site-1"].map(|n| n.try_into().unwrap()).into(),
+                    damaged: false,
                 },
                 ..Fake::default()
             },
@@ -354,6 +374,29 @@ fn a_loss_of_health_blocks_the_confirm_unless_forced() {
         b.ask(&mut new, Request::ConfigConfirm { hash, force: true }),
         "Done"
     );
+}
+
+#[test]
+fn a_config_cannot_run_without_its_preshared_key() {
+    let mut b = Bench::new();
+    let mut c = b.connect(ADMIN).unwrap();
+    let mut config: config::Config = toml::from_str(EXAMPLE).unwrap();
+    config.tunnel.as_mut().unwrap().hub.preshared_key = Some("hub-2".try_into().unwrap());
+    let mut document = vec![0; config::MAX_DOCUMENT];
+    let len = Document::write(1, &config, "", &mut document).unwrap();
+    b.upload(&mut c, 0, &document[..len]);
+    let apply = Request::ConfigApply { seconds: None };
+    assert_eq!(b.ask(&mut c, apply), "Refused(MissingKey(\"hub-2\"))");
+    assert_eq!((b.router.running, b.router.restored), (None, 0));
+
+    let (name, key) = ("hub-2", Secret(&[7; 32]));
+    let add = Request::Preshared(PresharedChange::Add { name, key });
+    assert!(!format!("{add:?}").contains('7'));
+    let mut reader = b.connect(READER).unwrap();
+    assert_eq!(b.ask(&mut reader, add), "Refused(Denied)");
+    assert_eq!(b.ask(&mut c, add), "Done");
+    b.upload(&mut c, 0, &document[..len]);
+    assert_eq!(b.ask(&mut c, apply), "Applied { seconds: 120 }");
 }
 
 #[test]

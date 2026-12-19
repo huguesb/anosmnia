@@ -194,6 +194,9 @@ pub mod sys {
     pub const SYSTEM: u32 = 20;
     pub const UPDATE: u32 = 21;
     pub const KEY: u32 = 22;
+    pub const PRESHARED_KEY: u32 = 23;
+    pub const PRESHARED_NAMES: u32 = 24;
+    pub const CHANGE_PRESHARED: u32 = 25;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -230,11 +233,13 @@ pub enum ConfigChange {
 }
 
 mod network;
+mod preshared;
 mod system;
 pub use network::{
     Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
     ServiceStatus,
 };
+pub use preshared::{PRESHARED_LEN, PRESHARED_NAME, Preshared, PresharedAnswer, PresharedChange};
 pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
 
 /// Bytes in front of a received packet.

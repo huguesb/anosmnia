@@ -18,7 +18,9 @@ pub const HANDSHAKE_MAX: usize = INITIATION_LEN;
 /// A peer may start a handshake no more often than this.
 const INITIATION_INTERVAL: u64 = 20;
 
-/// Who a peer is. Peers are numbered in the order given to `Handshaker::new`.
+/// Who a peer is. Peers are numbered in the order given to `Handshaker::new`. A peer
+/// whose preshared key should be there but is not must be left out: `None` means that
+/// it has none.
 pub struct PeerIdentity {
     pub public_key: PublicKey,
     pub preshared_key: Option<Secret>,
@@ -128,42 +130,47 @@ impl<const PEERS: usize> Handshaker<PEERS> {
             return Err(ConfigError::TooManyPeers);
         }
         let public = secret.public();
-        let mut table = [const { None }; PEERS];
-        let mut free = 0usize;
-        for p in peers {
-            let taken = |q: &Peer| q.public_key == p.public_key;
-            if p.public_key == public || table.iter().flatten().any(taken) {
-                return Err(ConfigError::BadKey);
-            }
-            let slot = table.get_mut(free).ok_or(ConfigError::TooManyPeers)?;
-            free = free.saturating_add(1);
-            *slot = Some(Peer {
-                static_static: secret
-                    .agree(&p.public_key)
-                    .map_err(|_| ConfigError::BadKey)?,
-                signer: Signer::new(&p.public_key),
-                public_key: p.public_key,
-                preshared_key: p
-                    .preshared_key
-                    .unwrap_or_else(|| Secret::from_bytes([0; 32])),
-                endpoint: p.endpoint,
-                pending: None,
-                trying_since: None,
-                next_try: 0,
-                last_sent: None,
-                timestamp: [0; TIMESTAMP_LEN],
-                last_initiation: None,
-            });
-        }
-        Ok(Self {
+        let mut new = Self {
             checker: Checker::new(&public),
             secret,
             public,
             load: LoadMeter::new(),
             limiter: SourceLimiter::new(),
             timestamps,
-            peers: table,
-        })
+            peers: [const { None }; PEERS],
+        };
+        for (id, peer) in peers.into_iter().enumerate() {
+            new.add(id, peer)?;
+        }
+        Ok(new)
+    }
+
+    /// Adds the peer with this number, if `new` did not get it. Until then nobody can
+    /// have a session with it.
+    pub fn add(&mut self, id: usize, p: PeerIdentity) -> Result<(), ConfigError> {
+        let taken = |q: &Peer| q.public_key == p.public_key;
+        if p.public_key == self.public || self.peers.iter().flatten().any(taken) {
+            return Err(ConfigError::BadKey);
+        }
+        let slot = self.peers.get_mut(id).filter(|p| p.is_none());
+        *slot.ok_or(ConfigError::TooManyPeers)? = Some(Peer {
+            static_static: (self.secret)
+                .agree(&p.public_key)
+                .map_err(|_| ConfigError::BadKey)?,
+            signer: Signer::new(&p.public_key),
+            public_key: p.public_key,
+            preshared_key: p
+                .preshared_key
+                .unwrap_or_else(|| Secret::from_bytes([0; 32])),
+            endpoint: p.endpoint,
+            pending: None,
+            trying_since: None,
+            next_try: 0,
+            last_sent: None,
+            timestamp: [0; TIMESTAMP_LEN],
+            last_initiation: None,
+        });
+        Ok(())
     }
 
     pub fn public_key(&self) -> &PublicKey {
