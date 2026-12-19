@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Measure routing and WireGuard on a real router.
+
+  tools/measure-router a|b [--seconds N]
+
+The image runs from RAM (tools/hwboot). Everything goes through the WAN port,
+which takes traffic both ways: this machine plays the internet, the other site,
+and a host whose packets the router sends back out of the port they came from.
+If a LAN port is on the same network, there is a real LAN host too.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = f"{ROOT}/target/measure-router"
+DEV = "enp197s0f0u2u2"
+ROUTER, SERVER, FAR = "10.77.0.10", "10.77.0.1", "10.88.0.1"
+
+loader = importlib.machinery.SourceFileLoader("test_router", f"{ROOT}/tools/test-router")
+test = importlib.util.module_from_spec(importlib.util.spec_from_loader("test_router", loader))
+sys.dont_write_bytecode = True
+loader.exec_module(test)
+sh = test.sh
+
+
+def key(name):
+    """A new key pair in a file that only we can read. Returns the public key."""
+    private = sh("wg", "genkey").stdout
+    with open(os.open(f"{OUT}/{name}.key", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(private)
+    return sh("wg", "pubkey", input=private).stdout.strip()
+
+
+def build():
+    keys = {n: key(n) for n in ("hub", "a", "b")}
+    text = test.config("a", {"hub": {"key": keys["hub"]}, "sites": {n: {"key": keys[n]} for n in "ab"}})
+    text = text.replace("192.0.2.10", "10.77.0.4")  # there is no hub
+    # Only for this: route from the WAN back to the WAN.
+    text = text.replace('[[firewall.rule]]\nname = "wan-drop"',
+                        '[[firewall.rule]]\nname = "hairpin"\nfrom = "wan"\nto = "wan"\n'
+                        'verdict = "accept"\n\n[[firewall.rule]]\nname = "wan-drop"')
+    with open(f"{OUT}/a.toml", "w") as f:
+        f.write(text)
+    env = os.environ | {"CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "WAN": f"{ROUTER}/24,{SERVER}"}
+    subprocess.run([f"{ROOT}/tools/build", "omnia"], env=env, check=True)
+    os.replace(f"{ROOT}/target/kernel-omnia.bin", f"{OUT}/router.bin")
+    return keys
+
+
+def root(*args, ns=None):
+    enter = ("ip", "netns", "exec", ns) if ns else ()
+    done = sh("sudo", *enter, *args)
+    if done.returncode:
+        raise RuntimeError(f"{' '.join(map(str, args))}: {done.stderr}")
+    return done.stdout
+
+
+def host(name, *addresses):
+    """A namespace with an interface of its own on the shared wire."""
+    root("ip", "netns", "add", name)
+    root("ip", "link", "add", "link", DEV, "name", f"mv-{name}", "type", "macvlan", "mode", "private")
+    root("ip", "link", "set", f"mv-{name}", "netns", name, "name", "eth0")
+    root("ip", "link", "set", "eth0", "up", ns=name)
+    for a in addresses:
+        root("ip", "addr", "add", a, "dev", "eth0", ns=name)
+
+
+def rate(ns, to, seconds, *options):
+    out = json.loads(root("iperf3", "-J", "-t", seconds, "-c", to, *options, ns=ns))["end"]
+    return out["sum_received"]["bits_per_second"] / 1e6, out["sum_sent"].get("retransmits", 0)
+
+
+def show(what, ns, to, seconds):
+    for direction, options in (("out", ()), ("back", ("-R",))):
+        speed, lost = rate(ns, to, seconds, *options)
+        print(f"{what}, {direction}: {speed:.0f} Mbit/s, {lost} retransmits", flush=True)
+
+
+def inside(seconds):
+    """Runs in the namespace that has the interface."""
+    names = ("mr-host", "mr-site", "mr-lan")
+    server = None
+    try:
+        for n in names:
+            sh("sudo", "ip", "netns", "del", n)
+        root("ip", "addr", "add", f"{FAR}/32", "dev", "lo")
+        host("mr-host", "10.77.0.3/24")
+        root("ip", "route", "add", FAR, "via", ROUTER, ns="mr-host")
+        host("mr-site", "10.77.0.2/24")
+        peer = open(f"{OUT}/a.pub").read()
+        root("ip", "link", "add", "wg0", "type", "wireguard", ns="mr-site")
+        root("wg", "set", "wg0", "listen-port", 51900, "private-key", f"{OUT}/b.key", "peer", peer,
+             "allowed-ips", "0.0.0.0/0", "endpoint", f"{ROUTER}:51900", ns="mr-site")
+        root("ip", "addr", "add", "10.2.0.20/32", "dev", "wg0", ns="mr-site")
+        root("ip", "link", "set", "wg0", "mtu", 1420, "up", ns="mr-site")
+        for to in ("10.1.0.0/24", f"{FAR}/32"):
+            root("ip", "route", "add", to, "dev", "wg0", ns="mr-site")
+        server = subprocess.Popen(["iperf3", "-s"], stdout=subprocess.DEVNULL)
+        time.sleep(1)
+        # The link and random numbers for handshakes take some seconds.
+        for ns, to in (("mr-host", ROUTER), ("mr-site", "10.1.0.1")):
+            root("ping", "-c1", "-w30", to, ns=ns)
+        print(root("ping", "-c20", "-i0.05", "-q", ROUTER, ns="mr-host").splitlines()[-1])
+        print(root("ping", "-c20", "-i0.05", "-q", "10.1.0.1", ns="mr-site").splitlines()[-1], "in the tunnel")
+        show("NAT", "mr-host", FAR, seconds)
+        show("WireGuard and NAT", "mr-site", FAR, seconds)
+        host("mr-lan", "10.1.0.20/24")
+        if sh("sudo", "ip", "netns", "exec", "mr-lan", "ping", "-c1", "-W2", "10.1.0.1").returncode:
+            print("no LAN port on this network")
+            return
+        root("ip", "route", "add", "default", "via", "10.1.0.1", ns="mr-lan")
+        subprocess.run(["sudo", "ip", "netns", "exec", "mr-lan", "iperf3", "-s", "-D"], check=True)
+        show("LAN to WAN", "mr-lan", FAR, seconds)
+        show("other site to LAN", "mr-site", "10.1.0.20", seconds)
+    finally:
+        for n in names:
+            for pid in sh("sudo", "ip", "netns", "pids", n).stdout.split():
+                sh("sudo", "kill", pid)
+            sh("sudo", "ip", "netns", "del", n)
+        if server:
+            server.terminate()
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("router", choices=["a", "b"])
+    p.add_argument("--seconds", type=int, default=8)
+    p.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    if args.inside:
+        return inside(args.seconds)
+    os.makedirs(OUT, exist_ok=True)
+    keys = build()
+    with open(f"{OUT}/a.pub", "w") as f:
+        f.write(keys["a"])
+    # The router first: the network interface is shared with others.
+    return subprocess.run([
+        f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
+        "--wait", "WAN address: Ok", "--",
+        f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "300", "--",
+        sys.executable, "-B", os.path.abspath(__file__), args.router,
+        "--seconds", str(args.seconds), "--inside"]).returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())
