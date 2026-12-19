@@ -3,6 +3,8 @@
 
 use crate::queue;
 use crate::storage::Key;
+use core::net::{Ipv4Addr, SocketAddrV4};
+use router::Settings;
 use storage::Area;
 
 #[cfg(not(feature = "selftest"))]
@@ -37,6 +39,8 @@ pub struct Service {
     pub tunnel: bool,
     /// Whether it may change the configuration and look at everything else.
     pub admin: bool,
+    /// Whether it may look at numbers about everything.
+    pub watch: bool,
     /// The private key of the router that it may read.
     pub key: Option<Key>,
     /// Whether it starts again when the configuration changes.
@@ -97,20 +101,48 @@ pub enum Endpoint {
     Tunnel,
     /// Where this router asks DNS servers from, over UDP and TCP.
     DnsClient,
+    /// Where the telemetry service connects from. It only gets to the server that the
+    /// configuration names.
+    Telemetry,
+}
+
+/// What the configuration says about endpoints.
+#[derive(Clone, Copy)]
+pub struct Configured {
+    tunnel_port: u16,
+    telemetry: SocketAddrV4,
+}
+
+impl Configured {
+    pub fn new(settings: Option<&Settings>) -> Self {
+        let telemetry = settings.and_then(|s| s.telemetry);
+        Self {
+            tunnel_port: settings
+                .and_then(|s| s.tunnel.as_ref())
+                .map_or(0, |t| t.port),
+            // Nobody has this one.
+            telemetry: telemetry.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+        }
+    }
 }
 
 impl Endpoint {
-    /// Whether a packet between our `port` and the other side's belongs here.
-    pub fn is(self, proto: u8, port: u16, other: u16, tunnel_port: u16) -> bool {
+    /// Whether a packet between our `port` and the other side belongs here.
+    pub fn is(self, proto: u8, port: u16, other: SocketAddrV4, configured: &Configured) -> bool {
         match self {
+            Endpoint::Telemetry => {
+                proto == wire::proto::TCP
+                    && other == configured.telemetry
+                    && abi::telemetry::PORTS.contains(&port)
+            }
             Endpoint::DnsClient => {
                 matches!(proto, wire::proto::UDP | wire::proto::TCP)
-                    && other == 53
+                    && other.port() == 53
                     && dns::UPSTREAM_PORTS.contains(&port)
             }
             Endpoint::Udp(p) => proto == wire::proto::UDP && port == p,
             Endpoint::Tcp(p) => proto == wire::proto::TCP && port == p,
-            Endpoint::Tunnel => proto == wire::proto::UDP && port == tunnel_port,
+            Endpoint::Tunnel => proto == wire::proto::UDP && port == configured.tunnel_port,
         }
     }
 }

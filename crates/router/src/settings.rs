@@ -4,7 +4,7 @@
 
 use crate::{LAN, Lease, SITE, WAN};
 use config::{Config, Rule, State, Verdict};
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, SocketAddrV4};
 use fw::policy::{
     Action, Addrs, Destination, DirectFlow, Masquerade, Policy, PortForward, Ports, Protocol,
     Rule as FwRule, States, Zones,
@@ -61,6 +61,8 @@ pub struct Settings {
     pub shape: Option<Shape>,
     /// MAC addresses of the hosts on the LAN that the configuration names.
     pub fixed_hosts: Vec<[u8; 6], { hosts::FIXED }>,
+    /// The only place that the telemetry service may talk to.
+    pub telemetry: Option<SocketAddrV4>,
 }
 
 impl Settings {
@@ -72,6 +74,7 @@ impl Settings {
         tunnel: None,
         shape: None,
         fixed_hosts: Vec::new(),
+        telemetry: None,
     };
 
     /// Whether the WAN may have this address. Networks that are ours already
@@ -95,6 +98,7 @@ impl Settings {
         self.tunnel = config.tunnel.as_ref().map(tunnel).transpose()?;
         self.shape = config.shaping.as_ref().map(shape);
         self.fixed_hosts = config.dhcp.fixed.iter().map(|f| f.mac.0).collect();
+        self.telemetry = config.telemetry.as_ref().map(|t| t.server);
         // What is for the other site must not leave in the clear, whatever is
         // wrong with its tunnel or missing in the config.
         self.policy.public = Zones::of(&[Zone::WAN]);

@@ -123,6 +123,7 @@
 //! | [`sys::BLOCKS`] | buffer, capacity | length of the encoded `hosts::Blocks`, or `TooLong`; needs permission |
 //! | [`sys::CHANGE_BLOCK`] | encoded `hosts::Command`, length | 0, `Refused`, `Full` or `Empty` if that host is not blocked; needs permission |
 //! | [`sys::BLOCKS_STORED`] | | 0, `Pending` or `Unavailable`; needs permission |
+//! | [`sys::COUNT`] | [`COUNTS`] numbers of 32 bits, length | 0 |
 //!
 //! # Randomness
 //!
@@ -212,6 +213,7 @@ pub mod sys {
     pub const BLOCKS: u32 = 30;
     pub const CHANGE_BLOCK: u32 = 31;
     pub const BLOCKS_STORED: u32 = 32;
+    pub const COUNT: u32 = 33;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -268,9 +270,10 @@ pub use network::{
 pub use preshared::{PRESHARED_LEN, PRESHARED_NAME, Preshared, PresharedAnswer, PresharedChange};
 pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
 
-/// The names of what the packet path counts: how much of its two tables is in use now,
-/// then the packets it has dropped, in the order of `fw::Reason`.
-pub const COUNTERS: [&str; 14] = [
+/// The names of what the kernel counts: how much of the packet path's two tables is in
+/// use now, then the packets it has dropped, in the order of `fw::Reason`. The others
+/// follow, each for itself. Except for the first two, they only grow.
+pub const COUNTERS: [&str; 38] = [
     "flows",
     "free buffers",
     "dropped: malformed",
@@ -285,7 +288,43 @@ pub const COUNTERS: [&str; 14] = [
     "dropped: fragment",
     "dropped: expired",
     "dropped: too big",
+    // Microseconds. With one core, the second one does nothing at all.
+    "core 0: idle",
+    "core 0: cipher",
+    "core 1: idle",
+    "disk: blocks read",
+    "disk: blocks written",
+    "disk: flushes",
+    "disk: errors",
+    "wan: another address",
+    "wan: bytes in",
+    "wan: frames in",
+    "wan: errors in",
+    "wan: no room in",
+    "wan: bytes out",
+    "wan: frames out",
+    "wan: errors out",
+    "wan: no room out",
+    "lan: bytes in",
+    "lan: frames in",
+    "lan: errors in",
+    "lan: no room in",
+    "lan: bytes out",
+    "lan: frames out",
+    "lan: errors out",
+    "lan: no room out",
 ];
+
+/// How many numbers each service can have others see, besides the one that it
+/// publishes. It says what they mean.
+pub const COUNTS: usize = 12;
+
+/// What the kernel must know about the telemetry service.
+pub mod telemetry {
+    /// The TCP ports it connects from. The kernel passes its packets on only if they are
+    /// for the server in the config.
+    pub const PORTS: core::ops::RangeInclusive<u16> = 15_000..=15_999;
+}
 
 /// Bytes in front of a received packet.
 pub const PACKET_HEADER: usize = 4;

@@ -5,7 +5,7 @@ use crate::net::{DEVICES, receive_buffer};
 use crate::sync::Once;
 use arch_armv7::cpu::dmb;
 use arch_armv7::{read, write};
-use hal::{Buf, MAX_FRAME, MIN_FRAME, NetDev};
+use hal::{Buf, MAX_FRAME, MIN_FRAME, NetDev, Traffic};
 
 const MAGIC: usize = 0x00;
 const VERSION: usize = 0x04;
@@ -171,6 +171,7 @@ pub struct NetDevice {
     base: usize,
     mac: [u8; 6],
     queues: [Queue; 2],
+    traffic: [Traffic; 2],
 }
 
 impl NetDevice {
@@ -230,6 +231,7 @@ impl NetDevice {
                     used: 0,
                     dirty: false,
                 }),
+                traffic: [Traffic::default(); 2],
             };
             for (i, queue) in device.queues.iter().enumerate() {
                 write(base + QUEUE_SEL, i as u32);
@@ -305,6 +307,10 @@ impl NetDev for NetDevice {
         })
     }
 
+    fn traffic(&mut self) -> [Traffic; 2] {
+        self.traffic
+    }
+
     fn receive(&mut self, budget: usize, mut sink: impl FnMut(Buf)) -> usize {
         let mut count = 0;
         while count < budget
@@ -314,6 +320,8 @@ impl NetDev for NetDevice {
             if len <= buf.capacity() && buf.set_len(len).is_some() {
                 // Strips the header; a frame shorter than that is dropped.
                 if buf.trim_front(HEADER).is_some() {
+                    self.traffic[RX].frames += 1;
+                    self.traffic[RX].bytes += buf.len() as u64;
                     sink(buf);
                 }
             }
@@ -339,7 +347,12 @@ impl NetDev for NetDevice {
         }
         frame[..HEADER].fill(0);
         let len = frame.len();
-        self.queues[TX].add(frame, len, 0).map_err(|mut frame| {
+        let result = self.queues[TX].add(frame, len, 0);
+        if result.is_ok() {
+            self.traffic[TX].frames += 1;
+            self.traffic[TX].bytes += (len - HEADER) as u64;
+        }
+        result.map_err(|mut frame| {
             let _ = frame.trim_front(HEADER);
             frame
         })

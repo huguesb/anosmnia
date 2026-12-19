@@ -8,7 +8,7 @@
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 
-use hal::{BUF_SIZE, Buf, HEADROOM, MAX_FRAME, MIN_FRAME, NetDev, Pool};
+use hal::{BUF_SIZE, Buf, HEADROOM, MAX_FRAME, MIN_FRAME, NetDev, Pool, Traffic};
 
 use crate::link::{Link, Speed};
 use crate::mbus::DmaWindows;
@@ -659,6 +659,24 @@ impl<const N: usize> NetDev for Mvneta<N> {
 
     fn speeds(&self) -> impl Iterator<Item = u16> {
         core::iter::once(self.link.mbit())
+    }
+
+    fn traffic(&mut self) -> [Traffic; 2] {
+        let s = self.update_stats();
+        [
+            Traffic {
+                bytes: s.rx_bytes,
+                frames: s.rx_frames,
+                errors: s.rx_bad_frames,
+                dropped: s.rx_discards + s.rx_overruns + s.sw_no_buffer,
+            },
+            Traffic {
+                bytes: s.tx_bytes,
+                frames: s.tx_frames,
+                errors: s.tx_errors,
+                dropped: 0,
+            },
+        ]
     }
 
     fn receive(&mut self, budget: usize, mut sink: impl FnMut(Buf)) -> usize {

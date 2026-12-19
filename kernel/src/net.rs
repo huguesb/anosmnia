@@ -7,16 +7,16 @@
 use crate::path::{self, Path, Tunnels};
 use crate::platform::{self, GIC, NetDevice};
 use crate::queue::Queue;
-use crate::services::{Endpoint, Filter, Kind, Net, QUEUES};
+use crate::services::{Configured, Endpoint, Filter, Kind, Net, QUEUES};
 use crate::sync::{Lock, Once};
 use abi::{Error, PACKET_HEADER};
 use arch_armv7::cpu;
-use core::net::SocketAddrV4;
+use core::net::{Ipv4Addr, SocketAddrV4};
 use core::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
 use fw::Reason;
-use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc};
+use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc, Traffic};
 use heapless::Vec;
 use hosts::{Blocks, Census};
 use route::Iface;
@@ -33,6 +33,7 @@ const BATCH: usize = 32;
 /// instead of being interrupted for each.
 const POLL_US: u64 = 250;
 const LINK_CHECK_US: u64 = 200_000;
+const COUNT_US: u64 = 1_000_000;
 /// The timers of the tunnels are looked at this often, and when traffic waits
 /// for one of them, not more often than this.
 const TUNNEL_US: u64 = 250_000;
@@ -138,7 +139,16 @@ static SPEEDS: [AtomicU16; abi::SOCKETS] =
 /// buffers.
 static FLOWS: AtomicU32 = AtomicU32::new(0);
 static DROPS: [AtomicU64; Reason::COUNT] = [const { AtomicU64::new(0) }; Reason::COUNT];
-const _: () = assert!(abi::COUNTERS.len() == 2 + Reason::COUNT);
+/// Microseconds in which the second core had nothing to do.
+static IDLE: AtomicU64 = AtomicU64::new(0);
+/// Of each device, received and sent: bytes, frames, errors, and those without room.
+static TRAFFIC: [[AtomicU64; 8]; DEVICES] = [const { [const { AtomicU64::new(0) }; 8] }; DEVICES];
+/// Where each group of [`abi::COUNTERS`] begins.
+const CORES: usize = 2 + Reason::COUNT;
+const DISK: usize = CORES + 3;
+const ADDRESSES: usize = DISK + 4;
+const PORTS: usize = ADDRESSES + 1;
+const _: () = assert!(abi::COUNTERS.len() == PORTS + 8 * DEVICES);
 /// Counts rounds of the second core.
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
@@ -165,6 +175,12 @@ pub struct Forwarder {
     irqs: [Option<u32>; DEVICES],
     monitor: Monitor,
     from_host: Consumer<'static, Outgoing, RING>,
+    /// When the last poll began, whether it found something to do, and the time that
+    /// passed after those that did not.
+    polled_at: u64,
+    was_busy: bool,
+    idle_us: u64,
+    next_count: u64,
 }
 
 /// Where the forwarder's packets go.
@@ -174,7 +190,9 @@ struct Ports {
     to_host: Producer<'static, Incoming, RING>,
     /// Something is new in `to_host`.
     delivered: bool,
-    tunnel_port: u16,
+    configured: Configured,
+    /// Frames that did not fit into the queue of a device.
+    refused: [u64; DEVICES],
 }
 
 impl Ports {
@@ -192,9 +210,10 @@ impl Ports {
     fn transmit(&mut self, i: usize, frame: Buf, reserve: usize) {
         if let Some(Some(device)) = self.devices.get_mut(i)
             && self.links[i]
-            && (reserve == 0 || device.transmit_room() > reserve)
+            && !((reserve == 0 || device.transmit_room() > reserve)
+                && device.transmit(frame).is_ok())
         {
-            let _ = device.transmit(frame);
+            self.refused[i] += 1;
         }
     }
 }
@@ -212,9 +231,10 @@ impl Io for Ports {
     fn deliver(&mut self, from: Iface, mut packet: Buf) -> Option<Buf> {
         let found = Ipv4::parse(&packet).and_then(|ip| {
             let (src, dst) = ports(ip.payload())?;
+            let other = SocketAddrV4::new(ip.src(), src);
             QUEUES.iter().position(|q| match q.net {
                 Some(Net::Receive { at, from: mask }) => {
-                    mask >> from.0 & 1 != 0 && at.is(ip.proto(), dst, src, self.tunnel_port)
+                    mask >> from.0 & 1 != 0 && at.is(ip.proto(), dst, other, &self.configured)
                 }
                 _ => false,
             })
@@ -240,6 +260,10 @@ impl Forwarder {
     fn poll(&mut self) -> bool {
         let now_us = platform::now_us();
         let now = now_us / 1000;
+        if !self.was_busy {
+            self.idle_us += now_us - self.polled_at;
+        }
+        self.polled_at = now_us;
         let mut busy = false;
         self.check_links(now_us);
         #[cfg(feature = "selftest")]
@@ -256,7 +280,7 @@ impl Forwarder {
             if CHANGE.load(Ordering::Acquire) == CHANGE_WANTED {
                 let settings = SETTINGS.lock();
                 let good = router.configure(&mut self.ports, &settings, *NEW_TUNNELS.lock(), now);
-                self.ports.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
+                self.ports.configured = Configured::new(Some(&settings));
                 let result = if good { CHANGE_DONE } else { CHANGE_FAILED };
                 CHANGE.store(result, Ordering::Release);
             }
@@ -325,6 +349,7 @@ impl Forwarder {
                 GIC.wake(0);
             }
         }
+        self.was_busy = busy;
         busy
     }
 
@@ -383,6 +408,28 @@ impl Forwarder {
                 to.store(firewall.drops(reason), Ordering::Relaxed);
             }
         }
+        if now < self.next_count {
+            return;
+        }
+        self.next_count = now + COUNT_US;
+        IDLE.store(self.idle_us, Ordering::Relaxed);
+        for (i, device) in self.ports.devices.iter_mut().enumerate() {
+            let Some(device) = device else { continue };
+            let [received, mut sent] = device.traffic();
+            sent.dropped += self.ports.refused[i];
+            let numbers = [received, sent].map(|t| {
+                let Traffic {
+                    bytes,
+                    frames,
+                    errors,
+                    dropped,
+                } = t;
+                [bytes, frames, errors, dropped]
+            });
+            for (to, n) in TRAFFIC[i].iter().zip(numbers.as_flattened()) {
+                to.store(*n, Ordering::Relaxed);
+            }
+        }
     }
 }
 
@@ -427,12 +474,14 @@ fn receiver(device: usize, frame: &[u8]) -> Option<usize> {
 
 /// Whether a service that owns `endpoint` may send this packet. The router
 /// checks the source address.
-fn is_from(packet: &[u8], endpoint: Endpoint, tunnel_port: u16) -> bool {
+fn is_from(packet: &[u8], endpoint: Endpoint, configured: &Configured) -> bool {
     Ipv4::parse(packet).is_some_and(|ip| {
         ip.total_len() == packet.len()
             && !ip.is_fragment()
-            && ports(ip.payload())
-                .is_some_and(|(src, dst)| endpoint.is(ip.proto(), src, dst, tunnel_port))
+            && ports(ip.payload()).is_some_and(|(src, dst)| {
+                let other = SocketAddrV4::new(ip.dst(), dst);
+                endpoint.is(ip.proto(), src, other, configured)
+            })
     })
 }
 
@@ -485,12 +534,18 @@ pub struct Host {
     tunnels: Option<&'static Tunnels>,
     /// Which of the two places those are in.
     tunnels_place: usize,
-    tunnel_port: u16,
+    configured: Configured,
     macs: [[u8; 6]; DEVICES],
     tunnels_polled: u64,
     census: &'static mut Census,
     /// The next time to tell who is blocked.
     announce_at: u64,
+    /// Microseconds that this core has slept, and those in which it has helped the other.
+    slept_us: u64,
+    helped_us: u64,
+    /// The last address of the WAN, and how often it was not the same as before.
+    address: Option<Ipv4Addr>,
+    addresses: u64,
 }
 
 /// Notices an interrupt line that stays on although there is nothing to do.
@@ -595,14 +650,15 @@ impl Host {
         if let Some(settings) = settings {
             SETTINGS.lock().clone_from(settings);
         }
-        let tunnel_port = tunnel.map_or(0, |t| t.port);
+        let configured = Configured::new(settings);
         *HANDOVER.lock() = Some(Forwarder {
             ports: Ports {
                 devices,
                 links: [false; DEVICES],
                 to_host,
                 delivered: false,
-                tunnel_port,
+                configured,
+                refused: [0; DEVICES],
             },
             router,
             router_due: if settings.is_some() { 0 } else { u64::MAX },
@@ -611,6 +667,10 @@ impl Host {
             irqs,
             monitor: Monitor::new(),
             from_host,
+            polled_at: platform::now_us(),
+            was_busy: true,
+            idle_us: 0,
+            next_count: 0,
         });
         // SAFETY: the entry point and its stack are reserved for that core.
         unsafe { platform::start_second_core() };
@@ -640,11 +700,15 @@ impl Host {
             routes,
             tunnels,
             tunnels_place: 0,
-            tunnel_port,
+            configured,
             macs,
             tunnels_polled: 0,
             census,
             announce_at: 0,
+            slept_us: 0,
+            helped_us: 0,
+            address: None,
+            addresses: 0,
         }
     }
 
@@ -692,10 +756,24 @@ impl Host {
     /// Nothing is left to do before the next interrupt. Until then, encrypt and
     /// decrypt for the other core, or sleep. One packet takes about 11 us, and
     /// an interrupt has to wait that long at most.
-    pub fn idle(&self) {
-        let Some(helper) = &self.helper else {
-            return cpu::wait_for_interrupt();
+    pub fn idle(&mut self) {
+        let start = platform::now_us();
+        let slept = self.help_or_sleep();
+        self.slept_us += slept;
+        self.helped_us += (platform::now_us() - start).saturating_sub(slept);
+    }
+
+    /// Returns for how long it has slept.
+    fn help_or_sleep(&self) -> u64 {
+        let sleep = || {
+            let start = platform::now_us();
+            cpu::wait_for_interrupt();
+            platform::now_us() - start
         };
+        let Some(helper) = &self.helper else {
+            return sleep();
+        };
+        let mut slept = 0;
         while !cpu::interrupt_pending() {
             #[cfg(feature = "dev")]
             if HANG_IN_JOB.load(Ordering::Relaxed) && helper.abandon() {
@@ -711,10 +789,11 @@ impl Host {
             HELPER_SLEEPS.store(true, Ordering::Relaxed);
             fence(Ordering::SeqCst);
             if helper.waiting() == 0 {
-                cpu::wait_for_interrupt();
+                slept += sleep();
             }
             HELPER_SLEEPS.store(false, Ordering::Relaxed);
         }
+        slept
     }
 
     /// An interrupt other than the timer: look for frames right away.
@@ -830,6 +909,11 @@ impl Host {
             return Err(Error::Refused);
         }
         *LEASE.lock() = lease;
+        if let Some(lease) = lease
+            && self.address.replace(lease.address) != Some(lease.address)
+        {
+            self.addresses += 1;
+        }
         self.tell_forwarder();
         Ok(())
     }
@@ -873,7 +957,7 @@ impl Host {
         if CHANGE.load(Ordering::Acquire) != CHANGE_DONE {
             return Err(Error::Refused);
         }
-        self.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
+        self.configured = Configured::new(Some(settings));
         if !keep_tunnels {
             if core::mem::replace(&mut self.tunnels, tunnels).is_some() {
                 // SAFETY: neither core refers to them any more.
@@ -932,12 +1016,22 @@ impl Host {
         }
     }
 
-    /// The values for [`abi::COUNTERS`].
-    pub fn counters(&self) -> [u64; abi::COUNTERS.len()] {
+    /// The values for [`abi::COUNTERS`]. Those about the disk come from the caller.
+    pub fn counters(&self, disk: [u32; 4]) -> [u64; abi::COUNTERS.len()] {
+        // Without a second core, its work is part of this one's.
+        let idle = match self.local {
+            Some(_) => 0,
+            None => IDLE.load(Ordering::Relaxed),
+        };
+        let cores = [self.slept_us, self.helped_us, idle];
         core::array::from_fn(|i| match i {
             0 => FLOWS.load(Ordering::Relaxed).into(),
             1 => POOL.available() as u64,
-            _ => DROPS[i - 2].load(Ordering::Relaxed),
+            2..CORES => DROPS[i - 2].load(Ordering::Relaxed),
+            CORES..DISK => cores[i - CORES],
+            DISK..ADDRESSES => disk[i - DISK].into(),
+            ADDRESSES => self.addresses,
+            _ => TRAFFIC.as_flattened()[i - PORTS].load(Ordering::Relaxed),
         })
     }
 
@@ -959,7 +1053,7 @@ impl Host {
                     continue;
                 };
                 let valid = match net {
-                    Net::Send { from, .. } => is_from(message, from, self.tunnel_port),
+                    Net::Send { from, .. } => is_from(message, from, &self.configured),
                     _ => message.len() >= MIN_FRAME,
                 };
                 if !valid {

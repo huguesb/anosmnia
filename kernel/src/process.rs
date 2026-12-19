@@ -130,6 +130,8 @@ struct Process {
     frame: Frame,
     /// CPU time used in this period.
     used: u32,
+    /// CPU time used since boot.
+    used_ever: u64,
     /// CPU time used since the last `wait`.
     run: u32,
     /// Place in the line of ready processes; the lowest number is first.
@@ -144,6 +146,7 @@ struct Process {
     log_credit: u32,
     log_dropped: u32,
     published: u32,
+    counts: [u32; abi::COUNTS],
     reason: Reason,
     /// What the service wants to find after a restart, and its length.
     saved: (&'static mut [u8], usize),
@@ -191,6 +194,7 @@ impl Process {
             space,
             frame: Frame::default(),
             used: 0,
+            used_ever: 0,
             run: 0,
             ticket: 0,
             turn: 0,
@@ -201,6 +205,7 @@ impl Process {
             log_credit: LOG_BURST,
             log_dropped: 0,
             published: 0,
+            counts: [0; abi::COUNTS],
             reason: Reason([0; REASON_LEN], 0),
             saved: (saved, len),
             unstored: false,
@@ -232,6 +237,9 @@ impl Process {
             running_secs: ((now - self.started) / 1_000_000) as u32,
             published: self.published,
             reason: self.reason.0,
+            cpu_us: self.used_ever,
+            memory: (self.service.ram + self.service.stack) as u32,
+            counts: self.counts,
         }
     }
 
@@ -262,6 +270,7 @@ impl Process {
             self.busy = None;
         }
         self.state = State::Ready;
+        self.counts = [0; abi::COUNTS];
         self.run = 0;
         self.started = now;
         self.last_ran = now;
@@ -526,6 +535,7 @@ impl Kernel {
         let Some(p) = self.current.map(|i| &mut self.processes[i]) else {
             return;
         };
+        p.used_ever += spent;
         let spent = u32::try_from(spent).unwrap_or(u32::MAX);
         p.used = p.used.saturating_add(spent);
         p.run = p.run.saturating_add(spent);
@@ -882,6 +892,15 @@ fn system_call(
             p.published = a0;
             Ok(Outcome::Return(0))
         }
+        sys::COUNT => {
+            let bytes = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            let numbers: &[[u8; 4]; abi::COUNTS] = match bytes.as_chunks() {
+                (numbers, []) => numbers.try_into().map_err(|_| "length")?,
+                _ => return Err("length"),
+            };
+            p.counts = numbers.map(u32::from_le_bytes);
+            Ok(Outcome::Return(0))
+        }
         sys::SAVE => {
             let state = space.readable(a0, a1).ok_or(BAD_POINTER)?;
             let (room, len) = &mut p.saved;
@@ -922,7 +941,7 @@ fn system_call(
             let command = space.readable(a0, a1).ok_or(BAD_POINTER)?;
             done(net.tunnel_command(now, command))
         }
-        sys::TUNNEL_REPORT if p.service.tunnel || p.service.admin => {
+        sys::TUNNEL_REPORT if p.service.tunnel || p.service.admin || p.service.watch => {
             let out = space.writable(a1, a2).ok_or(BAD_POINTER)?;
             let out: &mut [u8; wg::REPORT_LEN] = out.try_into().map_err(|_| "length")?;
             let report = net.tunnel_report(now, a0).map(|r| *out = r);
@@ -987,15 +1006,15 @@ fn system_call(
             let answer = keeper.change_preshared(a0, name, key, store.uses(name));
             Ok(Outcome::Return(answer as u32))
         }
-        sys::COUNTERS if p.service.admin => {
+        sys::COUNTERS if p.service.admin || p.service.watch => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
-            let bytes = net.counters().map(u64::to_le_bytes);
+            let bytes = net.counters(keeper.counters()).map(u64::to_le_bytes);
             let bytes = bytes.as_flattened();
             (out.len() == bytes.len()).then_some(()).ok_or("length")?;
             out.copy_from_slice(bytes);
             Ok(Outcome::Return(0))
         }
-        sys::HOST if p.service.admin => {
+        sys::HOST if p.service.admin || p.service.watch => {
             let out = space.writable(a1, a2).ok_or(BAD_POINTER)?;
             let out: &mut [u8; hosts::Report::LEN] = out.try_into().map_err(|_| "length")?;
             let report = net.host(a0 as usize).map(|r| *out = r.encode());

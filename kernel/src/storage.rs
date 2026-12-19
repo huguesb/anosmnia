@@ -388,6 +388,15 @@ impl Keeper {
         }
     }
 
+    /// Blocks read and written, flushes, and failures.
+    pub fn counters(&self) -> [u32; 4] {
+        let status = self.storage.as_ref().map(Storage::status);
+        status.map_or([0; 4], |s| {
+            let [reads, writes, flushes] = s.requests;
+            [reads, writes, flushes, s.failures]
+        })
+    }
+
     pub fn system(&self) -> abi::System {
         let status = self.storage.as_ref().map(Storage::status);
         let started = status.and_then(|s| s.started);

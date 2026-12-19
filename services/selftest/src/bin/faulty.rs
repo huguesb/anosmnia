@@ -153,11 +153,15 @@ fn main(env: Env) -> ! {
             let me = |s: &abi::ServiceStatus| s.name.starts_with(b"intruder\0");
             let status = (0..).map_while(abi::service).find(me);
             let own_text = main as *const () as u32;
-            match status.expect("own status").failures % 5 {
+            match status.expect("own status").failures % 6 {
                 0 => syscall(abi::sys::SET_LEASE, [0; 3]),
                 1 => syscall(abi::sys::TUNNEL_COMMAND, [own_text, 96, 0]),
                 2 => syscall(abi::sys::TUNNEL_REPORT, [0, own_text, 56]),
                 3 => syscall(abi::sys::KEY, [own_text, 32, 0]),
+                4 => syscall(
+                    abi::sys::COUNTERS,
+                    [own_text, 8 * abi::COUNTERS.len() as u32, 0],
+                ),
                 // Have the kernel write random bytes to our own text.
                 _ => syscall(abi::sys::RANDOM, [own_text, 16, 0]),
             }

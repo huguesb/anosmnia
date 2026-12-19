@@ -219,6 +219,8 @@ pub struct Status {
     /// Whether the last operation failed.
     pub failing: bool,
     pub writable: bool,
+    /// Blocks read and written, and flushes, since `Storage::open`.
+    pub requests: [u32; 3],
 }
 
 enum Stage {
@@ -266,6 +268,7 @@ pub struct Storage<'m, D> {
     area_block: Block,
     failures: u32,
     failing: bool,
+    requests: [u32; 3],
     #[cfg(feature = "fetch")]
     fetch: fetch::Fetch,
 }
@@ -337,6 +340,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             area_block: [0; BLOCK],
             failures: 0,
             failing: false,
+            requests: [0; 3],
             #[cfg(feature = "fetch")]
             fetch: fetch::Fetch::NONE,
         };
@@ -458,6 +462,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             failures: self.failures,
             failing: self.failing,
             writable: self.writable,
+            requests: self.requests,
         }
     }
 
@@ -646,6 +651,13 @@ impl<'m, D: StepDev> Storage<'m, D> {
         let next = next.or_else(|| Some((Job::Fetch, self.next_fetch()?)));
         if let Some((job, request)) = next {
             self.job = Some(job);
+            let [reads, writes, flushes] = &mut self.requests;
+            let count = match request {
+                Request::Read(_) => reads,
+                Request::Write(_) => writes,
+                Request::Flush => flushes,
+            };
+            *count = count.wrapping_add(1);
             self.dev.start(request);
             return Some(now_us);
         }

@@ -21,6 +21,17 @@ pub const MAX_FRAME: usize = 1518;
 /// There is a link, and that is all that is known.
 pub const UNKNOWN_SPEED: u16 = 1;
 
+/// Counts what passes a device in one direction.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Traffic {
+    pub bytes: u64,
+    pub frames: u64,
+    /// Damaged frames, and those that could not be sent.
+    pub errors: u64,
+    /// Good frames for which there was no room.
+    pub dropped: u64,
+}
+
 /// An Ethernet device.
 ///
 /// Frames start at the destination address and carry no frame check sequence.
@@ -37,6 +48,10 @@ pub trait NetDev {
     /// The speed at each socket in Mbit/s, or 0 without a link, as of the last
     /// call of `link_up`. [`UNKNOWN_SPEED`] if the device does not tell.
     fn speeds(&self) -> impl Iterator<Item = u16>;
+
+    /// What has passed since the start: received, then sent. Some devices forget to
+    /// count unless this is called every few minutes.
+    fn traffic(&mut self) -> [Traffic; 2];
 
     /// Pass up to `budget` received frames to `sink` and give the device fresh
     /// buffers. Returns the number of frames; `budget` means there may be more.

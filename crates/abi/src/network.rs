@@ -1,6 +1,7 @@
 //! What the kernel and services tell each other about the network and about
 //! services, as bytes.
 
+use crate::COUNTS;
 use core::net::Ipv4Addr;
 
 /// Where a packet came from.
@@ -124,7 +125,7 @@ impl Network {
 }
 
 /// Length of an encoded [`ServiceStatus`].
-pub const SERVICE_LEN: usize = 32 + REASON_LEN;
+pub const SERVICE_LEN: usize = 48 + REASON_LEN + 4 * COUNTS;
 /// Room for why a service failed.
 pub const REASON_LEN: usize = 64;
 
@@ -155,10 +156,17 @@ pub struct ServiceStatus {
     pub published: u32,
     /// Why it failed last, as text padded with zeros. Long ones are cut off.
     pub reason: [u8; REASON_LEN],
+    /// CPU time it has used since boot, in microseconds.
+    pub cpu_us: u64,
+    /// Bytes of memory that belong to it.
+    pub memory: u32,
+    /// Numbers that it counts, or zeros.
+    pub counts: [u32; COUNTS],
 }
 
 impl ServiceStatus {
-    /// Name, state, three zero bytes, and the numbers with the low byte first.
+    /// Name, state, three zero bytes, and the numbers with the low byte first. The text
+    /// is behind the first three of them, and four zero bytes behind the memory.
     pub fn encode(&self) -> [u8; SERVICE_LEN] {
         let mut out = [0; SERVICE_LEN];
         out[..16].copy_from_slice(&self.name);
@@ -166,7 +174,13 @@ impl ServiceStatus {
         out[20..24].copy_from_slice(&self.failures.to_le_bytes());
         out[24..28].copy_from_slice(&self.running_secs.to_le_bytes());
         out[28..32].copy_from_slice(&self.published.to_le_bytes());
-        out[32..].copy_from_slice(&self.reason);
+        let (reason, rest) = out[32..].split_at_mut(REASON_LEN);
+        reason.copy_from_slice(&self.reason);
+        rest[..8].copy_from_slice(&self.cpu_us.to_le_bytes());
+        rest[8..12].copy_from_slice(&self.memory.to_le_bytes());
+        for (to, n) in rest[16..].as_chunks_mut().0.iter_mut().zip(self.counts) {
+            *to = n.to_le_bytes();
+        }
         out
     }
 
@@ -186,6 +200,12 @@ impl ServiceStatus {
             running_secs: word(24),
             published: word(28),
             reason: core::array::from_fn(|i| b[32 + i]),
+            cpu_us: core::array::from_fn::<_, 2, _>(|i| u64::from(word(32 + REASON_LEN + 4 * i)))
+                .into_iter()
+                .rev()
+                .fold(0, |high, low| high << 32 | low),
+            memory: word(40 + REASON_LEN),
+            counts: core::array::from_fn(|i| word(48 + REASON_LEN + 4 * i)),
         }
     }
 }

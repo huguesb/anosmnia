@@ -7,7 +7,7 @@ use arch_armv7::a9::{self, Timers};
 use arch_armv7::gic::Gic;
 use arch_armv7::{cpu, read, write};
 use core::mem::MaybeUninit;
-use hal::{Buf, NetDev};
+use hal::{Buf, NetDev, Traffic};
 use plat_omnia::emmc::{self, Emmc};
 use plat_omnia::i2c::I2c;
 use plat_omnia::link::Link;
@@ -322,6 +322,10 @@ impl NetDev for NetDevice {
             .flatten();
         let lan = if self.is_wan { &[][..] } else { &self.speeds };
         wan.chain(lan.iter().copied())
+    }
+
+    fn traffic(&mut self) -> [Traffic; 2] {
+        self.port.traffic()
     }
 
     fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize {

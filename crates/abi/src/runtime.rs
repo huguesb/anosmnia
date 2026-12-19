@@ -1,9 +1,9 @@
 //! The user-mode side: start-up, panics and system call wrappers.
 
 use crate::{
-    COUNTERS, ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, PRESHARED_LEN,
-    Preshared, PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN, ServiceStatus, System,
-    UpdateAnswer, UpdateStep, sys,
+    COUNTERS, COUNTS, ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network,
+    PRESHARED_LEN, Preshared, PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN,
+    ServiceStatus, System, UpdateAnswer, UpdateStep, sys,
 };
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
@@ -212,7 +212,7 @@ pub fn network() -> Network {
     Network::decode(&bytes)
 }
 
-/// The values that belong to [`COUNTERS`]. Only for the admin service.
+/// The values that belong to [`COUNTERS`]. Only for the admin and telemetry services.
 pub fn counters() -> [u64; COUNTERS.len()] {
     let mut bytes = [[0; 8]; COUNTERS.len()];
     let _ = fetch(sys::COUNTERS, None, bytes.as_flattened_mut());
@@ -230,6 +230,19 @@ pub fn service(number: u32) -> Option<ServiceStatus> {
 pub fn publish(number: u32) {
     // SAFETY: no pointers involved.
     unsafe { call(sys::PUBLISH, [number, 0, 0, 0]) };
+}
+
+/// The same for several numbers.
+pub fn count(numbers: &[u32; COUNTS]) {
+    let bytes = numbers.map(u32::to_le_bytes);
+    let bytes = bytes.as_flattened();
+    // SAFETY: the kernel only reads the bytes.
+    unsafe {
+        call(
+            sys::COUNT,
+            [bytes.as_ptr() as u32, bytes.len() as u32, 0, 0],
+        )
+    };
 }
 
 /// Have the kernel keep `state` for this service when it is restarted. It
@@ -274,7 +287,8 @@ pub fn remembered(out: &mut [u8]) -> &[u8] {
 
 /// Read what is known about the host on the LAN in place `n`, as an encoded
 /// `hosts::Report`, for which `out` must have the right length. Returns whether there is
-/// one. For this and the following three, only the admin service has the permission.
+/// one. Only for the admin and telemetry services, and the following three only for the
+/// admin service.
 pub fn host(n: usize, out: &mut [u8]) -> bool {
     let args = [n as u32, out.as_mut_ptr() as u32, out.len() as u32, 0];
     // SAFETY: the kernel writes `out.len()` bytes into `out`.
@@ -399,8 +413,8 @@ pub fn tunnel_command(command: &[u8]) -> Result<(), Error> {
     result(unsafe { call(sys::TUNNEL_COMMAND, args) }.0).map(|_| ())
 }
 
-/// Read an encoded `wg::PeerReport` about a peer. Only for the tunnel and
-/// admin services.
+/// Read an encoded `wg::PeerReport` about a peer. Only for the tunnel,
+/// admin and telemetry services.
 pub fn tunnel_report(peer: u8, out: &mut [u8]) -> Result<(), Error> {
     fetch(sys::TUNNEL_REPORT, Some(peer.into()), out)
 }
