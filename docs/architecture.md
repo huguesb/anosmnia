@@ -254,25 +254,28 @@ Who is on the LAN, what each host transfers, and how to shut one out. `crates/ho
 
 **What is a host.** A MAC address that was the source of a frame on the LAN port. Its address is the one it used last. The name and the kind of lease come from the DHCP service and the config. A router or access point with NAT of its own is one host, whatever is behind it.
 
-**Counting.** Core 1 owns a fixed table of 320 places, found through a hash with a secret key, so nobody can choose addresses that collide. For each host it counts the bytes that the firewall let through, up and down, by where they go: internet, other site (the direct NAS path included), hub, and the router itself. The counters are 32-bit numbers that wrap and that only core 1 writes. Core 0 looks once a second, adds the differences to 64-bit totals, and gets the rate from them. So there are no locks and no atomic additions. Only when a place gets a new owner does a sequence number tell core 0 that a reading is void.
+**Counting.** Core 1 owns a fixed table of 384 places, found through a hash with a secret key, so nobody can choose addresses that collide. For each host it counts the bytes that the firewall let through, up and down, by where they go: internet, other site (the direct NAS path included), hub, and the router itself. The counters are 32-bit numbers that wrap and that only core 1 writes. Core 0 looks once a second, adds the differences to 64-bit totals, and gets the rate from them. So there are no locks and no atomic additions. Only when a place gets a new owner does a sequence number tell core 0 that a reading is void.
 
-**When the table is full.** Any device can invent MAC addresses. So the places have three parts:
+**When the table is full.** Any device can invent MAC addresses. So the places have four parts:
 
 | Part | Places | Who gets one | Who loses it |
 |---|---|---|---|
 | Newcomers | 64 | Any new address, 100 a second at most | The one not heard for the longest time, if another needs the place |
-| Known hosts | 192 | A newcomer that is still there after 10 seconds and got an answer through the router or from it | The one not heard for the longest time, but only after an hour of silence |
+| Known hosts | 192 | A newcomer that is still there after 10 seconds and got an answer through the router or from it | For one with a DHCP lease, the one without a lease that was not heard for the longest time. Otherwise only one that was silent for an hour |
+| Fixed hosts | 64 | Those with a fixed address in the config | Nobody, as long as the config names them |
 | Blocked | 64 | Whoever an administrator blocks | Nobody, until unblocked |
 
-Invented addresses thus push out each other, but neither known nor blocked hosts. A device that keeps 192 invented addresses in real use for an hour can keep a new host out of the list of known ones; that costs the new host its totals, nothing else. Traffic of addresses without a place is counted in one line, "others". Nobody loses service because the table is full, and the search takes the same time.
+Invented addresses thus push out each other, but neither fixed nor blocked hosts, nor those with a lease. A device that also asks the router for something under each of 192 invented addresses can keep a host without a lease out of the known ones for an hour. That costs the host its totals, nothing else. Traffic of addresses without a place is counted in one line, "others". Nobody loses service because the table is full, and the search takes the same time.
+
+The case `hosts` in `tools/test-router` tries this with 180 answered addresses and thousands of others. All of it costs 130 to 160 instructions for each packet (counted by `crates/router/tests/count-instructions` in QEMU: 1427 to 1588 on the way up, 1424 to 1557 on the way down). How much time that is on the hardware was not measured.
 
 **What is not seen.** Traffic between two devices in the LAN goes through the switch and never reaches the CPU. It is not counted, and blocking does not stop it. The help of `omniactl hosts` says so too.
 
-**Blocking** is by MAC address, on the LAN port, before everything else including DHCP. All frames from that address are dropped, whatever IP address they use, and so is all that the router would send to it. This ends open connections at once, and there is no lease, no DNS and no way to the router. Giving a lease and dropping by IP address would be weaker: the device could take another address, or somebody else's.
+**Blocking** is by MAC address, on the LAN port, before everything else including DHCP. All frames from that address are dropped, whatever IP address they use, and so is all that the router would send to it. This ends open connections at once, and there is no lease, no DNS and no way to the router. The firewall forgets its connections within two seconds. The DHCP service ends the lease, but gives the address to nobody else for as long as the block lasts: the host may go on using it, and the router could not tell, as it does not hear it any more. Giving a lease and dropping by IP address would be weaker: the device could take another address, or somebody else's.
 
 The blocked host stays in the list, with who blocked it, how long ago, the time left, the number of frames dropped and where its last one was going.
 
-**Where blocks are kept.** In an area of their own on the disk, and nowhere else. The config cannot block anyone and says nothing about it; applying, reverting or restoring a config changes no block. `omniactl hosts` and the count in `status` are the only truth. They survive restarts and updates. An older system in the other slot that does not know the area ignores it. The answer to a command comes when the change is on the disk. If the disk fails, it takes effect all the same, and the answer says that it will not survive a restart.
+**Where blocks are kept.** In an area of their own on the disk, and nowhere else. The config cannot block anyone and says nothing about it; applying, reverting or restoring a config changes no block. `omniactl hosts` and the count in `status` are the only truth. They survive restarts and updates. An older system in the other slot that does not know the area ignores it, and blocks nobody. The answer to a command comes when the change is on the disk. If the disk fails, it takes effect all the same, and the answer says that it will not survive a restart.
 
 **Blocks for a time.** The router does not know the time of day, so it counts the time that it runs. The time left is stored with each change, every 10 minutes, and before a planned restart. So:
 
@@ -282,11 +285,11 @@ The blocked host stays in the list, with who blocked it, how long ago, the time 
 
 "How long ago" is counted in the same way.
 
+**By name.** The API takes the MAC address only. `omniactl block` also takes an address or a name, but devices choose their names: one could call itself like the NAS. So it shows whom it found, with address, name and whether the address is fixed, and asks before it acts. If several match, it lists them and does nothing. Names have only letters, digits and hyphens by the time they leave the DHCP service, and the admin service and `omniactl` check that again.
+
 **Mistakes.** The router refuses to block itself, broadcast and multicast addresses, and the device from which the administrator is connected, if that is in the LAN. A host with a fixed address in the config, such as a NAS, needs a second word (`--yes`, `force=1`), and so does a block if the router cannot tell which device the administrator uses. An administrator who comes through the hub can always undo a block, as blocks concern the LAN port only.
 
 **What it cannot do.** A device can take another MAC address, as phones do by themselves for privacy, and is then a new host. A blocked one still reaches the other devices at the same switch or access point. To keep somebody out for good, change the key of the Wi-Fi.
-
-**The switch could help** (not done). The 88E6176 can hold a static entry for a MAC address without any port, which drops frames to it, and a setting of each port ("drop on unlock") drops frames from such an address ([port.h](https://github.com/torvalds/linux/blob/v6.12/drivers/net/dsa/mv88e6xxx/port.h) names it; what it does exactly is from memory of the data sheet **[assumption]**). That would also stop a blocked device from reaching the others at the router's own sockets, but not behind another switch or an access point, which is where most are. It takes about four register writes for each block and one for each port. The filter on the CPU would stay, so an error there could only drop too much. We propose to try it on a router when one is free, and to add it if a wrong entry can be ruled out.
 
 ## 6. Tunnels
 
@@ -557,6 +560,8 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 | `PUT /config?seconds=N`, `&without_me=1` | admin | Starts a trial (section 7). Without the second field, a config is refused in which the client's key is no administrator any more (section 9.2). The body is what `omniactl config pack --generation N FILE` prints |
 | `POST /config/confirm?hash=H`, `&force=1` | admin | Over a new connection. curl makes one each time |
 | `POST /config/revert` | admin | |
+| `GET /hosts` | read | Who is on the LAN, with traffic and blocks (section 5.6), as JSON |
+| `PUT /hosts/MAC/block?seconds=N`, `&force=1`, `DELETE /hosts/MAC/block` | admin | Block a host, for a time or for good, and unblock it |
 | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2) |
 | `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). The header block is checked before the rest is taken. The answer comes when the image has been read back |
 | `POST /image/confirm`, `/reboot` | admin | |
@@ -697,7 +702,8 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Leases | 0.5 MB | Two alternating records |
 | Older config | 4 MB | Two alternating records: the config in the previous schema, section 7 |
 | Last addresses | 0.5 MB | Two alternating records, section 6.3 |
-| Free | 10.5 MB | Not used |
+| Blocked hosts | 0.5 MB | Two alternating records, section 5.6 |
+| Free | 10 MB | Not used |
 | Slot A, slot B | 32 MB each | Signed images |
 
 Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).

@@ -897,6 +897,8 @@ def updates():
     restart()
     check(names() == "10.1.0.78" and generation("a-pc", lan) == first + 1, "after a loss of power, the stored one is back")
 
+    ok, out = admin("a-pc", lan, "block", "02:00:00:00:00:77", "--yes")
+    check(ok, f"a host is blocked: {out.strip()}")
     ok, out = flash(sign("0.9.0"))
     check(not ok and "older" in out, f"an older version is refused: {out}")
     ok, out = flash(sign("2.0.0", "wrong"))
@@ -914,6 +916,7 @@ def updates():
     restart("trial=15")
     status(r"2\.0\.0 in slot B\n", "last reset: power on")
     check(names() == "10.1.0.78", "the config is still there")
+    status("1 BLOCKED")
 
     # With curl.
     for what, *args in (("the image", "-T", sign("2.1.0"), "/image"), ("the restart", "-X", "POST", "/reboot")):
@@ -1498,6 +1501,164 @@ def remember():
     until("the site tunnel works", 60, site_tunnel)
 
 
+# As any device on the LAN can. "ask" looks for a DHCP server and prints how many answer.
+# "flood" uses many MAC addresses, and the router answers to some of them.
+STRANGERS = """
+import os, socket, sys, time
+sys.path.insert(0, sys.argv[1])
+from net import dhcp_build, mac_of, udp_frame
+raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+raw.bind(("eth0", 0))
+me = mac_of("eth0")
+router = bytes.fromhex(sys.argv[3].replace(":", ""))
+if sys.argv[2] == "ask":
+    raw.settimeout(0.2)
+    packet = dhcp_build(1, 0x1234567, me, [(53, b"\\1")])
+    raw.send(udp_frame(b"\\xff" * 6, me, "0.0.0.0", "255.255.255.255", 68, 67, packet))
+    end, answers = time.monotonic() + 2, 0
+    while time.monotonic() < end:
+        try:
+            frame = raw.recv(2048)
+        except OSError:
+            continue
+        answers += frame[23] == 17 and frame[34:36] == b"\\0\\x43" and b"\\x01\\x23\\x45\\x67" in frame
+    print(answers)
+else:
+    # Those that stay for 10 seconds and get answers from DNS count as known. At last, new
+    # ones only.
+    query = b"\\0\\1\\1\\0\\0\\1\\0\\0\\0\\0\\0\\0\\3nas\\1a\\4home\\4arpa\\0\\0\\1\\0\\1"
+    start = time.monotonic()
+    for n in range(10 ** 9):
+        batch, who = int((time.monotonic() - start) / 12), n // 2 % 60
+        if batch == 4:
+            break
+        mac = b"\\2\\xaa\\0\\0" + bytes([batch, who]) if batch < 3 else b"\\2\\xbb" + os.urandom(4)
+        address = "10.1.0.%d" % (60 + batch * 60 + who if batch < 3 else 250)
+        if n % 2:
+            raw.send(udp_frame(router, mac, address, "10.1.0.1", 5353, 53, query))
+        else:
+            ask = b"\\0\\1\\x08\\0\\6\\4\\0\\1" + mac + socket.inet_aton(address) + bytes(6) + socket.inet_aton("10.1.0.1")
+            raw.send(b"\\xff" * 6 + mac + b"\\x08\\x06" + ask + bytes(18))
+        time.sleep(0.0005)
+"""
+
+
+def strangers(node, what, router="00" * 6):
+    return [*LAB, "exec", "--root", node, "timeout", "60", sys.executable, "-B", "-c", STRANGERS, f"{ROOT}/tools/lab", what, router]
+
+
+def hosts():
+    """Who is on the LAN of router a, and blocking one of them."""
+    lan, hub, log = "10.1.0.1", "10.99.0.2", f"{OUT}/a.log"
+    curl_key("curl", "laptop")
+    mac = lambda node: json.loads(on(node, "ip", "-j", "link", "show", "eth0"))[0]["address"]
+    pc_mac, nas_mac, address = mac("a-pc"), mac("a-nas"), pc("a")
+
+    def every():
+        ended, code, out = curl("hub", hub, "/hosts")
+        return json.loads(out) if code == 200 else []
+
+    def host(wanted):
+        return next((h for h in every() if h.get("mac") == wanted), {})
+
+    def run(node, *args):
+        ok, out = admin(node, lan if node == "a-nas" else hub, *args)
+        check(ok, f"{node}: {' '.join(args)}{'' if ok else ': ' + out}")
+
+    def cut_off():
+        asked = sh(*strangers("a-pc", "ask")).stdout.strip()
+        check(not ping("a-pc", WEB) and not ping("a-pc", lan) and not dns("a-pc", lan) and asked == "0",
+              "it reaches neither the internet nor the router, and gets no address")
+        check(ping("a-nas", WEB) and dns("a-nas", lan), "others do")
+
+    def restart():
+        boots = lambda: open(log, errors="replace").read().count("packets are handled by core")
+        before = boots()
+        run("a-nas", "reboot")
+        until("the router restarts", 10, lambda: boots() > before)
+        until("the hub reaches it", 40, lambda: every())
+
+    check(sh(*strangers("a-pc", "ask")).stdout.strip() == "1", "the client can ask for an address")
+    check(on("a-pc", "curl", "-sf", f"http://{WEB}/") and dns("a-pc", lan) and speed("a-pc", pc("b"), seconds=1) > 1, "it is busy")
+    time.sleep(1.5)
+    client, nas = host(pc_mac), host(nas_mac)
+    check((client["address"], client["name"], client["lease"]) == (address, "pc", "dynamic") and client["lease_seconds_left"] > 0,
+          "it is listed with its address, name and lease")
+    traffic = client["traffic"]
+    check(traffic["up"]["site"] > 10 ** 5 and traffic["down"]["internet"] > 0 and traffic["up"]["router"] > 0 and traffic["up"]["hub"] == 0,
+          f"and with what it sent: {traffic['up']}")
+    check((nas["name"], nas["lease"]) == ("nas", "fixed"), "the NAS has a fixed address")
+    ok, out = admin("hub", hub, "hosts", "--split")
+    check(ok and re.search(rf"{address} +{pc_mac} +pc ", out), "omniactl shows the same")
+
+    # Mistakes.
+    for node, router, args, why in (("a-nas", lan, (nas_mac, "--yes"), "that you are using"), ("hub", hub, ("nas",), "nothing was changed"),
+                                    ("hub", hub, ("ff:ff:ff:ff:ff:ff", "--yes"), "an address of the router")):
+        ok, out = admin(node, router, "block", *args)
+        check(not ok and why in out, f"{node} may not block {args[0]}: {out.strip().splitlines()[-1]}")
+    router_mac = re.search(r"lladdr (\S+)", on("a-pc", "ip", "neigh", "show", lan))[1]
+    ok, out = admin("hub", hub, "block", router_mac, "--yes")
+    check(not ok and "an address of the router" in out, "nor the router itself")
+
+    # An open connection ends.
+    server = subprocess.Popen([*LAB, "exec", "b-pc", "timeout", "60", "iperf3", "-s", "-p", "5202"], stdout=subprocess.DEVNULL)
+    time.sleep(0.5)
+    stream = subprocess.Popen([*LAB, "exec", "a-pc", "timeout", "60", "iperf3", "-t", "50", "-p", "5202", "-c", pc("b")],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until("a connection is in use", 10, lambda: host(pc_mac)["traffic"]["up_per_second"] > 10 ** 6)
+    start = time.monotonic()
+    run("a-nas", "block", "pc", "--yes")
+    print(f"  that took {time.monotonic() - start:.2f} s")
+    total = lambda: sum(host(pc_mac)["traffic"]["up"].values())
+    time.sleep(1.1)
+    before = total()
+    time.sleep(2)
+    check(total() == before, "the connection is cut off")
+    cut_off()
+    client = host(pc_mac)
+    blocked = client["blocked"]
+    check(blocked["by"] == "laptop" and blocked["seconds_left"] is None and blocked["dropped"] > 0 and blocked["last_try"],
+          f"it stays visible: {blocked}")
+    check("lease" not in client and client["name"] == "pc", "without a lease")
+    check((on("a-nas", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "pc.a.home.arpa") or "").strip() == "", "DNS has forgotten it")
+    stream.terminate(), stream.wait()
+
+    restart()
+    cut_off()
+    check(host(pc_mac)["blocked"]["seconds_left"] is None, "after a restart too")
+    run("hub", "unblock", "pc", "--yes")
+    until("the hub lets it in again", 10, lambda: ping("a-pc", WEB) and ping("a-pc", lan) and dns("a-pc", lan))
+    check("blocked" not in host(pc_mac), "it is not blocked any more")
+
+    # For a time.
+    run("hub", "block", pc_mac, "--for", "30s", "--yes")
+    start = time.monotonic()
+    time.sleep(3)
+    restart()
+    left = host(pc_mac)["blocked"]["seconds_left"]
+    check(not ping("a-pc", WEB) and 0 < left <= 28, f"after a restart, {left} of 30 s are left")
+    until("the block ends", 40, lambda: ping("a-pc", WEB))
+    check(29 < time.monotonic() - start < 45, f"{time.monotonic() - start:.0f} s after it began")
+
+    # The attacker is blocked, and invents addresses.
+    run("hub", "block", pc_mac, "--yes")
+    fast, sent = speed("a-nas", pc("b")), sum(host(nas_mac)["traffic"]["up"].values())
+    flood = subprocess.Popen(strangers("a-pc", "flood", router_mac), stderr=subprocess.PIPE, text=True)
+    time.sleep(40)
+    during = speed("a-nas", pc("b"))
+    problem = flood.communicate()[1]
+    check(flood.returncode == 0, f"many addresses were invented{problem[-300:]}")
+    after, all_hosts = speed("a-nas", pc("b")), every()
+    check(150 < len(all_hosts) < 400, f"{len(all_hosts)} hosts are listed")
+    nas = host(nas_mac)
+    more = sum(nas["traffic"]["up"].values()) - sent
+    check(nas["name"] == "nas" and more > (during + after) * 4 * 10 ** 6 / 8 * 0.9, f"all {more} bytes from the NAS are counted")
+    check(host(pc_mac)["blocked"]["dropped"] > 0 and not ping("a-pc", WEB), "the block holds")
+    check(min(during, after) > 0.7 * fast, f"the NAS sends {fast:.0f} Mbit/s before, {during:.0f} during and {after:.0f} after the flood")
+    run("hub", "unblock", pc_mac, "--yes")
+    server.terminate(), server.wait()
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -1510,7 +1671,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, hosts, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -1528,6 +1689,7 @@ GROUPS = (
     ("preshared_keys",),
     ("remember",),
     ("https",),
+    ("hosts",),
 )
 
 
@@ -1536,7 +1698,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklm'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmn'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:
