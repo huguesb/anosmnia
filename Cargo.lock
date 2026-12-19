@@ -640,6 +640,7 @@ name = "plat-omnia"
 version = "0.1.0"
 dependencies = [
  "hal",
+ "store",
 ]
 
 [[package]]

@@ -6,6 +6,8 @@
 //! eth2 (0x34000) --SGMII-- 88E1512 PHY, MDIO address 1 -- WAN socket
 //! eth1 (0x30000) --RGMII-- port 5 of the 88E6176 switch, MDIO address 0x10
 //!                          ports 0..4 -- LAN sockets
+//!
+//! eMMC (0xd8000) --8 data lines, 3.3 V-- 8 GB card, not removable
 //! ```
 //!
 //! Hardware addresses are compiled in. The caller supplies an identity-mapped
@@ -15,6 +17,7 @@
 #![warn(missing_docs, clippy::undocumented_unsafe_blocks)]
 
 pub mod dt;
+pub mod emmc;
 pub mod link;
 pub mod mbus;
 pub mod mdio;

@@ -2,10 +2,16 @@
 name = "plat-omnia"
 version.workspace = true
 edition.workspace = true
-description = "Turris Omnia (Armada 385) devices: Ethernet, MDIO, switch, timer, watchdog"
+description = "Turris Omnia (Armada 385) devices: Ethernet, MDIO, switch, timer, watchdog, eMMC"
+
+[features]
+# Lets the eMMC driver write. Without it, the driver contains no command that
+# changes what the card stores.
+emmc-write = []
 
 [dependencies]
 hal = { path = "../hal" }
+store = { path = "../store" }
 
 [lints]
 workspace = true
