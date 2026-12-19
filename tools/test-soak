@@ -118,10 +118,69 @@ def judge():
 def order():
     """Every kind comes once in each round."""
     s = types.SimpleNamespace(book={"id": "1", "light": 0, "heavy": 0, "next_heavy": 1e9, "ran": 0, "every": 1}, bench=False, rounds=None)
+    s.powers = lambda: soak.POWER
     for _ in range(3):
         assert sorted(soak.Soak.choose(s) for _ in soak.LIGHT) == sorted(soak.LIGHT)
     s.book["next_heavy"] = 0
-    assert len(soak.Soak.choose(s)) == 2 and s.book["heavy"] == 1 and s.book["next_heavy"] == soak.RESTARTS
+    assert soak.Soak.choose(s) in soak.HEAVY + soak.POWER and s.book["heavy"] == 1 and s.book["next_heavy"] == soak.RESTARTS
+
+
+def plugs():
+    """Taken into a run that has begun, and switched on again whatever happens."""
+    with tempfile.TemporaryDirectory() as d:
+        soak.STATE, kept = d, soak.STATE
+        os.makedirs(soak.folder("x"))
+        known = lambda s: {"wan": f"w{s}", "lan": f"l{s}", "unit": f"u{s}"}
+        switch = lambda s: {w: f"echo {w} >> {d}/{s}" for w in ("off", "on")}
+        said = lambda s: open(f"{d}/{s}").read().split() if os.path.exists(f"{d}/{s}") else []
+        book = {"name": "x", "bench": True, "routers": {s: known(s) for s in "ab"}}
+
+        class Made(soak.Soak):
+            def __init__(self):
+                self.book, self.bench, self.routers, self.plugs = book, True, book["routers"], {}
+                self.back = []
+
+            def save(self):
+                soak.save(self.book)
+
+            def restarted(self, site, *_):
+                self.back.append(site)
+
+        assert Made().powers() == ()
+        for wrong in ({"a": known("a") | {"wan": "other"}, "b": known("b")}, {"a": known("a") | {"off": "x"}, "b": known("b")}):
+            try:
+                soak.take_plugs(book, wrong)
+            except SystemExit:
+                continue
+            raise AssertionError(f"accepted: {wrong}")
+        soak.take_plugs(book, {"a": known("a") | switch("a"), "b": known("b")})
+        assert Made().powers() == (("power", "a"),)
+        soak.take_plugs(book, {"a": known("a") | switch("a"), "b": known("b") | switch("a")})
+        assert Made().powers() == (("power", "a", "b"),)
+        soak.take_plugs(book, {s: known(s) | switch(s) for s in "ab"})
+        assert Made().powers() == soak.POWER
+
+        soak.plug.OFF_FOR, soak.plug.PAUSE = (0, 0), 0
+        run = Made()
+        run.power("a", "b")
+        assert run.back == ["a", "b"] and said("a") == said("b") == ["off", "on"] and not book["off"]
+
+        def stopped(*_):
+            raise soak.Stopped
+        real, soak.random.uniform = soak.random.uniform, stopped
+        with contextlib.suppress(soak.Stopped):
+            Made().power("a", "b")
+        soak.random.uniform = real
+        assert said("a") == said("b") == ["off", "on"] * 2 and book["off"], "stopped while it was off"
+
+        # Killed: what is left to do is in the file.
+        ran, soak.subprocess.run = soak.subprocess.run, lambda *_, **__: None
+        soak.clean("x")
+        assert said("a")[-1] == said("b")[-1] == "on" and len(said("a")) == 5 and not soak.load("x")["off"]
+        soak.clean("x")
+        assert len(said("a")) == 5
+        soak.subprocess.run = ran
+        soak.STATE = kept
 
 
 def short_files():
@@ -134,6 +193,6 @@ def short_files():
 
 
 if __name__ == "__main__":
-    for case in (judge, order, short_files, space, traffic):
+    for case in (judge, order, plugs, short_files, space, traffic):
         case()
     print("tools/soak notices all of it")

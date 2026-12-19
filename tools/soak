@@ -31,7 +31,8 @@ addresses, an outage of the hub, an update to the other version, a restart, one 
 routers while the hub is down, and power cuts.
 
 It gets a hundred times the CPU weight of other programs, stays off the CPUs that a unit
-omnia-fuzz* is pinned to when it starts, and records how busy the machine is. If its hosts still could not run for a second, a silence then is not blamed on a router.
+omnia-fuzz* is pinned to when it starts, and records how busy the machine is. If its hosts
+still could not run for a second, a silence then is not blamed on a router.
 
 It is a fault if, apart from a disturbance and the time to recover from it, something
 gets no answer for more than 10 seconds or a connection breaks; and at any time if a byte
@@ -46,6 +47,9 @@ FILE describes the test routers. With --new, this ERASES their eMMC and installs
    "b": {...}}
 "wan" and "lan" are the Ethernet addresses of the ports, "unit" has the serial number, and
 "console" is what tools/console writes. "off" and "on" switch the plug, and may be missing.
+If they are the same for both, both lose their power together. For a run that has already
+begun, "stop" it and give FILE to "start" without --new: only the plugs are taken from it,
+nothing is erased, and the run goes on. The plug is switched on again however a run ends.
 Keep the file outside the repository. The run keeps the serial consoles and the network
 adapter of the bench from everybody else until it is stopped.
 """
@@ -373,7 +377,7 @@ class Soak:
     def __init__(self, name, rounds=None):
         self.book, self.out, self.rounds = load(name), folder(name), rounds
         self.bench, self.routers = self.book["bench"], self.book["routers"]
-        self.nodes, self.held, self.boots, self.logs, self.leases = {}, None, {}, {}, {}
+        self.nodes, self.held, self.boots, self.logs, self.leases, self.plugs = {}, None, {}, {}, {}, {}
         self.moved = time.monotonic()  # when somebody last got a new address
         self.excused, self.waited = 0, (cpu_waits(), time.monotonic())
         self.base = self.book["jobs"]
@@ -461,23 +465,22 @@ class Soak:
 
     def power_on(self, site):
         if self.bench:
-            return self.plugs(site).switch_on()
+            return self.plug(site).switch_on()
         append(f"{self.out}/{site}-console.txt", tail(f"{self.out}/{site}.log"))
         test.ROUTERS[site] = test.start(site, self.info, installed="")
 
     def power_off(self, site):
-        if self.bench:
-            p = self.plugs(site)
-            p.switch_off()
-            p.wait()
-            if p.problem:
-                raise p.problem
-            time.sleep(random.uniform(*plug.OFF_FOR))
-        else:
-            test.cut_power(site)
+        if not self.bench:
+            return test.cut_power(site)
+        p = self.plug(site)
+        p.switch_off()
+        p.wait()
+        if p.problem:
+            raise p.problem
 
-    def plugs(self, site):
-        return plug.Plug(self.routers[site]["off"], self.routers[site]["on"])
+    def plug(self, site):
+        """Always the same one: it must know whether a command to switch off still runs."""
+        return self.plugs.setdefault(site, plug.Plug(self.routers[site]["off"], self.routers[site]["on"]))
 
     def console(self, site):
         """The console since the installation, or of QEMU since its start; at most the end."""
@@ -809,18 +812,45 @@ class Soak:
         time.sleep(1)
         self.restarted(site, "requested by admin")
 
-    def power(self, site):
-        self.power_off(site)
-        self.power_on(site)
-        self.restarted(site, "power on")
+    def power(self, *sites):
+        # Should this program be killed, `clean` has to know.
+        self.book["off"] = [self.routers[s]["on"] for s in sites] if self.bench else []
+        self.save()
+        try:
+            for s in sites:
+                self.power_off(s)
+            if self.bench:
+                time.sleep(random.uniform(*plug.OFF_FOR))
+        finally:
+            problems = []
+            for s in sites:
+                try:
+                    self.power_on(s)
+                except plug.PlugFailed as e:  # the other one still needs its power
+                    problems.append(e)
+            if problems:
+                raise problems[0]
+        self.book["off"] = []
+        self.save()
+        for s in sites:
+            self.restarted(s, "power on")
+
+    def powers(self):
+        """The power cuts that are possible."""
+        plugs = [self.routers[s].get("off") for s in SITES]
+        if not self.bench or all(plugs) and plugs[0] != plugs[1]:
+            return POWER
+        if plugs[0] == plugs[1]:
+            return POWER[-1:] if plugs[0] else ()
+        return tuple(("power", s) for s, p in zip(SITES, plugs) if p)
 
     def choose(self):
         """What comes next. All kinds come in turn, each time in another order."""
         heavy = self.book["ran"] >= self.book["next_heavy"] and (self.rounds is None or self.book["light"] % len(LIGHT) == 0 and self.book["light"])
         which = "heavy" if heavy else "light"
         deck = list(LIGHT if not heavy else HEAVY)
-        if heavy and (not self.bench or all(self.routers[s].get("off") for s in SITES)):
-            deck += POWER
+        if heavy:
+            deck += self.powers()
         n = self.book[which]
         random.Random(f"{self.book['id']} {which} {n // len(deck)}").shuffle(deck)
         if self.rounds and heavy and n == len(deck) * self.rounds:
@@ -915,7 +945,7 @@ def version(status):
 
 LIGHT = (("config", "a"), ("config", "b"), ("rollback", "a"), ("rollback", "b"), ("address", "a"), ("address", "b"), ("address", "a", "b"), ("hub",))
 HEAVY = (("update", "a"), ("update", "b"), ("restart", "a"), ("restart", "b"), ("alone",))
-POWER = (("power", "a"), ("power", "b"))
+POWER = (("power", "a"), ("power", "b"), ("power", "a", "b"))
 
 
 def run(name, rounds=None):
@@ -971,6 +1001,16 @@ def run(name, rounds=None):
 
 def clean(name):
     """Remove the network and all that runs in it, whatever became of the program."""
+    book = load(name)
+    for command in book and book.get("off") or ():
+        try:
+            plug.Plug("", command).switch_on()
+        except plug.PlugFailed as e:
+            print(f"THE PLUG MAY STILL BE OFF: {e}\nSwitch it on with: {command}", flush=True)
+            break
+    else:
+        if book and book.get("off"):
+            save(book | {"off": []})
     subprocess.run([f"{ROOT}/tools/lab/lab", "--name", name, "down"], check=False)
 
 
@@ -998,6 +1038,22 @@ def bring_tools(name):
     shutil.copytree(f"{ROOT}/tools", tree, ignore=shutil.ignore_patterns("__pycache__"))
 
 
+def take_plugs(book, routers):
+    """Use the plugs of these routers from now on, if they are those of the run."""
+    if not book["bench"]:
+        sys.exit("this run has its routers in QEMU: --new begins another one")
+    for s in SITES:
+        if any(routers[s][k] != book["routers"][s][k] for k in ("wan", "lan", "unit")):
+            sys.exit(f"router {s} is not the one of this run: --new begins another one, and erases both routers")
+        if bool(routers[s].get("off")) != bool(routers[s].get("on")):
+            sys.exit(f"router {s}: a plug needs a command for both, off and on")
+    for s in SITES:
+        for k in ("off", "on"):
+            book["routers"][s].pop(k, None)
+            if routers[s].get(k):
+                book["routers"][s][k] = routers[s][k]
+
+
 def start(args):
     if is_running(args.name):
         sys.exit(f"it runs already: tools/soak status --name {args.name}")
@@ -1007,9 +1063,10 @@ def start(args):
     book = load(args.name)
     if args.new or not book:
         prepare(args.name, args)
-    elif args.routers:
-        sys.exit("this run has its routers already: --new begins another one, and erases them")
     else:
+        if args.routers:
+            with open(args.routers) as f:
+                take_plugs(book, json.load(f))
         book |= {k: v for k in ("every", "mbit", "hours") if (v := getattr(args, k)) != DEFAULTS[k]}
         save(book)
     bring_tools(args.name)
