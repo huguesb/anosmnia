@@ -65,8 +65,9 @@
 //!
 //! State that must survive can be handed to the kernel with [`save`]. After
 //! three failures without a stable minute in between it is discarded, since it
-//! may be what makes the service fail. It does not outlast a restart of the
-//! router.
+//! may be what makes the service fail. It outlasts a restart of the
+//! router only if the service table names a place on the disk, and is then never
+//! discarded for the timestamps of the tunnels.
 //!
 //! Messages it had already sent are still delivered: `Ok` from [`send`] keeps
 //! its meaning, and dropping them would not protect a receiver, which may have
