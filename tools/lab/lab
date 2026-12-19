@@ -1,0 +1,198 @@
+#!/usr/bin/env python3
+"""Simulated two-site network for the router OS.
+
+  lab up [--no-standin a|b]...   build it; a site without a stand-in waits for QEMU
+  lab down                       stop everything and remove the namespaces
+  lab status                     nodes, leases, tunnels and active faults
+  lab info                       addresses, public keys and QEMU arguments, as JSON
+  lab exec NODE CMD...           run a command as you inside a node (--root: as root)
+  lab peer a|b PUBLIC-KEY        tell the hub the key of a router that made its own
+  lab check                      fail if the captures show a forbidden packet
+  lab test [SCENARIO...]         build a lab, run the scenarios, remove it (--list)
+
+  lab fault netem SEGMENT SETTINGS...   loss 10%, delay 50ms, reorder 25%, duplicate 5%
+  lab fault link SEGMENT up|down        SEGMENT: wan-a wan-b lan-a lan-b core
+  lab fault address a|b|both            the ISP assigns new addresses
+  lab fault dhcp a|b ok|silent|refuse
+  lab fault hub up|down                 lab fault hub-dns up|down
+  lab fault hub-address ADDRESS         the hub moves, and its public name follows
+  lab fault dns off|intercept|blind     forged answers to queries sent to the internet
+  lab fault mtu SIZE|off [blackhole]    a smaller path MTU, with or without ICMP errors
+  lab fault clear                       remove every fault
+
+  lab hw status                  who uses the routers' WAN segment
+  lab hw run [--tftp DIR] [--wait SEC] [--timeout SEC] [--root] -- CMD...
+                                 move the interface into a namespace, serve DHCP and
+                                 TFTP there as 10.77.0.1, run CMD in it, put it back
+  lab hw lock [...] -- CMD...    exclusive use without moving it or serving anything
+  lab hw restore                 recover after a run that was killed
+
+--name NAME before the command selects another lab, so several can run at once.
+Everything needs root and uses sudo. QEMU runs in the node "sw", which holds the
+bridges and the TAP devices: lab exec sw qemu-system-arm ...
+"""
+
+import argparse
+import json
+import os
+import signal
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+
+import hw
+import scenarios
+from net import load, run
+from topology import NODES, SITES, Lab
+
+
+def me():
+    return int(os.environ.get("SUDO_UID", 0)), int(os.environ.get("SUDO_GID", 0))
+
+
+def as_user(root=False):
+    """A command prefix that returns to the user who called sudo."""
+    uid, gid = me()
+    if root or uid == 0:
+        return []
+    import pwd
+    home = pwd.getpwuid(uid)
+    return ["setpriv", f"--reuid={uid}", f"--regid={gid}", "--init-groups",
+            "env", f"HOME={home.pw_dir}", f"USER={home.pw_name}", f"LOGNAME={home.pw_name}"]
+
+
+def fault(lab, args):
+    def usage():
+        sys.exit("unknown fault or arguments: see tools/lab/lab --help")
+
+    lab.need()
+    match args:
+        case ["netem", segment, *settings] if settings:
+            lab.netem(segment, [w for s in settings for w in s.split()])
+        case ["link", segment, ("up" | "down") as to]:
+            lab.link(segment, to == "up")
+        case ["address", ("a" | "b" | "both") as site]:
+            lab.change_address(*(SITES if site == "both" else site))
+        case ["dhcp", ("a" | "b") as site, ("ok" | "silent" | "refuse") as mode]:
+            lab.dhcp(site, mode)
+        case ["hub", ("up" | "down") as to]:
+            lab.hub_link(to == "up")
+        case ["hub-dns", ("up" | "down") as to]:
+            lab.state(hub_dns=to == "up")
+        case ["hub-address", address]:
+            lab.hub_address(address)
+        case ["dns", ("off" | "intercept" | "blind") as mode]:
+            lab.forge(mode)
+        case ["mtu", "off"]:
+            lab.apply_isp_rules(mtu=0)
+        case ["mtu", size] if size.isdigit():
+            lab.apply_isp_rules(mtu=int(size))
+        case ["mtu", size, "blackhole"] if size.isdigit():
+            lab.apply_isp_rules(mtu=int(size), blackhole=True)
+        case ["clear"]:
+            lab.clear()
+        case _:
+            usage()
+
+
+def info(lab):
+    lab.need()
+    out = load(f"{lab.dir}/info.json")
+    for site in SITES:
+        out["sites"][site]["qemu"] = " ".join(
+            f"-netdev tap,id={side},ifname=tap-{side}-{site},script=no,downscript=no "
+            f"-device virtio-net-device,netdev={side}" for side in ("wan", "lan"))
+    print(json.dumps(out, indent=2))
+
+
+def status(lab):
+    if not lab.running():
+        print("down")
+        return
+    state = load(f"{lab.dir}/state.json")
+    print(f"up, {len(lab.running())} of {len(NODES)} nodes")
+    for site in SITES:
+        print(f"site {site}: assigned {state['address'][site]}, DHCP {state['dhcp'][site]}, "
+              f"router {load(f'{lab.dir}/router-{site}.json', 'not a stand-in')}")
+    print(f"hub DNS {'on' if state['hub_dns'] else 'off'}, forged DNS {state['forge']}")
+    print(lab.exec("hub", "wg", "show", "wg0", "endpoints").strip())
+
+
+def main():
+    p = argparse.ArgumentParser(prog="lab", usage="lab [--name NAME] COMMAND ...", add_help=False)
+    p.add_argument("--name", default="omlab")
+    p.add_argument("-h", "--help", action="store_true")
+    p.add_argument("command", nargs="?")
+    p.add_argument("rest", nargs=argparse.REMAINDER)
+    args = p.parse_args()
+    lab, rest = Lab(args.name), args.rest
+    if args.help or args.command in (None, "help"):
+        print(__doc__)
+        return 0
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", sys.executable, os.path.realpath(__file__), *sys.argv[1:]])
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that cleanup runs
+
+    match args.command:
+        case "up":
+            up = argparse.ArgumentParser(prog="lab up")
+            up.add_argument("--no-standin", action="append", choices=SITES, default=[])
+            up.add_argument("--hubd")
+            o = up.parse_args(rest)
+            lab.up([s for s in SITES if s not in o.no_standin], me()[0], o.hubd)
+        case "down":
+            lab.down()
+        case "status":
+            status(lab)
+        case "info":
+            info(lab)
+        case "exec" if rest:
+            root = rest[0] == "--root"
+            node, *command = rest[root:]
+            lab.need()
+            os.execvp("ip", ["ip", "netns", "exec", lab.ns(node), *as_user(root), *command])
+        case "peer" if len(rest) == 2 and rest[0] in SITES:
+            lab.need()
+            lab.set_peer(*rest)
+        case "check":
+            lab.need()
+            found = lab.violations()
+            print("\n".join(found) or "no violations")
+            return 1 if found else 0
+        case "test":
+            t = argparse.ArgumentParser(prog="lab test")
+            t.add_argument("scenario", nargs="*")
+            t.add_argument("--list", action="store_true")
+            t.add_argument("--hubd")
+            o = t.parse_args(rest)
+            return scenarios.main(lab, o)
+        case "fault":
+            fault(lab, rest)
+        case "hw" if rest == ["status"]:
+            hw.status()
+        case "hw" if rest == ["restore"]:
+            hw.take_lock(0, "restore\n")
+            hw.restore()
+        case "hw" if rest and rest[0] in ("run", "lock"):
+            h = argparse.ArgumentParser(prog=f"lab hw {rest[0]}")
+            h.add_argument("--tftp")
+            h.add_argument("--wait", type=float, default=0)
+            h.add_argument("--timeout", type=float, default=600)
+            h.add_argument("--root", action="store_true")
+            h.add_argument("cmd", nargs="+")
+            o = h.parse_args(rest[1:])
+            return hw.session(o.cmd, o.tftp, rest[0] == "lock", o.wait, o.timeout, as_user(o.root))
+        case _:
+            print(__doc__, file=sys.stderr)
+            return 2
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except RuntimeError as e:
+        sys.exit(f"lab: {e}")
+    except KeyboardInterrupt:
+        sys.exit(130)
