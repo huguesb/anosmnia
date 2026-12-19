@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
-use simulator::Simulator;
+use simulator::{RATE, Simulator, wait_until};
 
 const EXAMPLE: &str = include_str!("../../../crates/config/example.toml");
 
@@ -59,6 +59,7 @@ impl Bench {
             ("OMNIA_ROUTER", router.address.to_string()),
             ("OMNIA_ROUTER_KEY", config::Key(router_key).to_string()),
             ("OMNIA_KEY", path("admin")),
+            ("OMNIACTL_TEST_RATE", RATE.to_string()),
         ];
         Self {
             dir,
@@ -103,6 +104,11 @@ impl Bench {
         let status = self.good(&["status"]);
         assert!(status.contains(text), "{text}: {status}");
     }
+}
+
+/// Waits until the router has given up on a config.
+fn returns_to(b: &Bench, generation: &str) {
+    wait_until(|| b.run(&["status"]).1.contains(generation));
 }
 
 struct Files {
@@ -160,10 +166,9 @@ fn a_config_that_cuts_off_the_admin_is_taken_back() {
     let away = b.config("10.1.0.1/24", "10.1.0.2/24");
     b.fails(
         &["config", "apply", "--seconds", "10", &away],
-        "returns to generation 1",
+        "to generation 1: ",
     );
-    std::thread::sleep(Duration::from_millis(500));
-    b.status_has("generation 1\n");
+    returns_to(&b, "generation 1\n");
     assert!(b.good(&["config", "get"]).contains("10.1.0.1/24"));
 }
 
@@ -182,8 +187,7 @@ fn a_config_that_breaks_the_hub_tunnel_needs_permission() {
         &["config", "apply", "--seconds", "10", &bare],
         "worked before the change but not now: hub",
     );
-    std::thread::sleep(Duration::from_millis(500));
-    b.status_has("generation 1\n");
+    returns_to(&b, "generation 1\n");
     b.good(&["config", "apply", "--allow-loss", &bare]);
     b.status_has("generation 2\n");
 }
@@ -196,11 +200,11 @@ fn a_power_cut_during_the_trial_returns_to_the_stored_config() {
     let apply = std::thread::spawn(move || {
         tool(&["config", "apply", "--seconds", "60", &away], &environment)
     });
-    std::thread::sleep(Duration::from_millis(1500));
+    b.router.wait_trial();
     b.router.power_cut();
     let (ok, text) = apply.join().unwrap();
     assert!(
-        !ok && text.contains("already returned to the old config"),
+        !ok && text.contains("already returned to generation 1"),
         "{text}"
     );
     b.status_has("generation 1\n");
@@ -317,7 +321,7 @@ fn a_hanging_image_is_left_after_one_try() {
     let b = Bench::new();
     let image = b.image("hang", "1.1.0");
     // The restart is only visible once the uptime falls behind.
-    std::thread::sleep(Duration::from_secs(4));
+    std::thread::sleep(Duration::from_secs(4) / RATE);
     b.fails(
         &["flash", &image],
         "the old one is back (last reset: watchdog)",
@@ -330,7 +334,7 @@ fn a_hanging_image_is_left_after_one_try() {
 fn an_image_that_breaks_the_hub_tunnel_is_not_confirmed() {
     let b = Bench::new();
     let image = b.image("lame", "1.1.0");
-    b.fails(&["flash", "--wait", "4", &image], "not now: hub");
+    b.fails(&["flash", "--wait", "10", &image], "not now: hub");
     b.status_has("1.1.0 in slot B, ON TRIAL");
     let new = b.config("43200", "3600");
     b.fails(&["config", "apply", &new], "confirm it first");

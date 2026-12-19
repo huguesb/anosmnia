@@ -81,6 +81,10 @@ class Failed(Exception):
     pass
 
 
+class Late(Failed):
+    """Something took too long. In QEMU, a busy host can be the reason."""
+
+
 def check(condition, message):
     if not condition:
         raise Failed(message)
@@ -145,6 +149,14 @@ class Machine:
         end = time.monotonic() + timeout
         while uptime(self.log()) < seconds:
             check(time.monotonic() < end, f"uptime {seconds} s not reached")
+            check(self.process.poll() is None, "QEMU ended early")
+            time.sleep(0.1)
+
+    def wait_failures(self, count, timeout):
+        """Wait until every faulty service has failed so many times."""
+        end = time.monotonic() + timeout
+        while missing := [n for n in FAILURES if self.log().count(f"service {n} failed") < count]:
+            check(time.monotonic() < end, f"fewer than {count} failures of {', '.join(missing)}")
             check(self.process.poll() is None, "QEMU ended early")
             time.sleep(0.1)
 
@@ -219,9 +231,7 @@ def check_isolation(log, late_limit_us, min_failures):
     # Each failure is reported as expected, with doubling delays.
     for name, reason in FAILURES.items():
         found = re.findall(rf"service {name} failed: (.*)", log)
-        # Hanging takes a second of CPU time to be noticed.
-        enough = min_failures // 2 if "hung" in reason else min_failures
-        check(len(found) >= enough, f"{name}: only {len(found)} failures")
+        check(len(found) >= min_failures, f"{name}: only {len(found)} failures")
         wrong = [f for f in found if not f.startswith(reason)]
         check(not wrong, f"{name}: unexpected {wrong[:1]}")
         delays = [int(d) for d in re.findall(rf"service {name} restarts in (\d+) ms", log)]
@@ -234,13 +244,15 @@ def check_isolation(log, late_limit_us, min_failures):
     for i, (_, wakes, _) in enumerate(reports):
         check(int(wakes) == 100 * (i + 1), f"ticker: missed wakes at {wakes}")
     worst = max(int(late) for _, _, late in reports)
-    check(worst <= late_limit_us, f"ticker: {worst} us late")
+    if worst > late_limit_us:
+        raise Late(f"ticker: {worst} us late")
 
     # So did a service that had used much of its budget.
     reports = re.findall(r"\] burst: worst_late_us=(\d+)", log)
     check(len(reports) >= uptime(log) // 2, f"burst: {len(reports)} reports")
     burst = max(map(int, reports))
-    check(burst <= late_limit_us, f"burst: {burst} us late")
+    if burst > late_limit_us:
+        raise Late(f"burst: {burst} us late")
     return f"{uptime(log):.0f} s, ticker at most {worst} us late, burst {burst} us"
 
 
@@ -251,12 +263,12 @@ def isolation(name, cores):
         m.wait_log(f"packets are handled by {handler}", 10)
         m.wait_uptime(1, 10)
         m.check_echo("at the start")
-        flood = m.count(b"\x88\xb7", 2) / 2
+        flood = m.count(b"\x88\xb7", 1)
         check(FLOOD_RATE * 0.5 < flood < FLOOD_RATE * 1.1, f"service sends {flood}/s")
 
         m.link.setblocking(False)
         sent = 0
-        end = time.monotonic() + 4
+        end = time.monotonic() + 2
         while time.monotonic() < end:
             # Every other frame is one that no service wants.
             kind = b"\x88\xb5" if sent % 2 else b"\x08\x07"
@@ -279,8 +291,7 @@ def isolation(name, cores):
                     m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" b"\x88\xb6" + bytes(1400))
             lost += m.ping(2000 + i) is None
         check(lost == 0, f"{lost} of 200 frames lost to those for another service")
-        # "Hung" takes a second of CPU time, for which several services compete.
-        m.wait_uptime(18, 40)
+        m.wait_failures(4, 40)
         # Generous, because the host may delay QEMU itself.
         result = check_isolation(m.log(), 50_000, 4)
         return f"{result}; flood of {sent}, then echo in {rtt:.0f} us"
@@ -290,10 +301,11 @@ def short_frames(name, cores):
     """A service that sends less than an Ethernet header, or nothing at all."""
     with Machine(name, cores=cores, net=True) as m:
         m.wait_log("packets are handled by", 10)
-        m.wait_uptime(1, 10)
+        m.wait_uptime(0.3, 10)
         m.check_echo("before")
         m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" b"\x88\xb5" b"short" + bytes(60))
-        m.wait_uptime(4, 10)
+        # Time for some 1000 such frames, far more than a queue or a ring holds.
+        m.wait_uptime(uptime(m.log()) + 1.5, 10)
         m.drain()
         after = [m.ping(1 + i) for i in range(20)]
         check(None not in after, f"{after.count(None)} of 20 frames lost afterwards")
@@ -313,20 +325,22 @@ def stuck_line(name, cores):
                 m.other.recv(2048)  # until then the device must keep sending
         m.wait_log("interrupt is stuck, polling instead", 5)
         rtt = m.check_echo("while a line is stuck")
-        m.wait_uptime(8, 30)
+        m.wait_failures(3, 30)
+        m.wait_uptime(3.1, 30)
         return f"{check_isolation(m.log(), 50_000, 3)}; echo in {rtt:.0f} us"
 
 
 def link_down(name, cores):
     """Frames sent to a device without a link must not use up the buffers."""
     with Machine(name, cores=cores, net=True) as m:
-        m.wait_uptime(1, 10)
+        m.wait_uptime(0.3, 10)
         m.set_link(False)
         m.wait_log("net1: link down", 5)
-        m.wait_uptime(5, 20)  # net-flood sends enough to fill any ring
+        # net-flood sends 1000 frames per second, which fills any ring.
+        m.wait_uptime(uptime(m.log()) + 1.5, 20)
         rtt = m.check_echo("while net1 is down")
         m.set_link(True)
-        end = time.monotonic() + 5  # The kernel looks once a second.
+        end = time.monotonic() + 5
         while m.log().count("net1: link up") < 2:
             check(time.monotonic() < end, "link did not come back")
             time.sleep(0.05)
@@ -452,21 +466,27 @@ CASES = {
 }
 
 
-# These take longer than ten seconds. Started first, so that none runs alone.
-LONG = ["timing", "timing-one-core", "isolation", "isolation-one-core"]
+# These take about a minute. Started first, so that none runs alone.
+LONG = ["timing", "timing-one-core"]
 CASES = {c: CASES[c] for c in [*LONG, *(c for c in CASES if c not in LONG)]}
 
 
 HARDWARE_CASES = ["isolation", *(f"kernel-{f}" for f in KERNEL_FAULTS), "watchdog"]
 
 
-def run(case, round_, router):
+def run(case, round_, router, retry=False):
+    """Returns whether it passed, or None if it was late and is worth another try."""
     name = case if round_ == 0 else f"{case}.{round_}"
     if router:
         name = f"hw-{router}-{name}"
     start = time.monotonic()
     try:
         ok, text = True, hardware(router, case, name) if router else CASES[case](name)
+    except Late as e:
+        if router or retry:
+            ok, text = False, f"{e} (see target/test-kernel/{name}.log)"
+        else:
+            ok, text = None, f"{e}; again when nothing else runs"
     except (Failed, subprocess.TimeoutExpired) as e:
         ok, text = False, f"{e} (see target/test-kernel/{name}.log)"
     return ok, text, time.monotonic() - start
@@ -492,15 +512,24 @@ def main():
         subprocess.run([f"{ROOT}/tools/build", "omnia" if router else "virt", "selftest"], check=True)
     os.makedirs(LOGS, exist_ok=True)
 
-    failed = 0
+    failed, late = 0, []
+
+    def report(job, result):
+        nonlocal failed
+        ok, text, seconds = result
+        if ok is None:
+            late.append(job)
+        failed += ok is False
+        print(f"{'ok    ' if ok else 'late  ' if ok is None else 'FAILED'} {seconds:5.1f} s  {job[0]}: {text}", flush=True)
+
     jobs = [(c, r) for r in range(args.repeat) for c in args.cases or cases]
-    parallel = 1 if router else max(1, os.cpu_count() // 4)
+    parallel = 1 if router else max(1, os.cpu_count() // 2)
     with concurrent.futures.ThreadPoolExecutor(parallel) as pool:
-        futures = {pool.submit(run, *job, router): job[0] for job in jobs}
+        futures = {pool.submit(run, *job, router): job for job in jobs}
         for future in concurrent.futures.as_completed(futures):
-            ok, text, seconds = future.result()
-            failed += not ok
-            print(f"{'ok    ' if ok else 'FAILED'} {seconds:5.1f} s  {futures[future]}: {text}", flush=True)
+            report(futures[future], future.result())
+    for job in late:
+        report(job, run(*job, router, retry=True))
     if router:
         subprocess.run([f"{ROOT}/tools/hwboot", router, "--reset-only"], stderr=subprocess.DEVNULL)
     print(f"{len(jobs) - failed} of {len(jobs)} passed")

@@ -14,12 +14,18 @@ use crate::random::{self, Seeder};
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
 use abi::image::STACK_TOP;
 use abi::{
-    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, MAX_RUN_MS, REASON_LEN, ServiceState,
-    ServiceStatus, sys,
+    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, REASON_LEN, ServiceState, ServiceStatus, sys,
 };
 use arch_armv7::{cpu, mmu};
 use core::fmt::Write;
 
+/// The most CPU time between two waits. The tests have services that hang, and
+/// use much less so that they can run often.
+const MAX_RUN_US: u32 = if cfg!(feature = "selftest") {
+    200_000
+} else {
+    abi::MAX_RUN_MS * 1000
+};
 /// Budgets are granted anew at this interval.
 const PERIOD_US: u64 = 100_000;
 /// Most that a system call costs its caller for the housekeeping it leads to.
@@ -515,7 +521,7 @@ impl Kernel {
                     event = now;
                 }
                 State::Failed(until) => event = event.min(until),
-                State::Ready if p.run > MAX_RUN_MS * 1000 => {
+                State::Ready if p.run > MAX_RUN_US => {
                     p.fail(Failure::Hung, now);
                     event = now;
                 }

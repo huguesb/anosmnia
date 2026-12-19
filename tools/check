@@ -6,8 +6,8 @@
   tools/check --router a|b   also the kernel tests on a real router
   tools/check --times    show how long each step usually takes
 
-Host tests and builds for the router run at the same time. After a failure no new
-step is started. Output of a step is in target/check/. Every
+Host tests, the builds for the router and the tests in QEMU run at the same time.
+After a failure no new step is started. Output of a step is in target/check/. Every
 time is added to ~/.local/state/omnia/devloop.tsv, and a step that takes much
 longer than usual is pointed out: the edit and test cycle must stay fast.
 """
@@ -150,26 +150,36 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     host = host_packages()
-    services = {"SERVICE_DIR": f"{ROOT}/target/services", "BUILD_TIME": "0"}
-    on_host = [
-        ("format", ["cargo", "fmt", "--all", "--", "--check"]),
-        ("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT]),
-        ("host tests", ["tools/check", "--host-tests"]),
-        ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"]),
-    ]
-    # In this order: every build replaces the services in target/services.
-    for_router = [
-        ("lint loader omnia", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia", *STRICT]),
-        ("lint loader omnia, writing", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia,write", *STRICT]),
-        ("lint loader virt", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "virt,write", *STRICT]),
-        ("build omnia", ["tools/build", "omnia"]),
-        ("lint kernel omnia", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "omnia", *STRICT], services),
-        ("lint services", ["cargo", "clippy", *(f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")),
-                           *ARM, *STRICT], services),
-        ("build virt", ["tools/build", "virt"]),
-        ("lint kernel virt", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "virt", *STRICT], services),
-        [[("kernel tests, short", ["tools/test-kernel", "--short"])],
-         [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]],
+    # The time of the build is part of the image, so with the real one nothing would stay as it is.
+    built = subprocess.run(["git", "log", "-1", "--format=%ct"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+
+    def build(name):
+        return f"build {name}", ["tools/build", *name.split()], {"BUILD_TIME": built}
+
+    def lint(name, platform, *options):
+        """In the folder of a build, whose lock it would only wait for elsewhere."""
+        folder = f"{ROOT}/target/{platform}"
+        env = {"CARGO_TARGET_DIR": folder, "SERVICE_DIR": f"{folder}/services", "BUILD_TIME": built}
+        return f"lint {name}", ["cargo", "clippy", *options, *ARM, *STRICT], env
+
+    programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")]
+    # Each lane that builds has a folder of its own in target/, or they would wait for each other.
+    lanes = [
+        [("format", ["cargo", "fmt", "--all", "--", "--check"]),
+         ("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT]),
+         ("host tests", ["tools/check", "--host-tests"]),
+         ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
+        [lint("loader omnia", "loader", "-p", "loader", "--features", "omnia"),
+         lint("loader omnia, writing", "loader", "-p", "loader", "--features", "omnia,write"),
+         lint("loader virt", "loader", "-p", "loader", "--features", "virt,write")],
+        [build("omnia"),
+         lint("kernel omnia", "omnia", "-p", "kernel", "--features", "omnia"),
+         lint("services", "omnia", *programs)],
+        [build("virt"),
+         [[lint("kernel virt", "virt", "-p", "kernel", "--features", "virt")],
+          [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]]],
+        [build("virt selftest"),
+         ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
     ]
     # Alone, because they measure time and speed.
     alone = []
@@ -181,7 +191,7 @@ def main():
         alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))
     start = time.monotonic()
     run = Run(usual, commit)
-    run.lane([[on_host, for_router], *alone])
+    run.lane([lanes, *alone])
     good = run.good
     print(f"{'all good' if good else 'FAILED'} after {time.monotonic() - start:.1f} s")
     sys.exit(not good)

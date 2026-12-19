@@ -3,7 +3,7 @@
 
   tools/test-loader [CASE...] [--points N] [--no-build]
 
-Builds the loader with signing keys made for this run, a small test system in
+Builds the loader with signing keys made by the first run, a small test system in
 several versions, and complete disks with host/mkdisk. The cases:
 
   drivers     disktest writes to and reads from a virtio disk and an eMMC card
@@ -48,6 +48,7 @@ import limit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 WORK = f"{ROOT}/target/test-loader"
+KEYS = f"{ROOT}/target/test-keys"
 BLOCK = 512
 # As in crates/layout and host/mkdisk.
 AREA = 262144
@@ -77,16 +78,20 @@ def run(*command, env=None):
 
 
 class Images:
-    """Signing keys and signed images, made for one run of the tests."""
+    """Signing keys, and signed images made for one run of the tests."""
 
     def __init__(self, build):
         self.dir = f"{WORK}/images"
         shutil.rmtree(self.dir, ignore_errors=True)
         os.makedirs(self.dir)
         run("cargo", "build", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "omniactl", "-p", "mkdisk")
+        # The loader contains them: with others it would have to be built again.
+        os.makedirs(KEYS, exist_ok=True)
         self.keys = {}
         for name in ("one", "two", "wrong"):
-            self.keys[name] = run(f"{ROOT}/target/debug/omniactl", "keygen", "signing", f"{self.dir}/{name}.key")
+            path = f"{KEYS}/{name}.key"
+            make = ("pubkey",) if os.path.exists(path) else ("keygen", "signing")
+            self.keys[name] = run(f"{ROOT}/target/debug/omniactl", *make, path)
         trusted = f"{self.keys['one']},{self.keys['two']}"
         run(f"{ROOT}/tools/build-loader", "virt", env={"IMAGE_KEYS": trusted})
         if build:
@@ -101,7 +106,7 @@ class Images:
             f.write(payload)
         out = source + ".img"
         run(f"{ROOT}/target/debug/omniactl", "image", "sign", "--platform", platform,
-            "--version", version, "--signing-key", f"{self.dir}/{key}.key", source, out)
+            "--version", version, "--signing-key", f"{KEYS}/{key}.key", source, out)
         os.unlink(source)
         return out
 

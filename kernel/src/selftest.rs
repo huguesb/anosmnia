@@ -7,7 +7,7 @@ use core::arch::asm;
 use core::hint::black_box;
 
 /// Uptime at which the failure happens.
-const WHEN_US: u64 = 1_500_000;
+const WHEN_US: u64 = 300_000;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Fault {

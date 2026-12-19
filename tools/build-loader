@@ -16,11 +16,13 @@ if [ "$p" = virt ] || [ -n "${DISK_WRITE:-}" ]; then features+=",write"; fi
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
+# Its own folder, so that other builds do not have to wait.
+export CARGO_TARGET_DIR=target/loader
 cargo build --release -p loader --target "$target" --features "$features"
 programs="loader testsystem ramboot disktest"
 [[ "$features" != *write* ]] || programs+=" writetest"
 for name in $programs; do
-  cp "target/$target/release/$name" "target/$name-$p.elf"
+  cp "$CARGO_TARGET_DIR/$target/release/$name" "target/$name-$p.elf"
   "$objcopy" -O binary "target/$name-$p.elf" "target/$name-$p.bin"
   stat -c '%n %s bytes' "target/$name-$p.bin"
 done

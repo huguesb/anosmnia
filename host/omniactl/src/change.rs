@@ -1,6 +1,6 @@
 //! Changes that are confirmed only once the router is seen to work again.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use admin::{Health, MAX_DATA, Refusal, Request, Status};
 use config::{Config, Document, MAX_DOCUMENT};
@@ -9,6 +9,7 @@ use store::BLOCK;
 
 use crate::Result;
 use crate::client::{Client, Refused, Target};
+use crate::time::{self, Stopwatch};
 
 /// The outcome is certain, so there is no point in trying again.
 #[derive(Debug)]
@@ -57,7 +58,7 @@ pub fn apply(
     let hash = *document.last_chunk().ok_or("empty document")?;
     client.send_config(base, document)?;
 
-    let started = Instant::now();
+    let started = Stopwatch::start();
     let limit = match client.apply(seconds) {
         Ok(limit) => limit,
         Err(e) if e.is::<Refused>() => return Err(e),
@@ -85,10 +86,14 @@ pub fn apply(
                 return Ok(());
             }
             Ok(Some(waiting)) => last = waiting,
+            // The router's time can end during an attempt. The reason is known already.
+            Err(e) if e.is::<Final>() => {
+                return Err(format!("not confirmed, and {e}: {last}").into());
+            }
             Err(e) if is_final(&e) => return Err(e),
             Err(e) => last = e.to_string(),
         }
-        std::thread::sleep(PAUSE);
+        time::sleep(PAUSE);
     }
     Err(format!("not confirmed, so the router returns to generation {base}: {last}").into())
 }
@@ -107,7 +112,8 @@ fn confirm(
         if status.config.generation == base + 1 {
             return Ok(None);
         }
-        return Err(Final("the router has already returned to the old config".into()).into());
+        let text = format!("the router has already returned to generation {base}");
+        return Err(Final(text).into());
     };
     if trial.lost != Health::default() && !allow_loss {
         return Ok(Some(Refusal::Unhealthy(trial.lost).to_string()));
@@ -135,10 +141,10 @@ pub fn flash(target: &Target, image: &[u8], allow_older: bool, limit: Duration) 
     let _ = client.done(&Request::Reboot); // the answer may get lost
     drop(client);
 
-    let started = Instant::now();
+    let started = Stopwatch::start();
     let mut last = String::from("the router did not come back");
     while started.elapsed() < limit {
-        std::thread::sleep(PAUSE);
+        time::sleep(PAUSE);
         match confirm_system(target, &before, started) {
             Ok(None) => return Ok(()),
             Ok(Some(waiting)) => last = waiting,
@@ -149,7 +155,7 @@ pub fn flash(target: &Target, image: &[u8], allow_older: bool, limit: Duration) 
     Err(format!("not confirmed, so the old system will return: {last}").into())
 }
 
-fn confirm_system(target: &Target, before: &Status, since: Instant) -> Result<Option<String>> {
+fn confirm_system(target: &Target, before: &Status, since: Stopwatch) -> Result<Option<String>> {
     let mut client = Client::connect(target)?;
     let status = client.status()?;
     if status.slot == before.slot {

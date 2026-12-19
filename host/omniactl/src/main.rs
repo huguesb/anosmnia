@@ -6,6 +6,7 @@ mod client;
 mod files;
 mod keys;
 mod show;
+mod time;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};

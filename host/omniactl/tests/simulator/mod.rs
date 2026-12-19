@@ -62,8 +62,21 @@ pub struct Shared {
     stop: bool,
     /// Payloads of the images that were started.
     pub started: Vec<String>,
+    /// How many configs were put to the test.
+    trials: usize,
     /// The original LAN address: with any other, the test cannot reach us.
     home: config::Net,
+}
+
+/// How many times faster time passes here, and in omniactl.
+pub const RATE: u32 = 10;
+
+pub fn wait_until(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(10), "waited too long");
+        std::thread::sleep(Duration::from_millis(2));
+    }
 }
 
 pub struct Simulator {
@@ -92,6 +105,7 @@ impl Simulator {
             power_cut: false,
             stop: false,
             started: Vec::new(),
+            trials: 0,
             home: Document::parse(document).unwrap().config.lan.address,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -106,14 +120,27 @@ impl Simulator {
         }
     }
 
+    /// Returns once the router has restarted because of the time that passed.
     pub fn skip(&self, time: Duration) {
-        self.shared.lock().unwrap().skip += time;
-        std::thread::sleep(Duration::from_millis(200));
+        self.restart(|shared| shared.skip += time);
     }
 
     pub fn power_cut(&self) {
-        self.shared.lock().unwrap().power_cut = true;
-        std::thread::sleep(Duration::from_millis(200));
+        self.restart(|shared| shared.power_cut = true);
+    }
+
+    fn restart(&self, cause: impl FnOnce(&mut Shared)) {
+        let before = {
+            let mut shared = self.shared.lock().unwrap();
+            cause(&mut shared);
+            shared.started.len()
+        };
+        wait_until(|| self.shared.lock().unwrap().started.len() > before);
+    }
+
+    /// Waits until a config is on trial for the first time.
+    pub fn wait_trial(&self) {
+        wait_until(|| self.shared.lock().unwrap().trials > 0);
     }
 
     pub fn started(&self) -> Vec<String> {
@@ -211,7 +238,7 @@ impl Router for Kernel {
             version: self.version,
             slot: self.slot,
             system_on_trial: false,
-            uptime_secs: self.born.elapsed().as_secs() as u32,
+            uptime_secs: (self.born.elapsed() * RATE).as_secs() as u32,
             last_reset: self.last_reset.try_into().unwrap(),
             config: ConfigStatus {
                 generation: 0,
@@ -267,6 +294,7 @@ impl Router for Kernel {
     }
     fn apply(&mut self, document: &Document<'_>, _bytes: &[u8]) -> Result<(), Failed> {
         self.config = document.config.clone();
+        self.shared().trials += 1;
         Ok(())
     }
     fn store(&mut self, document: &[u8]) -> Result<(), Failed> {
@@ -337,7 +365,7 @@ fn run(listener: TcpListener, secret: [u8; 32], shared: Arc<Mutex<Shared>>) {
         memory.started.push(name.clone());
         if name == "hang" {
             drop(memory);
-            std::thread::sleep(Duration::from_millis(300));
+            std::thread::sleep(Duration::from_secs(3) / RATE);
             last_reset = "watchdog";
             continue;
         }
@@ -368,7 +396,7 @@ fn serve(
 ) -> &'static str {
     let born = kernel.born;
     let shared = kernel.shared.clone();
-    let clock = || (born.elapsed() + shared.lock().unwrap().skip).as_millis() as u64;
+    let clock = || (born.elapsed() * RATE + shared.lock().unwrap().skip).as_millis() as u64;
     let random = |out: &mut [u8]| getrandom::fill(out).unwrap();
     let secure = NoiseListener::new(SecretKey::from_bytes(secret), random);
     let mut server: Box<Server<_, 4>> = Box::new(Server::new(clock(), secure, trial));

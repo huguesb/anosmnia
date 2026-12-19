@@ -30,6 +30,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = os.environ.get("TEST_ROUTER") or f"t{zlib.crc32(ROOT.encode()) % 10000}"
 OUT = f"{ROOT}/target/test-router/{NAME}"
 LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
+BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
 WEB = "192.0.2.80"
 HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
@@ -145,13 +146,13 @@ def build(site, info):
     key = f"{OUT}/{site}.key"
     with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(sh("sudo", "cat", f"/run/omnia-lab/{NAME}/{site}.key").stdout)
-    env = os.environ | {"CONFIG": file, "TUNNEL_KEY": key, "ADMIN_KEY": f"{OUT}/{site}.identity"}
+    env = os.environ | {"BUILD_DIR": BUILD, "CONFIG": file, "TUNNEL_KEY": key, "ADMIN_KEY": f"{OUT}/{site}.identity"}
     with open(f"{ROOT}/target/test-router/lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # they share the build directory
         done = sh(f"{ROOT}/tools/build", "virt", env=env)
         if done.returncode:
             sys.exit(done.stderr)
-        shutil.copy(f"{ROOT}/target/kernel-virt.bin", f"{OUT}/{site}.bin")
+        shutil.copy(f"{BUILD}/kernel-virt.bin", f"{OUT}/{site}.bin")
 
 
 def start(site, info, cores=2):

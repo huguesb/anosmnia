@@ -7,7 +7,11 @@
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
 #   ADMIN_KEY=FILE      the same for the admin protocol
-# Produces target/kernel-<platform>[-selftest].{elf,bin}
+# BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
+# need it, so an image with an old one is only good for tests.
+# Produces target/kernel-<platform>[-selftest].{elf,bin}, or the same in BUILD_DIR.
+# Every variant has a folder of its own there: different ones can be built at the
+# same time, and one that has not changed takes no time.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 usage="usage: tools/build omnia|virt [selftest]"
@@ -28,17 +32,26 @@ esac
 host=$(rustc -vV | sed -n 's/^host: //p')
 objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
 
+out="${BUILD_DIR:-$PWD/target}"
+dir="$out/${name#kernel-}"
 # Each service becomes a flat file, which the kernel's service table includes.
-export SERVICE_DIR="$PWD/target/services"
+export SERVICE_DIR="$dir/services"
 mkdir -p "$SERVICE_DIR"
-export BUILD_TIME=$(date +%s)
-: >"$SERVICE_DIR/config.bin"
+export BUILD_TIME="${BUILD_TIME:-$(date +%s)}"
+new=$(umask 077; mktemp -d "$dir/new.XXXXXX")
+trap 'rm -rf "$new"' EXIT
+# Keep a file that is the same, or cargo would build what includes it again.
+put() { cmp -s "$new/$1" "$SERVICE_DIR/$1" || mv "$new/$1" "$SERVICE_DIR/$1"; }
+
+: >"$new/config.bin"
 (umask 077
- if [ -n "${TUNNEL_KEY:-}" ]; then base64 -d "$TUNNEL_KEY"; fi >"$SERVICE_DIR/tunnel.key"
- if [ -n "${ADMIN_KEY:-}" ]; then base64 -d "$ADMIN_KEY"; fi >"$SERVICE_DIR/admin.key")
+ if [ -n "${TUNNEL_KEY:-}" ]; then base64 -d "$TUNNEL_KEY"; fi >"$new/tunnel.key"
+ if [ -n "${ADMIN_KEY:-}" ]; then base64 -d "$ADMIN_KEY"; fi >"$new/admin.key")
 if [ -n "${CONFIG:-}" ]; then
-  cargo run -q --release -p config --example pack -- "$CONFIG" "$SERVICE_DIR/config.bin"
+  cargo run -q --release -p config --example pack -- "$CONFIG" "$new/config.bin"
 fi
+for f in config.bin tunnel.key admin.key; do put $f; done
+export CARGO_TARGET_DIR="$dir"
 # One cargo run for all: it builds them at the same time.
 cargo build --release "${packages[@]/#/-p}" --target "$target"
 for package in "${packages[@]}"; do
@@ -47,11 +60,12 @@ for package in "${packages[@]}"; do
     [ -f "$source" ] || continue
     bin=$(basename "$source" .rs)
     [ "$bin" != main ] || bin=$package
-    "$objcopy" -O binary "target/$target/release/$bin" "$SERVICE_DIR/$bin.bin"
+    "$objcopy" -O binary "$dir/$target/release/$bin" "$new/$bin.bin"
+    put "$bin.bin"
   done
 done
 
 cargo build --release -p kernel --target "$target" --features "$features"
-cp "target/$target/release/kernel" "target/$name.elf"
-"$objcopy" -O binary "target/$name.elf" "target/$name.bin"
-stat -c '%n %s bytes' "target/$name.bin"
+cp "$dir/$target/release/kernel" "$out/$name.elf"
+"$objcopy" -O binary "$out/$name.elf" "$out/$name.bin"
+stat -c '%n %s bytes' "$out/$name.bin"

@@ -68,9 +68,9 @@ def build():
                         'verdict = "accept"\n\n[[firewall.rule]]\nname = "wan-drop"')
     with open(f"{OUT}/a.toml", "w") as f:
         f.write(text)
-    env = os.environ | {"CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "ADMIN_KEY": f"{OUT}/identity.key"}
+    env = os.environ | {"BUILD_DIR": test.BUILD, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "ADMIN_KEY": f"{OUT}/identity.key"}
     subprocess.run([f"{ROOT}/tools/build", "omnia"], env=env, check=True)
-    os.replace(f"{ROOT}/target/kernel-omnia.bin", f"{OUT}/router.bin")
+    os.replace(f"{test.BUILD}/kernel-omnia.bin", f"{OUT}/router.bin")
     return keys
 
 
