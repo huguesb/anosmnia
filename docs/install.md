@@ -2,6 +2,8 @@
 
 Status: carried out once, on 2026-12-19, on the test router on serial line b, with a small test system in slot A. OpenWrt 25.12.6 was freshly installed there. `tools/test-storage` tests updates, rollback, damaged images, rescue and resets during writes on that router. Any other router needs the owner's approval first, and the open points at the end settled.
 
+The steps around it, for replacing a router at a site, are in [migration.md](migration.md).
+
 Block numbers count 512-byte blocks from the start of the eMMC. They hold for OpenWrt's official image; check each router before relying on them.
 
 ## What is there now

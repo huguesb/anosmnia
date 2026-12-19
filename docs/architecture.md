@@ -530,7 +530,7 @@ QEMU limits: the `virt` machine offers the Cortex-A15 but not the A9 ([virt.c](h
 | 9 | A/B boot on hardware | The same on one router, two badly signed slots lead to rescue, and rescue restores the router | 5, 7, 8 |
 | 10 | Second core | Packet path on core 1; throughput and latency compared with one core | 5, 6 |
 | 11 | Two-site trial | Both routers on a bench with a test hub run for an agreed period with no resets or leaks | 6, 7, 9, 10 |
-| 12 | Production | One site is moved, then the other, with an OpenWrt router ready as a spare | 11 |
+| 12 | Production | One site is moved, then the other, with an OpenWrt router ready as a spare ([migration.md](migration.md)) | 11 |
 
 **In parallel.** Milestones 1 and 3 can start together, and the crates in 3 are independent of each other. After 4, milestones 5, 6 and 7 can proceed separately. Milestone 8 needs only 1 and 3. The Omnia eMMC driver, needed for 9, can be written alongside 5. `hubd` and `omniactl` are ordinary host programs and depend only on the shared crates.
 
