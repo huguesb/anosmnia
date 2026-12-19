@@ -58,6 +58,7 @@ Owner requirement: trouble in one service must not take down another. A panic, a
 | `dns` | LAN resolver | Names fail briefly; restarted |
 | `tunnel` | WireGuard handshakes, peer lookup | Established sessions keep passing traffic until they expire; restarted |
 | `admin` | Status, config, updates | Routing unaffected; restarted |
+| `telemetry` | Sends numbers to a server (section 9.6) | Numbers are missing; restarted |
 
 ```mermaid
 flowchart TB
@@ -683,6 +684,55 @@ The attacks of section 9.4 on the hardware, with the attacker in the LAN. Both r
 | packets as fast as its adapter takes them | in the LAN | 1 of 10 | loses the connection |
 
 The last row is as expected: nothing helps the LAN against that, and the way through the hub stays open.
+
+### 9.6 Telemetry
+
+The service `telemetry` sends numbers about the router to a [VictoriaMetrics](https://docs.victoriametrics.com/victoriametrics/) server: `POST /api/v1/import/prometheus`, in the Prometheus text format, every 15 seconds. `GET /metrics` and `omniactl metrics` show the same text. It is off until the config has a section for it:
+
+```toml
+[telemetry]
+server = "10.1.0.40:8428"
+# path = "/api/v1/import/prometheus"
+# interval_secs = 15          # 5 to 3600
+# hosts = 0                   # LAN hosts with series of their own, at most 64
+labels = [{ name = "site", value = "a" }]
+```
+
+**A failure domain of its own.** The service has fixed memory, no heap, and 5 ms of CPU time in each 100 ms, which is what is left of the 90 ms that may be promised. It can read numbers and send TCP packets from its own ports to one port of one address, and nothing else: no keys, no log, no changes. Nobody waits for it, and nobody receives messages from it. If it hangs or panics, only the numbers are missing.
+
+**Sending.** One connection for each sample, which is closed afterwards. A sample is made when it is sent. If the server does not answer within 10 seconds, or before the next sample is due, the connection is dropped and the sample with it. Nothing is queued, so an absent server costs a few packets per interval. Counters go on counting meanwhile, so rates over a gap are still right; only the detail is lost. The log says when sending begins to fail and when it works again, not each time. Of the answer, only the status in the first line is read.
+
+**Time.** Samples have no timestamp, since the router does not know the time. The server uses the time of arrival.
+
+**Where it may go.** The server must be in the LAN, in a network of the other site, or in one of the hub's. `omniactl` and the router refuse any other address. Networks behind a tunnel are routed into that tunnel even while it is down, so nothing falls back to the WAN.
+
+**What plain HTTP means.** There is no TLS and no password in the first version. Inside the tunnels the text is encrypted up to the hub or the other router. In a LAN, whoever can listen on the way can read it, and whoever can answer in the server's place can swallow it; anyone who reaches the server can also send it false numbers in our name. The text has no keys, addresses or names, except with `hosts`. So it is good for watching, and no decision should rest on it alone. A password would have to be kept like a preshared key (section 6.1.2), as the config must not contain secrets. That can follow if a server needs it.
+
+**What is sent.** Some 150 series. All names begin with `omnia_`, units are seconds and bytes, and what only grows ends in `_total`:
+
+| About | Series |
+|---|---|
+| CPU | Seconds of core 0 for each service, for the tunnels' cipher and idle; of core 1 idle. The rest of core 0 is the kernel, the rest of core 1 the packet path |
+| Memory | What each service has; heap in use of `admin`, the only one with a heap; free packet buffers |
+| Disk | Blocks read and written, flushes, errors, state |
+| Ports | For WAN and LAN: bytes, packets, errors, and frames dropped for want of a buffer; link speed of each socket |
+| Packet path | Connections in the table, and dropped packets for each reason |
+| Tunnels | For hub and site: up or not, age of the session, bytes |
+| WAN | Whether there is an address, how often it has changed, end of the lease |
+| DNS | Queries by result, questions asked of each kind of server, whether the hub is used |
+| LAN | Leases, blocked hosts |
+| System | Uptime, version and slot, config generation, trials, restarts of each service, temperature |
+| Itself | Samples that arrived, and that did not |
+
+- **Cost.** Nothing is counted for each packet that was not counted before. The Ethernet controllers count by themselves. CPU time is measured where a core goes to sleep and wakes up, not at each packet; so the cipher's share of core 1 is not known, only that of core 0.
+- **One source.** The kernel's numbers are `abi::COUNTERS`, which the status shows too. One function in the crate `telemetry` turns them into text, for the service and for `GET /metrics`.
+- **After a restart** counters begin at zero, which Prometheus's functions expect. Those of a service do so when only that service restarts.
+- **Dropped as "no address".** Packets that arrive on the WAN before the ISP has given an address used to count as spoofed, since no route led back to anyone. This was the case for some two seconds after each start, while the other site kept sending. They are still dropped, but have the reason that applies.
+- **Temperature.** The chip has a sensor, which U-Boot starts when it sets up the memory. The kernel only reads its register, and leaves the series out if the sensor does not say that its value is valid. **[assumption]**: to be compared on a router; QEMU has none.
+
+**LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Fixed hosts come first, then those with the most traffic, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
+
+**Config schema.** This section is the first new field since schema 1, so it makes schema 2. Without it a router sends nothing, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out.
 
 ## 10. Storage, boot and rollback
 
