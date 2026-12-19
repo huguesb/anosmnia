@@ -85,6 +85,7 @@ class PowerCuts:
         self.simulate = simulate
         self.plug = switch
         self.last_output = 0
+        self.starts = 0  # seen while we last waited for it
         self.lan = Lan()
         self.root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.log = open(f"{images.dir}/power.log", "wb")
@@ -153,7 +154,7 @@ class PowerCuts:
             self.remark(f"during the start: {line.strip()}")
         if resets > 1:
             self.remark(f"it started {resets} times before it ran")
-        self.up_since, self.down_since = time.monotonic(), None
+        self.up_since, self.down_since, self.starts = time.monotonic(), None, resets
         self.con.seen = b""  # this restart has been noticed
 
     def remark(self, text):
@@ -286,11 +287,16 @@ class PowerCuts:
 
     # What must be true afterwards
 
-    def examine(self, cut=False):
-        """The router has just started by itself. `cut` is whether power came back."""
+    def examine(self, cut=False, first=False):
+        """The router has just started by itself. `cut` is whether power came back, and
+        `first` whether it is the first start of this test: then the reason for it is
+        about whatever ran before."""
         version, trial, reset = self.status()
         config = self.read_config()
-        self.check("failure" not in reset, f"the router failed: {reset}")
+        if first:
+            print(f"before this test: {reset}", flush=True)
+        else:
+            self.check("failure" not in reset, f"the router failed: {reset}")
         if cut and not self.simulate and reset != "power on":
             self.remark(f"last reset: {reset}")
         allowed = {self.version, self.new_version}
@@ -459,7 +465,7 @@ class PowerCuts:
         self.con.line("reset")
         self.wait_until_up()
         self.lan.open(self.root)
-        self.examine()
+        self.examine(first=self.starts == 1)
         print("The router starts by itself, without a key pressed. " + ("Resets replace the cuts." if self.simulate else
               f"{cuts} cuts to go, about a minute each. " + "Pull the plug only when asked. " * (not self.plug)
               + "Ctrl-C ends the test."), flush=True)

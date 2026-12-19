@@ -289,7 +289,9 @@ def load(bench, router, seconds):
     root("tc", "qdisc", "replace", "dev", "eth0", "root", "netem", "limit", 50000, "delay", "0.3ms",
          "corrupt", "0.02%", "duplicate", "1%", "reorder", "5%", ns=m.SITE)
     part(5302, seconds / 2)
-    check(not re.search("PANIC|FAULT|stuck", bench.log()), "the router has no complaints")
+    # The reason for the last start is about whatever ran before.
+    log = [line for line in bench.log().splitlines() if "last start:" not in line]
+    check(not re.search("PANIC|FAULT|stuck", "\n".join(log)), "the router has no complaints")
 
 
 def backup(bench, router, seconds):

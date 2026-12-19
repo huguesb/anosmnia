@@ -112,12 +112,23 @@ class Test(powercuts.PowerCuts):
 
     def wait_until_up(self):
         self.up_since, self.con.seen = time.monotonic(), b""
+        self.starts = self.options.get("first_starts", 1)
 
-    def examine(self, cut=False):
+    def examine(self, cut=False, first=False):
         self.examined += cut
-        if self.examined == self.options.get("damage_after"):
-            raise Failed("the config is damaged")
-        return "all of it"
+        return super().examine(cut, first)
+
+    def status(self):
+        """With the reasons for the starts, in the order given."""
+        notes = self.options.get("notes", [])
+        return self.version, False, notes.pop(0) if notes else "power on"
+
+    def read_config(self):
+        damaged = self.examined == self.options.get("damage_after")
+        return self.config[0], "damaged" if damaged else self.config[1]
+
+    def keep_tries(self):
+        pass
 
     def store_config(self):
         self.new_config = None
@@ -175,6 +186,11 @@ def main():
     assert test.count == 3 and not ended, ended
     print("  a plug that only switches on at the third try")
 
+    failure = "a failure after 0 s: panicked at kernel/src/selftest.rs"
+    test, ended, text = run(2, notes=[failure])
+    assert test.count == 2 and not ended and f"before this test: {failure}" in text, ended
+    print("  the router had failed before the test")
+
     print("noticed, and switched on again:")
     for name, wanted, options in (
         ("the plug does not answer", "switch off failed: no route", {"off": "echo no route >&2; exit 1"}),
@@ -182,7 +198,10 @@ def main():
         ("the plug does nothing", "the router still runs", {"off": "true"}),
         ("the power comes back by itself", "though the plug should be off", {"off": "{off}; (sleep 0.05; {on}) &", "seconds": (0.2, 0.3)}),
         ("the router restarts by itself", "stopped or restarted by itself", {"crash": True}),
-        ("a check of the router fails", "the config is damaged", {"damage_after": 2}),
+        ("a check of the router fails", "is not as it was sent", {"damage_after": 2}),
+        ("it has failed after a cut", "the router failed: a failure", {"notes": ["power on", failure]}),
+        ("the same, and also before the test", "the router failed: a failure", {"notes": [failure, failure]}),
+        ("its first start fails, the second works", "the router failed: a failure", {"notes": [failure], "first_starts": 2}),
     ):
         plug.OFF_FOR = options.pop("seconds", FAST["OFF_FOR"])
         test, ended, _ = run(5, **options)
