@@ -684,7 +684,9 @@ This applies only when neither slot holds a correctly signed image. The loader l
 |---|---|
 | Host unit tests | Every protocol crate, with simulated time. Power loss simulated at each write in `store` |
 | Known vectors | Crypto and handshakes; interoperability with an independent WireGuard implementation |
-| Fuzzing | Every parser, plus stateful targets for connection tracking, DNS and the admin session |
+| Fuzzing | Everything that reads what others send or what is on the disk, guided by coverage, against simple models; section 11.1 |
+| Miri and sanitizers | The unsafe code that can run on a PC, the threads, and all host tests; section 11.1 |
+| System calls | In QEMU, services with every right make random calls, beside others that must not notice |
 | QEMU, single router | Boot, W^X faults, storage, A/B logic, panic and reset paths |
 | QEMU network | Two routers, a hub and LAN clients, joined by QEMU [socket networking](https://www.qemu.org/docs/master/system/invocation.html), which needs no host privileges |
 | Hardware | Drivers, coherency, second core, watchdog, throughput, long runs |
@@ -692,6 +694,20 @@ This applies only when neither slot holds a correctly signed image. The loader l
 The network test harness must be able to drop, delay and reorder packets, change either site's WAN address, stop the hub and forge DNS answers. Each failure row in sections 6.3 and 8.2 becomes a test.
 
 QEMU limits: the `virt` machine offers the Cortex-A15 but not the A9 ([virt.c](https://github.com/qemu/qemu/blob/v9.2.0/hw/arm/virt.c)), and it does not model our Ethernet, switch, L2 cache or coherency. Timing in QEMU says nothing about performance. The boot script can be tested with U-Boot's own QEMU build. Hardware tests load kernels into RAM over the serial or network path, so that eMMC stays untouched until milestone 9.
+
+### 11.1 Fuzzing and sanitizers
+
+`tools/fuzz` looks for inputs that break the code or a promise that it makes. The targets are plain functions in `fuzz/src`. They get valid keys, checksums and signatures where needed, so that inputs get past the first check, and compare the result with a simple model where there is one: for example, a packet from the WAN gets inside only if the model remembers what it answers, and after a power cut there is the old record or the new one. The product needs only the stable compiler; the fuzzer has a pinned nightly one.
+
+| When | What | Compiler |
+|---|---|---|
+| `tools/check` | Every target with the inputs kept in `fuzz/seeds`, a few seconds | stable |
+| Before a merge | `tools/fuzz short`, a minute per target | nightly |
+| At night | `tools/fuzz start --hours 8`, and `tools/sanitize` | nightly |
+
+After a longer run `tools/fuzz pack` renews the kept inputs, and `tools/fuzz coverage` shows what no input reaches. Every finding becomes an ordinary test.
+
+`tools/sanitize` runs Miri on the unsafe code of `hal`, `aead` and the Ethernet driver, which works there against a made-up controller, AddressSanitizer on all host tests and kept inputs, and ThreadSanitizer on the code with threads. Neither reaches page tables, caches, exceptions, the drivers of the disk and of QEMU, the NEON code, or the loader: that code only runs in QEMU and on the router. The checks of the pointers in system calls run on the PC too.
 
 ## 12. Milestones
 

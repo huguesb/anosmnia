@@ -4,7 +4,8 @@
   tools/sanitize            all of the below
   tools/sanitize miri       run the unsafe code and the threads in an interpreter
                             that knows the rules of the language
-  tools/sanitize asan       all host tests with AddressSanitizer
+  tools/sanitize asan       all host tests, and what tools/fuzz has found so far, with
+                            AddressSanitizer
   tools/sanitize tsan       the tests with threads, with ThreadSanitizer
   tools/sanitize --seeds N  let Miri try N orders of the threads (default 4)
 
@@ -23,6 +24,7 @@ Omnia runs here, against the made-up one in crates/plat-omnia/src/model.rs.
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -36,6 +38,9 @@ OUT = f"{ROOT}/target/sanitize"
 HOST = "x86_64-unknown-linux-gnu"
 # The router has 32-bit addresses, and Miri can run code for such a CPU.
 ARM = "armv7-unknown-linux-gnueabihf"
+# It does not begin with less. The checked programs and their standard libraries are
+# large, and are deleted afterwards.
+ROOM = 5_000_000_000
 # At most two thirds of the machine.
 CORES = max(1, (os.cpu_count() or 1) * 2 // 3)
 
@@ -65,7 +70,7 @@ def cargo(name, *arguments, folder, **env):
     start = time.monotonic()
     env = {"CARGO_TARGET_DIR": f"{OUT}/{folder}", "CARGO_BUILD_JOBS": str(CORES),
            # Enough for the place of an error. More would take gigabytes.
-           "CARGO_PROFILE_DEV_DEBUG": "line-tables-only", **env}
+           "CARGO_PROFILE_DEV_DEBUG": "line-tables-only", "CARGO_INCREMENTAL": "0", **env}
     with open(log, "w") as f:
         good = subprocess.run(["rustup", "run", NIGHTLY, "cargo", *arguments], cwd=ROOT, stdout=f, stderr=f,
                               env={**os.environ, **env}).returncode == 0
@@ -84,16 +89,16 @@ def miri(seeds):
         if threads:
             flags += f" -Zmiri-many-seeds=0..{seeds}"
         name = " ".join(a for a in arguments if not a.startswith("-"))
-        good &= cargo(f"miri {name}", "miri", "test", *arguments, folder="miri", MIRIFLAGS=flags)
+        good &= cargo(f"miri {name}", "miri", "test", *arguments, folder="miri", MIRIFLAGS=flags,
+                      # For the random tests, whose memory Miri watches: a few are enough.
+                      FUZZ_ITERATIONS="200")
     return good
 
 
-def sanitizer(kind, packages, **env):
+def sanitizer(kind, name, *arguments, **env):
     # With a standard library that is checked as well. Tests need to unwind.
-    return cargo(f"{kind} sanitizer", "test", "--tests", "--no-fail-fast", "-Zbuild-std", "--config", 'profile.dev.panic="unwind"', "--target", HOST, *packages,
-                 # It limits the addresses of a program, and the sanitizer needs all of them.
-                 "--", "--skip", "files_that_cannot_be_right_are_not_read", folder=kind,
-                 RUSTFLAGS=f"-Zsanitizer={kind}", **env)
+    return cargo(f"{kind} sanitizer, {name}", "test", "-Zbuild-std", "--config", 'profile.dev.panic="unwind"', "--target", HOST,
+                 *arguments, folder=kind, RUSTFLAGS=f"-Zsanitizer={kind}", **env)
 
 
 def host_packages():
@@ -108,14 +113,25 @@ def main():
     args = parser.parse_args()
     what = args.what or ["miri", "asan", "tsan"]
     os.nice(10)
+    os.makedirs(OUT, exist_ok=True)
+    if shutil.disk_usage(OUT).free < ROOM:
+        sys.exit(f"less than 5 GB are free for {OUT}")
     good = True
-    if "miri" in what:
-        good &= miri(args.seeds)
-    if "asan" in what:
-        # Memory that is given away on purpose is not an error.
-        good &= sanitizer("address", host_packages(), ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=1")
-    if "tsan" in what:
-        good &= sanitizer("thread", [a for p in THREADS for a in ("-p", p)])
+    try:
+        if "miri" in what:
+            good &= miri(args.seeds)
+        if "asan" in what:
+            # Memory that is given away on purpose is not an error.
+            options = {"ASAN_OPTIONS": "detect_leaks=0:detect_stack_use_after_return=1"}
+            good &= sanitizer("address", "host tests", "--tests", "--no-fail-fast", *host_packages(),
+                              # It limits the addresses of a program, and the sanitizer needs all of them.
+                              "--", "--skip", "files_that_cannot_be_right_are_not_read", **options)
+            good &= sanitizer("address", "inputs of the fuzzer", "--manifest-path", "fuzz/Cargo.toml", "--test", "corpus", **options)
+        if "tsan" in what:
+            good &= sanitizer("thread", "threads", "--tests", "--no-fail-fast", *(a for p in THREADS for a in ("-p", p)))
+    finally:
+        for folder in ("miri", "address", "thread"):
+            shutil.rmtree(f"{OUT}/{folder}", ignore_errors=True)
     sys.exit(not good)
 
 
