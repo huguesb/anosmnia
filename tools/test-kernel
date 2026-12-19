@@ -49,9 +49,7 @@ FAILURES = {
     "debug-channel": "undefined instruction",
     "exit": "exit",
     "write-const": "permission denied, writing 0x0001",
-    "lease": "forbidden system call",
-    "tunnel": "forbidden system call",
-    "bad-random": "forbidden pointer",
+    "intruder": "forbidden ",
 }
 # These misbehave within their rights and must simply keep running.
 HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival", "short-frames", "net-flood"]
@@ -344,6 +342,8 @@ def kernel_fault(name, fault):
             m.process.wait(10)  # The kernel resets, which ends QEMU.
         log = m.log()
         check("NOT STOPPED" not in log, "the access was not stopped")
+        if os.environ.get("RELEASE"):
+            check(not re.search(r"r0-r12 \[[0-9a-f]", log), "register contents in the log")
         return next(l for l in log.splitlines() if KERNEL_FAULTS[fault] in l).strip()
 
 

@@ -159,6 +159,8 @@ extern "C" fn kernel_fault(frame: &Frame, kind: u32) -> ! {
     } else {
         ""
     };
+    // They may hold parts of keys, so only development builds show them.
+    let registers = cfg!(feature = "dev").then_some(frame.r);
     log::emergency(format_args!(
         "KERNEL FAULT on core {}: {what}{fault}\r\n  \
          pc={:#010x} lr={:#010x} sp={:#010x} cpsr={:#010x}\r\n  r0-r12 {:08x?}",
@@ -167,7 +169,7 @@ extern "C" fn kernel_fault(frame: &Frame, kind: u32) -> ! {
         frame.lr,
         frame.sp,
         frame.cpsr,
-        frame.r
+        registers.as_ref().map_or(&[][..], |r| &r[..]),
     ));
     platform::reset()
 }
