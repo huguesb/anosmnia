@@ -154,7 +154,5 @@ pub const SERVICES: &[Service] = &[
         25,
         &[Port::Send(NET_FLOOD), Port::Send(NET_FLOOD + 1)],
     ),
-    faulty("lease", 26, &[]),
-    faulty("tunnel", 27, &[]),
-    faulty("bad-random", 28, &[]),
+    faulty("intruder", 26, &[]),
 ];

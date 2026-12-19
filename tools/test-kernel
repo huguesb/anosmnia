@@ -288,7 +288,7 @@ def short_frames(name, cores):
     with Machine(name, cores=cores, net=True) as m:
         m.wait_log("packets are handled by", 10)
         m.wait_uptime(1, 10)
-        check(m.ping(0) is not None, "no echo before")
+        m.check_echo("before")
         m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" b"\x88\xb5" b"short" + bytes(60))
         m.wait_uptime(4, 10)
         m.drain()

@@ -166,7 +166,7 @@ pub const QUEUE_STORAGE: usize = {
 
 /// CPU time a process gets before it is the turn of the next, in microseconds.
 /// Short enough for everyone to have a turn within `abi::MAX_DELAY_MS`.
-pub const TURN_US: u32 = 150;
+pub const TURN_US: u32 = 120;
 
 const _: () = check();
 
