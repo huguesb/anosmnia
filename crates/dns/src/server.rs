@@ -1,0 +1,640 @@
+//! The server: answers what it can, and tracks queries to other servers.
+
+use crate::cache::Cache;
+use crate::health::Health;
+use crate::local::{self, Host, Names};
+use crate::route::{Network, Route, route};
+use crate::wire::{
+    Answer, Asker, BadQuery, CLASS_IN, MAX_MESSAGE, Query, Question, Response, Writer, flag, qtype,
+    rcode,
+};
+use crate::{PUBLIC_RESOLVERS, wire};
+use core::net::Ipv4Addr;
+use core::ops::RangeInclusive;
+
+/// Time for another server to answer.
+const TIMEOUT: u64 = 2000;
+/// Attempts for names that can also go to public resolvers: enough to find
+/// out that the hub is down and then try two others.
+const DEFAULT_ATTEMPTS: u8 = 5;
+/// Attempts for names that only one server knows.
+const SINGLE_ATTEMPTS: u8 = 2;
+const BOOTSTRAP_ATTEMPTS: u8 = 3;
+
+/// Queries to other servers at one time, each with its own port.
+pub const MAX_PENDING: usize = 128;
+/// Slots that clients cannot fill: one probe, and one lookup of the hub's name
+/// at each public resolver.
+const RESERVED: usize = 1 + PUBLIC_RESOLVERS.len();
+/// Clients waiting for answers, and how many of those one address can be.
+const MAX_WAITERS: usize = 256;
+const MAX_WAITERS_PER_CLIENT: usize = 32;
+
+/// Source ports of queries to other servers.
+pub const UPSTREAM_PORTS: RangeInclusive<u16> = FIRST_PORT..=FIRST_PORT + PORT_MASK;
+const FIRST_PORT: u16 = 0x4000;
+const PORT_MASK: u16 = 0x7fff;
+
+const DNSSEC_OK: u8 = 1;
+const CHECKING_DISABLED: u8 = 2;
+
+/// Names in the config are dotted, without a final dot.
+#[derive(Clone, Copy, Debug)]
+pub struct Config<'a> {
+    pub suffix: &'a str,
+    /// The LAN, for the reverse zone.
+    pub network: Network,
+    pub hosts: &'a [Host<'a>],
+    pub peer: Option<Peer<'a>>,
+    /// DNS server of the hub, inside its tunnel.
+    pub hub: Ipv4Addr,
+    /// Public name of the hub.
+    pub hub_name: &'a str,
+    /// Suffixes that must never go to a public resolver.
+    pub hub_only: &'a [&'a str],
+}
+
+/// The other site.
+#[derive(Clone, Copy, Debug)]
+pub struct Peer<'a> {
+    pub suffix: &'a str,
+    pub network: Network,
+    pub server: Ipv4Addr,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    Lan,
+    /// The site tunnel. Such clients only get answers for our own names,
+    /// which makes forwarding loops impossible.
+    Peer,
+}
+
+/// Where a query came from and its answer goes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Client {
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub tcp: bool,
+    pub origin: Origin,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Destination {
+    Client(Client),
+    /// Port 53 of another server, from `local_port`. With `tcp` set, on a new
+    /// connection that is closed after one answer.
+    Upstream {
+        server: Ipv4Addr,
+        local_port: u16,
+        tcp: bool,
+    },
+}
+
+/// What the server needs from its surroundings.
+pub trait Io {
+    /// Sends a message. May fail silently, as any message can be lost.
+    fn send(&mut self, to: Destination, message: &[u8]);
+    /// An unpredictable number.
+    fn random(&mut self) -> u32;
+    /// The result of [`Server::resolve_hub`]; `None` if no resolver knew it.
+    fn hub_address(&mut self, address: Option<Ipv4Addr>);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Clients(Route),
+    Probe,
+    Bootstrap,
+}
+
+/// A query to another server.
+struct Pending {
+    question: Question,
+    /// DNSSEC flags, which also distinguish answers in the cache.
+    variant: u8,
+    purpose: Purpose,
+    server: Ipv4Addr,
+    id: u16,
+    port: u16,
+    tcp: bool,
+    attempts: u8,
+    sent_ms: u64,
+    deadline_ms: u64,
+}
+
+/// A client waiting for a pending query.
+struct Waiter {
+    pending: usize,
+    client: Client,
+    asker: Asker,
+}
+
+/// The DNS server. It is large, about 100 KiB, so it belongs in static memory.
+///
+/// Nothing needs to survive a restart: the cache refills, the hub is probed
+/// again, and the DHCP server supplies the names of its clients again.
+pub struct Server<'a> {
+    config: &'a Config<'a>,
+    cache: Cache<'a>,
+    names: Names,
+    health: Health,
+    pending: [Option<Pending>; MAX_PENDING],
+    waiters: [Option<Waiter>; MAX_WAITERS],
+    /// Which public resolver to use.
+    public: usize,
+}
+
+impl<'a> Server<'a> {
+    /// `cache` is the memory for cached answers. 256 KiB hold several hundred.
+    pub fn new(config: &'a Config<'a>, cache: &'a mut [u8], now_ms: u64) -> Self {
+        Self {
+            config,
+            cache: Cache::new(cache),
+            names: Names::new(),
+            health: Health::new(now_ms),
+            pending: [const { None }; MAX_PENDING],
+            waiters: [const { None }; MAX_WAITERS],
+            public: 0,
+        }
+    }
+
+    pub fn hub_is_up(&self) -> bool {
+        self.health.is_up()
+    }
+
+    /// Sets the name a DHCP client has for its address; an empty name removes
+    /// it. Returns false if the name is not a valid label, the address is not
+    /// on the LAN, or there is no more room.
+    pub fn set_name(&mut self, address: Ipv4Addr, name: &str) -> bool {
+        self.config.network.contains(address) && self.names.set(address, name)
+    }
+
+    /// Removes all names set with [`Self::set_name`].
+    pub fn clear_names(&mut self) {
+        self.names.clear();
+    }
+
+    /// When `poll` must be called next.
+    pub fn deadline(&self) -> u64 {
+        let probe = if self.is_pending(Purpose::Probe) {
+            u64::MAX
+        } else {
+            self.health.next_probe_ms()
+        };
+        self.pending
+            .iter()
+            .flatten()
+            .map(|p| p.deadline_ms)
+            .fold(probe, u64::min)
+    }
+
+    /// Looks up the hub's name at all public resolvers at once, whether the
+    /// hub is up or not, because its tunnel cannot start without the address.
+    /// The result goes to [`Io::hub_address`].
+    pub fn resolve_hub(&mut self, now_ms: u64, io: &mut impl Io) {
+        if self.is_pending(Purpose::Bootstrap) {
+            return;
+        }
+        let Some(question) = Question::new(self.config.hub_name, qtype::A) else {
+            io.hub_address(None);
+            return;
+        };
+        for server in PUBLIC_RESOLVERS {
+            self.start_internal(now_ms, question, Purpose::Bootstrap, server, io);
+        }
+    }
+
+    /// Handles a query received on the LAN or from the site tunnel.
+    pub fn receive_query(&mut self, now_ms: u64, client: Client, message: &[u8], io: &mut impl Io) {
+        let to = Destination::Client(client);
+        let query = match Query::parse(message) {
+            Ok(query) => query,
+            Err(BadQuery::Ignore) => return,
+            Err(BadQuery::Reject { id, flags, rcode }) => {
+                let flags = flags & (flag::OPCODE | flag::RECURSION_DESIRED);
+                let mut header = [0; wire::HEADER_LEN];
+                let mut w = Writer::new(&mut header);
+                if w.u16(id).is_some() && w.u16(flag::RESPONSE | flags | rcode).is_some() {
+                    io.send(to, &header);
+                }
+                return;
+            }
+        };
+        let question = &query.question;
+        let asker = Asker {
+            id: query.id,
+            flags: query.flags,
+            case: query.case,
+            edns: query.edns,
+            tcp: client.tcp,
+        };
+        let mut variant = 0;
+        if query.edns.is_some_and(|e| e.dnssec) {
+            variant |= DNSSEC_OK;
+        }
+        if query.flags & flag::CHECKING_DISABLED != 0 {
+            variant |= CHECKING_DISABLED;
+        }
+
+        let mut response = Response::new();
+        let route = route(self.config, question);
+        // Zone transfers, and types that are not for questions.
+        let unsupported = matches!(question.qtype(), 0 | qtype::OPT | 128..=254);
+        if let Some(code) = query.error {
+            response.set_empty(question, code);
+        } else if unsupported || question.class() != CLASS_IN {
+            response.set_empty(question, rcode::REFUSED);
+        } else if route == Route::Local {
+            local::answer(self.config, &self.names, question, &mut response);
+        } else if client.origin == Origin::Peer {
+            response.set_empty(question, rcode::REFUSED);
+        } else if let Some((len, code)) =
+            self.cache.get(now_ms, question, variant, &mut response.buf)
+        {
+            response.set_answer(len, code, false);
+        } else {
+            match self.forward(now_ms, client, asker, question, variant, route, io) {
+                Ok(()) => return,
+                Err(code) => response.set_empty(question, code),
+            }
+        }
+        response.send(question, &asker, |m| io.send(to, m));
+    }
+
+    /// Lets the client wait for an answer from another server.
+    #[allow(clippy::too_many_arguments)]
+    fn forward(
+        &mut self,
+        now_ms: u64,
+        client: Client,
+        asker: Asker,
+        question: &Question,
+        variant: u8,
+        route: Route,
+        io: &mut impl Io,
+    ) -> Result<(), u16> {
+        let purpose = Purpose::Clients(route);
+        let same = self.pending.iter().position(|p| {
+            p.as_ref().is_some_and(|p| {
+                p.purpose == purpose && p.variant == variant && p.question == *question
+            })
+        });
+        let waiting = self.waiters.iter().flatten();
+        let (mut count, mut repeated) = (0usize, false);
+        for w in waiting.filter(|w| w.client.address == client.address) {
+            count = count.saturating_add(1);
+            repeated |= Some(w.pending) == same && w.client == client && w.asker.id == asker.id;
+        }
+        if repeated {
+            return Ok(());
+        }
+        if count >= MAX_WAITERS_PER_CLIENT {
+            return Err(rcode::REFUSED);
+        }
+        let server = self.server_for(purpose).ok_or(rcode::SERVER_FAILURE)?;
+        let waiter = self
+            .waiters
+            .iter_mut()
+            .find(|w| w.is_none())
+            .ok_or(rcode::SERVER_FAILURE)?;
+        let shared = MAX_PENDING.saturating_sub(RESERVED);
+        let i = same
+            .or_else(|| self.pending.iter().take(shared).position(Option::is_none))
+            .ok_or(rcode::SERVER_FAILURE)?;
+        *waiter = Some(Waiter {
+            pending: i,
+            client,
+            asker,
+        });
+        if same.is_none() {
+            self.start(i, *question, variant, purpose, server);
+            self.transmit(i, now_ms, io);
+        }
+        Ok(())
+    }
+
+    /// Handles a message that arrived on `local_port` from port 53 of
+    /// `server`. Answers that were not asked for are ignored.
+    pub fn receive_answer(
+        &mut self,
+        now_ms: u64,
+        server: Ipv4Addr,
+        local_port: u16,
+        tcp: bool,
+        message: &[u8],
+        io: &mut impl Io,
+    ) {
+        let expected = |p: &&Pending| p.server == server && p.port == local_port && p.tcp == tcp;
+        let Some((i, p)) = self
+            .pending
+            .iter()
+            .enumerate()
+            .find_map(|(i, p)| Some((i, p.as_ref().filter(expected)?)))
+        else {
+            return;
+        };
+        let mut response = Response::new();
+        let Some(buf) = response.buf.get_mut(..message.len()) else {
+            return;
+        };
+        buf.copy_from_slice(message);
+        let Some(answer) = Answer::parse(buf, p.id, &p.question) else {
+            return;
+        };
+        if answer.len > MAX_MESSAGE {
+            return;
+        }
+        let from_hub = server == self.config.hub;
+        if from_hub && p.purpose != Purpose::Probe {
+            self.health.answered(now_ms);
+        }
+        let route = match p.purpose {
+            Purpose::Clients(route) => route,
+            Purpose::Probe => {
+                let sent_ms = p.sent_ms;
+                self.release(i);
+                // A refusal still shows a working server, which may just not
+                // like this question.
+                if answer.rcode == rcode::SERVER_FAILURE {
+                    self.hub_failed(sent_ms, now_ms);
+                } else if self.health.probe_answered(now_ms) {
+                    self.cache.discard_public();
+                }
+                return;
+            }
+            Purpose::Bootstrap => {
+                self.release(i);
+                self.bootstrap_result(answer.address.map(Ipv4Addr::from), io);
+                return;
+            }
+        };
+        let public = route == Route::Default && !from_hub;
+        let failure = matches!(answer.rcode, rcode::SERVER_FAILURE | rcode::REFUSED);
+        if public && failure && p.attempts < DEFAULT_ATTEMPTS {
+            self.public = self.public.wrapping_add(1);
+            self.transmit(i, now_ms, io);
+            return;
+        }
+        response.set_answer(answer.len, answer.rcode, answer.truncated);
+        if answer.truncated && !tcp {
+            // The answer is about as much too large for clients on UDP, which
+            // will come back on TCP. For those already there, use it as well.
+            self.respond(i, &mut response, io, |w| !w.client.tcp);
+            if self.waiters.iter().flatten().any(|w| w.pending == i) {
+                if let Some(Some(p)) = self.pending.get_mut(i) {
+                    p.tcp = true;
+                }
+                self.transmit(i, now_ms, io);
+            } else {
+                self.release(i);
+            }
+            return;
+        }
+        // After the hub has recovered, public answers are not wanted any more.
+        if answer.lifetime > 0
+            && !(public && self.health.is_up())
+            && let Some(message) = response.buf.get(..answer.len)
+        {
+            self.cache.insert(
+                now_ms,
+                &p.question,
+                p.variant,
+                message,
+                answer.rcode,
+                answer.lifetime,
+                public,
+            );
+        }
+        self.respond(i, &mut response, io, |_| true);
+        self.release(i);
+    }
+
+    /// Does everything that is due.
+    pub fn poll(&mut self, now_ms: u64, io: &mut impl Io) {
+        for i in 0..MAX_PENDING {
+            if let Some(Some(p)) = self.pending.get(i)
+                && p.deadline_ms <= now_ms
+            {
+                self.timed_out(i, now_ms, io);
+            }
+        }
+        if self.health.next_probe_ms() <= now_ms && !self.is_pending(Purpose::Probe) {
+            // Any server can answer this from its cache, if not by itself.
+            match Question::new("", qtype::NS) {
+                Some(q) => self.start_internal(now_ms, q, Purpose::Probe, self.config.hub, io),
+                None => self.health.delay_probe(now_ms),
+            }
+        }
+    }
+
+    fn timed_out(&mut self, i: usize, now_ms: u64, io: &mut impl Io) {
+        let Some(Some(p)) = self.pending.get(i) else {
+            return;
+        };
+        let (purpose, attempts, sent_ms) = (p.purpose, p.attempts, p.sent_ms);
+        let from_hub = p.server == self.config.hub;
+        // A server without TCP is not down.
+        if from_hub && !p.tcp && (purpose == Purpose::Probe || self.health.is_up()) {
+            self.hub_failed(sent_ms, now_ms);
+        }
+        let allowed = match purpose {
+            Purpose::Probe => {
+                self.release(i);
+                return;
+            }
+            Purpose::Bootstrap => {
+                if attempts < BOOTSTRAP_ATTEMPTS {
+                    self.transmit(i, now_ms, io);
+                } else {
+                    self.release(i);
+                    self.bootstrap_result(None, io);
+                }
+                return;
+            }
+            Purpose::Clients(Route::Default) => {
+                if !from_hub {
+                    self.public = self.public.wrapping_add(1);
+                }
+                DEFAULT_ATTEMPTS
+            }
+            Purpose::Clients(_) => SINGLE_ATTEMPTS,
+        };
+        if attempts < allowed && self.server_for(purpose).is_some() {
+            self.transmit(i, now_ms, io);
+            return;
+        }
+        let Some(Some(p)) = self.pending.get(i) else {
+            return;
+        };
+        let mut response = Response::new();
+        response.set_empty(&p.question, rcode::SERVER_FAILURE);
+        self.respond(i, &mut response, io, |_| true);
+        self.release(i);
+    }
+
+    /// Counts a failure. If the hub is now down, queries waiting for it are
+    /// due at once, so that they move on.
+    fn hub_failed(&mut self, sent_ms: u64, now_ms: u64) {
+        if self.health.failed(sent_ms, now_ms) {
+            for p in self.pending.iter_mut().flatten() {
+                if p.server == self.config.hub && p.purpose != Purpose::Probe {
+                    p.deadline_ms = now_ms;
+                }
+            }
+        }
+    }
+
+    /// Reports the hub's address, or that nobody knows it once the last
+    /// resolver has failed.
+    fn bootstrap_result(&mut self, address: Option<Ipv4Addr>, io: &mut impl Io) {
+        if address.is_some() {
+            for p in &mut self.pending {
+                if p.as_ref().is_some_and(|p| p.purpose == Purpose::Bootstrap) {
+                    *p = None;
+                }
+            }
+        }
+        if !self.is_pending(Purpose::Bootstrap) {
+            io.hub_address(address);
+        }
+    }
+
+    /// The server to ask next. This is the one place that decides whether a
+    /// name may go to a public resolver.
+    fn server_for(&self, purpose: Purpose) -> Option<Ipv4Addr> {
+        let hub = Some(self.config.hub);
+        match purpose {
+            Purpose::Clients(Route::Default) if self.health.is_up() => hub,
+            Purpose::Clients(Route::Default) => {
+                let i = self.public.checked_rem(PUBLIC_RESOLVERS.len())?;
+                PUBLIC_RESOLVERS.get(i).copied()
+            }
+            Purpose::Clients(Route::HubOnly) => hub.filter(|_| self.health.is_up()),
+            Purpose::Clients(Route::Peer) => self.config.peer.map(|p| p.server),
+            // Local names are never forwarded, and the others have a server
+            // assigned from the start.
+            Purpose::Clients(Route::Local) | Purpose::Probe | Purpose::Bootstrap => None,
+        }
+    }
+
+    fn is_pending(&self, purpose: Purpose) -> bool {
+        self.pending.iter().flatten().any(|p| p.purpose == purpose)
+    }
+
+    fn start_internal(
+        &mut self,
+        now_ms: u64,
+        question: Question,
+        purpose: Purpose,
+        server: Ipv4Addr,
+        io: &mut impl Io,
+    ) {
+        let shared = MAX_PENDING.saturating_sub(RESERVED);
+        // There is one slot for each use, so this always finds one.
+        if let Some(i) = (shared..MAX_PENDING).find(|&i| matches!(self.pending.get(i), Some(None)))
+        {
+            self.start(i, question, 0, purpose, server);
+            self.transmit(i, now_ms, io);
+        }
+    }
+
+    fn start(
+        &mut self,
+        i: usize,
+        question: Question,
+        variant: u8,
+        purpose: Purpose,
+        server: Ipv4Addr,
+    ) {
+        if let Some(slot) = self.pending.get_mut(i) {
+            *slot = Some(Pending {
+                question,
+                variant,
+                purpose,
+                server,
+                id: 0,
+                port: 0,
+                tcp: false,
+                attempts: 0,
+                sent_ms: 0,
+                deadline_ms: 0,
+            });
+        }
+    }
+
+    /// Sends a pending query, for the first time or again. Every attempt has
+    /// its own ID and port, so answers to earlier ones no longer count.
+    fn transmit(&mut self, i: usize, now_ms: u64, io: &mut impl Io) {
+        let [a, b, c, d] = io.random().to_be_bytes();
+        let mut offset = u16::from_be_bytes([a, b]) & PORT_MASK;
+        let port = |offset: u16| FIRST_PORT.saturating_add(offset);
+        for _ in 0..MAX_PENDING {
+            let used = |p: &Pending| p.port == port(offset);
+            if !self.pending.iter().flatten().any(used) {
+                break;
+            }
+            offset = offset.wrapping_add(1) & PORT_MASK;
+        }
+        let purpose = match self.pending.get(i) {
+            Some(Some(p)) => p.purpose,
+            _ => return,
+        };
+        let server = self.server_for(purpose);
+        let Some(Some(p)) = self.pending.get_mut(i) else {
+            return;
+        };
+        p.server = server.unwrap_or(p.server);
+        p.id = u16::from_be_bytes([c, d]);
+        p.port = port(offset);
+        p.attempts = p.attempts.saturating_add(1);
+        p.sent_ms = now_ms;
+        p.deadline_ms = now_ms.saturating_add(TIMEOUT);
+
+        let mut flags = flag::RECURSION_DESIRED;
+        if p.variant & CHECKING_DISABLED != 0 {
+            flags |= flag::CHECKING_DISABLED;
+        }
+        // Header, question and OPT record.
+        let mut buf = [0; 300];
+        let mut w = Writer::new(&mut buf);
+        let written = w
+            .header(p.id, flags, &p.question)
+            .and_then(|()| w.set_u16(10, 1))
+            .and_then(|()| w.opt(0, p.variant & DNSSEC_OK != 0));
+        let len = w.len;
+        let to = Destination::Upstream {
+            server: p.server,
+            local_port: p.port,
+            tcp: p.tcp,
+        };
+        if let (Some(()), Some(message)) = (written, buf.get(..len)) {
+            io.send(to, message);
+        }
+    }
+
+    /// Answers those clients waiting for a query that `choose` selects.
+    fn respond(
+        &mut self,
+        i: usize,
+        response: &mut Response,
+        io: &mut impl Io,
+        choose: impl Fn(&Waiter) -> bool,
+    ) {
+        let Some(Some(p)) = self.pending.get(i) else {
+            return;
+        };
+        for slot in &mut self.waiters {
+            if let Some(w) = slot.take_if(|w| w.pending == i && choose(w)) {
+                let to = Destination::Client(w.client);
+                response.send(&p.question, &w.asker, |m| io.send(to, m));
+            }
+        }
+    }
+
+    fn release(&mut self, i: usize) {
+        if let Some(slot) = self.pending.get_mut(i) {
+            *slot = None;
+        }
+    }
+}

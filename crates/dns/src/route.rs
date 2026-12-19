@@ -1,0 +1,257 @@
+//! Which server is responsible for a name.
+
+use crate::server::Config;
+use crate::wire::{Question, first_label, is_name, parent, qtype};
+use core::net::Ipv4Addr;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Route {
+    Local,
+    Peer,
+    HubOnly,
+    Default,
+}
+
+/// Names with a meaning only inside some private network. They go to the hub,
+/// which knows the names of the VPN, but never to a public resolver.
+const PRIVATE_SUFFIXES: [&str; 19] = [
+    "local",
+    "localhost",
+    "localdomain",
+    "lan",
+    "home",
+    "corp",
+    "internal",
+    "intranet",
+    "private",
+    "home.arpa",
+    "test",
+    "invalid",
+    "onion",
+    // fc00::/7 and fe80::/10.
+    "c.f.ip6.arpa",
+    "d.f.ip6.arpa",
+    "8.e.f.ip6.arpa",
+    "9.e.f.ip6.arpa",
+    "a.e.f.ip6.arpa",
+    "b.e.f.ip6.arpa",
+];
+
+const PRIVATE_NETWORKS: [Network; 6] = [
+    Network::new(Ipv4Addr::new(10, 0, 0, 0), 8),
+    Network::new(Ipv4Addr::new(172, 16, 0, 0), 12),
+    Network::new(Ipv4Addr::new(192, 168, 0, 0), 16),
+    Network::new(Ipv4Addr::new(169, 254, 0, 0), 16),
+    Network::new(Ipv4Addr::new(100, 64, 0, 0), 10),
+    Network::new(Ipv4Addr::new(127, 0, 0, 0), 8),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Network {
+    pub address: Ipv4Addr,
+    pub prefix_len: u8,
+}
+
+impl Network {
+    pub const fn new(address: Ipv4Addr, prefix_len: u8) -> Self {
+        Self {
+            address,
+            prefix_len,
+        }
+    }
+
+    pub fn contains(&self, address: Ipv4Addr) -> bool {
+        let shift = 32u32.saturating_sub(self.prefix_len.into());
+        let differing = self.address.to_bits() ^ address.to_bits();
+        differing.checked_shr(shift).unwrap_or(0) == 0
+    }
+
+    /// Whether a reverse name is at or below the zones of this network.
+    pub(crate) fn covers(&self, name: &Reverse) -> bool {
+        name.octets >= self.zone_octets() && self.contains(name.address)
+    }
+
+    /// Octets in the names of the reverse zones of this network. One that does
+    /// not end at an octet boundary has several zones.
+    pub(crate) fn zone_octets(&self) -> u8 {
+        self.prefix_len.div_ceil(8)
+    }
+}
+
+/// A name under `in-addr.arpa`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Reverse {
+    /// Missing octets are zero.
+    pub address: Ipv4Addr,
+    /// How many octets the name gives.
+    pub octets: u8,
+    /// Whether there are more labels in front, as in `_dns-sd._udp.1.0.0.10`.
+    pub extra: bool,
+}
+
+impl Reverse {
+    pub fn parse(name: &[u8]) -> Option<Self> {
+        // The octets in the order of the name, last one first.
+        let mut last = [None; 4];
+        let mut extra = false;
+        let mut rest = name;
+        while !is_name(rest, "in-addr.arpa") {
+            // Ends at the root, which has no label.
+            let octet = parse_octet(first_label(rest)?);
+            if octet.is_none() {
+                last = [None; 4];
+                extra = true;
+            } else {
+                let [a, b, c, d] = last;
+                extra |= a.is_some();
+                last = [b, c, d, octet];
+            }
+            rest = parent(rest)?;
+        }
+        let [d, c, b, a] = last;
+        let octets = last.iter().flatten().count();
+        Some(Self {
+            address: [a, b, c, d].map(|o| o.unwrap_or(0)).into(),
+            octets: u8::try_from(octets).ok()?,
+            extra,
+        })
+    }
+}
+
+fn parse_octet(label: &[u8]) -> Option<u8> {
+    if label.len() > 1 && label.first() == Some(&b'0') {
+        return None;
+    }
+    let digits = label.iter().all(u8::is_ascii_digit);
+    core::str::from_utf8(label)
+        .ok()
+        .filter(|_| digits)?
+        .parse()
+        .ok()
+}
+
+pub(crate) fn route(config: &Config, question: &Question) -> Route {
+    let name = question.name();
+    let reverse = Reverse::parse(name);
+    if let Some(reverse) = &reverse {
+        if config.network.covers(reverse) {
+            return Route::Local;
+        }
+        if config.peer.is_some_and(|p| p.network.covers(reverse)) {
+            return Route::Peer;
+        }
+        if PRIVATE_NETWORKS.iter().any(|n| n.covers(reverse)) {
+            return Route::HubOnly;
+        }
+    }
+    // The longest suffix comes first.
+    let mut rest = Some(name);
+    while let Some(suffix) = rest {
+        if is_name(suffix, config.suffix) {
+            return Route::Local;
+        }
+        if config.peer.is_some_and(|p| is_name(suffix, p.suffix)) {
+            return Route::Peer;
+        }
+        let is_listed = |list: &[&str]| list.iter().any(|s| is_name(suffix, s));
+        if is_listed(config.hub_only) || is_listed(&PRIVATE_SUFFIXES) {
+            return Route::HubOnly;
+        }
+        rest = parent(suffix);
+    }
+    // A single label is a host name that lacks its suffix, unless the question
+    // is about a top-level domain itself.
+    let single = parent(name).is_some_and(|p| first_label(p).is_none());
+    let about_zone = matches!(
+        question.qtype(),
+        qtype::NS | qtype::SOA | qtype::DS | qtype::DNSKEY
+    );
+    if single && !about_zone {
+        return Route::HubOnly;
+    }
+    Route::Default
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::server::Peer;
+
+    fn network(s: &str, len: u8) -> Network {
+        Network::new(s.parse().unwrap(), len)
+    }
+
+    #[test]
+    fn reverse_names() {
+        let parse = |s: &str| {
+            let r = Reverse::parse(Question::new(s, qtype::PTR).unwrap().name())?;
+            Some((r.address.to_string(), r.octets, r.extra))
+        };
+        let some = |a: &str, n, e| Some((a.to_string(), n, e));
+        assert_eq!(parse("4.3.2.1.in-addr.arpa"), some("1.2.3.4", 4, false));
+        assert_eq!(parse("2.1.IN-ADDR.arpa"), some("1.2.0.0", 2, false));
+        assert_eq!(parse("in-addr.arpa"), some("0.0.0.0", 0, false));
+        assert_eq!(
+            parse("b._dns-sd._udp.3.2.1.in-addr.arpa"),
+            some("1.2.3.0", 3, true)
+        );
+        assert_eq!(parse("9.4.3.2.1.in-addr.arpa"), some("1.2.3.4", 4, true));
+        assert_eq!(parse("04.3.2.1.in-addr.arpa"), some("1.2.3.0", 3, true));
+        assert_eq!(parse("256.1.in-addr.arpa"), some("1.0.0.0", 1, true));
+        assert_eq!(parse("0/25.2.1.in-addr.arpa"), some("1.2.0.0", 2, true));
+        assert_eq!(parse("4.3.2.1.example"), None);
+    }
+
+    #[test]
+    fn routes() {
+        let config = Config {
+            suffix: "a.example.net",
+            network: network("192.168.8.0", 22),
+            hosts: &[],
+            peer: Some(Peer {
+                suffix: "b.example.net",
+                network: network("10.20.0.0", 16),
+                server: "10.20.0.1".parse().unwrap(),
+            }),
+            hub: "10.99.0.1".parse().unwrap(),
+            hub_name: "hub.example.net",
+            hub_only: &["vpn.example.net", "x.a.example.net"],
+        };
+        use Route::{Default, HubOnly, Local, Peer as ToPeer};
+        for (name, kind, want) in [
+            ("nas.a.example.net", qtype::A, Local),
+            ("A.Example.NET", qtype::SOA, Local),
+            ("x.y.a.example.net", qtype::A, Local),
+            ("y.x.a.example.net", qtype::A, HubOnly),
+            ("nas.b.example.net", qtype::A, ToPeer),
+            ("xa.example.net", qtype::A, Default),
+            ("example.net", qtype::A, Default),
+            ("h.vpn.example.net", qtype::A, HubOnly),
+            ("5.11.168.192.in-addr.arpa", qtype::PTR, Local),
+            ("8.168.192.in-addr.arpa", qtype::SOA, Local),
+            ("5.12.168.192.in-addr.arpa", qtype::PTR, HubOnly),
+            ("168.192.in-addr.arpa", qtype::SOA, HubOnly),
+            (
+                "lb._dns-sd._udp.0.8.168.192.in-addr.arpa",
+                qtype::PTR,
+                Local,
+            ),
+            ("1.2.20.10.in-addr.arpa", qtype::PTR, ToPeer),
+            ("20.10.in-addr.arpa", qtype::NS, ToPeer),
+            ("1.2.21.10.in-addr.arpa", qtype::PTR, HubOnly),
+            ("1.0.17.172.in-addr.arpa", qtype::PTR, HubOnly),
+            ("1.0.32.172.in-addr.arpa", qtype::PTR, Default),
+            ("8.8.8.8.in-addr.arpa", qtype::PTR, Default),
+            ("1.0.0.d.f.ip6.arpa", qtype::PTR, HubOnly),
+            ("printer.local", qtype::A, HubOnly),
+            ("nas.lan", qtype::A, HubOnly),
+            ("nas", qtype::A, HubOnly),
+            ("com", qtype::DS, Default),
+            ("", qtype::NS, Default),
+            ("www.example.com", qtype::A, Default),
+        ] {
+            let q = Question::new(name, kind).unwrap();
+            assert_eq!(route(&config, &q), want, "{name}");
+        }
+    }
+}
