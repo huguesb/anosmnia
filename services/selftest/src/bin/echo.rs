@@ -23,6 +23,12 @@ fn main(_env: Env) -> ! {
             if frame.len() < 14 {
                 continue;
             }
+            // On request, try to send what is too short for a frame.
+            if frame[14..].starts_with(b"short") {
+                for len in [0, 1, 13] {
+                    let _ = abi::send(TX, &frame[..len]);
+                }
+            }
             let (dst, rest) = frame.split_at_mut(6);
             dst.swap_with_slice(&mut rest[..6]);
             frames += 1;

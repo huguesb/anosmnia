@@ -233,6 +233,24 @@ def isolation(name, cores):
         return f"{result}; flood of {sent}, then echo in {rtt:.0f} us"
 
 
+def short_frames(name, cores):
+    """A service that sends less than an Ethernet header, or nothing at all."""
+    with Machine(name, cores=cores, net=True) as m:
+        m.wait_log("packets are handled by", 10)
+        m.wait_uptime(1, 10)
+        check(m.ping(0) is not None, "no echo before")
+        m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" b"\x88\xb5" b"short" + bytes(60))
+        m.wait_uptime(4, 10)
+        m.drain()
+        after = [m.ping(1 + i) for i in range(20)]
+        check(None not in after, f"{after.count(None)} of 20 frames lost afterwards")
+        log = m.log()
+        check("KERNEL" not in log and "stuck" not in log, "the kernel was disturbed")
+        for name in HEALTHY:
+            check(f"service {name} failed" not in log, f"{name} failed")
+        return "network still works"
+
+
 def timing(name, cores):
     """Simulated time, in which only the guest's own work causes delays."""
     with Machine(name, "-icount", "shift=2,sleep=off", cores=cores) as m:
@@ -339,6 +357,14 @@ CASES = {
 }
 
 
+# Known to fail; run only when named. The kernel passes frames of any length on
+# to the driver. Move these to CASES once it refuses short ones.
+PENDING = {
+    "short-frames": lambda n: short_frames(n, 2),
+    "short-frames-one-core": lambda n: short_frames(n, 1),
+}
+
+
 HARDWARE_CASES = ["isolation", *(f"kernel-{f}" for f in KERNEL_FAULTS), "watchdog"]
 
 
@@ -347,21 +373,21 @@ def run(case, round_, router):
     if router:
         name = f"hw-{router}-{name}"
     try:
-        return True, hardware(router, case, name) if router else CASES[case](name)
+        return True, hardware(router, case, name) if router else (CASES | PENDING)[case](name)
     except (Failed, subprocess.TimeoutExpired) as e:
         return False, f"{e} (see target/test-kernel/{name}.log)"
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
-    parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(CASES))
+    parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join([*CASES, *PENDING]))
     parser.add_argument("--repeat", type=int, default=1, metavar="N")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--hardware", choices=["a", "b"])
     args = parser.parse_args()
     router = args.hardware
     cases = HARDWARE_CASES if router else list(CASES)
-    unknown = set(args.cases) - set(cases)
+    unknown = set(args.cases) - set(cases) - set(() if router else PENDING)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
     if not args.no_build:
