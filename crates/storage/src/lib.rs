@@ -28,7 +28,8 @@ use core::task::Poll;
 use area::Stored;
 use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
 use layout::Layout;
-use store::{BLOCK, Block, BlockDev, Record, Request, StepDev};
+use store::{ATTEMPTS, BLOCK, Block, BlockDev, Record, Request, StepDev};
+use zeroize::Zeroize;
 
 pub use area::Progress;
 
@@ -88,6 +89,9 @@ pub enum Refusal {
     Image(image::Reject),
     /// Older than the running version.
     Older,
+    /// The version of the running system could not be read, so nobody knows whether
+    /// this one is older.
+    UnknownVersion,
     /// No update has begun.
     NoUpdate,
 }
@@ -220,12 +224,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.leases,
             layout.secrets,
         ];
-        // Much depends on them, so an error must happen three times.
-        let mut look = || Record::copies(&mut disk, layout.secrets);
-        let copies = (0..2).fold(look(), |found, _| match found {
-            Some(0) => look(),
-            _ => found,
-        });
+        let copies = Record::copies(&mut disk, layout.secrets);
         let mut rest = memory;
         let areas = core::array::from_fn(|i| {
             let size = SIZES.get(i).copied().unwrap_or(0);
@@ -235,7 +234,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
         });
         let mut version = |slot| {
             let mut block = [0; BLOCK];
-            disk.read(layout.slot(slot).first, &mut block).ok()?;
+            let first = layout.slot(slot).first;
+            (0..ATTEMPTS).find(|_| disk.read(first, &mut block).is_ok())?;
             Some(Header::parse(&block)?.version)
         };
         let versions = [version(Slot::A), version(Slot::B)];
@@ -276,6 +276,13 @@ impl<'m, D: StepDev> Storage<'m, D> {
     /// What was stored, or what will be. `None` if there is nothing valid.
     pub fn read(&self, area: Area) -> Option<&[u8]> {
         self.areas.get(area as usize)?.data()
+    }
+
+    /// Whether a newer version of this may have been lost, because its copy cannot be
+    /// read. Then an older one is in use.
+    pub fn is_outdated(&self, area: Area) -> bool {
+        let area = self.areas.get(area as usize);
+        area.is_some_and(Stored::is_outdated)
     }
 
     pub fn secrets(&self) -> Secrets {
@@ -419,7 +426,11 @@ impl<'m, D: StepDev> Storage<'m, D> {
         }
         let boot = self.boot.begin_update(started.slot);
         let boot = boot.map_err(|_| Refusal::OnTrial)?;
-        let oldest = self.status().version.filter(|_| !allow_older);
+        let running = self.status().version;
+        if running.is_none() && !allow_older {
+            return Err(Refusal::UnknownVersion);
+        }
+        let oldest = running.filter(|_| !allow_older);
         let slot = self.layout.slot(started.slot.other());
         let install = Install::new::<()>(slot, signed, trust, oldest).map_err(|e| match e {
             image::Error::Rejected(reject) => Refusal::Image(reject),
@@ -508,6 +519,9 @@ impl<'m, D: StepDev> Storage<'m, D> {
             let Poll::Ready(result) = self.dev.poll(block) else {
                 return Some(now_us.saturating_add(POLL_US));
             };
+            if matches!(job, Job::Area(_)) {
+                self.area_block.zeroize(); // it may have been a key
+            }
             self.job = None;
             self.failing = result.is_err();
             if result.is_err() {

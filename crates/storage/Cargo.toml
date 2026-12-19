@@ -14,6 +14,7 @@ fetch = []
 image = { path = "../image" }
 layout = { path = "../layout" }
 store = { path = "../store" }
+zeroize = { version = "1.9", default-features = false }
 
 [dev-dependencies]
 ed25519-dalek = { version = "3", default-features = false }

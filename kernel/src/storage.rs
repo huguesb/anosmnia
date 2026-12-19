@@ -109,7 +109,19 @@ impl Keeper {
                     let trial = if s.trial { ", on trial" } else { "" };
                     log!("version {version} in slot {:?}{trial}", s.slot);
                 }
-                _ => log!("not started from a slot"),
+                (Some(s), None) => log!("slot {:?}, but its version cannot be read", s.slot),
+                (None, _) => log!("not started from a slot"),
+            }
+            for area in [
+                Area::Boot,
+                Area::TimeMark,
+                Area::Config,
+                Area::Leases,
+                Area::Secrets,
+            ] {
+                if storage.is_outdated(area) {
+                    log!("storage: {area:?}: the newest copy may be damaged, using the older one");
+                }
             }
             if !status.writable {
                 log!("storage: this build only reads");
@@ -362,7 +374,7 @@ fn answer(refusal: Refusal) -> UpdateAnswer {
         Refusal::ReadOnly | Refusal::UnknownSlot => UpdateAnswer::Unsupported,
         Refusal::Busy => UpdateAnswer::Wait,
         Refusal::OnTrial => UpdateAnswer::OnTrial,
-        Refusal::Older => UpdateAnswer::Older,
+        Refusal::Older | Refusal::UnknownVersion => UpdateAnswer::Older,
         Refusal::Image(reject) => rejected(reject),
         Refusal::TooLong | Refusal::NoUpdate => UpdateAnswer::WrongLength,
     }

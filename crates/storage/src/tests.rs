@@ -25,6 +25,8 @@ struct Model {
     power: Option<u32>,
     broken: bool,
     bad: Vec<u32>,
+    /// These fail once each time they are listed.
+    flaky: Vec<u32>,
     writes: u32,
     requests: u32,
 }
@@ -96,6 +98,10 @@ impl StepDev for Disk {
         }
         match request {
             Request::Read(at) if model.bad.contains(&at) => return Poll::Ready(Err(())),
+            Request::Read(at) if let Some(i) = model.flaky.iter().position(|n| *n == at) => {
+                model.flaky.swap_remove(i);
+                return Poll::Ready(Err(()));
+            }
             Request::Read(at) => {
                 let at = at as usize;
                 let late = model.unflushed.iter().rfind(|(n, _)| *n == at);
@@ -666,4 +672,84 @@ fn secrets_that_exist_are_never_replaced() {
     let region = blank_secrets(&disk);
     disk.0.borrow_mut().bad = vec![region.first];
     assert_eq!(open(&disk, Some(A)).secrets(), Secrets::Damaged);
+}
+
+/// A copy that can be read at the second attempt is not given up for an older one,
+/// and if it is lost, that is no secret.
+#[test]
+fn an_older_copy_is_only_used_if_nothing_else_helps() {
+    let disk = installed();
+    let (mut storage, now) = (open(&disk, Some(A)), &mut 0);
+    for config in [b"old", b"new"] {
+        storage.write(Area::Config, config).unwrap();
+        run(&mut storage, &disk, now);
+    }
+    let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().config;
+    let newer = region.first + region.blocks / 2;
+    for flaky in [newer, newer + 1] {
+        for times in 1..ATTEMPTS {
+            disk.0.borrow_mut().flaky = vec![flaky; times];
+            let storage = open(&disk, Some(A));
+            assert_eq!(storage.read(Area::Config), Some(&b"new"[..]));
+            assert!(!storage.is_outdated(Area::Config));
+            assert!(disk.0.borrow().flaky.is_empty());
+        }
+    }
+    disk.0.borrow_mut().blocks[newer as usize + 1][1] ^= 1;
+    let mut storage = open(&disk, Some(A));
+    assert_eq!(storage.read(Area::Config), Some(&b"old"[..]));
+    assert!(storage.is_outdated(Area::Config));
+    assert!(!storage.is_outdated(Area::Leases));
+
+    // An unfinished write is no loss: nobody was told that it is there.
+    storage.write(Area::Config, b"next").unwrap();
+    run(&mut storage, &disk, now);
+    let older = region.first as usize + 1;
+    disk.0.borrow_mut().blocks[older][1] ^= 1;
+    let storage = open(&disk, Some(A));
+    assert_eq!(storage.read(Area::Config), Some(&b"next"[..]));
+    assert!(!storage.is_outdated(Area::Config));
+}
+
+#[test]
+fn the_version_check_needs_the_running_version() {
+    let disk = installed();
+    load(&disk);
+    let first = Layout::find(&disk.0.borrow().blocks[0])
+        .unwrap()
+        .slot_a
+        .first;
+    let now = &mut 0;
+    let (header, _) = sample(0, 100);
+    disk.0.borrow_mut().flaky = vec![first; ATTEMPTS - 1];
+    let mut storage = open(&disk, Some(A));
+    let refused = storage.begin_update(&header, &trust(), false);
+    assert_eq!(refused, Err(Refusal::Older));
+
+    disk.0.borrow_mut().bad = vec![first];
+    let mut storage = open(&disk, Some(A));
+    disk.0.borrow_mut().bad.clear();
+    for new in [sample(1, 100), sample(2, 100)] {
+        let refused = update(&mut storage, &disk, now, &new);
+        assert_eq!(refused, Err(Refusal::UnknownVersion));
+    }
+    // Only if the administrator says that he does not mind.
+    assert_eq!(storage.begin_update(&header, &trust(), true), Ok(()));
+}
+
+#[test]
+fn no_key_stays_in_the_buffers() {
+    let disk = installed();
+    blank_secrets(&disk);
+    let mut storage = open(&disk, Some(A));
+    storage.create_secrets(&[5; SECRETS_SIZE]).unwrap();
+    let mut now = 0;
+    while let Some(next) = storage.poll(now) {
+        now = next;
+        if storage.job.is_none() {
+            assert_eq!(storage.area_block, [0; BLOCK]);
+        }
+    }
+    assert_eq!(storage.secrets(), Secrets::Stored);
+    assert_eq!(storage.area_block, [0; BLOCK]);
 }

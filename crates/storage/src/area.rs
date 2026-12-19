@@ -1,6 +1,6 @@
 //! One record, with a copy of its contents in memory.
 
-use store::{Block, BlockDev, Record, Region, Request};
+use store::{ATTEMPTS, Block, BlockDev, Record, Region, Request};
 
 use crate::Refusal;
 
@@ -37,8 +37,17 @@ pub(crate) struct Stored<'m> {
 
 impl<'m> Stored<'m> {
     pub fn open<D: BlockDev>(dev: &mut D, region: Region, memory: &'m mut [u8]) -> Self {
-        let record = Record::open(dev, region);
-        let len = record.read(dev, memory).ok().flatten().map(|d| d.len());
+        let mut record = Record::open(dev, region);
+        let mut read = record.read(dev, memory).map(|d| d.map(|d| d.len()));
+        for _ in 1..ATTEMPTS {
+            if read.is_ok() {
+                break;
+            }
+            // If this copy has become unreadable, there may be the other one.
+            record = Record::open(dev, region);
+            read = record.read(dev, memory).map(|d| d.map(|d| d.len()));
+        }
+        let len = read.ok().flatten();
         Self {
             record,
             memory,
@@ -51,6 +60,10 @@ impl<'m> Stored<'m> {
 
     pub fn data(&self) -> Option<&[u8]> {
         self.memory.get(..self.len?)
+    }
+
+    pub fn is_outdated(&self) -> bool {
+        self.record.is_outdated()
     }
 
     pub fn progress(&self) -> Progress {

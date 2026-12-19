@@ -19,8 +19,11 @@
 
 use core::task::Poll;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 pub const BLOCK: usize = 512;
+/// What cannot be read may be readable the next time.
+pub const ATTEMPTS: usize = 3;
 pub type Block = [u8; BLOCK];
 
 /// A device made of 512-byte blocks.
@@ -157,7 +160,17 @@ impl Stored {
 pub struct Record {
     region: Region,
     current: Option<Stored>,
+    outdated: bool,
     writing: Option<Writing>,
+}
+
+/// What is in one half.
+enum Found {
+    /// Nothing was ever written there.
+    Blank,
+    Valid(Stored),
+    /// Its sequence number, if there is a header.
+    Damaged(Option<u64>),
 }
 
 /// A write on its way.
@@ -176,21 +189,40 @@ enum Next {
 }
 
 impl Record {
-    /// Looks for the newest valid copy. A copy that cannot be read counts as
-    /// damaged, so that one bad half never hides the other.
+    /// Looks for the newest valid copy. A copy that cannot be read, after some
+    /// attempts, counts as damaged, so that one bad half never hides the other.
     pub fn open<D: BlockDev>(dev: &mut D, region: Region) -> Self {
         let mut record = Self {
             region,
             current: None,
+            outdated: false,
             writing: None,
         };
-        for half in [Half::First, Half::Second] {
-            let found = record.check(dev, half);
-            if found.map(|s| s.sequence) > record.current.map(|s| s.sequence) {
-                record.current = found;
+        let found = [Half::First, Half::Second].map(|half| record.look(dev, half));
+        let sequence = |s: &Stored| s.sequence;
+        for half in &found {
+            if let Found::Valid(stored) = half
+                && Some(stored.sequence) > record.current.as_ref().map(sequence)
+            {
+                record.current = Some(*stored);
             }
         }
+        // A write that was cut off leaves the header of a copy that is older still.
+        let newer = |found: &Found| match found {
+            Found::Damaged(number) => *number >= record.current.as_ref().map(sequence),
+            _ => false,
+        };
+        record.outdated = record.current.is_some()
+            && found
+                .iter()
+                .any(|f| newer(f) || matches!(f, Found::Damaged(None)));
         record
+    }
+
+    /// Whether a newer copy than the one in use may have been lost when the record
+    /// was opened.
+    pub fn is_outdated(&self) -> bool {
+        self.outdated
     }
 
     /// How many of the two copies are valid, or `None` if nothing was ever written
@@ -199,21 +231,15 @@ impl Record {
         let record = Self {
             region,
             current: None,
+            outdated: false,
             writing: None,
         };
-        let halves = [Half::First, Half::Second];
-        let mut buffer = [0; BLOCK];
-        let mut is_blank = |half| {
-            let read = record
-                .at(half, 0)
-                .map(|at| dev.read(at, &mut buffer).is_ok());
-            read == Some(true) && buffer == [0; BLOCK]
-        };
-        if halves.into_iter().all(&mut is_blank) {
+        let found = [Half::First, Half::Second].map(|half| record.look(dev, half));
+        if found.iter().all(|f| matches!(f, Found::Blank)) {
             return None;
         }
-        let mut valid = |half: &Half| record.check(dev, *half).is_some();
-        u8::try_from(halves.iter().filter(|h| valid(h)).count()).ok()
+        let valid = found.iter().filter(|f| matches!(f, Found::Valid(_)));
+        u8::try_from(valid.count()).ok()
     }
 
     /// The most data one write can store.
@@ -239,10 +265,13 @@ impl Record {
         let out = out.get_mut(..len).ok_or(Error::TooLarge)?;
         let mut hash = Sha256::new_with_prefix(stored.prefix());
         for (block, part) in (1..).zip(out.chunks_mut(BLOCK)) {
-            let mut buffer = [0; BLOCK];
+            // It may be secret.
+            let mut buffer = Zeroizing::new([0; BLOCK]);
             let at = self.at(stored.half, block).ok_or(Error::TooLarge)?;
-            dev.read(at, &mut buffer).map_err(Error::Device)?;
-            part.iter_mut().zip(buffer).for_each(|(o, b)| *o = b);
+            dev.read(at, &mut *buffer).map_err(Error::Device)?;
+            part.iter_mut()
+                .zip(buffer.iter())
+                .for_each(|(o, b)| *o = *b);
             hash.update(&*part);
         }
         if hash.finalize().as_slice() != stored.hash {
@@ -255,7 +284,7 @@ impl Record {
     /// either the old or the new data, complete.
     pub fn write<D: BlockDev>(&mut self, dev: &mut D, data: &[u8]) -> Result<(), Error<D::Error>> {
         self.start(data.len()).ok_or(Error::TooLarge)?;
-        let mut block = [0; BLOCK];
+        let mut block = Zeroizing::new([0; BLOCK]);
         while let Some(request) = self.step(data, &mut block) {
             request.run(dev, &mut block).map_err(Error::Device)?;
         }
@@ -336,22 +365,55 @@ impl Record {
         self.region.at(start.checked_add(block)?, 1)
     }
 
-    fn check<D: BlockDev>(&self, dev: &mut D, half: Half) -> Option<Stored> {
-        let mut buffer = [0; BLOCK];
-        dev.read(self.at(half, 0)?, &mut buffer).ok()?;
-        let stored = Stored::parse(half, &buffer)?;
+    /// Checks a half, more than once if something is wrong with it.
+    fn look<D: BlockDev>(&self, dev: &mut D, half: Half) -> Found {
+        let mut found = Found::Damaged(None);
+        for _ in 0..ATTEMPTS {
+            found = self.check(dev, half);
+            if !matches!(found, Found::Damaged(_)) {
+                break;
+            }
+        }
+        found
+    }
+
+    fn check<D: BlockDev>(&self, dev: &mut D, half: Half) -> Found {
+        let mut buffer = Zeroizing::new([0; BLOCK]);
+        let read = self.at(half, 0).map(|at| dev.read(at, &mut *buffer));
+        if !matches!(read, Some(Ok(()))) {
+            return Found::Damaged(None);
+        }
+        if *buffer == [0; BLOCK] {
+            return Found::Blank;
+        }
+        let Some(stored) = Stored::parse(half, &buffer) else {
+            return Found::Damaged(None);
+        };
+        match self.hash(dev, &stored, &mut buffer) {
+            Some(hash) if hash == stored.hash => Found::Valid(stored),
+            _ => Found::Damaged(Some(stored.sequence)),
+        }
+    }
+
+    /// The hash of a copy as it is on the device.
+    fn hash<D: BlockDev>(
+        &self,
+        dev: &mut D,
+        stored: &Stored,
+        buffer: &mut Block,
+    ) -> Option<[u8; 32]> {
         let mut left = usize::try_from(stored.len).ok()?;
         (left <= self.capacity()).then_some(())?;
         let mut hash = Sha256::new_with_prefix(stored.prefix());
         let mut block = 1;
         while left > 0 {
-            dev.read(self.at(half, block)?, &mut buffer).ok()?;
+            dev.read(self.at(stored.half, block)?, buffer).ok()?;
             let part = buffer.get(..left.min(BLOCK))?;
             hash.update(part);
             left = left.saturating_sub(part.len());
             block = block.checked_add(1)?;
         }
-        (hash.finalize().as_slice() == stored.hash).then_some(stored)
+        Some(hash.finalize().into())
     }
 }
 
