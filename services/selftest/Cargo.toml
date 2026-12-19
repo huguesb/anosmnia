@@ -6,6 +6,7 @@ build = "../link.rs"
 
 [dependencies]
 abi = { path = "../../crates/abi", features = ["runtime"] }
+linked_list_allocator = "0.10.6"
 
 [lints]
 workspace = true
@@ -22,5 +23,10 @@ bench = false
 
 [[bin]]
 name = "faulty"
+test = false
+bench = false
+
+[[bin]]
+name = "filler"
 test = false
 bench = false

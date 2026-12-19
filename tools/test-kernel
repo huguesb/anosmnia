@@ -54,6 +54,7 @@ FAILURES = {
     "exit": "exit",
     "write-const": "permission denied, writing 0x0001",
     "intruder": "forbidden ",
+    "full-heap": "exit",
 }
 # These misbehave within their rights and must simply keep running.
 HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival", "short-frames", "net-flood"]
@@ -238,6 +239,8 @@ def check_isolation(log, late_limit_us, min_failures):
         delays = [int(d) for d in re.findall(rf"service {name} restarts in (\d+) ms", log)]
         expected = [min(100 << i, 30000) for i in range(len(delays))]
         check(delays == expected, f"{name}: delays {delays}")
+
+    check("full-heap: panicked at" in log and "memory allocation of 1000 bytes failed" in log, "no word about the full heap")
 
     # The ticker woke up 100 times a second, on time, from start to end.
     reports = re.findall(r"^\[ *(\d+\.\d+)\] ticker: wakes=(\d+) worst_late_us=(\d+)", log, re.M)

@@ -175,4 +175,9 @@ pub const SERVICES: &[Service] = &[
         &[Port::Send(NET_FLOOD), Port::Send(NET_FLOOD + 1)],
     ),
     faulty("intruder", 26, &[]),
+    Service {
+        image: service_image!("filler"),
+        ram: 64 << 10,
+        ..faulty("full-heap", 0, &[])
+    },
 ];
