@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Test the loader, updates and the eMMC driver on a test router.
+
+  tools/test-storage b --unit-file FILE [CASE...] [--minutes N]
+
+THIS WRITES TO THE ROUTER'S eMMC. FILE holds the serial number of the one router
+where that is allowed, and nothing is written to any other. The router must have
+been set up as docs/install.md says. The tests replace loader.bin, the boot state
+and both slots, and use space outside the partitions (blocks 4400000 to 4499999).
+They do not write to SPI flash.
+
+  update      an update is installed, confirmed and kept
+  panic hang wait   an update that fails like this is rolled back
+  damage      a damaged slot, and one with a wrong signature, do not start
+  rescue      with two bad slots the rescue shell starts, once for each request
+  big         an image that fills a slot: how long the loader takes
+  kernel      the real kernel starts from a slot
+  resets      resets at random times, most of them during writes, for N minutes
+              (default 3; at most a few hundred ms after the system starts)
+
+The signing keys are made on first use and kept in ~/.local/state/omnia/test-keys.
+Files are loaded over TFTP once, at the start, which borrows the lab's interface.
+"""
+import argparse
+import collections
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+import zlib
+
+sys.dont_write_bytecode = True
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+source = importlib.machinery.SourceFileLoader("hwboot", f"{ROOT}/tools/hwboot")
+hwboot = importlib.util.module_from_spec(importlib.util.spec_from_loader("hwboot", source))
+source.exec_module(hwboot)
+
+BLOCK = 512
+# As in crates/layout and host/mkdisk.
+AREA = 262144
+SLOTS = {"A": AREA + 45056, "B": AREA + 110592}
+SLOT_BLOCKS = 65536
+END = AREA + 176128
+SPARE = (4_400_000, 4_500_000)
+UPDATE = SPARE[0]  # as in loader/src/platform/omnia.rs
+LIBRARY = UPDATE + 2048  # copies of all images, to fill slots from
+RAM = 0x10000000
+MARK = b"TRIAL-ACTION-IS:"
+BIG = (32 << 20) - 512
+
+
+class Failed(Exception):
+    pass
+
+
+def check(ok, text):
+    if not ok:
+        raise Failed(text)
+
+
+def run(*command, **env):
+    done = subprocess.run(command, capture_output=True, text=True, env={**os.environ, **env})
+    check(done.returncode == 0, f"{command[0]}: {done.stderr.strip()[-2000:]}")
+    return done.stdout.strip()
+
+
+class Images:
+    def __init__(self):
+        self.dir = f"{ROOT}/target/test-storage"
+        os.makedirs(self.dir, exist_ok=True)
+        run("cargo", "build", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "omniactl", "-p", "mkdisk")
+        keys = f"{hwboot.STATE}/test-keys"
+        os.makedirs(keys, mode=0o700, exist_ok=True)
+        public = {}
+        for name in ("one", "two", "wrong"):
+            path = f"{keys}/{name}.key"
+            make = ("pubkey",) if os.path.exists(path) else ("keygen", "signing")
+            public[name] = run(f"{ROOT}/target/debug/omniactl", *make, path)
+        self.keys = keys
+        run(f"{ROOT}/tools/build-loader", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}")
+        run(f"{ROOT}/tools/build", "omnia")
+        self.kernel = self.read(f"{ROOT}/target/kernel-omnia.bin")
+        self.loader = self.read(f"{ROOT}/target/loader-omnia.bin")
+        self.system = self.read(f"{ROOT}/target/testsystem-omnia.bin")
+        # A boot state that starts slot A, as a new disk has it.
+        disk, image = f"{self.dir}/disk", f"{self.dir}/image"
+        with open(image, "wb") as f:
+            f.write(self.test_system("1.0.0"))
+        run(f"{ROOT}/target/debug/mkdisk", disk, "--loader", image, "--slot-a", image)
+        with open(disk, "rb") as f:
+            f.seek(AREA * BLOCK)
+            state = f.read(1024 * BLOCK)
+        self.state = state.rstrip(b"\0")
+        os.unlink(disk)
+
+    @staticmethod
+    def read(path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def test_system(self, version, action="confirm", **options):
+        old = MARK + b"confirm         "
+        check(self.system.count(old) == 1, "no place for the action")
+        return self.sign(self.system.replace(old, MARK + action.encode().ljust(16)), version, **options)
+
+    def sign(self, payload, version, key="one", size=0):
+        plain, signed = f"{self.dir}/plain", f"{self.dir}/signed"
+        with open(plain, "wb") as f:
+            f.write(payload.ljust(size, b"\0"))
+        run(f"{ROOT}/target/debug/omniactl", "image", "sign", "--platform", "omnia", "--version", version,
+            "--signing-key", f"{self.keys}/{key}.key", plain, signed)
+        return self.read(signed)
+
+
+class Router:
+    """The test router, at U-Boot's prompt between the cases."""
+
+    def __init__(self, name, unit_file):
+        self.lock = hwboot.take_lock(name, 60)
+        self.con = hwboot.Console(name)
+        self.library = {}
+        hwboot.reboot(self.con)
+        hwboot.stop_autoboot(self.con)
+        hwboot.check_unit(self.con, unit_file)
+
+    def __call__(self, text, timeout=60):
+        return hwboot.command(self.con, text, timeout).decode(errors="replace").replace("\r", "")
+
+    def mmc(self, action, ram, block, count):
+        if action == "write":
+            ok = AREA <= block and block + count <= END or SPARE[0] <= block and block + count <= SPARE[1]
+            check(ok, f"refusing to write to block {block}")
+            # Without this, U-Boot's writes sometimes fail (docs/install.md).
+            self("mw.l 0xf1018454 2")
+        reply = self(f"mmc {action} {ram:#x} {block:#x} {count:#x}")
+        check(": OK" in reply, reply)
+
+    def crc(self, ram, size):
+        return int(re.search(r"==> (\w+)", self(f"crc32 {ram:#x} {size:#x}"))[1], 16)
+
+    def store(self, ram, block, data):
+        """Write data that is in RAM, and read it back."""
+        count = -(-len(data) // BLOCK)
+        self.mmc("write", ram, block, count)
+        self(f"mw.b {ram:#x} 0 {len(data):#x}")
+        self.mmc("read", ram, block, count)
+        check(self.crc(ram, len(data)) == zlib.crc32(data), f"block {block} reads back differently")
+
+    def load(self, files, loader):
+        """Get all files over the network, keep them on the eMMC and install the loader."""
+        served = hwboot.TFTP_DIR
+        os.makedirs(served, exist_ok=True)
+        paths = [f"{served}/storage-{name}" for name in (*files, "loader")]
+        try:
+            for path, data in zip(paths, (*files.values(), loader)):
+                with open(path, "wb") as f:
+                    f.write(data)
+            lab = subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--tftp", served, "--wait", "300",
+                                    "--timeout", "90", "--", "sh", "-c", "echo serving; read _"],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+            check(b"serving" in lab.stdout.readline(), "no TFTP server")
+            self("setenv ipaddr 10.77.0.11; setenv serverip 10.77.0.1; setenv ethact ethernet@34000")
+            places, at = [], RAM
+            for path, data in zip(paths, (*files.values(), loader)):
+                for _ in range(3):
+                    self(f"tftpboot {at:#x} {os.path.basename(path)}")
+                    if self.crc(at, len(data)) == zlib.crc32(data):
+                        break
+                else:
+                    raise Failed(f"could not load {path}")
+                places.append(at)
+                at += (len(data) + 0xFFFFF) & ~0xFFFFF
+            lab.stdin.close()
+            lab.wait()
+        finally:
+            for path in paths:
+                if os.path.exists(path):
+                    os.unlink(path)
+        block = LIBRARY
+        for ram, (name, data) in zip(places, files.items()):
+            self.store(ram, block, data)
+            self.library[name] = block, -(-len(data) // BLOCK)
+            block += self.library[name][1]
+        size = len(loader)
+        self(f"mw.l 0xf1018454 2; fatwrite mmc 0:1 {places[-1]:#x} loader.bin {size:#x}")
+        self(f"mw.b {RAM:#x} 0 {size:#x}")
+        self(f"load mmc 0:1 {RAM:#x} loader.bin")
+        check(self.crc(RAM, size) == zlib.crc32(loader), "loader.bin reads back differently")
+
+    def fill(self, block, name):
+        source, count = self.library[name]
+        self.mmc("read", RAM, source, count)
+        before = self.crc(RAM, count * BLOCK)
+        self.mmc("write", RAM, block, count)
+        self.mmc("read", RAM, block, count)
+        check(self.crc(RAM, count * BLOCK) == before, f"block {block} reads back differently")
+
+    def clear(self, block, count):
+        self(f"mw.b {RAM:#x} 0 {count * BLOCK:#x}")
+        self.mmc("write", RAM, block, count)
+
+    def flip(self, block, byte):
+        """Change one bit."""
+        self.mmc("read", RAM, block, 1)
+        old = int(re.search(r": (\w\w) ", self(f"md.b {RAM + byte:#x} 1"))[1], 16)
+        self(f"mw.b {RAM + byte:#x} {old ^ 0x10:x}")
+        self.mmc("write", RAM, block, 1)
+
+    def prepare(self, a, b=None, update=None):
+        """Slot A is confirmed, and slot B not known to the loader."""
+        self.clear(AREA, 1024)
+        self.fill(AREA, "state")
+        for block, name in ((SLOTS["A"], a), (SLOTS["B"], b), (UPDATE, update)):
+            if name:
+                self.fill(block, name)
+            else:
+                self.clear(block, 1)
+
+    def start(self, until="system .* idle", timeout=60):
+        """Reset the board, and return the log once it matches."""
+        self.con.mark()
+        self.con.line("reset")
+        ok = self.con.expect(until.encode() + rb"[^\n]*\n", timeout)
+        log = self.con.seen.decode(errors="replace").replace("\r", "")
+        check(ok, f"no {until!r} within {timeout} s:\n{log[-1500:]}")
+        check("EXCEPTION" not in log, log[-1500:])
+        return log
+
+    def prompt(self, *typed):
+        """Restart what is running and stop at the prompt."""
+        self.con.mark()
+        for line in typed or ("", "reboot"):
+            self.con.line(line)
+        check(self.con.expect(rb"U-Boot SPL", 100), "no restart")
+        hwboot.stop_autoboot(self.con)
+
+
+def starts(log):
+    return "".join(re.findall(r"^starting slot ([AB])", log, re.M))
+
+
+def update(r, _):
+    r.prepare("good", update="new")
+    log = r.start("system 2.0.0 idle")
+    check(starts(log) == "AB" and "slot B, trial true" in log, f"started {starts(log)}")
+    r.prompt()
+    check(starts(r.start()) == "B", "not kept")
+    return "installed, confirmed and kept"
+
+
+def rollback(action):
+    def case(r, _):
+        r.prepare("good", update=action)
+        log = r.start("system 1.0.0 idle", 150)
+        check(starts(log) == "ABA" and "was rolled back" in log, f"started {starts(log)}")
+        return "rolled back"
+    return case
+
+
+def damage(r, _):
+    r.prepare("good", "other")
+    r.flip(SLOTS["A"] + 100, 37)
+    log = r.start()
+    check(starts(log) == "B" and "slot A: Rejected(WrongPayload)" in log, log[-800:])
+    r.prompt()
+    r.prepare("wrong", "other")
+    log = r.start()
+    check(starts(log) == "B" and "slot A: Rejected(WrongSignature)" in log, log[-800:])
+    return "the other slot started"
+
+
+def rescue(r, _):
+    r.prepare("wrong", "wrong")
+    log = r.start("Running shell", 150)
+    check(starts(log) == "" and log.count("Rescue was requested") == 1, "no request")
+    time.sleep(1)
+    r.prompt("", "reboot -f")
+    # The loader must run again, not the rescue system.
+    log = r.start("Running shell", 150)
+    first = re.search(r"^loader 0|Rescue was requested", log, re.M)[0]
+    check(first.startswith("loader"), "rescue started twice for one request")
+    time.sleep(1)
+    r.prompt("", "reboot -f")
+    return "started once for each request"
+
+
+def big(r, _):
+    r.prepare("big")
+    log = r.start("system .* in slot")
+    return re.search(r"starting slot A.*", log)[0] + f" ({BIG / (1 << 20):.1f} MiB)"
+
+
+def kernel(r, _):
+    r.prepare("kernel")
+    log = r.start("packets are handled by", 60)
+    check("PANIC" not in log and "FAULT" not in log, log[-1500:])
+    time.sleep(1)
+    r.prompt()
+    return re.search(r"kernel 0.*", log)[0]
+
+
+def resets(r, minutes):
+    # Everything next to what the test system writes.
+    around = [(0, AREA), (AREA + 1024, 45056 - 1024), (END, 8192), (UPDATE - 2048, 2048)]
+    def sums():
+        out = []
+        for block, count in around:
+            r.mmc("read", RAM, block, count)
+            out.append(r.crc(RAM, count * BLOCK))
+        return out
+    r.prepare("churn", update="churn")
+    before = sums()
+    r.con.mark()
+    r.con.line("reset")
+    end, log = time.monotonic() + 60 * minutes, bytearray()
+    while time.monotonic() < end:
+        time.sleep(0.5)
+        log += r.con.poll()
+        r.con.seen = b""
+    r.con.mark()
+    check(r.con.expect(rb"U-Boot SPL", 100), "stopped")
+    hwboot.stop_autoboot(r.con)
+    log += r.con.seen
+    text = log.decode(errors="replace").replace("\r", "")
+    with open(f"{ROOT}/target/test-storage/resets.log", "w") as f:
+        f.write(text)
+    when = collections.Counter()
+    for boot in text.split("\nloader 0.")[1:-1]:
+        check(len(starts(boot)) == 1, f"did not start: {boot[-1500:]}")
+        for bad in ("PANIC", "EXCEPTION", "Bad", "rescue", "Rejected", "cannot", "failed"):
+            check(bad not in boot, f"{bad}: {boot[-1500:]}")
+        when["after the update" if "restarting for the update" in boot else
+             "during it" if "\nupdating" in boot else "before"] += 1
+    check(sums() == before, "something next to the slots has changed")
+    check(when["during it"] > 0, "no reset during an update")
+    return f"{sum(when.values())} resets, always booted: " + ", ".join(f"{n} {w}" for w, n in when.items())
+
+
+CASES = {
+    "update": update,
+    "panic": rollback("panic"),
+    "hang": rollback("hang"),
+    "wait": rollback("wait"),
+    "damage": damage,
+    "rescue": rescue,
+    "big": big,
+    "kernel": kernel,
+    "resets": resets,
+}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("router", choices=["a", "b"])
+    parser.add_argument("cases", nargs="*", metavar="CASE")
+    parser.add_argument("--unit-file", required=True)
+    parser.add_argument("--minutes", type=float, default=3)
+    args = parser.parse_args()
+    unknown = set(args.cases) - set(CASES)
+    if unknown:
+        parser.error(f"unknown case: {', '.join(unknown)}")
+    names = args.cases or list(CASES)
+    began = time.monotonic()
+    images = Images()
+    files = {
+        "state": images.state,
+        "good": images.test_system("1.0.0"),
+        "other": images.test_system("1.1.0"),
+        "new": images.test_system("2.0.0"),
+        "wrong": images.test_system("3.0.0", key="wrong"),
+        "churn": images.test_system("4.0.0", "churn 250"),
+    }
+    files |= {a: images.test_system("5.0.0", a) for a in ("panic", "hang", "wait") if a in names}
+    if "kernel" in names:
+        files["kernel"] = images.sign(images.kernel, "0.1.0")
+    if "big" in names:
+        files["big"] = images.test_system("6.0.0", size=BIG)
+    print(f"building took {time.monotonic() - began:.1f} s", flush=True)
+    router = Router(args.router, args.unit_file)
+    start = time.monotonic()
+    router.load(files, images.loader)
+    print(f"loading took {time.monotonic() - start:.1f} s", flush=True)
+    for name in names:
+        start = time.monotonic()
+        try:
+            text = CASES[name](router, args.minutes)
+        except Failed as e:
+            print(f"FAILED {name}: {e}")
+            sys.exit(1)
+        print(f"ok     {time.monotonic() - start:6.1f} s  {name}: {text}", flush=True)
+        if name not in ("rescue", "resets", "kernel"):
+            router.prompt()
+    router.prepare("good")
+    print(f"all good after {time.monotonic() - began:.1f} s; at U-Boot's prompt, with version 1.0.0 in slot A")
+
+
+if __name__ == "__main__":
+    if "OMNIA_SCOPE" not in os.environ and shutil.which("systemd-run"):
+        # A mistake must not use up the memory of the machine.
+        os.environ["OMNIA_SCOPE"] = "1"
+        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G",
+                                  "-p", "MemorySwapMax=0", sys.executable, *sys.argv])
+    try:
+        main()
+    except (Failed, hwboot.Failure) as e:
+        print(f"FAILED: {e}")
+        sys.exit(1)
