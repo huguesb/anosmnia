@@ -46,13 +46,15 @@ pub enum Area {
     Leases,
     /// Where the other ends of the tunnels were last.
     Addresses,
+    /// The hosts on the LAN that an administrator has blocked.
+    Blocks,
     /// The [`keyring`] for the tunnels; see [`Storage::change_preshared`].
     Preshared,
     /// The router's own keys. Written once; see [`Storage::create_secrets`].
     Secrets,
 }
 
-const AREAS: usize = 8;
+const AREAS: usize = 9;
 /// Most bytes in each of them.
 const SIZES: [usize; AREAS] = [
     BootState::SIZE,
@@ -61,22 +63,32 @@ const SIZES: [usize; AREAS] = [
     CONFIG_SIZE,
     LEASES_SIZE,
     ADDRESSES_SIZE,
+    BLOCKS_SIZE,
     keyring::SIZE,
     SECRETS_SIZE,
 ];
 pub const CONFIG_SIZE: usize = 64 << 10;
 pub const LEASES_SIZE: usize = 96 << 10;
 pub const ADDRESSES_SIZE: usize = 128;
+pub const BLOCKS_SIZE: usize = 5122;
 pub const SECRETS_SIZE: usize = 65;
 /// Shortest time between two writes in microseconds. Leases change often, addresses may
 /// go back and forth, and writes wear out the card.
-const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 0, 300_000_000, 600_000_000, 0, 0];
+const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 0, 300_000_000, 600_000_000, 0, 0, 0];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
 
 /// Memory that a [`Storage`] needs.
-pub const MEMORY: usize =
-    SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + SIZES[4] + SIZES[5] + SIZES[6] + SIZES[7] + INPUT;
+pub const MEMORY: usize = SIZES[0]
+    + SIZES[1]
+    + SIZES[2]
+    + SIZES[3]
+    + SIZES[4]
+    + SIZES[5]
+    + SIZES[6]
+    + SIZES[7]
+    + SIZES[8]
+    + INPUT;
 
 /// How often to look whether the disk has finished, in microseconds.
 const POLL_US: u64 = 50;
@@ -285,6 +297,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.older_config,
             layout.leases,
             layout.addresses,
+            layout.blocks,
             layout.preshared,
             layout.secrets,
         ];

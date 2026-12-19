@@ -9,7 +9,7 @@
 //! | 1024 | 512 KiB | preshared keys of the tunnels |
 //! | 2048 | 1 MiB | secrets |
 //! | 4096 | 4 MiB | config |
-//! | 12288 | 16 MiB | runtime state: time mark, DHCP leases, from 14336 on 4 MiB for the config in the previous schema, and from 22528 on 512 KiB for the last addresses of the tunnels' other ends; the rest is not used |
+//! | 12288 | 16 MiB | runtime state: time mark, DHCP leases, from 14336 on 4 MiB for the config in the previous schema, from 22528 on 512 KiB for the last addresses of the tunnels' other ends, and from 23552 on 512 KiB for the blocked hosts; the rest is not used |
 //! | 45056 | 32 MiB | slot A |
 //! | 110592 | 32 MiB | slot B |
 #![cfg_attr(not(test), no_std)]
@@ -75,6 +75,8 @@ pub struct Layout {
     pub older_config: Region,
     /// Where the other ends of the tunnels were last.
     pub addresses: Region,
+    /// The hosts on the LAN that an administrator has blocked.
+    pub blocks: Region,
     pub slot_a: Region,
     pub slot_b: Region,
 }
@@ -107,6 +109,7 @@ impl Layout {
             leases: area(13_312, 1024)?,
             older_config: area(14_336, 8192)?,
             addresses: area(22_528, 1024)?,
+            blocks: area(23_552, 1024)?,
             slot_a: area(45_056, 65_536)?,
             slot_b: area(110_592, 65_536)?,
         })
@@ -151,6 +154,7 @@ mod tests {
             layout.leases,
             layout.older_config,
             layout.addresses,
+            layout.blocks,
             layout.slot_a,
             layout.slot_b,
         ];
@@ -158,7 +162,7 @@ mod tests {
         for pair in areas.windows(2) {
             assert!(pair[0].first + pair[0].blocks <= pair[1].first);
         }
-        assert_eq!(areas[9].first + areas[9].blocks, first + BLOCKS);
+        assert_eq!(areas[10].first + areas[10].blocks, first + BLOCKS);
         assert_eq!(layout.slot_a.blocks as usize * BLOCK, SLOT_SIZE);
     }
 
