@@ -62,21 +62,11 @@ fn main(env: Env) -> ! {
     let (heap, rest) = env.heap.split_at_mut(HEAP);
     // SAFETY: nobody else has this memory, now or later, and this happens once.
     unsafe { ALLOCATOR.lock().init(heap.as_mut_ptr(), heap.len()) };
-    common::random(&mut [0]);
-    let mut key = Zeroizing::new([0; 32]);
-    if !common::key(&mut key) {
-        common::idle("no key");
-    }
-    let key = PrivateKey::ed25519(&key);
-    abi::log!("public keys: admin {}", key.pin());
     let (document, log) = rest.split_at_mut(MAX_DOCUMENT);
-    let Some(mut gate) = Gate::new(document, log) else {
+    let Some(gate) = Gate::new(document, log) else {
         common::idle("no config");
     };
-    let provider = tls::provider(common::random);
-    let on_trial = abi::system().on_trial;
-    let connections = Connections::new(abi::now_ms(), provider, key, on_trial, &mut gate);
-    let mut admin = Admin { connections, gate };
+    let mut admin = Admin::new(gate);
     let mut reboot_at: Option<u64> = None;
     let ports = SEGMENTS_IN.iter().fold(LEASES.mask(), |m, p| m | p.mask());
     let _ = abi::send(LEASES_WANTED, &[1]);
@@ -102,6 +92,23 @@ fn main(env: Env) -> ! {
 }
 
 impl Admin {
+    /// The connections are large, and to put them together takes several times their
+    /// size. In `main`, that part of the stack would stay in use for ever.
+    #[inline(never)]
+    fn new(mut gate: Gate) -> Self {
+        common::random(&mut [0]);
+        let mut key = Zeroizing::new([0; 32]);
+        if !common::key(&mut key) {
+            common::idle("no key");
+        }
+        let key = PrivateKey::ed25519(&key);
+        abi::log!("public keys: admin {}", key.pin());
+        let provider = tls::provider(common::random);
+        let on_trial = abi::system().on_trial;
+        let connections = Connections::new(abi::now_ms(), provider, key, on_trial, &mut gate);
+        Self { connections, gate }
+    }
+
     fn receive(&mut self, now: u64) {
         let mut buffer = [0; PACKET_HEADER + common::MAX_PACKET];
         for _ in 0..2 * BATCH {
