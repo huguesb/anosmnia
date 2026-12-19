@@ -25,7 +25,7 @@ use postcard::de_flavors::Flavor;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub use check::{Invalid, METRIC_LABELS, is_label};
+pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
 pub use schema::*;
 pub use value::{Key, Mac, Net, Ports, SshKey, public_key};
 

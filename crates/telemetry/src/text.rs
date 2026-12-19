@@ -1,0 +1,515 @@
+//! The numbers as text. Names and units follow Prometheus: seconds and bytes, and what
+//! only grows ends in `_total`.
+
+use core::fmt::{self, Display, Write};
+
+use abi::{COUNTERS, COUNTS, Disk, Network, SOCKETS, ServiceState, ServiceStatus, System};
+
+/// The values that belong to [`COUNTERS`].
+pub type Kernel = [u64; COUNTERS.len()];
+
+/// What the DNS service counts: answers by result, then questions by whom it asks.
+pub const DNS: [&str; 8] = [
+    "success",
+    "no such name",
+    "failure",
+    "refused",
+    "other",
+    "hub",
+    "site",
+    "public",
+];
+const RESULTS: usize = 5;
+/// What the telemetry service counts: samples that arrived, and those that did not.
+pub const PUSHES: usize = 2;
+
+/// A tunnel's state, from `wg::PeerReport`.
+#[derive(Clone, Copy, Debug)]
+pub struct Tunnel {
+    pub name: &'static str,
+    /// Something authentic has arrived lately.
+    pub up: bool,
+    pub session_age_ms: Option<u64>,
+    pub received: u64,
+    pub sent: u64,
+}
+
+/// A host on the LAN.
+#[derive(Clone, Copy, Debug)]
+pub struct Host<'a> {
+    pub mac: [u8; 6],
+    /// From the config. Empty for all others: what a device calls itself is not sent.
+    pub name: &'a str,
+    pub up: [u64; hosts::SIDES],
+    pub down: [u64; hosts::SIDES],
+}
+
+/// All there is to say.
+pub struct Numbers<'a> {
+    /// Added to every number. They have been checked with the config.
+    pub instance: &'a str,
+    pub labels: &'a [(&'a str, &'a str)],
+    pub uptime_ms: u64,
+    pub generation: u32,
+    pub system: System,
+    pub network: Network,
+    pub kernel: Kernel,
+    pub services: &'a [ServiceStatus],
+    pub tunnels: &'a [Tunnel],
+    pub hosts: &'a [Host<'a>],
+}
+
+/// Writes all numbers into `out` and returns the length. Without enough room, the last
+/// ones are missing, but no line is cut.
+pub fn write(numbers: &Numbers, out: &mut [u8]) -> usize {
+    let mut text = Text {
+        out,
+        len: 0,
+        full: false,
+        numbers,
+        name: "",
+    };
+    // It fails only when there is no room.
+    let _ = all(&mut text, numbers);
+    text.len
+}
+
+struct Text<'a> {
+    out: &'a mut [u8],
+    /// Whole lines.
+    len: usize,
+    full: bool,
+    numbers: &'a Numbers<'a>,
+    name: &'static str,
+}
+
+/// Writes a line behind the whole ones.
+struct Line<'a> {
+    room: &'a mut [u8],
+    len: usize,
+}
+
+impl Write for Line<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let end = self.len.checked_add(s.len()).ok_or(fmt::Error)?;
+        let place = self.room.get_mut(self.len..end).ok_or(fmt::Error)?;
+        place.copy_from_slice(s.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+type Labels<'a> = &'a [(&'static str, &'a dyn Display)];
+
+impl Text<'_> {
+    fn line(&mut self, write: impl FnOnce(&mut Line) -> fmt::Result) -> fmt::Result {
+        let mut line = Line {
+            room: self.out.get_mut(self.len..).unwrap_or_default(),
+            len: 0,
+        };
+        // Nothing follows a line that is missing.
+        if self.full || write(&mut line).is_err() {
+            self.full = true;
+            return Err(fmt::Error);
+        }
+        self.len = self.len.saturating_add(line.len);
+        Ok(())
+    }
+
+    /// Begins with a number that goes up and down.
+    fn gauge(&mut self, name: &'static str, help: &str) -> fmt::Result {
+        self.name = name;
+        self.line(|l| writeln!(l, "# HELP {name} {help}\n# TYPE {name} gauge"))
+    }
+
+    /// Begins with a number that only grows, except when its owner starts again.
+    fn counter(&mut self, name: &'static str, help: &str) -> fmt::Result {
+        self.name = name;
+        self.line(|l| writeln!(l, "# HELP {name} {help}\n# TYPE {name} counter"))
+    }
+
+    fn value(&mut self, labels: Labels, value: impl Display) -> fmt::Result {
+        let (name, numbers) = (self.name, self.numbers);
+        self.line(|l| {
+            write!(l, "{name}{{instance=\"{}\"", numbers.instance)?;
+            for (name, value) in numbers.labels {
+                write!(l, ",{name}=\"{value}\"")?;
+            }
+            for (name, value) in labels {
+                write!(l, ",{name}=\"{value}\"")?;
+            }
+            writeln!(l, "}} {value}")
+        })
+    }
+}
+
+/// Microseconds as seconds.
+struct Micros(u64);
+
+impl Display for Micros {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let us = self.0;
+        write!(f, "{}.{:06}", us / 1_000_000, us % 1_000_000)
+    }
+}
+
+/// Milliseconds as seconds.
+struct Millis(u64);
+
+impl Display for Millis {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "{}.{:03}", self.0 / 1000, self.0 % 1000)
+    }
+}
+
+struct Mac([u8; 6]);
+
+impl Display for Mac {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let [a, b, c, d, e, g] = self.0;
+        write!(f, "{a:02x}:{b:02x}:{c:02x}:{d:02x}:{e:02x}:{g:02x}")
+    }
+}
+
+/// Text up to the first zero. These are ours, but nothing else may get between quotes.
+struct Name<'a>(&'a [u8]);
+
+impl Display for Name<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        for &b in self.0.iter().take_while(|&&b| b != 0) {
+            let plain = b.is_ascii_alphanumeric() || b"._- ".contains(&b);
+            f.write_char(if plain { b.into() } else { '?' })?;
+        }
+        Ok(())
+    }
+}
+
+fn service<'a>(numbers: &'a Numbers, name: &str) -> Option<&'a ServiceStatus> {
+    let services = numbers.services.iter();
+    let mut found = services.filter(|s| {
+        let own = s.name.iter().take_while(|&&b| b != 0);
+        own.eq(name.as_bytes())
+    });
+    found.next()
+}
+
+fn all(t: &mut Text, n: &Numbers) -> fmt::Result {
+    system(t, n)?;
+    cpu(t, n)?;
+    services(t, n)?;
+    kernel(t, n)?;
+    network(t, n)?;
+    dns(t, n)?;
+    pushes(t, n)?;
+    hosts(t, n)
+}
+
+fn system(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let s = &n.system;
+    t.gauge(
+        "omnia_info",
+        "Version and slot of the running system. Always 1.",
+    )?;
+    let slot = match s.slot {
+        Some(0) => "A",
+        Some(_) => "B",
+        None => "none",
+    };
+    let [major, minor, patch] = s.version.unwrap_or_default();
+    let version = format_args!("{major}.{minor}.{patch}");
+    t.value(&[("version", &version), ("slot", &slot)], 1)?;
+    t.gauge("omnia_uptime_seconds", "Time since the router started.")?;
+    t.value(&[], Millis(n.uptime_ms))?;
+    t.gauge(
+        "omnia_system_on_trial",
+        "1 while a new system waits to be confirmed.",
+    )?;
+    t.value(&[], u8::from(s.on_trial))?;
+    t.gauge(
+        "omnia_config_on_trial",
+        "1 while a new config waits to be confirmed.",
+    )?;
+    t.value(&[], u8::from(s.config_on_trial))?;
+    t.gauge("omnia_config_generation", "Number of the running config.")?;
+    t.value(&[], n.generation)?;
+    t.gauge(
+        "omnia_disk_good",
+        "0 if the disk is missing or its last operation failed.",
+    )?;
+    let good = matches!(s.disk, Disk::Good | Disk::ReadOnly);
+    t.value(&[], u8::from(good))
+}
+
+fn cpu(t: &mut Text, n: &Numbers) -> fmt::Result {
+    t.counter(
+        "omnia_cpu_seconds_total",
+        "CPU time by use. On core 0, the kernel has the rest; on core 1, the packet path.",
+    )?;
+    for s in n.services {
+        let name = Name(&s.name);
+        t.value(&[("core", &0), ("use", &name)], Micros(s.cpu_us))?;
+    }
+    for (name, core, what) in [
+        ("core 0: idle", 0, "idle"),
+        ("core 0: cipher", 0, "cipher"),
+        ("core 1: idle", 1, "idle"),
+    ] {
+        t.value(&[("core", &core), ("use", &what)], Micros(of(n, name)))?;
+    }
+    Ok(())
+}
+
+fn services(t: &mut Text, n: &Numbers) -> fmt::Result {
+    t.gauge(
+        "omnia_service_up",
+        "0 while a service waits to be started again.",
+    )?;
+    for s in n.services {
+        let up = u8::from(s.state == ServiceState::Running);
+        t.value(&[("service", &Name(&s.name))], up)?;
+    }
+    t.counter(
+        "omnia_service_failures_total",
+        "How often a service has failed.",
+    )?;
+    for s in n.services {
+        t.value(&[("service", &Name(&s.name))], s.failures)?;
+    }
+    t.gauge(
+        "omnia_service_memory_bytes",
+        "Memory that belongs to a service. It is fixed.",
+    )?;
+    for s in n.services {
+        t.value(&[("service", &Name(&s.name))], s.memory)?;
+    }
+    if let Some(admin) = service(n, "admin") {
+        t.gauge(
+            "omnia_service_heap_used_bytes",
+            "Heap in use, for the one service with a heap.",
+        )?;
+        t.value(&[("service", &"admin")], admin.published)?;
+    }
+    Ok(())
+}
+
+/// The counter with this name.
+fn of(n: &Numbers, name: &str) -> u64 {
+    let found = COUNTERS.iter().zip(n.kernel).find(|(c, _)| **c == name);
+    found.map_or(0, |(_, value)| value)
+}
+
+/// Those whose names begin like this, with the rest of the name.
+fn group<'a>(n: &'a Numbers, start: &'a str) -> impl Iterator<Item = (&'static str, u64)> + 'a {
+    let all = COUNTERS.iter().zip(n.kernel);
+    all.filter_map(move |(name, value)| Some((name.strip_prefix(start)?, value)))
+}
+
+fn kernel(t: &mut Text, n: &Numbers) -> fmt::Result {
+    t.gauge(
+        "omnia_connections",
+        "Connections in the table of the firewall.",
+    )?;
+    t.value(&[], of(n, "flows"))?;
+    t.gauge(
+        "omnia_free_packet_buffers",
+        "Packet buffers that nobody uses.",
+    )?;
+    t.value(&[], of(n, "free buffers"))?;
+    t.counter(
+        "omnia_dropped_packets_total",
+        "Packets that the firewall has dropped. No address: before the WAN had one.",
+    )?;
+    for (reason, count) in group(n, "dropped: ") {
+        t.value(&[("reason", &reason)], count)?;
+    }
+    for (name, counter, help) in [
+        (
+            "omnia_disk_read_bytes_total",
+            "disk: blocks read",
+            "Read from the disk since the start was over.",
+        ),
+        (
+            "omnia_disk_written_bytes_total",
+            "disk: blocks written",
+            "Written to the disk.",
+        ),
+    ] {
+        t.counter(name, help)?;
+        t.value(&[], of(n, counter).saturating_mul(512))?;
+    }
+    t.counter(
+        "omnia_disk_flushes_total",
+        "How often the disk had to store everything.",
+    )?;
+    t.value(&[], of(n, "disk: flushes"))?;
+    t.counter(
+        "omnia_disk_errors_total",
+        "Operations of the disk that failed.",
+    )?;
+    t.value(&[], of(n, "disk: errors"))
+}
+
+fn network(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let ports = [("wan", "wan: "), ("lan", "lan: ")];
+    for (name, what, help) in [
+        (
+            "omnia_port_bytes_total",
+            "bytes",
+            "Bytes at the two ports of the router, with Ethernet headers.",
+        ),
+        (
+            "omnia_port_frames_total",
+            "frames",
+            "Ethernet frames at the ports.",
+        ),
+        (
+            "omnia_port_errors_total",
+            "errors",
+            "Damaged frames, and those that could not be sent.",
+        ),
+        (
+            "omnia_port_dropped_total",
+            "no room",
+            "Frames for which there was no room.",
+        ),
+    ] {
+        t.counter(name, help)?;
+        for (port, start) in ports {
+            for (counter, value) in group(n, start) {
+                let direction = counter.strip_prefix(what).map(str::trim_start);
+                if let Some(direction @ ("in" | "out")) = direction {
+                    t.value(&[("port", &port), ("direction", &direction)], value)?;
+                }
+            }
+        }
+    }
+    t.gauge(
+        "omnia_socket_link_bits_per_second",
+        "Speed of the link at each socket; 0 without a link, 1 if unknown.",
+    )?;
+    const NAMES: [&str; SOCKETS] = ["wan", "lan0", "lan1", "lan2", "lan3", "lan4"];
+    for (name, speed) in NAMES.into_iter().zip(n.network.speeds) {
+        let speed = match speed {
+            Network::NO_SOCKET => continue,
+            Network::DOWN | Network::UNKNOWN_SPEED => u64::from(speed),
+            mbit => u64::from(mbit).saturating_mul(1_000_000),
+        };
+        t.value(&[("socket", &name)], speed)?;
+    }
+    t.gauge("omnia_wan_up", "1 if the WAN has a link and an address.")?;
+    let up = n.network.wan_link && n.network.lease.is_some();
+    t.value(&[], u8::from(up))?;
+    t.counter(
+        "omnia_wan_address_changes_total",
+        "Addresses that the WAN has got, without renewals.",
+    )?;
+    t.value(&[], of(n, "wan: another address"))?;
+    if let Some(s) = service(n, "dhcpc").filter(|_| n.network.lease.is_some()) {
+        t.gauge(
+            "omnia_wan_lease_seconds",
+            "Time until the address of the WAN ends.",
+        )?;
+        let now = n.uptime_ms / 1000;
+        t.value(&[], u64::from(s.published).saturating_sub(now))?;
+    }
+    if let Some(s) = service(n, "dhcpd") {
+        t.gauge("omnia_lan_leases", "Addresses given to devices on the LAN.")?;
+        t.value(&[], s.published)?;
+    }
+    if n.tunnels.is_empty() {
+        return Ok(());
+    }
+    t.gauge(
+        "omnia_tunnel_up",
+        "1 if something has arrived in the last minute.",
+    )?;
+    for tunnel in n.tunnels {
+        t.value(&[("tunnel", &tunnel.name)], u8::from(tunnel.up))?;
+    }
+    t.gauge(
+        "omnia_tunnel_session_age_seconds",
+        "Time since the last handshake. Missing without a session.",
+    )?;
+    for tunnel in n.tunnels {
+        if let Some(age) = tunnel.session_age_ms {
+            t.value(&[("tunnel", &tunnel.name)], Millis(age))?;
+        }
+    }
+    t.counter(
+        "omnia_tunnel_bytes_total",
+        "Bytes of the packets in the tunnel.",
+    )?;
+    for tunnel in n.tunnels {
+        for (direction, bytes) in [("in", tunnel.received), ("out", tunnel.sent)] {
+            t.value(
+                &[("tunnel", &tunnel.name), ("direction", &direction)],
+                bytes,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn dns(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let Some(s) = service(n, "dns") else {
+        return Ok(());
+    };
+    const _: () = assert!(DNS.len() <= COUNTS && PUSHES <= COUNTS);
+    let (results, servers) = DNS.split_at_checked(RESULTS).unwrap_or_default();
+    t.counter("omnia_dns_answers_total", "Answers to clients.")?;
+    for (result, count) in results.iter().zip(s.counts) {
+        t.value(&[("result", result)], count)?;
+    }
+    t.counter("omnia_dns_questions_total", "Questions to other servers.")?;
+    for (server, count) in servers.iter().zip(s.counts.iter().skip(RESULTS)) {
+        t.value(&[("server", server)], count)?;
+    }
+    t.gauge(
+        "omnia_dns_uses_hub",
+        "1 if the hub answers, 0 if public servers are asked.",
+    )?;
+    t.value(&[], u8::from(s.published == 1))
+}
+
+fn pushes(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let Some(s) = service(n, "telemetry") else {
+        return Ok(());
+    };
+    t.counter(
+        "omnia_telemetry_samples_total",
+        "Samples like this one, by what became of them.",
+    )?;
+    for (result, count) in ["sent", "lost"].iter().zip(s.counts) {
+        t.value(&[("result", result)], count)?;
+    }
+    Ok(())
+}
+
+fn hosts(t: &mut Text, n: &Numbers) -> fmt::Result {
+    if n.hosts.is_empty() {
+        return Ok(());
+    }
+    t.counter(
+        "omnia_host_bytes_total",
+        "Bytes that pass the router for a device on the LAN. What stays in the LAN is not seen.",
+    )?;
+    for h in n.hosts {
+        // The internet, and everything else that the router sees.
+        let all = |sides: &[u64]| sides.iter().fold(0, |sum: u64, n| sum.saturating_add(*n));
+        for (direction, sides) in [("from", &h.up), ("to", &h.down)] {
+            let (internet, others) = sides.split_first().unwrap_or((&0, &[]));
+            for (side, bytes) in [("internet", *internet), ("other", all(others))] {
+                t.value(
+                    &[
+                        ("mac", &Mac(h.mac)),
+                        ("name", &Name(h.name.as_bytes())),
+                        ("direction", &direction),
+                        ("side", &side),
+                    ],
+                    bytes,
+                )?;
+            }
+        }
+    }
+    Ok(())
+}

@@ -95,8 +95,13 @@ fn is_private(address: Ipv4Addr) -> bool {
     address.is_private() || address.is_link_local() || (a == 100 && b & 0xc0 == 64)
 }
 
+/// So many hosts can have numbers of their own.
+pub const METRICS_HOSTS: usize = 64;
+
 /// The labels that the crate `telemetry` gives to its numbers.
-pub const METRIC_LABELS: [&str; 14] = [
+pub const METRIC_LABELS: [&str; 16] = [
+    "name",
+    "side",
     "instance",
     "service",
     "core",
@@ -541,7 +546,7 @@ impl Config {
             "must be from 5 to 3600",
         )?;
         need(
-            telemetry.hosts <= 64,
+            usize::from(telemetry.hosts) <= METRICS_HOSTS,
             "telemetry.hosts",
             "must be 64 at most",
         )?;

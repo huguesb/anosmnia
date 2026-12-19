@@ -1,0 +1,17 @@
+[package]
+name = "telemetry"
+version.workspace = true
+edition.workspace = true
+description = "Numbers about the router as text, and how they get to a server"
+
+[dependencies]
+abi = { path = "../abi" }
+hosts = { path = "../hosts" }
+tcp = { path = "../tcp" }
+
+[dev-dependencies]
+config = { path = "../config" }
+wire = { path = "../wire" }
+
+[lints]
+workspace = true
