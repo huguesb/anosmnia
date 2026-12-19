@@ -247,6 +247,7 @@ fn recovers_from_passing_faults() {
             fake.0.borrow_mut().faults = vec![(index, fault); 2];
             let mut data = [0; 4 * BLOCK];
             assert_eq!(card.read(8, &mut data), Ok(()), "{index} {fault:?}");
+            assert_eq!(card.faults().count, 2);
             assert_eq!(data[BLOCK..2 * BLOCK], [9; BLOCK]);
         }
     }

@@ -201,13 +201,5 @@ fn main(_: u32, _: usize) -> ! {
         report("write", write(&mut disk, buffer));
     }
     println!("disktest done");
-    // tools/hwboot types this. Otherwise the watchdog ends it.
-    let mut last = [0; 6];
-    while last != *b"reboot" {
-        if let Some(b) = platform::getc() {
-            last.rotate_left(1);
-            last[5] = b;
-        }
-    }
-    platform::reset()
+    platform::wait_for_reboot()
 }

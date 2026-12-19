@@ -48,6 +48,13 @@ name = "ramboot"
 test = false
 bench = false
 
+# Writes to free space on a router's eMMC.
+[[bin]]
+name = "writetest"
+required-features = ["write"]
+test = false
+bench = false
+
 # A test of the disk drivers.
 [[bin]]
 name = "disktest"

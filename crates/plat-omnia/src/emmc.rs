@@ -222,6 +222,16 @@ pub struct Info {
 pub struct Emmc<H> {
     host: H,
     info: Info,
+    faults: Faults,
+}
+
+/// Transfers that failed and were repeated, whether or not that helped.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Faults {
+    /// How many.
+    pub count: u32,
+    /// What went wrong last.
+    pub last: Option<Error>,
 }
 
 impl<H: Host> Emmc<H> {
@@ -238,7 +248,8 @@ impl<H: Host> Emmc<H> {
             reliable_writes: false,
             clock_hz: 0,
         };
-        let mut card = Self { host, info };
+        let faults = Faults::default();
+        let mut card = Self { host, info, faults };
         let mut result = card.start();
         for _ in 1..ATTEMPTS {
             if matches!(result, Ok(()) | Err(Error::Unsupported(_))) {
@@ -252,6 +263,11 @@ impl<H: Host> Emmc<H> {
     /// What the card says about itself.
     pub fn info(&self) -> &Info {
         &self.info
+    }
+
+    /// Failed transfers since the start.
+    pub fn faults(&self) -> Faults {
+        self.faults
     }
 
     fn start(&mut self) -> Result<(), Error> {
@@ -448,19 +464,20 @@ impl<H: Host> Emmc<H> {
         &mut self,
         mut operation: impl FnMut(&mut Self) -> Result<(), Error>,
     ) -> Result<(), Error> {
-        let mut result = operation(self);
-        for _ in 1..ATTEMPTS {
-            if result.is_ok() {
+        for attempt in 1.. {
+            let Err(error) = operation(self) else {
                 break;
+            };
+            self.faults.count = self.faults.count.saturating_add(1);
+            self.faults.last = Some(error);
+            // Also after the last attempt, for the next operation.
+            let recovered = self.recover();
+            if attempt == ATTEMPTS {
+                return Err(error);
             }
-            self.recover()?;
-            result = operation(self);
+            recovered?;
         }
-        if result.is_err() {
-            // Leave the bus usable for the next operation.
-            let _ = self.recover();
-        }
-        result
+        Ok(())
     }
 
     fn recover(&mut self) -> Result<(), Error> {

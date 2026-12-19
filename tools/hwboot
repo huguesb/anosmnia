@@ -20,6 +20,8 @@ use a router: the lock is held until this tool, or COMMAND, ends.
                    running: put the image in DIR and load it from there
   --lock-wait SEC  wait for a busy router instead of failing at once
   --reset-only     reboot into the installed system instead of booting an image
+  --unit-file FILE  go on only if U-Boot's serial# is the one in FILE; for images
+                   that write, which must not start on the wrong router
   --quiet          do not copy the kernel's console output to stdout
 
 A COMMAND after -- runs once the image has started (and --wait has matched);
@@ -27,7 +29,7 @@ the lock stays held meanwhile and its exit code becomes ours.
 
 Exit codes: 0 success, 2 usage or bad image, 3 router busy, 4 console not
 running, 5 no U-Boot prompt, 6 load or CRC failure, 7 --wait timed out,
-8 --fail matched, 9 image did not start.
+8 --fail matched, 9 image did not start, 10 wrong router.
 
 A test kernel can make the next run quick by resetting the board when it reads
 the line "reboot" on its console. Otherwise the watchdog that U-Boot started
@@ -137,6 +139,18 @@ def check_image(path):
     if len(image) > MAX_IMAGE:
         raise Failure(2, f"{path}: larger than {MAX_IMAGE >> 20} MiB")
     return image
+
+
+def check_unit(con, path):
+    try:
+        with open(os.path.expanduser(path)) as f:
+            wanted = f.read().strip()
+    except OSError as e:
+        raise Failure(2, str(e)) from e
+    found = re.search(rb"serial#=(\S+)", command(con, "printenv serial#"))
+    if not wanted or not found or found[1].decode() != wanted:
+        raise Failure(10, "this is not the expected router: nothing was started")
+    say("this is the expected router")
 
 
 def srecords(image, base):
@@ -324,6 +338,7 @@ def main():
     p.add_argument("--tftp-dir")
     p.add_argument("--lock-wait", type=float, default=0)
     p.add_argument("--reset-only", action="store_true")
+    p.add_argument("--unit-file")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
     if bool(args.image) == args.reset_only:
@@ -343,6 +358,8 @@ def main():
         if image:
             stop_autoboot(con)
             say("at the U-Boot prompt")
+            if args.unit_file:
+                check_unit(con, args.unit_file)
             load(con, image, "tftp" if args.tftp_dir else args.via, args.tftp_dir)
             start(con)
             say("started")

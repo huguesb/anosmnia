@@ -20,3 +20,16 @@ pub use virt::*;
 
 /// Memory for a system image, up to the size of a slot.
 pub const SYSTEM_SIZE: usize = layout::SLOT_SIZE;
+
+/// For test programs that are done. tools/hwboot types "reboot"; otherwise the
+/// watchdog ends this.
+pub fn wait_for_reboot() -> ! {
+    let mut last = [0; 6];
+    while last != *b"reboot" {
+        if let Some(b) = getc() {
+            last.rotate_left(1);
+            last[5] = b;
+        }
+    }
+    reset()
+}

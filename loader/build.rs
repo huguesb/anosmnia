@@ -16,6 +16,7 @@ fn main() {
         ("ramboot", loader),
         ("testsystem", system),
         ("disktest", system),
+        ("writetest", system),
     ] {
         println!("cargo:rustc-link-arg-bin={bin}=--defsym=LINK_ADDR={address:#x}");
     }
