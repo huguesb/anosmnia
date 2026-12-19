@@ -1,0 +1,28 @@
+[package]
+name = "aead-bench-hw"
+version = "0.1.0"
+edition = "2024"
+description = "Bare-metal cycle counts for the aead crate"
+
+[features]
+# Exactly one platform must be selected.
+omnia = []
+virt = []
+
+[dependencies]
+omnia-aead = { path = ".." }
+x25519-dalek = { version = "3.0", default-features = false }
+
+[[bin]]
+name = "aead-bench-hw"
+test = false
+bench = false
+
+# Same settings as the kernel.
+[profile.release]
+panic = "abort"
+lto = true
+overflow-checks = true
+
+# Its own workspace: it only builds for armv7a-none-eabi.
+[workspace]

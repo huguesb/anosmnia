@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# Runs the tests on an emulated Cortex-A9, NEON version included. Needs
+# qemu-arm and: rustup target add armv7-unknown-linux-musleabi
+# The CPU model traps on instructions newer than the A9. Speed means nothing.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/../.."
+t=armv7-unknown-linux-musleabi
+v=${t//-/_}
+export CARGO_TARGET_${v^^}_LINKER=rust-lld
+export CARGO_TARGET_${v^^}_RUNNER="qemu-arm -cpu cortex-a9"
+[ $# -gt 0 ] || set -- -p omnia-aead
+exec cargo test --release --target "$t" "$@"

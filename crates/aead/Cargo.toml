@@ -1,0 +1,21 @@
+[package]
+# Not plain "aead": the RustCrypto trait crate in our tree has that name.
+name = "omnia-aead"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "aead"
+
+[dependencies]
+chacha20poly1305 = { version = "0.11", default-features = false }
+zeroize = { version = "1.9", default-features = false }
+
+[target.'cfg(target_arch = "arm")'.dependencies]
+subtle = { version = "2.6", default-features = false }
+
+[target.'cfg(target_arch = "arm")'.dev-dependencies]
+poly1305 = { version = "0.9", default-features = false }
+
+[lints]
+workspace = true

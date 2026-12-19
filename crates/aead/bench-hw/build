@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Builds the benchmark: crates/aead/bench-hw/build omnia|virt
+#
+# omnia  produces target/aead-bench-hw/bench-omnia.bin (top-level target), a zImage-style file for bootz at
+#        0x01000000 (kernel_addr_r), loaded the same way as the kernel. It only
+#        uses RAM, the UART and the global timer, writes no storage, prints
+#        its results and then waits for the watchdog U-Boot started.
+# virt   the same for QEMU, and runs it there. This checks that the program
+#        works; the numbers it prints there mean nothing.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")"
+p="${1:?usage: build omnia|virt}"
+out="$(readlink -f ../../..)/target/aead-bench-hw"
+export CARGO_TARGET_DIR="$out"
+cargo build --release --target armv7a-none-eabi --features "$p"
+cp "$out/armv7a-none-eabi/release/aead-bench-hw" "$out/bench-$p.elf"
+host=$(rustc -vV | sed -n 's/^host: //p')
+"$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy" -O binary \
+  "$out/bench-$p.elf" "$out/bench-$p.bin"
+stat -c "%n %s bytes" "$out/bench-$p.bin"
+if [ "$p" = virt ]; then
+  exec qemu-system-arm -M virt -cpu cortex-a15 -m 256M -nographic -no-reboot \
+    -kernel "$out/bench-virt.bin"
+fi
