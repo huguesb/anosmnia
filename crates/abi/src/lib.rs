@@ -244,6 +244,9 @@ pub const MAX_RANDOM: usize = 256;
 
 /// Longest log line; the rest is cut off.
 pub const MAX_LOG: usize = 200;
+/// Where an endless loop is, in bytes after the entry point of every service. Tests
+/// send a service there to see what others notice.
+pub const BUSY_LOOP: u32 = 8;
 /// CPU time a service may use without calling `wait`, in milliseconds.
 pub const MAX_RUN_MS: u32 = 1000;
 

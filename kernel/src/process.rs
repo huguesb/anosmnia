@@ -149,6 +149,17 @@ struct Process {
     saved: (&'static mut [u8], usize),
     /// Whether that still has to be handed to the storage.
     unstored: bool,
+    #[cfg(feature = "dev")]
+    busy: Option<Busy>,
+}
+
+/// What a service got that a command on the console keeps busy.
+#[cfg(feature = "dev")]
+struct Busy {
+    /// Whole periods. The one in which it began is not one.
+    periods: Option<u32>,
+    /// The least CPU time it had in one.
+    least_us: u32,
 }
 
 impl Process {
@@ -193,6 +204,8 @@ impl Process {
             reason: Reason([0; REASON_LEN], 0),
             saved: (saved, len),
             unstored: false,
+            #[cfg(feature = "dev")]
+            busy: None,
         }
     }
 
@@ -244,13 +257,41 @@ impl Process {
             pc: space.entry as u32,
             cpsr: USER_CPSR,
         };
+        #[cfg(feature = "dev")]
+        {
+            self.busy = None;
+        }
         self.state = State::Ready;
         self.run = 0;
         self.started = now;
         self.last_ran = now;
     }
 
+    /// Send it to a loop without an end, until it counts as hung.
+    #[cfg(feature = "dev")]
+    fn keep_busy(&mut self) {
+        let running = matches!(self.state, State::Ready | State::Waiting(..));
+        if let (true, Some(space)) = (running, &self.space) {
+            self.frame.pc = space.entry as u32 + abi::BUSY_LOOP;
+            self.state = State::Ready;
+            self.busy = Some(Busy {
+                periods: None,
+                least_us: u32::MAX,
+            });
+        }
+    }
+
     fn fail(&mut self, failure: Failure, now: u64) {
+        #[cfg(feature = "dev")]
+        if let Some(busy) = self.busy.take() {
+            log!(
+                "service {} was busy: at least {} of {} us in each of {} periods",
+                self.service.name,
+                busy.least_us,
+                self.service.cpu_us,
+                busy.periods.unwrap_or(0)
+            );
+        }
         if now - self.started > STABLE_US {
             self.failures = 0;
         }
@@ -498,6 +539,13 @@ impl Kernel {
         if now >= self.period_end {
             self.period_end = now + PERIOD_US;
             for p in &mut self.processes {
+                #[cfg(feature = "dev")]
+                if let Some(busy) = &mut p.busy {
+                    if busy.periods.is_some() {
+                        busy.least_us = busy.least_us.min(p.used);
+                    }
+                    busy.periods = Some(busy.periods.map_or(0, |n| n + 1));
+                }
                 p.used = 0;
                 p.log_credit = (p.log_credit + LOG_PER_PERIOD).min(LOG_BURST);
             }
@@ -598,10 +646,19 @@ impl Kernel {
             if line == "cut" {
                 platform::reset(); // as sudden as a loss of power
             }
-            let name = line.strip_prefix("stop ");
-            let found = |p: &&mut Process| Some(p.service.name) == name;
-            if let Some(p) = self.processes.iter_mut().find(found) {
-                p.fail(Failure::Exit(b"stopped on the console"), now);
+            if line == "hang" {
+                log!("hanging in the next packet for a tunnel");
+                crate::net::HANG_IN_JOB.store(true, core::sync::atomic::Ordering::Relaxed);
+            }
+            for p in &mut self.processes {
+                match line.strip_suffix(p.service.name) {
+                    Some("stop ") => p.fail(Failure::Exit(b"stopped on the console"), now),
+                    Some("busy ") => p.keep_busy(),
+                    _ => {}
+                }
+                if line == "busy" {
+                    p.keep_busy(); // all of them
+                }
             }
             self.keeper.command(line);
         }) {

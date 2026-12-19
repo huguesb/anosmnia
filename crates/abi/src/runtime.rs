@@ -8,13 +8,15 @@ use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 
 // The kernel enters here with the stack pointer set, r0 = heap start,
-// r1 = heap length and r2 = the argument from the service table.
+// r1 = heap length and r2 = the argument from the service table. Nothing leads to
+// the endless loop at BUSY_LOOP, except a kernel for tests.
 global_asm!(
     ".section .text._start, \"ax\"",
     ".arm",
     ".global _start",
     "_start: bl __service_main",
     "udf #0",
+    "b .",
 );
 
 /// What a service is given when it starts.

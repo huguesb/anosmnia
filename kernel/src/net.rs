@@ -115,6 +115,9 @@ static NEWS: AtomicBool = AtomicBool::new(false);
 static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
 /// Set while the first core sleeps and could encrypt instead.
 static HELPER_SLEEPS: AtomicBool = AtomicBool::new(false);
+/// Asks the first core to hang in the next packet that it encrypts or decrypts.
+#[cfg(feature = "dev")]
+pub static HANG_IN_JOB: AtomicBool = AtomicBool::new(false);
 static LINKS: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES];
 /// For [`abi::Network`].
 static SPEEDS: [AtomicU16; abi::SOCKETS] =
@@ -614,6 +617,12 @@ impl Host {
             return cpu::wait_for_interrupt();
         };
         while !cpu::interrupt_pending() {
+            #[cfg(feature = "dev")]
+            if HANG_IN_JOB.load(Ordering::Relaxed) && helper.abandon() {
+                loop {
+                    core::hint::spin_loop();
+                }
+            }
             if helper.help() {
                 continue;
             }

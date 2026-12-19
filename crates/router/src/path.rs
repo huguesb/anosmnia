@@ -87,6 +87,12 @@ impl<A: Aead> Helper<'_, A> {
         true
     }
 
+    /// For a test of what follows when this core hangs: start on a packet and
+    /// never finish it. Returns false if none waits.
+    pub fn abandon(&self) -> bool {
+        self.0.claim().map(core::mem::forget).is_some()
+    }
+
     /// Packets that no core has started on.
     pub fn waiting(&self) -> u32 {
         self.0.waiting()

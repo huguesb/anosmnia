@@ -194,13 +194,14 @@ def start(site, info, cores=2, installed=None, writes=None):
     return subprocess.Popen([str(c) for c in command], start_new_session=True)
 
 
-def stop_service(site, name):
-    """Through the console, which takes in a few characters per second."""
+def stop_service(site, name, how="stop"):
+    """Through the console, which takes in a few characters per second. With "busy", it
+    first uses all the CPU time that it can get, for a second or more."""
     log = f"{OUT}/{site}.log"
     before = open(log).read().count(f"service {name} failed")
     with socket.socket(socket.AF_UNIX) as s:
         s.connect(f"{OUT}/{site}.sock")
-        s.sendall(f"stop {name}\n".encode())
+        s.sendall(f"{how} {name}\n".encode())
         until(f"{site}: {name} is stopped", 10,
               lambda: open(log).read().count(f"service {name} failed") > before)
 
@@ -341,7 +342,7 @@ def tunnel_load():
         return rounds, results
 
     def fail(n):
-        stop_service("ab"[n % 2], SERVICES[n // 2 % len(SERVICES)])
+        stop_service("ab"[n % 2], SERVICES[n // 2 % len(SERVICES)], "busy" if n % 5 == 4 else "stop")
 
     def disturb(n):
         if seconds > 10:  # or the kernel would wait longer and longer before each restart
@@ -1069,7 +1070,8 @@ def main():
                 log = re.sub(r"queue \d+: full, refused", "", log)  # that was the point
             if "trial_and_lease" in (args.case or CASES):
                 log = log.replace("config: the packet path refused it: Refused", "", 1)  # so was that
-            if bad := re.findall(r".*(?:PANIC|FAULT|failed: (?!exit)|refused).*", log):
+            # That address is where the command "busy" sends a service.
+            if bad := re.findall(r".*(?:PANIC|FAULT|failed: (?!exit|hung at pc=0x00010020)|refused).*", log):
                 failed.append(f"log of {s}")
                 print("\n".join(bad[:10]))
     except Failed as e:
