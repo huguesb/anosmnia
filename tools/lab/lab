@@ -86,6 +86,8 @@ def fault(lab, args):
             lab.hub_link(to == "up")
         case ["hub-dns", ("up" | "down") as to]:
             lab.state(hub_dns=to == "up")
+        case ["hub-name", ("up" | "down") as to]:
+            lab.hub_name(to == "up")
         case ["hub-address", address]:
             lab.hub_address(address)
         case ["dns", ("off" | "intercept" | "blind") as mode]:

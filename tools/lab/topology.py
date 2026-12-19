@@ -331,6 +331,12 @@ class Lab:
         self.ip("hub", "route", "replace", "default", "via", "192.0.2.1")
         self.state(names=load(f"{self.dir}/state.json")["names"] | {HUB["name"]: address})
 
+    def hub_name(self, known):
+        """Whether the world's DNS servers know the hub."""
+        names = load(f"{self.dir}/state.json")["names"]
+        names.pop(HUB["name"], None)
+        self.state(names=names | ({HUB["name"]: HUB["address"]} if known else {}))
+
     def forge(self, mode):
         self.state(forge=mode)
         self.apply_isp_rules()

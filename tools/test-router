@@ -42,6 +42,7 @@ BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
 KIND = 0xDA  # of our partition, as in crates/layout
 SECRETS = (262144 + 2048, 262144 + 3072)  # both copies
 PRESHARED = (262144 + 1024, 262144 + 1536)
+ADDRESSES = (262144 + 22528, 262144 + 23040)
 WEB = "192.0.2.80"
 HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
@@ -1038,15 +1039,11 @@ def newest(disk, area):
     return found[0], found[1], worst >= found[2] >= 0
 
 
-def config_cuts():
-    """Power is cut after every write while configs are confirmed. The router never
-    goes back behind one whose confirmation was answered, and both forms of the
-    config become the same again, so that either may be damaged later."""
+def install_a():
+    """Router a gets a new disk with the loader, and is off. Returns tools/test-loader."""
     source = importlib.machinery.SourceFileLoader("loader_tests", f"{ROOT}/tools/test-loader")
     tests = importlib.util.module_from_spec(importlib.util.spec_from_loader("loader_tests", source))
     source.exec_module(tests)
-    lan, info, writes = "10.1.0.1", json.loads(lab("info")), f"{OUT}/writes"
-    config, older = 4096, 14336
     if sh("cargo", "build", "--release", "-p", "mkdisk", cwd=ROOT).returncode or sh(f"{ROOT}/tools/build-loader", "virt").returncode:
         raise Failed("mkdisk or the loader does not build")
     done = sh(OMNIACTL, "image", "sign", "--platform", "virt", "--version", "1.0.0", "--signing-key",
@@ -1055,6 +1052,16 @@ def config_cuts():
     cut_power("a")
     done = sh(f"{ROOT}/target/release/mkdisk", f"{OUT}/a.disk", "--loader", f"{ROOT}/target/loader-virt.bin", "--slot-a", f"{OUT}/1.0.0.img")
     check(done.returncode == 0, f"a disk is made{done.stderr}")
+    return tests
+
+
+def config_cuts():
+    """Power is cut after every write while configs are confirmed. The router never
+    goes back behind one whose confirmation was answered, and both forms of the
+    config become the same again, so that either may be damaged later."""
+    lan, info, writes = "10.1.0.1", json.loads(lab("info")), f"{OUT}/writes"
+    config, older = 4096, 14336
+    tests = install_a()
     base = tests.copy(f"{OUT}/a.disk", f"{OUT}/base.disk")
     ROUTERS["a"] = start("a", info, installed="", writes=writes)
     until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
@@ -1354,6 +1361,143 @@ def preshared_keys():
     check(not any(f in said for f in forms), "no key is on the console or in an answer")
 
 
+def stored_addresses(disk):
+    """Where the hub and the other site were last, by the newest valid record."""
+    found = -1, None
+    for at in ADDRESSES:
+        with open(disk, "rb") as f:
+            f.seek(at * 512)
+            head = f.read(512)
+            size, number = struct.unpack_from("<IQ", head, 4)
+            data = f.read(size if size <= 128 else 0)
+        if head[:4] == b"OREC" and hashlib.sha256(head[:16] + data).digest() == head[16:48]:
+            found = max(found, (number, data))
+    if not found[1] or len(found[1]) != 77:
+        return None
+    return tuple(".".join(map(str, found[1][i:i + 4])) for i in (33, 71))
+
+
+def remember():
+    """Both routers restart while the hub is down, and find each other where they were.
+    What they have stored may be old or damaged, and power may fail while they write."""
+    info, tunnel = json.loads(lab("info")), {"a": "10.99.0.2", "b": "10.99.0.3"}
+    log = lambda s: open(f"{OUT}/{s}.log", errors="replace").read() if os.path.exists(f"{OUT}/{s}.log") else ""
+    site_tunnel = lambda: ping("a-pc", far["b"]) and ping("b-pc", far["a"])
+    far = {s: pc(s) for s in SITES}
+
+    def is_stored(address):
+        return all(stored_addresses(f"{OUT}/{s}.disk") == ("192.0.2.10", address[o]) for s, o in (("a", "b"), ("b", "a")))
+
+    def off():
+        for s in SITES:
+            cut_power(s)
+            os.unlink(f"{OUT}/{s}.log")
+
+    def on_again():
+        for s in SITES:
+            ROUTERS[s] = start(s, info)
+        for s in SITES:
+            until(f"{s}: the internet is there", 30, lambda: ping(f"{s}-pc", WEB))
+
+    def stays_down():
+        check(not any(site_tunnel() or ping("hub", tunnel["a"]) for _ in range(8)), "both tunnels are down, and the rest works")
+
+    address = {s: wan(s) for s in SITES}
+    until("both have stored where the others are", 60, lambda: is_stored(address))
+
+    lab("fault", "hub", "down")
+    off()
+    on_again()
+    until("without the hub, the site tunnel works", 30, site_tunnel)
+    check(not ping("hub", tunnel["a"]) and not ping("hub", tunnel["b"]), "and the hub is really down")
+    check(all("trying the other site at" in log(s) for s in SITES), "both have used what they knew")
+
+    # Router b has no other address of the hub in its config.
+    lab("fault", "hub", "up")
+    lab("fault", "hub-name", "down")
+    off()
+    on_again()
+    until("nobody knows the hub's name, but both find it", 40, lambda: all(ping("hub", tunnel[s]) for s in SITES))
+    lab("fault", "hub-name", "up")
+
+    lab("fault", "hub", "down")
+    off()
+    lab("fault", "address", "both")
+    on_again()
+    new = {s: wan(s) for s in SITES}
+    check(all(new[s] != address[s] for s in SITES), "now both have a new address too")
+    stays_down()
+    check(is_stored(address), "they still know the old ones")
+    lab("fault", "hub", "up")
+    until("the hub is back, and with it the site tunnel", 90, site_tunnel)
+    until("the new addresses are stored", 60, lambda: is_stored(new))
+
+    lab("fault", "hub", "down")
+    off()
+    with open(f"{OUT}/a.disk", "r+b") as f:
+        for number, block in enumerate(ADDRESSES):
+            # A record as good as ours, with nonsense in it.
+            data = b"\1" + os.urandom(100)
+            head = b"OREC" + struct.pack("<IQ", len(data), 1000 + number)
+            f.seek(block * 512)
+            f.write((head + hashlib.sha256(head + data).digest()).ljust(512, b"\0") + data)
+    on_again()
+    until("a has nonsense on its disk, but b finds it", 40, site_tunnel)
+    until("a stores where b is", 60, lambda: (stored_addresses(f"{OUT}/a.disk") or ("", ""))[1] == new["b"])
+    off()
+    for s in SITES:
+        with open(f"{OUT}/{s}.disk", "r+b") as f:
+            for block in ADDRESSES:
+                f.seek(block * 512 + 20)
+                f.write(b"damaged")
+    on_again()
+    stays_down()
+    check(not any("trying the other site" in log(s) for s in SITES), "with damaged records, both know nothing")
+    lab("fault", "hub", "up")
+    until("the hub is back, and with it the site tunnel", 90, site_tunnel)
+    until("all is stored again", 60, lambda: is_stored(new))
+
+    # Power is cut after every write of a new address.
+    mark, blocks = 262144 + 12288, 1024
+    with open(f"{OUT}/a.disk", "rb") as f:
+        f.seek(mark * 512)
+        kept = f.read(blocks * 512)
+    tests, writes = install_a(), f"{OUT}/writes"
+    # Without its time mark, the others would refuse its handshakes.
+    tests.patch(f"{OUT}/a.disk", mark, kept)
+    ROUTERS["a"] = start("a", info, installed="")
+    until("router a has a new disk, and stores where b is", 90, lambda: (stored_addresses(f"{OUT}/a.disk") or ("", ""))[1] == new["b"])
+    cut_power("a")
+    lab("fault", "address", "b")
+    until("b has yet another address", 60, lambda: wan("b") not in ("", new["b"]))
+    newest_b = wan("b")
+    base = tests.copy(f"{OUT}/a.disk", f"{OUT}/base.disk")
+    ROUTERS["a"] = start("a", info, installed="", writes=writes)
+    until("a stores it", 90, lambda: stored_addresses(f"{OUT}/a.disk")[1] == newest_b)
+    time.sleep(1)
+    cut_power("a")
+    steps = tests.recorded_writes(writes)
+    ours = [i for i, w in enumerate(steps) if w and ADDRESSES[0] <= w[0] < ADDRESSES[0] + 1024]
+    safe = next(i for i in range(ours[-1], len(steps)) if steps[i] is None) + 1
+
+    def after(n, lost):
+        name, disk = tests.cut_disk(types.SimpleNamespace(dir=OUT), base, steps, n, lost)
+        with tests.Machine(f"{OUT}/{name}", disk, watchdog=False, cores=2, console=True) as m:
+            found = re.search(r"trying the other site at ([\d.]+):", m.wait(r"trying the other site at \S+\s"))[1]
+        if found not in (new["b"], newest_b) or n >= safe and found != newest_b:
+            raise Failed(f"{name}: {found}")
+        os.unlink(disk)
+        os.unlink(f"{OUT}/{name}")
+        return found == newest_b
+
+    jobs = [(n, lost) for n in range(ours[0] - 1, safe + 2) for lost in (False, True) if n <= len(steps)]
+    with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() // 2)) as pool:
+        got = list(pool.map(lambda job: after(*job), jobs))
+    check(True in got and False in got, f"{len(jobs)} cuts of the power: {sum(got)} times the new address, else the old one")
+    ROUTERS["a"] = start("a", info, installed="")
+    until("the site tunnel works", 60, site_tunnel)
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -1366,7 +1510,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -1382,6 +1526,7 @@ GROUPS = (
     ("older_system",),
     ("config_cuts",),
     ("preshared_keys",),
+    ("remember",),
     ("https",),
 )
 
@@ -1391,7 +1536,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijkl'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklm'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:
