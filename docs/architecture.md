@@ -232,6 +232,58 @@ No throughput figure is assumed here. What we know is that the RustCrypto ChaCha
 3. **Decision.** The owner wants the site tunnel as fast as this CPU allows, so add a NEON implementation behind the same trait, checked against the portable one.
 4. **End to end.** Repeat over real Ethernet once both the driver and the tunnel exist.
 
+### 6.2.1 Sharing the work between the cores (proposed, not built)
+
+**Measurements (2026-12-19, router a, one TCP stream, 1420-byte tunnel packets).** Today core 1 does everything and core 0 sleeps more than 99% of the time, even under this load.
+
+| Share of core 1 | Site to LAN, 814 Mbit/s | LAN to site, 819 Mbit/s | Both, 394 + 403 Mbit/s |
+|---|---|---|---|
+| Encrypt and decrypt | 85% | 84% | 84% |
+| Parse, filter, NAT, route, headers | 13% | 14% | 14% |
+| Drivers and the rest | 2% | 2% | 2% |
+
+- Encrypting or decrypting one full packet takes about 16,000 to 17,800 cycles. All other work takes about 2,900 per frame. With its share of acknowledgements, one full TCP packet costs 21,500 cycles. A full gigabit link carries 82,300 of them per second, which is 110% of one core per direction.
+- The cipher is as fast on both cores at once as on one, so memory is not a limit.
+- A trial of the scheme below, with a delay loop in place of the other work, took 19,900 cycles per packet on one core and 10,000 on both. Core 0 did 60% of the cipher work. A sleeping core 0 answers in about 200 cycles.
+
+**Where packets are lost.** Only in the receive ring. Core 1 is slower than the line, so TCP speeds up until the 512 descriptors are full and the controller discards a frame. Its counter equals the retransmits (41 and 41, 92 and 92, 163 and 163). No loss was found in the transmit rings, the buffer pool, the replay check or the firewall. Below the limit nothing is lost: UDP at 750 Mbit/s and TCP held to 720 Mbit/s had no loss, also with delay.
+
+| Added delay | Site to LAN | LAN to site | NAT, for comparison |
+|---|---|---|---|
+| None | 814 Mbit/s | 819 Mbit/s | 933 Mbit/s |
+| 10 ms | 787 | 808 | 926 |
+| 30 ms | 750 | 767 | 862 |
+
+So a longer line costs up to 8%, though NAT also loses 8% there. A larger ring would add delay, already 7 ms when full, and not remove the cause. More speed does.
+
+**Uneven two-way traffic.** In the hairpin test both directions wait in the same WAN ring, and TCP divides that by chance: over 30 seconds one direction drifted between 240 and 500 Mbit/s, with 370 + 427 on average. Between WAN and LAN each direction has its own ring, core 1 takes 32 frames from each in turn, and the result is even. Real site traffic is of that kind.
+
+**Scheme.** Core 1 stays the only one to touch the devices, firewall, NAT and routes. Only the cipher is shared.
+
+1. Core 1 takes a packet as far as the cipher, then puts it into a ring of 64 jobs. The ring is first in, first out for both directions and both peers.
+2. Either core claims the next job with one atomic operation and encrypts or decrypts it in place. Core 1 does so whenever it has nothing else to do for the packets it holds, so it never depends on core 0.
+3. Core 1 takes finished jobs from the front of the ring only, and does the rest: second firewall pass, headers, transmit.
+
+- **Order.** Packets leave the ring as they entered. The send counter is assigned in step 1, so counters are also in order on the wire. If the job at the front is unfinished, core 1 does other work meanwhile. It waits at most for one packet, 11 us, because a claimed job is never interrupted.
+- **Replay check.** Step 1 makes the cheap test for old counters. The window changes only in step 3, on core 1, after authentication and in order. A forged packet therefore still cannot move it, and a repeat is still accepted once at most. Timers, endpoint changes and the switch to a new session also move to step 3.
+- **Sessions.** A job names its session, and the worker checks that the slot still holds it when copying the key, as now. If the session was replaced meanwhile, core 1 encrypts that packet again with the new one. Before new settings are acknowledged, core 1 empties the ring, which takes less than 1 ms.
+- **Services on core 0.** They come first. Core 0 takes a job only where it would otherwise sleep, when no service can run and no housekeeping is due, and looks for interrupts after each packet. A service thus starts at most one packet, 11 us, later. The time is not charged to any budget. If services use all of their budgets, 90% of core 0, the tunnel falls back towards today's speed, not below it.
+- **Failure domains.** Core 0 runs no new code on network data except the cipher, which has no branches on contents. If the second core does not start, core 0 forwards alone as now, without the ring.
+- **Other traffic.** NAT never enters the ring. A single packet is done by core 1 at once, so small traffic pays no extra delay and does not wake core 0. A full ring adds no new place for loss: core 1 encrypts instead of receiving.
+
+**Expected speed.** These are estimates from the costs above, before any losses to caches.
+
+| | Now | Both cores | Services using all budgets |
+|---|---|---|---|
+| One direction | 814 to 819 Mbit/s | about 900, the limit of the wire | about 890 |
+| Both at once, per direction | about 400 | about 800 | about 440 |
+
+The test bench cannot show the second row fully, since both directions share one gigabit adapter there. It can show one direction, and both at about 450 Mbit/s each with time to spare on the cores.
+
+**Alternatives.** One direction per core would not speed up a single backup. Running the whole path on both cores would need locks in the firewall. Making the cipher faster helps in either case, but 10% is needed for one direction and more than half for both.
+
+**Steps.** First split `seal` and `open` in `wg` into their three parts, with the present functions built from them, so that all present tests apply. Then the ring as a host-tested type, with threads that check order, single delivery and changes of session. Then the kernel. It is worth keeping if one direction reaches 880 Mbit/s without loss, NAT stays at 933 Mbit/s, and a service that wants the CPU gets its full budget during a transfer.
+
 ### 6.3 Finding the other site
 
 WireGuard updates a peer's endpoint when an authenticated packet arrives from a new address ([roaming](https://www.wireguard.com/#built-in-roaming)). Both routers send keepalives, so:
