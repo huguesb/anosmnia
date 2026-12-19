@@ -379,7 +379,8 @@ def k_config(t):
     patch(disk, CONFIG + 4096 + 1, b"x")
     check(router("one") == "config stored: router older", "not the older one")
     patch(disk, CONFIG, b"x")
-    check(router("none") == "config: none", "not the one from the image")
+    # Whether the image has one depends on who built it.
+    check(re.match("config(: none| from the image)", router("none")), "not the one from the image")
     # One that is intact, but no use to this version.
     patch(disk, CONFIG, record(3, b"from the future"))
     with boot_kernel(t, disk, "future") as m:
