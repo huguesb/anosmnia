@@ -1,0 +1,365 @@
+#!/usr/bin/env python3
+"""Boot an image on a real router, from RAM only.
+
+  tools/hwboot a|b IMAGE.bin [options] [-- COMMAND...]
+
+Reboots the router, stops U-Boot at its prompt, loads IMAGE.bin at 0x01000000,
+checks its CRC and starts it with bootz. Flash, eMMC and the saved U-Boot
+environment are never written.
+
+Consoles come from tools/console and must be running. One hwboot at a time can
+use a router: the lock is held until this tool, or COMMAND, ends.
+
+  --wait REGEX     after starting, wait until the console output matches
+  --fail REGEX     while waiting, give up as soon as the output matches
+                   (default: PANIC|EXCEPTION; empty string: never)
+  --timeout SEC    limit for --wait (default 60)
+  --via serial|tftp  how to load (default: serial, about 4.5 kB/s). TFTP uses the
+                   WAN port and borrows the lab's network interface for it
+  --tftp-dir DIR   a TFTP server (tools/lab/lab hw run --tftp DIR) is already
+                   running: put the image in DIR and load it from there
+  --lock-wait SEC  wait for a busy router instead of failing at once
+  --reset-only     reboot into the installed system instead of booting an image
+  --quiet          do not copy the kernel's console output to stdout
+
+A COMMAND after -- runs once the image has started (and --wait has matched);
+the lock stays held meanwhile and its exit code becomes ours.
+
+Exit codes: 0 success, 2 usage or bad image, 3 router busy, 4 console not
+running, 5 no U-Boot prompt, 6 load or CRC failure, 7 --wait timed out,
+8 --fail matched, 9 image did not start.
+
+A test kernel can make the next run quick by resetting the board when it reads
+the line "reboot" on its console. Otherwise the watchdog that U-Boot started
+resets it after at most 60 seconds, which this tool waits for.
+"""
+
+import argparse
+import fcntl
+import os
+import re
+import subprocess
+import sys
+import time
+import zlib
+
+LOAD_ADDR = 0x01000000
+MAX_IMAGE = 32 << 20
+STATE = os.path.join(
+    os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state"), "omnia"
+)
+TFTP_DIR = os.path.join(STATE, "tftp")
+PROMPT = rb"(?:^|[\r\n])=> "
+
+
+class Failure(Exception):
+    def __init__(self, code, text):
+        super().__init__(text)
+        self.code = code
+
+
+def say(text):
+    print(f"hwboot: {text}", file=sys.stderr, flush=True)
+
+
+class Console:
+    """The router's tmux window for input, and its log file for output."""
+
+    def __init__(self, router):
+        self.router = router
+        self.target = f"=omnia:{router}"
+        self.path = os.path.join(STATE, "console", f"{router}.log")
+        # One window lists one pane; an absent window makes tmux fail.
+        probe = self.tmux("list-panes", "-t", self.target, "-F", "#{pane_in_mode}", check=False)
+        if probe.returncode != 0 or not os.path.exists(self.path):
+            raise Failure(4, f"no console for router {router}: run tools/console start")
+        if probe.stdout.strip() == b"1":  # scrolled back: keys would not reach the port
+            self.tmux("send-keys", "-t", self.target, "-X", "cancel")
+        self.pos = os.path.getsize(self.path)
+        self.seen = b""
+
+    def tmux(self, *args, check=True, data=None):
+        done = subprocess.run(["tmux", *args], input=data, capture_output=True)
+        if check and done.returncode != 0:
+            raise Failure(4, f"tmux {args[0]}: {done.stderr.decode().strip()}")
+        return done
+
+    def keys(self, *keys):
+        self.tmux("send-keys", "-t", self.target, *keys)
+
+    def line(self, text):
+        self.tmux("send-keys", "-t", self.target, "-l", text)
+        self.keys("Enter")
+
+    def paste(self, text):
+        name = f"hwboot-{self.router}"
+        self.tmux("load-buffer", "-b", name, "-", data=text)
+        self.tmux("paste-buffer", "-d", "-b", name, "-t", self.target)
+
+    def poll(self):
+        """Collect new output into self.seen and return just the new part."""
+        with open(self.path, "rb") as log:
+            log.seek(self.pos)
+            new = log.read()
+        self.pos += len(new)
+        self.seen += new
+        return new
+
+    def mark(self):
+        """Forget earlier output, so that the next match is about what follows."""
+        self.poll()
+        self.seen = b""
+
+    def expect(self, pattern, timeout, idle=None, every=0.02):
+        """Wait for a match. `idle` limits the time without any output."""
+        now = time.monotonic()
+        end, quiet = now + timeout, now
+        while True:
+            if self.poll():
+                quiet = time.monotonic()
+            found = re.search(pattern, self.seen)
+            if found:
+                return found
+            now = time.monotonic()
+            if now > end or (idle and now - quiet > idle):
+                return None
+            time.sleep(every)
+
+
+def check_image(path):
+    try:
+        with open(path, "rb") as f:
+            image = f.read()
+    except OSError as e:
+        raise Failure(2, str(e)) from e
+    if len(image) < 0x30 or image[0x24:0x28] != (0x016F2818).to_bytes(4, "little"):
+        raise Failure(2, f"{path}: no zImage header, bootz would refuse it")
+    if len(image) > MAX_IMAGE:
+        raise Failure(2, f"{path}: larger than {MAX_IMAGE >> 20} MiB")
+    return image
+
+
+def srecords(image, base):
+    def record(kind, addr, data):
+        body = bytes([len(data) + 5]) + addr.to_bytes(4, "big") + data
+        return b"S%d%s%02X\n" % (kind, body.hex().upper().encode(), ~sum(body) & 0xFF)
+
+    out = [record(3, base + i, image[i : i + 32]) for i in range(0, len(image), 32)]
+    return b"".join(out) + record(7, base, b"")
+
+
+def reboot(con):
+    """Get the board to restart, whatever it is running now."""
+    con.mark()
+    con.keys("C-c")
+    con.keys("Enter")
+    at_prompt = con.expect(PROMPT + rb"\s*$", 1.0)
+    if at_prompt:
+        con.mark()
+        con.line("reset")
+    else:
+        time.sleep(0.5)  # OpenWrt starts its shell on the first Enter
+        con.mark()
+        con.line("reboot")
+    # A hung kernel is reset by the 60 s watchdog; OpenWrt needs about 10 s.
+    if not con.expect(rb"U-Boot SPL", 100):
+        raise Failure(5, "the router did not restart (no 'U-Boot SPL' within 100 s)")
+
+
+def stop_autoboot(con):
+    con.mark()
+    end = time.monotonic() + 30
+    while not con.expect(PROMPT, 0.06, every=0.01):
+        if re.search(rb"Starting kernel|Booting Linux", con.seen):
+            raise Failure(5, "missed the U-Boot prompt: the installed system is starting")
+        if time.monotonic() > end:
+            raise Failure(5, "no U-Boot prompt within 30 s of the SPL banner")
+        con.keys("Space")
+    time.sleep(0.3)  # let the last echoed spaces arrive
+    con.mark()
+    con.keys("C-c")
+    if not con.expect(PROMPT, 3):
+        raise Failure(5, "U-Boot does not answer at its prompt")
+
+
+def command(con, text, timeout=5.0):
+    """Run one U-Boot command and return its output, up to the next prompt."""
+    con.mark()
+    con.line(text)
+    if not con.expect(rb"[\r\n]=> $", timeout):
+        raise Failure(6, f"no answer to U-Boot command '{text.split()[0]}'")
+    return con.seen
+
+
+def load_serial(con, image):
+    con.mark()
+    con.line("loads")
+    if not con.expect(rb"Ready for S-Record", 3):
+        raise Failure(6, "U-Boot did not start loads")
+    con.paste(srecords(image, LOAD_ADDR))
+    # U-Boot prints a dot now and then, so silence cannot be used as a limit.
+    limit = len(image) / 3000 + 10
+    if not con.expect(rb"## Start Addr[^\n]*\n(?:.|\n)*=> $", limit):
+        con.keys("C-c")
+        con.expect(PROMPT + rb"$", 3)
+        return False
+    return True
+
+
+def load_tftp(con, image, served):
+    """Fetch the image from 10.77.0.1. Only U-Boot's running environment changes."""
+    name = f"hwboot-{con.router}.bin"
+    directory = served or TFTP_DIR
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, name)
+    with open(path, "wb") as f:
+        f.write(image)
+    server = None
+    try:
+        if not served:
+            lab = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lab", "lab")
+            server = subprocess.Popen(
+                [lab, "hw", "run", "--tftp", directory, "--wait", "120", "--timeout", "90", "--",
+                 "sh", "-c", "echo serving; read _"],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
+            if b"serving" not in server.stdout.readline():
+                raise Failure(6, "tools/lab/lab hw run did not start a TFTP server")
+        address = {"a": "10.77.0.10", "b": "10.77.0.11"}[con.router]
+        command(con, f"setenv ipaddr {address}; setenv serverip 10.77.0.1; setenv ethact ethernet@34000")
+        reply = command(con, f"tftpboot {LOAD_ADDR:#x} {name}", 60)
+        return b"Bytes transferred" in reply
+    finally:
+        if server:
+            server.stdin.close()
+            server.wait()
+        os.unlink(path)
+
+
+def load(con, image, via, served):
+    size = f"{len(image) / 1024:.0f} KiB"
+    for attempt in (1, 2, 3):
+        say(f"loading {size} over {via}" + (f", attempt {attempt}" if attempt > 1 else ""))
+        started = time.monotonic()
+        if load_tftp(con, image, served) if via == "tftp" else load_serial(con, image):
+            reply = command(con, f"crc32 {LOAD_ADDR:#x} {len(image):#x}", 10)
+            found = re.search(rb"==> ([0-9a-f]{8})", reply)
+            if found and int(found[1], 16) == zlib.crc32(image):
+                say(f"CRC matches, loaded in {time.monotonic() - started:.1f} s")
+                return
+            say("CRC mismatch")
+        else:
+            say("transfer did not finish")
+    raise Failure(6, "could not load the image")
+
+
+def start(con):
+    con.mark()
+    con.line(f"bootz {LOAD_ADDR:#x} - ${{fdtcontroladdr}}")
+    found = con.expect(rb"Starting kernel \.\.\.[^\n]*\n|[\r\n]=> $", 10)
+    if not found or b"Starting" not in found[0]:
+        raise Failure(9, "bootz did not start the image")
+    con.seen = con.seen[found.end() :]
+
+
+def watch(con, args):
+    """Copy output until --wait matches."""
+    wanted = re.compile(args.wait.encode())
+    bad = re.compile(args.fail.encode()) if args.fail else None
+    end = time.monotonic() + args.timeout
+    shown = 0
+    while True:
+        con.poll()
+        # Match a failure only on whole lines, so that its text gets printed too.
+        if not args.quiet and len(con.seen) > shown:
+            sys.stdout.write(con.seen[shown:].decode("utf-8", "replace").replace("\r", ""))
+            sys.stdout.flush()
+            shown = len(con.seen)
+        if bad and bad.search(con.seen):
+            time.sleep(0.5)
+            con.poll()
+            if not args.quiet:
+                print(con.seen[shown:].decode("utf-8", "replace").replace("\r", ""), flush=True)
+            raise Failure(8, f"output matched the failure pattern '{args.fail}'")
+        if wanted.search(con.seen):
+            return
+        if time.monotonic() > end:
+            raise Failure(7, f"'{args.wait}' did not appear within {args.timeout:g} s")
+        time.sleep(0.05)
+
+
+def take_lock(router, wait):
+    path = os.path.join(STATE, f"hwboot-{router}.lock")
+    lock = open(path, "a+")
+    end = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= end:
+                lock.seek(0)
+                raise Failure(3, f"router {router} is in use by {lock.read().strip()}") from None
+            time.sleep(0.5)
+    lock.truncate(0)
+    lock.write(f"pid {os.getpid()}: {' '.join(sys.argv[1:])}\n")
+    lock.flush()
+    return lock
+
+
+def main():
+    argv, extra = sys.argv[1:], []
+    if "--" in argv:
+        cut = argv.index("--")
+        argv, extra = argv[:cut], argv[cut + 1 :]
+    p = argparse.ArgumentParser(
+        prog="hwboot", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    p.add_argument("router", choices=["a", "b"])
+    p.add_argument("image", nargs="?")
+    p.add_argument("--wait")
+    p.add_argument("--fail", default="PANIC|EXCEPTION")
+    p.add_argument("--timeout", type=float, default=60)
+    p.add_argument("--via", choices=["serial", "tftp"], default="serial")
+    p.add_argument("--tftp-dir")
+    p.add_argument("--lock-wait", type=float, default=0)
+    p.add_argument("--reset-only", action="store_true")
+    p.add_argument("--quiet", action="store_true")
+    args = p.parse_args(argv)
+    if bool(args.image) == args.reset_only:
+        p.error("give an image, or --reset-only")
+    for pattern in (args.wait, args.fail):
+        try:
+            re.compile(pattern or "")
+        except re.error as e:
+            p.error(f"bad pattern '{pattern}': {e}")
+
+    image = None if args.reset_only else check_image(args.image)
+    lock = take_lock(args.router, args.lock_wait)
+    try:
+        con = Console(args.router)
+        say(f"restarting router {args.router}")
+        reboot(con)
+        if image:
+            stop_autoboot(con)
+            say("at the U-Boot prompt")
+            load(con, image, "tftp" if args.tftp_dir else args.via, args.tftp_dir)
+            start(con)
+            say("started")
+        if args.wait:
+            watch(con, args)
+        if extra:
+            return subprocess.run(extra).returncode
+        return 0
+    finally:
+        lock.close()
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except Failure as e:
+        say(str(e))
+        sys.exit(e.code)
+    except KeyboardInterrupt:
+        sys.exit(130)
