@@ -34,7 +34,11 @@ if [ -n "${RELEASE:-}" ] && [ -n "${NEXT_SCHEMA:-}" ]; then
   echo "a release must have the real config schema" >&2; exit 2
 fi
 case "$p" in
-  virt) features+=",disk-write"; export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}" ;;
+  virt)
+    features+=",disk-write"; export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}"
+    # The tests wait for this build, and all of the debug info makes it take 1.7 times
+    # as long. It also changes the code a little, so a router's image keeps it.
+    export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ;;
   omnia) [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;
 esac
 packages=(admind dhcpc dhcpd dnsd tunnel) # add the packages of real services here
