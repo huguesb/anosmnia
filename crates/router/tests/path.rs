@@ -100,6 +100,7 @@ impl Io for World {
 type Tunnel = Tunnels<aead::Portable>;
 
 struct Site {
+    number: u8,
     router: Box<Router<'static, aead::Portable, 1024, 512>>,
     tunnels: &'static Tunnel,
     io: World,
@@ -163,6 +164,7 @@ fn build(n: u8, config: &Config) -> Site {
     };
     let now = 1000;
     Site {
+        number: n,
         router,
         tunnels,
         io,
@@ -181,12 +183,7 @@ impl Site {
     }
 
     fn own_mac(&self, iface: Iface) -> Mac {
-        let n = if self.router.firewall().routes().lookup(ip(WAN_A)) == Some(route::Target::Local) {
-            1
-        } else {
-            2
-        };
-        mac(n, iface)
+        mac(self.number, iface)
     }
 
     fn answer_arp(&mut self) {
@@ -330,7 +327,7 @@ fn settings_change_in_place() {
             .map(|h| h.iface)
     };
     assert_eq!(to("10.5.0.9"), Some(router::SITE));
-    assert_eq!(to("10.2.0.9"), Some(WAN)); // where the firewall drops it
+    assert_eq!(to("10.2.0.9"), Some(WAN)); // which refuses private addresses
     assert_eq!(routes.lookup(ip("10.99.0.7")), Some(route::Target::Local));
     assert_eq!(to("10.99.0.2"), Some(router::HUB));
 
@@ -347,6 +344,125 @@ fn settings_change_in_place() {
             .map(|h| h.iface),
         Some(WAN)
     );
+}
+
+const PRIVATE: [&str; 7] = [
+    REMOTE,
+    HUB_SERVER,
+    "10.200.0.1",
+    "172.31.0.1",
+    "192.168.1.1",
+    "100.64.0.1",
+    "169.254.0.1",
+];
+
+/// Without tunnels, the only route to the other site is that to the internet.
+/// Even rules that accept everything do not open it.
+#[test]
+fn nothing_private_leaves_through_the_wan() {
+    let mut a = site(1);
+    // Begun while there is a tunnel.
+    a.input(
+        LAN,
+        &udp(&format!("{HOST}:4000"), &format!("{REMOTE}:9"), b"x"),
+    );
+    a.silent();
+
+    let mut config = config(1);
+    config.tunnel = None;
+    config.nas = None;
+    config.firewall.rule.truncate(1);
+    let rule = &mut config.firewall.rule[0];
+    (rule.from, rule.to, rule.verdict) = (None, None, config::Verdict::Accept);
+    let mut invalid = rule.clone();
+    invalid.name = "invalid".parse().unwrap();
+    invalid.state = Some(config::State::Invalid);
+    config.firewall.rule.push(invalid).unwrap();
+    let mut settings = Settings::NONE;
+    settings.translate(&config).unwrap();
+    assert!(a.router.configure(&settings, None));
+
+    let check = |a: &mut Site| {
+        a.input(
+            LAN,
+            &udp(&format!("{HOST}:4000"), &format!("{REMOTE}:9"), b"x"),
+        );
+        for to in PRIVATE {
+            let (from, own) = (format!("{HOST}:4001"), format!("{WAN_A}:4001"));
+            let remote = format!("{to}:80");
+            for flags in [flags::SYN, flags::ACK, flags::SYN | flags::ACK] {
+                a.input(LAN, &tcp(&from, &remote, flags));
+                a.send(&tcp(&own, &remote, flags));
+            }
+            for packet in [
+                udp(&from, &remote, b"x"),
+                echo(HOST, to, icmp::kind::ECHO_REQUEST, 7),
+            ] {
+                a.input(LAN, &packet);
+            }
+            for packet in [
+                udp(&own, &remote, b"x"),
+                echo(WAN_A, to, icmp::kind::ECHO_REQUEST, 7),
+            ] {
+                a.send(&packet);
+            }
+            // Nor do answers to them.
+            a.input(WAN, &echo(to, WAN_A, icmp::kind::ECHO_REQUEST, 7));
+            a.input(WAN, &udp(&remote, &format!("{HOST}:4002"), b"x"));
+        }
+        // Hosts on the LAN are told.
+        assert!(a.io.sent.iter().any(|(to, _)| *to == LAN));
+        a.io.sent.retain(|(to, _)| *to != LAN);
+        a.silent();
+    };
+    check(&mut a);
+    // With another address, and after having had none.
+    a.router.set_lease(None);
+    check(&mut a);
+    a.router.set_lease(Some(Lease {
+        address: ip(WAN_A),
+        prefix: 24,
+        gateway: ip("198.51.100.1"),
+    }));
+    check(&mut a);
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.answer_arp();
+    a.output(WAN);
+}
+
+/// What the ISP itself uses there can be reached: its router on the network of
+/// the WAN, and its DHCP server.
+#[test]
+fn private_addresses_of_the_isp() {
+    let mut a = site(1);
+    let own = "192.168.7.5";
+    a.router.set_lease(Some(Lease {
+        address: ip(own),
+        prefix: 24,
+        gateway: ip("192.168.7.1"),
+    }));
+    a.input(LAN, &syn(HOST, "192.168.7.1", 80));
+    a.answer_arp();
+    let out = a.output(WAN);
+    assert_eq!(describe(&out), format!("{own}:4000 > 192.168.7.1:80"));
+    a.input(LAN, &syn(HOST, "192.168.8.1", 80));
+    a.output(LAN); // an error
+    a.send(&udp(&format!("{own}:68"), "192.168.8.1:67", b"x"));
+    a.output(WAN);
+    a.send(&udp(&format!("{own}:68"), "192.168.8.1:53", b"x"));
+    a.silent();
+    // Hosts must learn from routers there that a packet was too large.
+    a.input(
+        LAN,
+        &udp(&format!("{HOST}:4000"), &format!("{INTERNET}:9"), b"x"),
+    );
+    let mut sent = a.output(WAN);
+    let error = icmp::Error::TooBig(1400);
+    let len = sent.len();
+    sent.resize(len + 28, 0);
+    let len = icmp::make_error(&mut sent, error, ip("192.168.8.1")).unwrap();
+    a.input(WAN, &sent[..len]);
+    a.output(LAN);
 }
 
 #[test]

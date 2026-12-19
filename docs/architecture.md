@@ -214,7 +214,7 @@ Rules are written as typed config, not in nftables syntax. A converter is worth 
 
 ### 6.1 Shape
 
-Each router has one key pair and one UDP port, with two peers. This keeps the endpoint simple: the address and port used with the hub are the same ones the other site should use. Each peer has its own allowed addresses and firewall zone, so the policy is as separate as with two interfaces. The other site's LAN is routed only through the site peer. If that tunnel is down, its traffic is dropped, never sent out of the WAN.
+Each router has one key pair and one UDP port, with two peers. This keeps the endpoint simple: the address and port used with the hub are the same ones the other site should use. Each peer has its own allowed addresses and firewall zone, so the policy is as separate as with two interfaces. The other site's LAN is routed only through the site peer. If that tunnel is down, its traffic is dropped, never sent out of the WAN. A second barrier does not depend on the tunnel config: nothing goes to a private address on the WAN (10/8, 172.16/12, 192.168/16, 100.64/10 and 169.254/16), whatever the rules say and even if the router itself sends it. There are two exceptions, both needed behind some ISPs: the network that the WAN port is connected to, and requests to the ISP's DHCP server.
 
 ### 6.1.1 NAS replication
 

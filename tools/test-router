@@ -337,13 +337,12 @@ def administration():
     good_text = open(good).read()
     parts = re.split(r"\n(?=\[)", good_text)
     parts = [p for p in parts if not re.match(r"\[(tunnel|nas)", p) and not re.search(r'"(hub|site)"', p)]
-    # Hosts still try to reach the other site, and that must not go to the WAN.
-    stay = ('[[firewall.set]]\nname = "private"\nnetworks = ["10.0.0.0/8"]\n\n[[firewall.rule]]\nname = "stay"\n'
-            'from = "lan"\nto = "wan"\ndestination = "private"\nverdict = "reject"\n')
-    first_rule = next(i for i, p in enumerate(parts) if p.startswith("[[firewall.rule]]"))
-    parts.insert(first_rule, stay)
     with open(f"{OUT}/alone.toml", "w") as f:
         f.write("\n".join(parts))
+    # Hosts go on trying to reach the other site. The check of the WAN's traffic
+    # at the end finds what gets out.
+    trying = [subprocess.Popen([*LAB, "exec", "a-pc", "ping", "-n", "-q", "-i", "0.01", to], stdout=subprocess.DEVNULL)
+              for to in (pc("b"), "10.2.0.1")]
     ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/alone.toml", "--allow-loss")
     check(ok, f"a config without tunnels is confirmed if asked for{'' if ok else ': ' + out}")
     check(not ping("hub", hub) and not ping("a-pc", pc("b")) and ping("a-pc", WEB), "there is only the internet then")
@@ -352,6 +351,9 @@ def administration():
     ok, out = admin("a-pc", lan, "config", "apply", good)
     check(ok, f"the tunnels come back{'' if ok else ': ' + out}")
     until("the other site is there", 60, lambda: ping("a-pc", pc("b")))
+    for p in trying:
+        p.terminate()
+        p.wait()
     shutil.copy(good, f"{OUT}/a.toml")
     ok, out = admin("a-pc", lan, "config", "apply", changed("tunnel", ("port = 51900", "port = 51900\nmtu = 1400")), wait=130)
     check(ok, f"so is one with other tunnels{'' if ok else ': ' + out}")

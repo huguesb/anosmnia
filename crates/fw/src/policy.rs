@@ -225,6 +225,10 @@ pub struct Policy {
     pub masquerades: Vec<Masquerade, MAX_NAT_RULES>,
     pub port_forwards: Vec<PortForward, MAX_NAT_RULES>,
     pub direct: Option<DirectFlow>,
+    /// Zones that must not see private addresses, except those of the network
+    /// that the router is connected to there. Nothing goes to others, not even
+    /// from the router itself: it could be meant for a tunnel that is missing.
+    pub public: Zones,
     /// Local ports that masquerading must leave alone, such as that of
     /// WireGuard.
     pub reserved_ports: Vec<u16, 8>,
@@ -256,6 +260,7 @@ impl Policy {
             masquerades: Vec::new(),
             port_forwards: Vec::new(),
             direct: None,
+            public: Zones::of(&[]),
             reserved_ports: Vec::new(),
             source_limit: 4096,
             zone_limits: [16384; MAX_ZONES],
@@ -317,6 +322,7 @@ impl Policy {
         copy(&mut self.port_forwards, &from.port_forwards);
         copy(&mut self.reserved_ports, &from.reserved_ports);
         self.direct = from.direct;
+        self.public = from.public;
         self.source_limit = from.source_limit;
         self.zone_limits = from.zone_limits;
     }

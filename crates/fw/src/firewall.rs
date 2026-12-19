@@ -10,7 +10,7 @@ use crate::policy::{
     Action, Destination, Invalid, MAX_IFACES, MAX_RULES, Policy, PortForward, States, Zone,
 };
 use core::net::{Ipv4Addr, SocketAddrV4};
-use route::{Full, Hop, Iface, Routes, Target};
+use route::{Full, Hop, Iface, Prefix, Routes, Target};
 use wire::icmp::{self, Error, Icmp};
 use wire::ipv4::{Ipv4, Ipv4Mut};
 use wire::{proto, tcp, udp};
@@ -636,7 +636,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         now: u64,
     ) -> Result<Opened, Stop> {
         let (len, ttl) = (ip.view().total_len(), ip.view().ttl());
-        if from != SELF && !self.source_ok(from, key) {
+        let foreign = self.is_foreign(from, Ipv4Addr::from_bits(key.src));
+        if from != SELF && (foreign || !self.source_ok(from, key)) {
             return Err(Stop::Drop(Reason::Spoofed));
         }
         let state = match kind {
@@ -724,6 +725,18 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         }
     }
 
+    /// Whether this is an address that hosts out there have no business with: a
+    /// private one that is not on the interface's own network.
+    fn is_foreign(&self, iface: Iface, a: Ipv4Addr) -> bool {
+        const SHARED: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
+        let within = |net, len| Prefix::new(net, len).is_some_and(|p| p.contains(a));
+        self.port(iface).is_some_and(|p| {
+            self.policy.public.contains(p.config.zone)
+                && (a.is_private() || a.is_link_local() || within(SHARED, 10))
+                && !p.addr.is_some_and(|(own, len)| within(own, len))
+        })
+    }
+
     /// Applies port forwards, routes, rules and masquerading to the first
     /// packet of a flow. Without `now`, only asks what they would decide:
     /// rate limits count as met and nothing is counted.
@@ -747,12 +760,17 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             self.routes.lookup(dst)
         };
         let broadcast = target == Some(Target::Broadcast);
+        // The ISP's DHCP server often has a private address.
+        const DHCP_REQUEST: u32 = ports(68, 67);
+        let renewal = from == SELF && key.proto == proto::UDP && key.ports == DHCP_REQUEST;
         let hop = match target {
             Some(Target::Local | Target::Broadcast) if from != SELF => Hop {
                 iface: SELF,
                 addr: dst,
             },
-            Some(t @ Target::Via { .. }) => t.hop(dst).ok_or(POLICY)?,
+            Some(t @ Target::Via { iface, .. }) if renewal || !self.is_foreign(iface, dst) => {
+                t.hop(dst).ok_or(POLICY)?
+            }
             // Tell our own users, but not the Internet.
             _ if zone != Zone::WAN => {
                 let answer = Answer::Icmp(Error::HostUnreachable);
@@ -946,7 +964,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             }
         } else if matches!(back, None | Some(Target::Blackhole)) {
             return Approval::Suspended(Stop::Drop(Reason::NoRoute));
-        } else if !self.source_ok(from, &key) {
+        } else if !self.source_ok(from, &key) || self.is_foreign(from, Ipv4Addr::from_bits(key.src))
+        {
             return Approval::Refused;
         }
         let plan = match self.plan(from, &key, States::NEW, 0, None) {

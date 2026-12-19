@@ -91,6 +91,9 @@ impl Settings {
         self.lan = (config.lan.address.address(), config.lan.address.prefix());
         self.tunnel = config.tunnel.as_ref().map(tunnel).transpose()?;
         self.shape = config.shaping.as_ref().map(shape);
+        // What is for the other site must not leave in the clear, whatever is
+        // wrong with its tunnel or missing in the config.
+        self.policy.public = Zones::of(&[Zone::WAN]);
         self.sets(config)?;
         self.implied(config)?;
         for r in &config.firewall.rule {

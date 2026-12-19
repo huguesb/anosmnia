@@ -28,7 +28,7 @@ import limit
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = f"{ROOT}/target/measure-router"
 DEV = "enp197s0f0u2u2"
-FAR = "10.88.0.1"
+FAR = "203.0.113.80"
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 
 loader = importlib.machinery.SourceFileLoader("test_router", f"{ROOT}/tools/test-router")
