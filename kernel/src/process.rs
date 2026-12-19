@@ -9,7 +9,7 @@ use crate::mem::Space;
 use crate::net::Host;
 use crate::platform;
 use crate::queue::Queue;
-use crate::random;
+use crate::random::{self, Seeder};
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
 use abi::image::STACK_TOP;
 use abi::{Error, Lease, MAX_LOG, MAX_RANDOM, MAX_RUN_MS, ServiceState, ServiceStatus, sys};
@@ -282,6 +282,7 @@ pub struct Kernel {
     processes: [Process; SERVICES.len()],
     queues: [Queue; QUEUES.len()],
     net: Host,
+    seeder: Seeder,
     /// The process whose registers are in the CPU.
     current: Option<usize>,
     /// Whether that process entered the kernel by a system call.
@@ -299,6 +300,7 @@ impl Kernel {
         spaces: [Result<Space, &'static str>; SERVICES.len()],
         queues: [Queue; QUEUES.len()],
         net: Host,
+        seeder: Seeder,
     ) -> Self {
         let mut i = 0;
         let now = platform::now_us();
@@ -309,6 +311,7 @@ impl Kernel {
             }),
             queues,
             net,
+            seeder,
             current: None,
             called: false,
             uncharged: now,
@@ -422,6 +425,10 @@ impl Kernel {
         }
         let mut event = self.period_end;
 
+        if self.seeder.next <= now && self.seeder.poll(now) {
+            self.net.randomness_ready();
+        }
+        event = event.min(self.seeder.next);
         event = event.min(self.net.poll(now, &mut self.queues));
 
         let mut cleared = false;
@@ -490,9 +497,6 @@ impl Kernel {
 
     /// Once a second: report drops, and service the watchdog if all is well.
     fn check(&mut self, now: u64) {
-        if random::poll() {
-            self.net.randomness_ready();
-        }
         for p in &mut self.processes {
             let dropped = core::mem::take(&mut p.log_dropped);
             if dropped > 0 {

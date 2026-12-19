@@ -71,14 +71,15 @@ pub fn timer_stop() {
     A9.disarm();
 }
 
-/// Random bytes of the board's microcontroller. It needs some seconds.
+/// Random bytes of the board's microcontroller, which needs some seconds.
 pub const SEED_LEN: usize = mcu::ENTROPY_LEN;
+pub type Entropy = mcu::Generator;
 
-pub fn entropy(out: &mut [u8; SEED_LEN]) -> bool {
-    // SAFETY: mapped strongly ordered as part of DEVICES, and only used here,
-    // by the first core.
-    let mut i2c = unsafe { I2c::new() };
-    mcu::entropy(&mut i2c, out) == Ok(true)
+/// # Safety
+/// Must be called once.
+pub unsafe fn entropy() -> Entropy {
+    // SAFETY: mapped strongly ordered as part of DEVICES, and only used here.
+    mcu::Generator::new(unsafe { I2c::new() })
 }
 
 pub fn uart_write(bytes: &[u8]) -> usize {

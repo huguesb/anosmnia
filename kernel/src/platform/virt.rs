@@ -4,6 +4,7 @@ use crate::sync::Lock;
 use arch_armv7::gic::Gic;
 use arch_armv7::{read, write};
 use core::arch::asm;
+use core::task::Poll;
 use zeroize::Zeroizing;
 
 pub use super::virtio::NetDevice;
@@ -48,10 +49,19 @@ pub fn read_device_tree(blob: &[u8]) {
     *SEED.lock() = seed.map(|s| Zeroizing::new(*s));
 }
 
-/// Works once.
-pub fn entropy(out: &mut [u8; SEED_LEN]) -> bool {
-    let seed = SEED.lock().take();
-    seed.map(|s| *out = *s).is_some()
+pub struct Entropy;
+
+/// # Safety
+/// Must be called once.
+pub unsafe fn entropy() -> Entropy {
+    Entropy
+}
+
+impl Entropy {
+    pub fn poll(&mut self, out: &mut [u8; SEED_LEN]) -> Poll<bool> {
+        let seed = SEED.lock().take();
+        Poll::Ready(seed.map(|s| *out = *s).is_some())
+    }
 }
 
 fn timer_khz() -> u32 {

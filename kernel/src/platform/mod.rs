@@ -13,8 +13,8 @@
 //! - `reset`: restart the machine, at once if possible
 //! - `start_second_core`: let it run `secondary_start`
 //! - `read_device_tree`: take what the drivers need, while it is mapped
-//! - `entropy`: a seed of `SEED_LEN` bytes from a source fit for keys; false if
-//!   there is none yet
+//! - `Entropy`, `entropy`: a source of seeds that are fit for keys, `SEED_LEN`
+//!   bytes each. `poll` does not wait. Once ready, it says if there was a seed
 //! - `NetDevice`, `net_device`: the Ethernet driver and its instances, 0 for
 //!   the WAN and 1 for the LAN, with an interrupt number unless it is polled
 

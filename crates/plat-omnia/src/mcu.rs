@@ -1,5 +1,6 @@
 //! The board's microcontroller. Used only for its random number generator.
 use crate::i2c::{I2c, I2cError};
+use core::task::Poll;
 
 const MUX: u8 = 0x70;
 const MCU: u8 = 0x2a;
@@ -14,38 +15,75 @@ const HAS_GENERATOR: u16 = 1 << 13;
 /// Random bytes that the MCU hands out at once.
 pub const ENTROPY_LEN: usize = 64;
 
-/// Take random bytes from the hardware generator into `out`. Returns false if
-/// it has not collected enough yet: that takes about five seconds, from the last
-/// time that somebody took them. The boot loader usually does so just before it
-/// starts us.
+/// The transfers that lead to random bytes: device, command, length of the
+/// answer.
+const TRANSFERS: [(u8, u8, usize); 4] = [
+    (MUX, MUX_CHANNEL_0, 0),
+    (MCU, GET_STATUS, 2),
+    (MCU, GET_FEATURES, 2),
+    // The number of bytes that are valid, then the bytes. They must be read in
+    // one go, since the MCU forgets them after the transfer.
+    (MCU, COLLECT_ENTROPY, 1 + ENTROPY_LEN),
+];
+
+/// The hardware random number generator.
 ///
 /// The bytes come from the noise of an analogue converter. The MCU removes bias
 /// and checks the numbers of ones and changes, so they need no more than hashing.
-///
-/// This takes about 7 ms. It fails if the MCU's firmware has no generator.
-pub fn entropy(i2c: &mut I2c, out: &mut [u8; ENTROPY_LEN]) -> Result<bool, I2cError> {
-    i2c.transfer(MUX, &[MUX_CHANNEL_0], &mut [])?;
-    let mut word = [0; 2];
-    i2c.transfer(MCU, &[GET_STATUS], &mut word)?;
-    if u16::from_le_bytes(word) & HAS_FEATURES == 0 {
-        return Err(I2cError);
+/// It collects them for about five seconds, from the last time that somebody took
+/// them. The boot loader usually does so just before it starts us.
+pub struct Generator {
+    i2c: I2c,
+    /// Index of the transfer under way.
+    current: Option<usize>,
+}
+
+impl Generator {
+    #[allow(missing_docs)]
+    pub const fn new(i2c: I2c) -> Self {
+        Self { i2c, current: None }
     }
-    i2c.transfer(MCU, &[GET_FEATURES], &mut word)?;
-    if u16::from_le_bytes(word) & HAS_GENERATOR == 0 {
-        return Err(I2cError);
+
+    /// Call every 0.1 ms or so until it is ready, which takes about 10 ms. Then
+    /// the result is whether `out` has been filled. If not, there are not enough
+    /// bytes yet, or something is wrong: try again a second later.
+    pub fn poll(&mut self, out: &mut [u8; ENTROPY_LEN]) -> Poll<bool> {
+        let Some(current) = self.current else {
+            self.start(0);
+            return Poll::Pending;
+        };
+        let answer = match self.i2c.poll() {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Ok(answer)) => answer,
+            Poll::Ready(Err(I2cError)) => &[],
+        };
+        let has = |flag| matches!(answer, &[a, b] if u16::from_le_bytes([a, b]) & flag != 0);
+        let good = match TRANSFERS[current] {
+            (MUX, ..) => true,
+            (_, GET_STATUS, _) => has(HAS_FEATURES),
+            (_, GET_FEATURES, _) => has(HAS_GENERATOR),
+            _ => false,
+        };
+        if good {
+            self.start(current + 1);
+            return Poll::Pending;
+        }
+        self.current = None;
+        let Some((&count, bytes)) = answer.split_first() else {
+            return Poll::Ready(false);
+        };
+        // A bus that is stuck gives the same byte again and again.
+        let varied = bytes.iter().any(|b| *b != bytes[0]);
+        let filled = bytes.len() == ENTROPY_LEN && usize::from(count) == ENTROPY_LEN && varied;
+        if filled {
+            out.copy_from_slice(bytes);
+        }
+        Poll::Ready(filled)
     }
-    // The number of bytes that are valid, then the bytes. They must be read in
-    // one go, since the MCU forgets them after the transfer.
-    let mut reply = [0; 1 + ENTROPY_LEN];
-    i2c.transfer(MCU, &[COLLECT_ENTROPY], &mut reply)?;
-    let [count, bytes @ ..] = &reply;
-    if usize::from(*count) != ENTROPY_LEN {
-        return Ok(false);
+
+    fn start(&mut self, i: usize) {
+        let (device, command, len) = TRANSFERS[i];
+        self.i2c.start(device, command, len);
+        self.current = Some(i);
     }
-    // A bus that is stuck gives the same byte again and again.
-    if bytes.iter().all(|b| *b == bytes[0]) {
-        return Err(I2cError);
-    }
-    out.copy_from_slice(bytes);
-    Ok(true)
 }

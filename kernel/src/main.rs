@@ -117,9 +117,10 @@ extern "C" fn kmain(dtb: usize) {
                 .expect("sized for all queues");
             queue::Queue::new(own, spec.size)
         });
-        random::poll();
+        let mut seeder = random::Seeder::new(platform::entropy());
+        seeder.poll(platform::now_us());
         let settings = config::load();
-        Kernel::new(spaces, queues, net::Host::start(settings))
+        Kernel::new(spaces, queues, net::Host::start(settings), seeder)
     };
     // SAFETY: nothing uses the cell before this returns.
     unsafe { *KERNEL.0.get() = Some(kernel) };
