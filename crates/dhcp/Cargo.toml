@@ -1,0 +1,11 @@
+[package]
+name = "dhcp"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+# Only for the raw sockets in examples/.
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+libc = "0.2"
