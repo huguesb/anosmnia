@@ -241,6 +241,10 @@ impl Router for Kernel {
             system_on_trial: false,
             uptime_secs: (self.born.elapsed() * RATE).as_secs() as u32,
             last_reset: self.last_reset.try_into().unwrap(),
+            keys: admin::Keys {
+                tunnel: Some(config::Key([7; 32])),
+                in_image: false,
+            },
             config: ConfigStatus {
                 generation: 0,
                 trial: None,

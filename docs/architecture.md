@@ -89,7 +89,9 @@ With no valid config, the router offers only LAN addressing and the admin port. 
 
 ### 2.7 Secrets and randomness
 
-- The WireGuard and admin identity keys are generated on the router and never leave it. The config refers to them as `device`; reading the config returns public keys only.
+- The WireGuard and admin identity keys are generated on the router and never leave it. No answer contains them; `omniactl keys` and the console show the public keys. The kernel gives each key only to the one service that uses it.
+- They are made at the first start, once the random generator is seeded, and are not used before both copies are on the eMMC. They are only made if the area was never written: if it is damaged or cannot be read, after three attempts, the router works without tunnels and admin access, says so on the console, and leaves the area alone. If only one copy is good, the other is written again.
+- So one image fits every router. Only builds for tests, and for a router that must not store anything, may contain keys; `RELEASE=1` refuses that.
 - Secrets live in a separate store on eMMC, in plain text. Encrypting them would need a key held on the same board, which gives little against the only attacker it concerns.
 - Key types erase themselves on drop (`zeroize`) and compare in constant time (`subtle`).
 - Randomness comes from the board microcontroller's hardware generator, which both routers expose and Linux reads over I2C ([driver](https://github.com/torvalds/linux/blob/v6.12/drivers/platform/cznic/turris-omnia-mcu-trng.c)). It seeds a ChaCha generator, mixed with a seed file rewritten at each boot. Key generation and handshakes wait until the generator is seeded.
@@ -326,7 +328,7 @@ A crash or power cut during the trial also returns to the old config, because th
 
 **Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read. After a schema change, the last config in the old schema is also kept, so that a later fall back to the older slot still finds one it can use.
 
-**First setup.** A factory image contains the admin's public key and a default LAN address. The router generates its keys and then waits for a config over the LAN.
+**First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 
 ## 8. DHCP, DNS and time
 

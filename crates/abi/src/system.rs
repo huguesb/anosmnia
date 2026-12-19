@@ -1,7 +1,7 @@
 //! The running system and its storage, for the admin service.
 
 /// Length of an encoded [`System`].
-pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN;
+pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN + 1 + 32;
 /// Room for why the router started.
 pub const LAST_START_LEN: usize = 64;
 
@@ -19,6 +19,18 @@ pub enum Disk {
     ReadOnly = 3,
 }
 
+/// Where the router's own keys come from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Keys {
+    /// There are none, or not yet. The log says why.
+    None = 0,
+    /// The router has made them, and they are on its disk.
+    Own = 1,
+    /// They are part of the image, as in builds for tests.
+    Image = 2,
+}
+
 /// The running system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct System {
@@ -32,11 +44,15 @@ pub struct System {
     pub disk: Disk,
     /// Why the router started, as text padded with zeros. A long one is cut off.
     pub last_start: [u8; LAST_START_LEN],
+    /// The router's own keys.
+    pub keys: Keys,
+    /// The public key of its tunnels. Zero if there is none.
+    pub tunnel_key: [u8; 32],
 }
 
 impl System {
     /// Slot or 255, trial, disk, whether there is a version, the version with the
-    /// low bytes first, and the text.
+    /// low bytes first, the text, and the keys.
     pub fn encode(&self) -> [u8; SYSTEM_LEN] {
         let mut out = [0; SYSTEM_LEN];
         out[0] = self.slot.unwrap_or(u8::MAX);
@@ -46,7 +62,10 @@ impl System {
         for (i, n) in self.version.unwrap_or_default().iter().enumerate() {
             out[4 + 4 * i..][..4].copy_from_slice(&n.to_le_bytes());
         }
-        out[16..].copy_from_slice(&self.last_start);
+        let (last_start, keys) = out[16..].split_at_mut(LAST_START_LEN);
+        last_start.copy_from_slice(&self.last_start);
+        keys[0] = self.keys as u8;
+        keys[1..].copy_from_slice(&self.tunnel_key);
         out
     }
 
@@ -64,6 +83,12 @@ impl System {
                 _ => Disk::ReadOnly,
             },
             last_start: core::array::from_fn(|i| b[16 + i]),
+            keys: match b[16 + LAST_START_LEN] {
+                1 => Keys::Own,
+                2 => Keys::Image,
+                _ => Keys::None,
+            },
+            tunnel_key: core::array::from_fn(|i| b[17 + LAST_START_LEN + i]),
         }
     }
 }
@@ -145,11 +170,14 @@ mod tests {
             version: Some([1, 2, 70_000]),
             disk: Disk::ReadOnly,
             last_start: [b'x'; LAST_START_LEN],
+            keys: Keys::Own,
+            tunnel_key: core::array::from_fn(|i| i as u8),
         };
         let none = System {
             slot: None,
             version: None,
             disk: Disk::Missing,
+            keys: Keys::None,
             ..some
         };
         for system in [some, none] {

@@ -862,6 +862,11 @@ fn system_call(
             p.frame.r[1] = taken as u32;
             Ok(Outcome::Done)
         }
+        sys::KEY if let Some(which) = p.service.key => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; 32] = out.try_into().map_err(|_| "length")?;
+            done(keeper.key(which).map(|key| *out = *key))
+        }
         sys::READ_LOG if p.service.admin => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))

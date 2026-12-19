@@ -10,6 +10,7 @@ Without CASE, all are run, on several networks at once. Those of
 Consoles are logged in target/test-router/.
 """
 import argparse
+import binascii
 import concurrent.futures
 import fcntl
 import json
@@ -34,6 +35,7 @@ OUT = f"{ROOT}/target/test-router/{NAME}"
 LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
 BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
 KIND = 0xDA  # of our partition, as in crates/layout
+SECRETS = (262144 + 2048, 262144 + 3072)  # both copies
 WEB = "192.0.2.80"
 HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
@@ -520,6 +522,113 @@ def updates():
     tunnels_up()
 
 
+def first_start():
+    """One image without config or keys, on two routers. Each makes its own keys,
+    as after an installation, and they never appear anywhere else."""
+    info, disks = json.loads(lab("info")), {}
+    if sh("cargo", "build", "--release", "-p", "mkdisk", cwd=ROOT).returncode or sh(f"{ROOT}/tools/build-loader", "virt").returncode:
+        raise Failed("mkdisk or the loader does not build")
+    image, folder = f"{OUT}/every-router.img", f"{ROOT}/target/without-keys"
+    unset = {n: v for n, v in os.environ.items() if n not in ("CONFIG", "TUNNEL_KEY", "ADMIN_KEY")}
+    with open(f"{ROOT}/target/test-router/lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        done = sh(f"{ROOT}/tools/build", "virt", env=unset | {"BUILD_DIR": folder})
+        check(done.returncode == 0, f"an image without a config or keys is built{done.stderr if done.returncode else ''}")
+        done = sh(OMNIACTL, "image", "sign", "--platform", "virt", "--version", "1.0.0", "--signing-key",
+                  f"{ROOT}/target/test-keys/one.key", f"{folder}/kernel-virt.bin", image)
+        check(done.returncode == 0, f"and signed{done.stderr}")
+        shutil.copy(f"{folder}/kernel-virt.elf", f"{OUT}/every-router.elf")
+    said = {s: "" for s in SITES}  # all that the router has told anyone
+
+    def ask(site, *args):
+        lan = SITES[site]["lan"] + ".1"
+        ok, out = admin(f"{site}-pc", lan, *args, site=site)
+        said[site] += out
+        return ok, out
+
+    def begin(site):
+        os.unlink(f"{OUT}/{site}.log")
+        ROUTERS[site] = start(site, info, installed="")
+        console = lambda: open(f"{OUT}/{site}.log", errors="replace").read() if os.path.exists(f"{OUT}/{site}.log") else ""
+        until(f"{site} says who it is", 30, lambda: "public keys: tunnel" in console())
+        said[site] += console()
+        return dict(re.findall(r"public keys: (\w+) (\S+)", console()))
+
+    def secrets(site):
+        with open(f"{OUT}/{site}.disk", "rb") as f:
+            copies = []
+            for block in SECRETS:
+                f.seek(block * 512)
+                copies.append(f.read(1024))
+        return copies
+
+    public = {}
+    for s in SITES:
+        cut_power(s)
+        done = sh(f"{ROOT}/target/release/mkdisk", f"{OUT}/{s}.disk", "--loader", f"{ROOT}/target/loader-virt.bin",
+                  "--slot-a", image, "--config", f"{OUT}/{s}.toml")
+        check(done.returncode == 0, f"{s}: a disk with the image and a first config{done.stderr}")
+        public[s] = begin(s)
+        ROUTER_KEYS[s] = public[s]["admin"]
+        until(f"{s}: the administrator gets in with the key from the console", 20, lambda: ask(s, "status")[0])
+        ok, out = ask(s, "keys")
+        check(ok and all(key in out for key in public[s].values()) and "IMAGE" not in out, f"{s}: omniactl shows both keys")
+    check(len({k for keys in public.values() for k in keys.values()}) == 4, "all keys differ")
+
+    built = {s: info["sites"][s]["key"] for s in SITES}
+    for s in SITES:
+        other = "b" if s == "a" else "a"
+        with open(f"{OUT}/{s}.toml") as f:
+            text = f.read()
+        check(built[other] in text, f"{s}: the first config has another key for the other site")
+        text = text.replace(built[other], public[other]["tunnel"])
+        with open(f"{OUT}/{s}-paired.toml", "w") as f:
+            f.write(text)
+        ok, out = ask(s, "config", "apply", f"{OUT}/{s}-paired.toml")
+        check(ok, f"{s}: a config with the other's key{'' if ok else ': ' + out}")
+        on("hub", "wg", "set", "wg0", "peer", info["sites"][s]["key"], "remove", root=True)
+        info["sites"][s]["key"] = public[s]["tunnel"]
+        hub_peer(s, info)
+    tunnels_up()
+    cut_power("a")
+    check(begin("a") == public["a"], "a has the same keys after a loss of power")
+    tunnels_up()
+
+    for s in SITES:
+        for command in (("status",), ("keys",), ("logs",), ("leases",), ("config", "get")):
+            until(f"{s}: {command[-1]}", 10, lambda: ask(s, *command)[0])
+        said[s] += open(f"{OUT}/{s}.log", errors="replace").read()
+        copies = secrets(s)
+        for copy in copies:
+            check(copy[:4] == b"OREC" and copy[512:577] == copies[0][512:577], f"{s}: a copy of the keys is on the disk")
+        for name, key in (("tunnel", copies[0][513:545]), ("admin", copies[0][545:577])):
+            base64 = binascii.b2a_base64(key, newline=False)
+            derived = sh("wg", "pubkey", input=base64.decode()).stdout.strip()
+            check(derived == public[s][name], f"{s}: it is the private {name} key")
+            forms = (key, base64, key.hex().encode(), key.hex().upper().encode())
+            for place in (image, f"{OUT}/every-router.elf"):
+                with open(place, "rb") as f:
+                    data = f.read()
+                check(not any(form in data for form in forms), f"{s}: it is not in {os.path.basename(place)}")
+            check(not any(form in said[s].encode(errors="replace") for form in forms), f"{s}: nor on the console or in an answer")
+
+    cut_power("a")
+    before = secrets("a")
+    with open(f"{OUT}/a.disk", "r+b") as f:
+        for block in SECRETS:
+            f.seek(block * 512 + 20)
+            f.write(b"damaged")
+    damaged = secrets("a")
+    os.unlink(f"{OUT}/a.log")
+    ROUTERS["a"] = start("a", info, installed="")
+    time.sleep(1)
+    until("a says that its keys are damaged", 20, lambda: "keys: DAMAGED" in open(f"{OUT}/a.log", errors="replace").read())
+    until("the LAN has the internet all the same", 20, lambda: ping("a-pc", WEB))
+    time.sleep(3)
+    check(secrets("a") == damaged != before, "and leaves them as they are")
+    check(not admin("a-pc", "10.1.0.1", "status", wait=5)[0], "nobody can prove to be this router")
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -532,7 +641,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, reboot, updates, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, reboot, updates, first_start, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 # Together these are all cases. Every group has its own network and routers.
 GROUPS = (
@@ -541,6 +650,7 @@ GROUPS = (
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("hub_moves", "forged_dns", "administration"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot", "updates"),
+    ("first_start",),
 )
 
 

@@ -49,6 +49,10 @@ impl Router for Fake {
             system_on_trial: false,
             uptime_secs: 5,
             last_reset: "power".try_into().unwrap(),
+            keys: Keys {
+                tunnel: None,
+                in_image: false,
+            },
             config: ConfigStatus {
                 generation: 0,
                 trial: None,

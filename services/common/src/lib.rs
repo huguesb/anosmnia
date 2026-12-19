@@ -30,6 +30,17 @@ pub fn idle(why: &str) -> ! {
     }
 }
 
+/// The router's private key for this service, or `None` if there is none. At its
+/// first start the router has to make it; this waits for that.
+pub fn key() -> Option<[u8; 32]> {
+    loop {
+        match abi::key() {
+            Err(abi::Error::Pending) => abi::sleep_ms(100),
+            result => return result.ok(),
+        }
+    }
+}
+
 /// Fill `out` with random numbers. There are none in the first seconds after
 /// boot; this waits for them.
 pub fn random(out: &mut [u8]) {

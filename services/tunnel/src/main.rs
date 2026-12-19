@@ -1,9 +1,9 @@
 //! WireGuard handshakes, and the search for the other site through the hub. Data
 //! packets go through the kernel; see crate `wg` for the split.
 //!
-//! For now the image contains the key. The kernel stores the mark
-//! above which no handshake timestamp has been used. Before there is one, the
-//! timestamps start at the time of the build.
+//! The kernel keeps the router's key. It also stores the mark above which no
+//! handshake timestamp has been used. Before there is one, the timestamps start at
+//! the time of the build.
 #![no_std]
 #![no_main]
 
@@ -39,7 +39,6 @@ const SILENT_MS: u64 = 40_000;
 /// While the hub is silent, its name is looked up this often.
 const HUB_LOOKUP_MS: u64 = 30_000;
 
-static KEY: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/tunnel.key"));
 const BUILD_TIME: &str = env!("BUILD_TIME");
 /// While a new mark is on its way to the disk, look this often.
 const MARK_MS: u64 = 5;
@@ -98,7 +97,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
     else {
         return None;
     };
-    let Ok(key) = <&[u8; 32]>::try_from(KEY) else {
+    let Some(key) = common::key() else {
         abi::log!("no key, no tunnels");
         return None;
     };
@@ -122,7 +121,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         Some(identity(&config.hub.key, hub)),
         site.map(|s| identity(&s.key, None)),
     ];
-    let secret = SecretKey::from_bytes(*key);
+    let secret = SecretKey::from_bytes(key);
     let handshaker =
         Handshaker::new(secret, timestamps, peers.into_iter().flatten()).expect("peers");
     let mut tunnel = Tunnel {

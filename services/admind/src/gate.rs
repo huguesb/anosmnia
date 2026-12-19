@@ -2,11 +2,11 @@
 
 use abi::{ConfigChange, Error, Network, ServiceState, UpdateAnswer, UpdateStep};
 use admin::{
-    ConfigStatus, Disk, Failed, Health, Link, Refusal, Router, Service, Status, TunnelStatus,
+    ConfigStatus, Disk, Failed, Health, Keys, Link, Refusal, Router, Service, Status, TunnelStatus,
     WanLease,
 };
 use common::lease::Lease;
-use config::{AdminKey, Document, MAX_POOL, Net, Role};
+use config::{AdminKey, Document, Key, MAX_POOL, Net, Role};
 use core::fmt::Write;
 use core::net::Ipv4Addr;
 use heapless::Vec;
@@ -243,6 +243,10 @@ impl Router for Gate {
             system_on_trial: system.on_trial,
             uptime_secs: now,
             last_reset: text(&system.last_start).try_into().unwrap_or_default(),
+            keys: Keys {
+                tunnel: (system.keys != abi::Keys::None).then_some(Key(system.tunnel_key)),
+                in_image: system.keys == abi::Keys::Image,
+            },
             config: ConfigStatus {
                 generation: self.generation,
                 trial: None,

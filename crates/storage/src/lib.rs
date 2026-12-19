@@ -28,7 +28,7 @@ use core::task::Poll;
 use area::Stored;
 use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
 use layout::Layout;
-use store::{BLOCK, Block, BlockDev, Request, StepDev};
+use store::{BLOCK, Block, BlockDev, Record, Request, StepDev};
 
 pub use area::Progress;
 
@@ -40,21 +40,24 @@ pub enum Area {
     TimeMark,
     Config,
     Leases,
+    /// The router's own keys. Written once; see [`Storage::create_secrets`].
+    Secrets,
 }
 
-const AREAS: usize = 4;
+const AREAS: usize = 5;
 /// Most bytes in each of them.
-const SIZES: [usize; AREAS] = [BootState::SIZE, 64, CONFIG_SIZE, LEASES_SIZE];
+const SIZES: [usize; AREAS] = [BootState::SIZE, 64, CONFIG_SIZE, LEASES_SIZE, SECRETS_SIZE];
 pub const CONFIG_SIZE: usize = 64 << 10;
 pub const LEASES_SIZE: usize = 96 << 10;
+pub const SECRETS_SIZE: usize = 65;
 /// Shortest time between two writes in microseconds. Leases change often, and
 /// writes wear out the card.
-const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 300_000_000];
+const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 300_000_000, 0];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
 
 /// Memory that a [`Storage`] needs.
-pub const MEMORY: usize = SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + INPUT;
+pub const MEMORY: usize = SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + SIZES[4] + INPUT;
 
 /// How often to look whether the disk has finished, in microseconds.
 const POLL_US: u64 = 50;
@@ -87,6 +90,20 @@ pub enum Refusal {
     Older,
     /// No update has begun.
     NoUpdate,
+}
+
+/// Whether there are secrets. Damaged ones are never replaced: the disk may only be
+/// hard to read this time.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Secrets {
+    /// There were never any here.
+    Blank,
+    /// They are being written for the first time.
+    Pending,
+    /// Both copies have been written, or one was found at the start.
+    Stored,
+    /// Something is there, but it cannot be read.
+    Damaged,
 }
 
 /// Why an update has ended without a new image.
@@ -157,6 +174,9 @@ pub struct Storage<'m, D> {
     /// What the loader should find, and whether we had a reason to change it.
     boot: BootState,
     boot_changed: bool,
+    secrets: Secrets,
+    /// Copies of the secrets known to be good, of two.
+    copies: u8,
 
     stage: Stage,
     image_block: Block,
@@ -198,7 +218,14 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.time_mark,
             layout.config,
             layout.leases,
+            layout.secrets,
         ];
+        // Much depends on them, so an error must happen three times.
+        let mut look = || Record::copies(&mut disk, layout.secrets);
+        let copies = (0..2).fold(look(), |found, _| match found {
+            Some(0) => look(),
+            _ => found,
+        });
         let mut rest = memory;
         let areas = core::array::from_fn(|i| {
             let size = SIZES.get(i).copied().unwrap_or(0);
@@ -221,6 +248,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
             versions,
             boot: BootState::UNKNOWN,
             boot_changed: false,
+            secrets: Secrets::Blank,
+            copies: copies.unwrap_or(0),
             stage: Stage::None,
             image_block: [0; BLOCK],
             input: rest,
@@ -236,6 +265,11 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if let Some(state) = storage.read(Area::Boot).and_then(BootState::decode) {
             storage.boot = state;
         }
+        if storage.read(Area::Secrets).is_some() {
+            storage.secrets = Secrets::Stored;
+        } else if copies.is_some() {
+            storage.secrets = Secrets::Damaged;
+        }
         Ok(storage)
     }
 
@@ -244,10 +278,50 @@ impl<'m, D: StepDev> Storage<'m, D> {
         self.areas.get(area as usize)?.data()
     }
 
+    pub fn secrets(&self) -> Secrets {
+        self.secrets
+    }
+
+    /// Stores the first and only secrets of this router, twice. They must not be
+    /// used before [`Storage::secrets`] says that they are stored.
+    pub fn create_secrets(&mut self, data: &[u8; SECRETS_SIZE]) -> Result<(), Refusal> {
+        self.check_writable()?;
+        let [.., area] = &mut self.areas;
+        if self.secrets != Secrets::Blank {
+            return Err(Refusal::ReadOnly);
+        }
+        area.replace(data)?;
+        self.secrets = Secrets::Pending;
+        Ok(())
+    }
+
+    /// Counts the copies of the secrets, and writes one that is missing.
+    fn look_after_secrets(&mut self) {
+        let [.., area] = &mut self.areas;
+        if !self.writable || self.copies >= 2 || area.progress() != Progress::Stored {
+            return;
+        }
+        match self.secrets {
+            Secrets::Blank | Secrets::Damaged => return,
+            // The write that was asked for has ended.
+            Secrets::Pending => self.copies = self.copies.saturating_add(1),
+            // One was found. The other is written again.
+            Secrets::Stored => self.copies = 2,
+        }
+        if self.secrets == Secrets::Stored || self.copies < 2 {
+            area.repeat();
+        } else {
+            self.secrets = Secrets::Stored;
+        }
+    }
+
     /// Replaces what is stored in an area. The write may wait some minutes, as
     /// they are limited, and only the latest contents are written.
     pub fn write(&mut self, area: Area, data: &[u8]) -> Result<(), Refusal> {
         self.check_writable()?;
+        if area == Area::Secrets {
+            return Err(Refusal::ReadOnly);
+        }
         let area = self.areas.get_mut(area as usize).ok_or(Refusal::TooLong)?;
         area.replace(data)
     }
@@ -483,6 +557,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             // If it is being written, the change follows later.
             let _ = boot.replace(&state);
         }
+        self.look_after_secrets();
 
         // First finish the write that has begun.
         for writing in [true, false] {

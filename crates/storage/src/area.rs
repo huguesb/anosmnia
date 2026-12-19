@@ -79,8 +79,7 @@ impl<'m> Stored<'m> {
         Ok(())
     }
 
-    /// Write the same again.
-    #[cfg(feature = "fetch")]
+    /// Write the same again, over the older copy.
     pub fn repeat(&mut self) {
         if self.state == State::Stored && self.len.is_some() {
             (self.state, self.earliest) = (State::Due, 0);

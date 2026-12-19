@@ -284,6 +284,8 @@ fn strangers_get_no_answer_and_readers_cannot_write() {
     b.fails(&["--key", &key, "status"], "no answer");
     let wrong = config::Key([5; 32]).to_string();
     b.fails(&["--router-key", &wrong, "status"], "no answer");
+    let tunnel = config::Key([7; 32]).to_string();
+    assert!(b.good(&["keys"]).contains(&tunnel));
 
     let reader = format!(
         "[[admin.key]]\nname = \"reader\"\nrole = \"read\"\nkey = \"{public}\"\n\n[[admin.key]]"

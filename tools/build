@@ -6,8 +6,10 @@
 # for that in the image, which must stay so for a router with a system we keep.
 # IMAGE_KEYS holds the keys that may sign updates; see tools/build-loader. For virt
 # the default is the output of tools/test-keys.
-# For now the image contains the configuration. Set these, or the router stays
-# idle; they do not apply to selftest:
+# An image normally has no config and no keys, and fits every router: the config is
+# on the disk, and the router makes its keys. For tests, and for a router that must
+# not store anything, the image can contain them; they do not apply to selftest.
+# Such an image is secret, so RELEASE=1 refuses the keys:
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
 #   ADMIN_KEY=FILE      the same for the admin protocol
@@ -24,6 +26,9 @@ target=armv7a-none-eabi
 features="$p"
 [ -n "${RELEASE:-}" ] || features+=",dev"
 name="kernel-$p"
+if [ -n "${RELEASE:-}" ] && [ -n "${TUNNEL_KEY:-}${ADMIN_KEY:-}" ]; then
+  echo "a release must not contain keys" >&2; exit 2
+fi
 case "$p" in
   virt) features+=",disk-write"; export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}" ;;
   omnia) [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;

@@ -2,6 +2,7 @@
 //! checked by the compiler.
 
 use crate::queue;
+use crate::storage::Key;
 use storage::Area;
 
 #[cfg(not(feature = "selftest"))]
@@ -33,6 +34,8 @@ pub struct Service {
     pub tunnel: bool,
     /// Whether it may change the configuration and look at everything else.
     pub admin: bool,
+    /// The private key of the router that it may read.
+    pub key: Option<Key>,
     /// Whether it starts again when the configuration changes.
     pub configured: bool,
     /// Most bytes it may have the kernel keep across its own restarts.

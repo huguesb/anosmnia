@@ -193,6 +193,29 @@ impl Record {
         record
     }
 
+    /// How many of the two copies are valid, or `None` if nothing was ever written
+    /// here: both headers can be read and are zero.
+    pub fn copies<D: BlockDev>(dev: &mut D, region: Region) -> Option<u8> {
+        let record = Self {
+            region,
+            current: None,
+            writing: None,
+        };
+        let halves = [Half::First, Half::Second];
+        let mut buffer = [0; BLOCK];
+        let mut is_blank = |half| {
+            let read = record
+                .at(half, 0)
+                .map(|at| dev.read(at, &mut buffer).is_ok());
+            read == Some(true) && buffer == [0; BLOCK]
+        };
+        if halves.into_iter().all(&mut is_blank) {
+            return None;
+        }
+        let mut valid = |half: &Half| record.check(dev, *half).is_some();
+        u8::try_from(halves.iter().filter(|h| valid(h)).count()).ok()
+    }
+
     /// The most data one write can store.
     pub fn capacity(&self) -> usize {
         let blocks = usize::try_from(self.half_blocks()).unwrap_or(0);

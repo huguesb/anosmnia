@@ -705,11 +705,13 @@ name = "mkdisk"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "config",
  "fatfs",
  "image",
  "layout",
  "store",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -115,6 +115,7 @@
 //! | [`sys::READ_LOG`] | buffer, capacity | length; needs permission |
 //! | [`sys::SYSTEM`] | buffer of [`SYSTEM_LEN`] bytes, length | 0 |
 //! | [`sys::UPDATE`] | [`UpdateStep`], data, length | [`UpdateAnswer`] and the number of bytes taken; needs permission |
+//! | [`sys::KEY`] | buffer of 32 bytes, length | 0, `Pending` or `Unavailable`; needs permission |
 //!
 //! # Randomness
 //!
@@ -192,6 +193,7 @@ pub mod sys {
     pub const READ_LOG: u32 = 19;
     pub const SYSTEM: u32 = 20;
     pub const UPDATE: u32 = 21;
+    pub const KEY: u32 = 22;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -233,7 +235,7 @@ pub use network::{
     Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
     ServiceStatus,
 };
-pub use system::{Disk, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
+pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
 
 /// Bytes in front of a received packet.
 pub const PACKET_HEADER: usize = 4;

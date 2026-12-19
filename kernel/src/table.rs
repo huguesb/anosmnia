@@ -1,6 +1,7 @@
 //! The services of the router.
 
 use super::{Endpoint, Filter, Net, Port, QueueSpec, Service, service_image};
+use crate::storage::Key;
 use abi::Interface;
 use storage::Area;
 
@@ -133,6 +134,7 @@ pub const SERVICES: &[Service] = &[
         lease: true,
         tunnel: false,
         admin: false,
+        key: None,
         configured: false,
         saved: dhcp::client::SAVED_LEN,
         stored: None,
@@ -154,6 +156,7 @@ pub const SERVICES: &[Service] = &[
         lease: false,
         tunnel: false,
         admin: false,
+        key: None,
         configured: true,
         saved: SAVED_LEASES,
         stored: Some(Area::Leases),
@@ -179,6 +182,7 @@ pub const SERVICES: &[Service] = &[
         lease: false,
         tunnel: false,
         admin: false,
+        key: None,
         configured: true,
         saved: 0,
         stored: None,
@@ -206,6 +210,7 @@ pub const SERVICES: &[Service] = &[
         lease: false,
         tunnel: true,
         admin: false,
+        key: Some(Key::Tunnel),
         configured: true,
         saved: 8,
         stored: Some(Area::TimeMark),
@@ -231,6 +236,7 @@ pub const SERVICES: &[Service] = &[
         lease: false,
         tunnel: false,
         admin: true,
+        key: Some(Key::Admin),
         configured: false,
         saved: 0,
         stored: None,

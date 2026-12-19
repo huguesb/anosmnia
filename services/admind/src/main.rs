@@ -29,8 +29,6 @@ const BATCH: usize = 16;
 /// Time for the last answer to arrive before a restart.
 const REBOOT_MS: u64 = 500;
 
-static KEY: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/admin.key"));
-
 type Tcp = Stack<CLIENTS, MAX_FRAME, MAX_FRAME>;
 type Server = admin::Server<NoiseListener<fn(&mut [u8])>, CLIENTS>;
 
@@ -56,7 +54,7 @@ struct Admin {
 }
 
 fn main(env: Env) -> ! {
-    let Ok(key) = <&[u8; 32]>::try_from(KEY) else {
+    let Some(key) = common::key() else {
         common::idle("no key");
     };
     let (document, log) = env.heap.split_at_mut(MAX_DOCUMENT);
@@ -64,7 +62,7 @@ fn main(env: Env) -> ! {
         common::idle("no config");
     };
     common::random(&mut [0]);
-    let listener = NoiseListener::new(SecretKey::from_bytes(*key), common::random as fn(&mut [u8]));
+    let listener = NoiseListener::new(SecretKey::from_bytes(key), common::random as fn(&mut [u8]));
     let mut admin = Admin {
         tcp: Stack::new(),
         server: admin::Server::new(abi::now_ms(), listener, abi::system().on_trial),

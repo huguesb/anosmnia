@@ -575,3 +575,95 @@ fn an_update_from_the_disk() {
     let refusal = Refusal::Image(image::Reject::NotAnImage);
     assert_eq!(storage.take_refusal(), Some(refusal));
 }
+
+/// Without anything in the area for secrets, as after an installation.
+fn blank_secrets(disk: &Disk) -> store::Region {
+    let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().secrets;
+    for i in region.first..region.first + region.blocks {
+        disk.0.borrow_mut().blocks[i as usize] = [0; BLOCK];
+    }
+    region
+}
+
+/// The power fails after any request while the first secrets are stored. Secrets
+/// that were in use are still there, and new ones can only be made if none were.
+#[test]
+fn secrets_are_safe_before_they_are_used() {
+    let first = [5; SECRETS_SIZE];
+    let mut lost = 0;
+    for cut in [Cut::Kept, Cut::Lost] {
+        for requests in 0.. {
+            let disk = installed();
+            let region = blank_secrets(&disk);
+            let mut storage = open(&disk, Some(A));
+            assert_eq!(storage.secrets(), Secrets::Blank);
+            disk.set_power(requests);
+            storage.create_secrets(&first).unwrap();
+            assert!(storage.create_secrets(&first).is_err());
+            assert_eq!(storage.secrets(), Secrets::Pending);
+            run(&mut storage, &disk, &mut 0);
+            let used = storage.secrets() == Secrets::Stored;
+            let complete = !disk.is_off();
+            disk.restart(cut);
+
+            let mut storage = open(&disk, Some(A));
+            if storage.secrets() == Secrets::Blank {
+                assert!(!used);
+                lost += 1;
+                storage.create_secrets(&[6; SECRETS_SIZE]).unwrap();
+            } else {
+                assert_eq!(storage.read(Area::Secrets), Some(&first[..]));
+            }
+            run(&mut storage, &disk, &mut 0);
+            assert_eq!(storage.secrets(), Secrets::Stored);
+            assert_eq!(Record::copies(&mut disk.clone(), region), Some(2));
+            if complete {
+                assert!(used);
+                break;
+            }
+        }
+    }
+    assert!(lost > 0);
+}
+
+#[test]
+fn secrets_that_exist_are_never_replaced() {
+    let disk = installed();
+    let region = blank_secrets(&disk);
+    let mut storage = open(&disk, Some(A));
+    storage.create_secrets(&[5; SECRETS_SIZE]).unwrap();
+    run(&mut storage, &disk, &mut 0);
+    let second = region.first + region.blocks / 2;
+
+    // One copy is enough, and the other is written again.
+    disk.0.borrow_mut().blocks[region.first as usize + 1][3] ^= 1;
+    let mut storage = open(&disk, Some(A));
+    assert_eq!(storage.read(Area::Secrets), Some(&[5; SECRETS_SIZE][..]));
+    run(&mut storage, &disk, &mut 0);
+    assert_eq!(Record::copies(&mut disk.clone(), region), Some(2));
+
+    // Whatever cannot be read is left as it is.
+    let refuses = || {
+        let mut storage = open(&disk, Some(A));
+        let before = disk.0.borrow().writes;
+        assert_eq!(storage.secrets(), Secrets::Damaged);
+        assert_eq!(storage.read(Area::Secrets), None);
+        assert!(storage.create_secrets(&[6; SECRETS_SIZE]).is_err());
+        assert!(storage.write(Area::Secrets, &[6]).is_err());
+        run(&mut storage, &disk, &mut 0);
+        assert_eq!(disk.0.borrow().writes, before);
+    };
+    disk.0.borrow_mut().bad = vec![region.first, second];
+    refuses();
+    disk.0.borrow_mut().bad.clear();
+    for header in [region.first, second] {
+        disk.0.borrow_mut().blocks[header as usize][20] ^= 1;
+    }
+    refuses();
+
+    // An empty area that cannot be read might not be empty.
+    let disk = installed();
+    let region = blank_secrets(&disk);
+    disk.0.borrow_mut().bad = vec![region.first];
+    assert_eq!(open(&disk, Some(A)).secrets(), Secrets::Damaged);
+}

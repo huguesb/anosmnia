@@ -85,6 +85,8 @@ enum Command {
     Config(ConfigCommand),
     /// Show how the router is doing.
     Status,
+    /// Show the router's public keys, which the hub and the other site need.
+    Keys,
     /// List the addresses given to LAN clients, except fixed ones.
     Leases,
     /// Show the router's recent log.
@@ -233,6 +235,18 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Command::Status => print!("{}", show::status(&target.connect()?.status()?)),
+        Command::Keys => {
+            let keys = target.connect()?.status()?.keys;
+            // The connection is the proof that the router has this one.
+            println!("admin   {}", target.target()?.router_key);
+            match keys.tunnel {
+                Some(key) => println!("tunnel  {key}"),
+                None => println!("tunnel  none"),
+            }
+            if keys.in_image {
+                println!("THESE KEYS CAME WITH THE IMAGE, so they are not only on the router");
+            }
+        }
         Command::Leases => {
             let leases = target
                 .connect()?

@@ -47,7 +47,7 @@ tools/hwboot b loader.bin --unit-file FILE --wait 'starting slot'
 The loader must be built with `DISK_WRITE=1` and the right `IMAGE_KEYS`. On the build machine:
 
 ```
-mkdisk disk --loader target/loader-omnia.bin --slot-a IMAGE
+mkdisk disk --loader target/loader-omnia.bin --slot-a IMAGE --config FIRST.toml
 dd if=disk of=area.bin bs=512 skip=262144 count=176128
 dd if=disk of=entry.bin bs=1 skip=478 count=16
 mkimage -A arm -T script -d loader/boot.cmd boot.scr
@@ -72,6 +72,25 @@ sync; umount /tmp/p1
 sync; echo 3 > /proc/sys/vm/drop_caches
 ```
 
+## The first start
+
+`FIRST.toml` is the router's config with the public key of the admin, from `omniactl keygen`. Without it nobody can log in. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
+
+At its first start the router makes its own keys and prints the public ones on the serial console:
+
+```
+public keys: admin ...
+public keys: tunnel ...
+```
+
+1. Copy both from the console, not from the network. Whoever could change them there could pose as the router.
+2. Check from the LAN: `omniactl --router-key ADMIN-KEY --router ADDRESS keys` only gets an answer from a router that has the private key. It must show the same tunnel key.
+3. Give the tunnel key to the hub and put it into the other site's config, with `omniactl config apply`.
+
+If the console says `keys: DAMAGED`, both copies are unreadable. The router never replaces them by itself, because the fault may be temporary: restart it first. To give up the old keys, write zeros to blocks 264192 to 266239 with the router stopped. It then makes new ones, and the steps above are due again.
+
+Do not copy our area from one router to another after the first start, and treat a backup of it as secret: it contains the private keys.
+
 ## What the running system writes
 
 | Who | When | Where |
@@ -79,6 +98,7 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 | Loader | Every boot | Boot state: 2 blocks in blocks 262144 to 263167 |
 | System | Update, first 30 s in good health | The slot that is not running, and the boot state |
 | System | Config confirmed; time mark once an hour; leases at most every 5 minutes | One of the two copies in that area, in blocks 266240 to 276479 |
+| System | First start: the router's keys. Later only if one copy is damaged | Blocks 264192 to 266239 |
 
 The loader never writes outside partition 3. The boot script writes nothing. A request for rescue is passed in memory.
 

@@ -2,12 +2,15 @@
 //! `storage` does the work; without a disk the router runs all the same.
 
 use crate::platform::{self, Disk};
+use crate::random;
 use crate::restart::{self, Previous, Text};
 use crate::sync::{Lock, Once};
 use abi::{Error, UpdateAnswer, UpdateStep};
 use core::fmt::Write;
 use image::{Reject, Slot, Started, Trust};
-use storage::{Area, MEMORY, Progress, Refusal, Storage, Update};
+use noise::SecretKey;
+use storage::{Area, MEMORY, Progress, Refusal, SECRETS_SIZE, Secrets, Storage, Update};
+use zeroize::Zeroizing;
 
 /// The public keys given to the build in IMAGE_KEYS.
 const KEYS: Option<[[u8; 32]; 2]> = include!(concat!(env!("OUT_DIR"), "/keys.rs"));
@@ -41,6 +44,7 @@ pub use test::configure;
 pub struct Keeper {
     storage: Option<Storage<'static, Disk>>,
     previous: Previous,
+    public: Option<PublicKeys>,
     /// Whether a stored config exists that this system cannot use.
     config_refused: bool,
     /// Since when all services have been running.
@@ -49,6 +53,35 @@ pub struct Keeper {
     limits: Limits,
     #[cfg(feature = "dev")]
     test: test::Test,
+}
+
+/// Which of the router's keys.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // the isolation test set has no use for them
+pub enum Key {
+    Tunnel,
+    Admin,
+}
+
+impl Key {
+    /// The one in the image. Only builds for tests have it, and those for a router
+    /// that must not store anything.
+    fn in_image(self) -> Option<&'static [u8; 32]> {
+        let bytes: &[u8] = match self {
+            Self::Tunnel => include_bytes!(concat!(env!("SERVICE_DIR"), "/tunnel.key")),
+            Self::Admin => include_bytes!(concat!(env!("SERVICE_DIR"), "/admin.key")),
+        };
+        bytes.try_into().ok()
+    }
+}
+
+/// How the keys are stored: this number, then one after the other.
+const KEYS_VERSION: u8 = 1;
+
+/// The public keys, once there are private ones.
+struct PublicKeys {
+    origin: abi::Keys,
+    tunnel: [u8; 32],
 }
 
 impl Keeper {
@@ -82,8 +115,9 @@ impl Keeper {
                 log!("storage: this build only reads");
             }
         }
-        Self {
+        let mut keeper = Self {
             storage,
+            public: None,
             previous,
             config_refused: false,
             well_since: None,
@@ -91,7 +125,72 @@ impl Keeper {
             limits: *LIMITS.lock(),
             #[cfg(feature = "dev")]
             test: test::Test::default(),
+        };
+        if keeper.secrets() == Some(Secrets::Damaged) {
+            log!("keys: DAMAGED. They stay as they are; see docs/install.md");
         }
+        keeper.announce_keys();
+        keeper
+    }
+
+    fn secrets(&self) -> Option<Secrets> {
+        self.storage.as_ref().map(Storage::secrets)
+    }
+
+    /// A private key of this router. It must only go to the service that uses it.
+    pub fn key(&self, which: Key) -> Result<&[u8; 32], Error> {
+        if let Some(key) = which.in_image() {
+            return Ok(key);
+        }
+        let storage = self.storage.as_ref().ok_or(Error::Unavailable)?;
+        match storage.secrets() {
+            Secrets::Stored => {}
+            Secrets::Blank | Secrets::Pending if storage.status().writable => {
+                return Err(Error::Pending);
+            }
+            _ => return Err(Error::Unavailable),
+        }
+        let keys = match storage.read(Area::Secrets) {
+            Some([KEYS_VERSION, keys @ ..]) => keys.as_chunks().0,
+            _ => &[],
+        };
+        keys.get(which as usize).ok_or(Error::Unavailable)
+    }
+
+    /// Make the keys at the first start. That needs random numbers.
+    fn make_keys(&mut self) {
+        let in_image = Key::Tunnel.in_image().is_some() || Key::Admin.in_image().is_some();
+        let Some(storage) = &mut self.storage else {
+            return;
+        };
+        if in_image || storage.secrets() != Secrets::Blank || !storage.status().writable {
+            return;
+        }
+        let mut keys = Zeroizing::new([KEYS_VERSION; SECRETS_SIZE]);
+        if random::fill(&mut keys[1..]) {
+            log!("keys: this is the first start, making new ones");
+            if let Err(e) = storage.create_secrets(&keys) {
+                log!("keys: {e:?}");
+            }
+        }
+    }
+
+    /// Say on the console who this router is, once that is certain.
+    fn announce_keys(&mut self) {
+        let public = |which| {
+            let key = SecretKey::from_bytes(*self.key(which).ok()?);
+            Some(key.public().0)
+        };
+        let (Some(admin), Some(tunnel)) = (public(Key::Admin), public(Key::Tunnel)) else {
+            return;
+        };
+        let origin = match Key::Admin.in_image() {
+            Some(_) => abi::Keys::Image,
+            None => abi::Keys::Own,
+        };
+        log!("public keys: admin {}", config::Key(admin));
+        log!("public keys: tunnel {}", config::Key(tunnel));
+        self.public = Some(PublicKeys { origin, tunnel });
     }
 
     /// The config that was confirmed last.
@@ -137,6 +236,8 @@ impl Keeper {
                 Some(_) => abi::Disk::Good,
             },
             last_start: last_start.0,
+            keys: self.public.as_ref().map_or(abi::Keys::None, |k| k.origin),
+            tunnel_key: self.public.as_ref().map_or([0; 32], |k| k.tunnel),
         }
     }
 
@@ -224,6 +325,10 @@ impl Keeper {
     /// Once a second. `well` is whether all services are running.
     pub fn check(&mut self, now: u64, well: bool) {
         restart::alive(now);
+        if self.public.is_none() {
+            self.make_keys();
+            self.announce_keys();
+        }
         let Some(storage) = &mut self.storage else {
             return;
         };

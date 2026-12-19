@@ -18,6 +18,8 @@ They do not write to SPI flash.
   k-update    the kernel stores its config, installs an update and keeps it
   k-trial     the kernel ends the trial of an update that nobody confirms
   k-admin     omniactl changes the config and installs an update
+  k-keys      the kernel makes its keys at the first start and keeps them, also
+              when the area with the keys is damaged for a while
   k-big       the kernel installs an image that fills a slot, while pings show
               whether that delays packets; borrows the lab's interface
   power       someone pulls the plug when asked, --cuts times, while the kernel
@@ -58,6 +60,7 @@ AREA = 262144
 SLOTS = {"A": AREA + 45056, "B": AREA + 110592}
 SLOT_BLOCKS = 65536
 END = AREA + 176128
+SECRETS = AREA + 2048, AREA + 3072  # both copies
 CONFIG = AREA + 4096
 TIME_MARK = AREA + 12288
 SPARE = (4_400_000, 4_500_000)
@@ -121,17 +124,23 @@ class Images:
             CONFIG=f"{self.dir}/config.toml", TUNNEL_KEY=f"{self.dir}/tunnel.key", ADMIN_KEY=f"{self.dir}/admin.key",
             BUILD_DIR=folder)
         self.writer = self.read(f"{folder}/kernel-omnia-write.bin")
+        folder = f"{ROOT}/target/without-keys"
+        run(f"{ROOT}/tools/build", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}",
+            CONFIG="", TUNNEL_KEY="", ADMIN_KEY="", BUILD_DIR=folder)
+        self.plain = self.read(f"{folder}/kernel-omnia-write.bin")
         self.loader = self.read(f"{ROOT}/target/loader-omnia.bin")
         self.system = self.read(f"{ROOT}/target/testsystem-omnia.bin")
         # A boot state that starts slot A, as a new disk has it.
         disk, image = f"{self.dir}/disk", f"{self.dir}/image"
         with open(image, "wb") as f:
             f.write(self.test_system("1.0.0"))
-        run(f"{ROOT}/target/debug/mkdisk", disk, "--loader", image, "--slot-a", image)
+        run(f"{ROOT}/target/debug/mkdisk", disk, "--loader", image, "--slot-a", image,
+            "--config", f"{self.dir}/config.toml")
         with open(disk, "rb") as f:
             f.seek(AREA * BLOCK)
-            state = f.read(1024 * BLOCK)
-        self.state = state.rstrip(b"\0")
+            self.state = f.read(1024 * BLOCK).rstrip(b"\0")
+            f.seek(CONFIG * BLOCK)
+            self.first_config = f.read(4096 * BLOCK).rstrip(b"\0")
         os.unlink(disk)
 
     @staticmethod
@@ -399,6 +408,53 @@ def k_trial(r, _):
     return "back to the old version"
 
 
+def k_keys(r, _):
+    def forget():
+        for block in SECRETS:
+            r.clear(block, 2)
+
+    def copies():
+        """Checksums only: the keys must not get into the console's log."""
+        sums = []
+        for block in SECRETS:
+            r.mmc("read", RAM, block, 2)
+            check("4f 52 45 43" in r(f"md.b {RAM:#x} 4"), "no copy of the keys")
+            sums.append((r.crc(RAM, 2 * BLOCK), r.crc(RAM + BLOCK, BLOCK)))
+        return sums
+
+    def public(log):
+        return re.findall(r"public keys: \w+ \S+", log)
+
+    r.prepare("k-plain")
+    r.fill(CONFIG, "config")
+    forget()
+    log = r.start("public keys: tunnel .*")
+    check("this is the first start" in log and "config stored: router" in log, log[-1500:])
+    first, when = public(log), re.search(r"\[ *([\d.]+)\] public keys", log)[1]
+    r.prompt()
+    stored = copies()
+    check(stored[0][1] == stored[1][1], "the copies differ")
+    log = r.start("public keys: tunnel .*")
+    check(public(log) == first and "first start" not in log, "other keys after a restart")
+    r.prompt()
+    check(copies() == stored, "the keys were written again")
+    for block in SECRETS:
+        r.flip(block, 20)
+    damaged = copies()
+    log = r.start("all is well", 90)
+    check("keys: DAMAGED" in log and not public(log), log[-1500:])
+    r.prompt()
+    check(copies() == damaged, "damaged keys were changed")
+    r.flip(SECRETS[1], 20)
+    log = r.start("public keys: tunnel .*")
+    check(public(log) == first, "other keys from the second copy")
+    time.sleep(1)
+    r.prompt()
+    check(copies()[0][1] == stored[0][1], "the first copy was not repaired")
+    forget()
+    return f"made {when} s after the start, and never replaced"
+
+
 def on_the_lan(what):
     """Run a part of this program in the namespace that has the lab's interface."""
     return subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "180", "--",
@@ -559,6 +615,7 @@ CASES = {
     "k-update": k_update,
     "k-trial": k_trial,
     "k-admin": k_admin,
+    "k-keys": k_keys,
     "k-big": k_big,
     "resets": resets,
 }
@@ -600,6 +657,9 @@ def main():
         files["k-two"] = images.sign(images.writer, "2.0.0")
         with open(f"{images.dir}/k-two.img", "wb") as f:
             f.write(files["k-two"])
+    if "k-keys" in names:
+        files["k-plain"] = images.sign(images.plain, "1.0.0")
+        files["config"] = images.first_config
     print(f"building took {time.monotonic() - began:.1f} s", flush=True)
     router = Router(args.router, args.unit_file)
     start = time.monotonic()
@@ -615,7 +675,7 @@ def main():
             print(f"FAILED {name}: {e}")
             sys.exit(1)
         print(f"ok     {time.monotonic() - start:6.1f} s  {name}: {text}", flush=True)
-        if name not in ("rescue", "resets", "kernel", "k-update", "k-trial", "k-admin", "k-big"):
+        if name not in ("rescue", "resets", "kernel", "k-update", "k-trial", "k-admin", "k-keys", "k-big"):
             router.prompt()
     router.prepare("good")
     print(f"all good after {time.monotonic() - began:.1f} s; at U-Boot's prompt, with version 1.0.0 in slot A")

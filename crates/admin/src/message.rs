@@ -5,7 +5,7 @@ use heapless::{String, Vec};
 use image::{Reject, Slot, Version};
 use serde::{Deserialize, Serialize};
 
-use config::{Hash, Net};
+use config::{Hash, Key, Net};
 
 /// What a client may ask. Everything but the first four needs the role admin.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
@@ -200,6 +200,15 @@ pub enum Disk {
     ReadOnly,
 }
 
+/// The router's own tunnel key. Its admin key is known to whoever can ask.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Keys {
+    /// The public key, for the hub and the other site.
+    pub tunnel: Option<Key>,
+    /// Whether the keys came with the image, so that they are known elsewhere.
+    pub in_image: bool,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Status {
     pub version: Version,
@@ -210,6 +219,7 @@ pub struct Status {
     pub system_on_trial: bool,
     pub uptime_secs: u32,
     pub last_reset: String<64>,
+    pub keys: Keys,
     pub config: ConfigStatus,
     pub health: Health,
     pub wan: Option<WanLease>,

@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use clap::Parser;
+use config::{Config, Document, MAX_DOCUMENT};
 use image::{BootState, Slot, SlotState, TRIES};
 use layout::Layout;
 use store::{BLOCK, Block, BlockDev, Record, Region};
@@ -45,6 +46,10 @@ struct Options {
     /// Signed image for slot B, also marked as confirmed.
     #[arg(long)]
     slot_b: Option<PathBuf>,
+    /// The router's first config. Without it, the router offers nothing until
+    /// someone installs a disk with one: only a config says who may change it.
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Size of the disk in MiB; larger than needed is fine.
     #[arg(long, default_value_t = 256)]
     size: u64,
@@ -124,6 +129,16 @@ fn boot_files(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     Ok(space.into_inner())
 }
 
+fn first_config(path: &Path) -> Result<Vec<u8>> {
+    let text = std::fs::read_to_string(path)?;
+    let config: Config = toml::from_str(&text)?;
+    config.check().map_err(|e| e.to_string())?;
+    let mut document = vec![0; MAX_DOCUMENT];
+    let len = Document::write(1, &config, &text, &mut document)?;
+    document.truncate(len);
+    Ok(document)
+}
+
 fn build(options: &Options) -> Result<()> {
     let size = options.size << 20;
     if size < offset(OURS.first + OURS.blocks) {
@@ -170,6 +185,12 @@ fn build(options: &Options) -> Result<()> {
     Record::open(&mut disk, layout.boot_state)
         .write(&mut disk, &state.encode())
         .map_err(|e| format!("boot state: {e:?}"))?;
+    if let Some(path) = &options.config {
+        let document = first_config(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Record::open(&mut disk, layout.config)
+            .write(&mut disk, &document)
+            .map_err(|e| format!("config: {e:?}"))?;
+    }
     Ok(())
 }
 
@@ -198,6 +219,7 @@ mod tests {
             loader: path("loader"),
             slot_a: path("image"),
             slot_b: None,
+            config: Some("../../crates/config/example.toml".into()),
             size: 256,
         };
         build(&options).unwrap();
@@ -214,6 +236,13 @@ mod tests {
         let state = record.read(&mut disk, &mut buffer).unwrap().unwrap();
         let state = BootState::decode(state).unwrap();
         assert_eq!((state.active, state.b), (Slot::A, SlotState::Empty));
+
+        let mut document = vec![0; MAX_DOCUMENT];
+        let record = Record::open(&mut disk, layout.config);
+        let document = record.read(&mut disk, &mut document).unwrap().unwrap();
+        assert_eq!(Document::parse(document).unwrap().generation, 1);
+        // The router makes its keys itself.
+        assert_eq!(Record::copies(&mut disk, layout.secrets), None);
 
         let mut slot = [0; 3 * BLOCK];
         disk.read(layout.slot_a.first, &mut slot).unwrap();
