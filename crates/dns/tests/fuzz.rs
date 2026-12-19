@@ -188,3 +188,16 @@ fn stream() {
         }
     }
 }
+
+/// For fuzz/: a new server for each input.
+pub fn fuzz_fresh(data: &[u8]) {
+    let mut memory = vec![0; 3000];
+    let mut server = Server::new(config(), &mut memory, 0);
+    fuzz(&mut server, &mut 0, data);
+}
+
+/// For fuzz/, to start from.
+pub fn seeds() -> Vec<Vec<u8>> {
+    let mut rng = Rng(0x5eed);
+    (0..100).map(|_| input(&mut rng)).collect()
+}

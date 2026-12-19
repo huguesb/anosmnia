@@ -1,0 +1,82 @@
+# Targets for the fuzzer, and their inputs as tests. Not a part of the main
+# workspace: it needs a nightly compiler to look for new inputs. See tools/fuzz.
+[package]
+name = "omnia-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[features]
+# Set by cargo fuzz. Without it, only the library and its tests are built, by the
+# stable compiler.
+fuzz = ["dep:libfuzzer-sys"]
+
+[dependencies]
+abi = { path = "../crates/abi" }
+admin = { path = "../crates/admin" }
+aead = { package = "omnia-aead", path = "../crates/aead" }
+config = { path = "../crates/config" }
+dhcp = { path = "../crates/dhcp" }
+dns = { path = "../crates/dns" }
+fdt = { path = "../crates/fdt" }
+fw = { path = "../crates/fw" }
+hal = { path = "../crates/hal" }
+image = { path = "../crates/image" }
+layout = { path = "../crates/layout" }
+libfuzzer-sys = { version = "0.4", optional = true }
+route = { path = "../crates/route" }
+router = { path = "../crates/router" }
+storage = { path = "../crates/storage" }
+store = { path = "../crates/store" }
+tcp = { path = "../crates/tcp" }
+tls = { path = "../crates/tls", features = ["client"] }
+toml = "0.9"
+wg = { path = "../crates/wg" }
+wire = { path = "../crates/wire" }
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "firewall"
+path = "fuzz_targets/firewall.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "dhcp_client"
+path = "fuzz_targets/dhcp_client.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "dhcp_server"
+path = "fuzz_targets/dhcp_server.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "dns"
+path = "fuzz_targets/dns.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[test]]
+name = "corpus"
+harness = false
+
+[profile.dev]
+opt-level = 2
+
+[workspace]

@@ -31,7 +31,7 @@ fn env(name: &str, default: u64) -> u64 {
 
 /// Runs every parser and editor over one input, checking what must hold for
 /// any bytes at all.
-fn exercise(data: &[u8]) {
+pub fn exercise(data: &[u8]) {
     if let Some(f) = eth::Frame::parse(data) {
         assert!(f.payload.len() < data.len());
     }
@@ -89,7 +89,7 @@ fn exercise(data: &[u8]) {
     }
 }
 
-fn corpus() -> Vec<Vec<u8>> {
+pub fn corpus() -> Vec<Vec<u8>> {
     let a = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 1), 1111);
     let b = SocketAddrV4::new(Ipv4Addr::new(10, 0, 0, 2), 53);
     let mut buf = vec![0u8; 2000];

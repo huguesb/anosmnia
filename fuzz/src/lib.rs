@@ -1,0 +1,45 @@
+//! What the fuzzer runs, one module for each target. Every target is a function
+//! over bytes that panics when something is wrong, and every module makes inputs
+//! to start from. The tests run what the fuzzer has found so far.
+#![allow(clippy::missing_panics_doc)]
+
+mod dhcp;
+mod dns;
+mod firewall;
+mod input;
+mod wire;
+
+pub struct Target {
+    pub name: &'static str,
+    pub run: fn(&[u8]),
+    pub seeds: fn() -> Vec<Vec<u8>>,
+}
+
+macro_rules! targets {
+    ($($name:literal $run:path, $seeds:path;)*) => {
+        &[$(Target { name: $name, run: $run, seeds: $seeds }),*]
+    };
+}
+
+/// All of them, the most exposed code first.
+pub const TARGETS: &[Target] = targets! {
+    "wire" wire::run, wire::seeds;
+    "firewall" firewall::run, firewall::seeds;
+    "dhcp_client" dhcp::client, dhcp::client_seeds;
+    "dhcp_server" dhcp::server, dhcp::server_seeds;
+    "dns" dns::run, dns::seeds;
+};
+
+/// Before the fuzzer starts. Writes the first inputs of a target into a folder if
+/// tools/fuzz asks for that.
+pub fn init(name: &str) -> &'static Target {
+    let target = TARGETS.iter().find(|t| t.name == name);
+    let target = target.expect("no such target");
+    if let Some(folder) = std::env::var_os("OMNIA_FUZZ_SEEDS") {
+        let folder = std::path::Path::new(&folder);
+        for (i, input) in (target.seeds)().iter().enumerate() {
+            std::fs::write(folder.join(format!("first-{i}")), input).unwrap();
+        }
+    }
+    target
+}

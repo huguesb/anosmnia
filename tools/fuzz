@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""Look for inputs that break the code, guided by what they reach.
+
+  tools/fuzz start [TARGET...]    in the background, by default all targets
+      --hours H                   for so long (default 8), with
+      --jobs N                    N processes for each target (default 1)
+  tools/fuzz list                 what runs, and what it has found
+  tools/fuzz stop [TARGET...]
+  tools/fuzz short [--seconds S]  all targets here and now, from what is known, for
+                                  S seconds each (default 60). Fails if one fails.
+  tools/fuzz pack [TARGET...]     keep the smallest set of inputs that reaches the
+                                  same code in fuzz/seeds, where the tests find it
+  tools/fuzz coverage [TARGET...] how much of the code the inputs in fuzz/seeds reach
+      --lines CRATE               and which lines of a crate they do not reach
+  tools/fuzz replay TARGET FILE   run one input
+
+A target is a function in fuzz/src. Its inputs and failures are kept in
+~/.local/state/omnia/fuzz/TARGET. In the background each target is a unit of the
+user's systemd, omnia-fuzz-TARGET, with the lowest priority and a limit on its
+memory. All of them stand still while a test uses the lab's network adapter,
+because such tests measure speed. Every failure must become a test of its own.
+
+This needs the compiler that tools/sanitize names, and cargo-fuzz:
+cargo install cargo-fuzz --version 0.13.2 --locked
+"""
+import argparse
+import concurrent.futures
+import fcntl
+import glob
+import json
+import os
+import re
+import shutil
+import signal
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+sys.dont_write_bytecode = True
+import limit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+FUZZ = f"{ROOT}/fuzz"
+STATE = (os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) + "/omnia/fuzz"
+BUILD = f"{ROOT}/target/fuzz"
+UNIT = "omnia-fuzz-"
+ADAPTER_LOCK = "/run/lock/omnia-hw.lock"
+CORES = max(1, (os.cpu_count() or 1) * 2 // 3)
+# A failure that comes again and again would fill the disk.
+MOST_FAILURES = 20
+# Longest inputs. Longer ones are only slower.
+LENGTHS = {"wire": 1600, "dhcp_client": 3200, "dhcp_server": 3200, "dns": 1600}
+LENGTH = 4096
+
+
+def nightly():
+    with open(f"{ROOT}/tools/sanitize") as f:
+        return re.search('^NIGHTLY = "(.*)"$', f.read(), re.M)[1]
+
+
+def all_targets():
+    return sorted(os.path.basename(p)[:-3] for p in glob.glob(f"{FUZZ}/fuzz_targets/*.rs"))
+
+
+def folder(target, what):
+    path = f"{STATE}/{target}/{what}"
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def program(target):
+    return f"{BUILD}/x86_64-unknown-linux-gnu/release/{target}"
+
+
+def build(quiet=False):
+    """No sanitizer here, since these crates have no unsafe code: that makes it
+    faster. tools/sanitize runs the inputs that are kept with one."""
+    path = f"{os.environ['PATH']}:{os.path.expanduser('~/.cargo/bin')}"
+    # Comparisons stay branches, so that the fuzzer sees them.
+    subprocess.run(["rustup", "run", nightly(), "cargo", "fuzz", "build", "--features", "fuzz", "-s", "none",
+                    "--release", "--debug-assertions", "--target-dir", BUILD, "--fuzz-dir", FUZZ],
+                   cwd=ROOT, check=True, env={**os.environ, "PATH": path, "CARGO_BUILD_JOBS": str(CORES)},
+                   stderr=subprocess.DEVNULL if quiet else None)
+
+
+def unpack(target):
+    """What the repository has, as files for the fuzzer."""
+    corpus = folder(target, "corpus")
+    try:
+        with open(f"{FUZZ}/seeds/{target}", "rb") as f:
+            packed = f.read()
+    except FileNotFoundError:
+        packed = b""
+    at = 0
+    while at < len(packed):
+        [size] = struct.unpack_from("<I", packed, at)
+        with open(f"{corpus}/kept-{at}", "wb") as f:
+            f.write(packed[at + 4:at + 4 + size])
+        at += 4 + size
+    # And those that the target makes itself.
+    subprocess.run([program(target), "-runs=0"], check=True, stderr=subprocess.DEVNULL,
+                   env={**os.environ, "OMNIA_FUZZ_SEEDS": corpus})
+    return corpus
+
+
+def options(target):
+    return ["-timeout=20", "-rss_limit_mb=3000", f"-max_len={LENGTHS.get(target, LENGTH)}",
+            f"-artifact_prefix={folder(target, 'failures')}/", "-print_final_stats=1"]
+
+
+def failures(target):
+    return [p for p in os.listdir(folder(target, "failures")) if not p.startswith(".")]
+
+
+def adapter_in_use():
+    try:
+        with open(ADAPTER_LOCK) as lock:
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        pass
+    return False
+
+
+def work(target, seconds, jobs):
+    """The main program of a unit."""
+    # Another build must not change the program while it runs.
+    copy = f"{STATE}/{target}/program"
+    shutil.copy2(program(target), f"{copy}.new")
+    os.replace(f"{copy}.new", copy)
+    corpus = folder(target, "corpus")
+    log = open(f"{STATE}/{target}/log", "w")
+    fuzzer = subprocess.Popen([copy, f"-fork={jobs}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1",
+                               f"-max_total_time={seconds}", *options(target), corpus],
+                              stdout=log, stderr=log, start_new_session=True)
+    signal.signal(signal.SIGTERM, lambda *_: os.killpg(fuzzer.pid, signal.SIGKILL))
+    still = False
+    while fuzzer.poll() is None:
+        if adapter_in_use() != still:
+            still = not still
+            os.killpg(fuzzer.pid, signal.SIGSTOP if still else signal.SIGCONT)
+            print("waiting for a test of the routers" if still else "going on", flush=True)
+        if len(failures(target)) >= MOST_FAILURES:
+            print("too many failures", flush=True)
+            os.killpg(fuzzer.pid, signal.SIGKILL)
+        time.sleep(2)
+    sys.exit(bool(failures(target)))
+
+
+def start(targets, hours, jobs):
+    build()
+    for t in targets:
+        unpack(t)
+        seconds = int(hours * 3600)
+        subprocess.run(["systemctl", "--user", "reset-failed", f"{UNIT}{t}"], stderr=subprocess.DEVNULL)
+        subprocess.run(["systemd-run", "--user", "-q", f"--unit={UNIT}{t}", f"--description=Fuzzing of Omnia, {t}",
+                        "-p", "Nice=19", "-p", "CPUWeight=1", "-p", f"MemoryMax={4 + 2 * jobs}G",
+                        "-p", "MemorySwapMax=0", "-p", f"RuntimeMaxSec={2 * seconds + 600}",
+                        sys.executable, os.path.abspath(__file__), "work", t, "--seconds", str(seconds),
+                        "--jobs", str(jobs)], check=True)
+        print(f"started {UNIT}{t}")
+
+
+def list_all(targets):
+    print(f"{'target':16} {'state':9} {'processes':>9} {'runs':>14} {'seconds':>8} {'edges':>6} {'inputs':>7} {'failures':>8}")
+    for t in targets:
+        state = subprocess.run(["systemctl", "--user", "is-active", f"{UNIT}{t}"], capture_output=True, text=True).stdout.strip()
+        runs = seconds = edges = "-"
+        try:
+            with open(f"{STATE}/{t}/log", errors="replace") as f:
+                lines = re.findall(r"^#(\d+): cov: (\d+) .* time: (\d+)s", f.read(), re.M)
+            if lines:
+                runs, edges, seconds = lines[-1]
+                runs = f"{int(runs):,}"
+        except FileNotFoundError:
+            pass
+        jobs = subprocess.run(["pgrep", "-fc", f"^{STATE}/{t}/program"], capture_output=True, text=True).stdout.strip()
+        print(f"{t:16} {state:9} {jobs:>9} {runs:>14} {seconds:>8} {edges:>6} "
+              f"{len(os.listdir(folder(t, 'corpus'))):>7} {len(failures(t)):>8}")
+
+
+def short(targets, seconds):
+    build()
+
+    def one(t):
+        # Nothing of this is kept, so that it always does about the same.
+        with tempfile.TemporaryDirectory() as new:
+            done = subprocess.run([program(t), f"-max_total_time={seconds}", *options(t), new, unpack(t)],
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        runs = re.search(r"number_of_executed_units: (\d+)", done.stdout)
+        print(f"{'ok    ' if done.returncode == 0 else 'FAILED'} {t:16} {int(runs[1]) if runs else 0:>12,} runs", flush=True)
+        if done.returncode:
+            print("\n".join(done.stdout.splitlines()[-40:]), flush=True)
+        return done.returncode == 0
+
+    with concurrent.futures.ThreadPoolExecutor(CORES) as pool:
+        return all(list(pool.map(one, targets)))
+
+
+def pack(targets):
+    build(quiet=True)
+    os.makedirs(f"{FUZZ}/seeds", exist_ok=True)
+
+    def one(t):
+        corpus = unpack(t)
+        small = f"{STATE}/{t}/small"
+        shutil.rmtree(small, ignore_errors=True)
+        os.mkdir(small)
+        subprocess.run([program(t), "-merge=1", *options(t), small, corpus], check=True, stderr=subprocess.DEVNULL)
+        inputs = []
+        for name in os.listdir(small):
+            with open(f"{small}/{name}", "rb") as f:
+                inputs.append(f.read())
+        # What is left is the best start for the next time, too.
+        shutil.rmtree(corpus)
+        os.rename(small, corpus)
+        inputs.sort(key=lambda i: (len(i), i))
+        with open(f"{FUZZ}/seeds/{t}", "wb") as f:
+            f.writelines(struct.pack("<I", len(i)) + i for i in inputs)
+        print(f"{t:16} {len(inputs):6} inputs, {sum(map(len, inputs)):>9,} bytes", flush=True)
+
+    with concurrent.futures.ThreadPoolExecutor(CORES) as pool:
+        list(pool.map(one, targets))
+
+
+def coverage(targets, crate):
+    """With the ordinary compiler: the test that runs the inputs, instrumented."""
+    env = {**os.environ, "RUSTFLAGS": "-Cinstrument-coverage", "CARGO_TARGET_DIR": f"{ROOT}/target/fuzz-coverage",
+           "LLVM_PROFILE_FILE": "/dev/null"}
+    listing = subprocess.run(["cargo", "test", "--test", "corpus", "--no-run", "--message-format=json"], cwd=FUZZ,
+                             env=env, check=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).stdout
+    [test] = {m["executable"] for m in map(json.loads, listing.splitlines()) if m.get("executable")}
+    tools = subprocess.run(["rustc", "--print", "sysroot"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    [tools] = glob.glob(f"{tools}/lib/rustlib/*/bin")
+    with tempfile.TemporaryDirectory() as out:
+        for t in targets:
+            subprocess.run([test, t], cwd=FUZZ, check=True, stdout=subprocess.DEVNULL,
+                           env={**env, "LLVM_PROFILE_FILE": f"{out}/{t}.raw"})
+            subprocess.run([f"{tools}/llvm-profdata", "merge", "-sparse", f"{out}/{t}.raw", "-o", f"{out}/{t}"], check=True)
+            profile = [f"-instr-profile={out}/{t}", test, "--ignore-filename-regex=/(tests|fuzz|rustc|registry)/"]
+            report = json.loads(subprocess.run([f"{tools}/llvm-cov", "export", "-summary-only", *profile], check=True,
+                                               capture_output=True, text=True).stdout)
+            crates = {}
+            for f in report["data"][0]["files"]:
+                lines = f["summary"]["lines"]
+                name = f["filename"].split("/crates/")[-1]
+                if lines["covered"] and (not crate or name.startswith(f"{crate}/")):
+                    crates[name] = (lines["covered"], lines["count"])
+            print(f"{t}:")
+            for name, (covered, count) in sorted(crates.items()):
+                if crate or 5 * covered > count:
+                    print(f"  {100 * covered // count:3} %  {covered:5} of {count:5} lines  {name}")
+            if crate:
+                show = subprocess.run([f"{tools}/llvm-cov", "show", "--show-instantiations=false", *profile],
+                                      check=True, capture_output=True, text=True).stdout
+                name = ""
+                for line in show.splitlines():
+                    if line.startswith("/"):
+                        name = line.split("/crates/")[-1]
+                    elif name.startswith(f"{crate}/") and re.match(r" +\d+\| +0\|", line):
+                        print(name, line)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("what", choices=["start", "list", "stop", "short", "pack", "coverage", "replay", "work"])
+    parser.add_argument("targets", nargs="*", metavar="TARGET")
+    parser.add_argument("--hours", type=float, default=8)
+    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--seconds", type=int, default=60)
+    parser.add_argument("--lines", metavar="CRATE")
+    args = parser.parse_args()
+    if args.what == "replay":
+        [target, path] = args.targets
+        build(quiet=True)
+        sys.exit(subprocess.run([program(target), path]).returncode)
+    targets = args.targets or all_targets()
+    if unknown := set(targets) - set(all_targets()):
+        parser.error(f"no such target: {', '.join(unknown)}")
+    if args.what == "work":
+        work(targets[0], args.seconds, args.jobs)
+    elif args.what == "start":
+        start(targets, args.hours, args.jobs)
+    elif args.what == "list":
+        list_all(targets)
+    elif args.what == "stop":
+        subprocess.run(["systemctl", "--user", "stop", *(f"{UNIT}{t}" for t in targets)], stderr=subprocess.DEVNULL)
+    else:
+        limit.memory()
+        os.nice(10)
+        if args.what == "short":
+            sys.exit(not short(targets, args.seconds))
+        elif args.what == "pack":
+            pack(targets)
+        else:
+            coverage(targets, args.lines)
+
+
+if __name__ == "__main__":
+    main()

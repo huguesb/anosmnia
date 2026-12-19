@@ -29,7 +29,7 @@ fn steps(data: &[u8]) -> impl Iterator<Item = (u8, u64, &[u8])> {
 }
 
 /// Returns the number of leases obtained, to show that inputs get that far.
-fn fuzz_client(data: &[u8]) -> u32 {
+pub fn fuzz_client(data: &[u8]) -> u32 {
     let mut bound = 0;
     let mut now = 0;
     let mut client = Client::restore(MAC, data.get(..38).unwrap_or_default(), now, true);
@@ -68,7 +68,7 @@ fn fuzz_client(data: &[u8]) -> u32 {
 }
 
 /// Returns the number of times a lease was seen.
-fn fuzz_server(data: &[u8]) -> u32 {
+pub fn fuzz_server(data: &[u8]) -> u32 {
     let mut seen = 0;
     let fixed = [Fixed {
         hwaddr: [2, 0, 0, 0, 0, 3],
@@ -194,4 +194,10 @@ fn server() {
         .sum();
     println!("{seen} leases");
     assert!(seen > 0);
+}
+
+/// For fuzz/, to start from. `op` as in the messages.
+pub fn seeds(op: u8) -> Vec<Vec<u8>> {
+    let mut rng = Rng(0x5eed);
+    (0..100).map(|_| input(&mut rng, op)).collect()
 }
