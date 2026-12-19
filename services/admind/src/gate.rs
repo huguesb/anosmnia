@@ -1,21 +1,28 @@
 //! What the admin protocol may ask of the router.
 
-use abi::{ConfigChange, Network, ServiceState};
+use abi::{ConfigChange, Error, Network, ServiceState, UpdateAnswer, UpdateStep};
 use admin::{
-    ConfigStatus, Failed, Health, Link, Refusal, Router, Service, Status, TunnelStatus, WanLease,
+    ConfigStatus, Disk, Failed, Health, Link, Refusal, Router, Service, Status, TunnelStatus,
+    WanLease,
 };
 use common::lease::Lease;
 use config::{AdminKey, Document, MAX_POOL, Net, Role};
 use core::fmt::Write;
 use core::net::Ipv4Addr;
 use heapless::Vec;
-use image::Slot;
+use image::{Reject, Slot, Version};
 use wg::PeerReport;
 
 const HUB: u8 = 0;
 const SITE: u8 = 1;
 /// Peers send something every 25 seconds.
 const ALIVE_MS: u64 = 60_000;
+
+/// The disk needs milliseconds for each of these, so a client can wait for it. The
+/// time is only used up if it hangs.
+const STORE_LIMIT_MS: u64 = 10_000;
+/// Reading back the largest image takes some 15 seconds.
+const CHECK_LIMIT_MS: u64 = 50_000;
 
 /// Part of something longer: its total length, and how much was copied.
 type Part = Option<(u32, usize)>;
@@ -155,6 +162,39 @@ fn copy(from: &[u8], offset: u32, out: &mut [u8]) -> Part {
     Some((from.len() as u32, count))
 }
 
+/// Ask the kernel until it has a result. The other clients wait too.
+fn wait_for<T>(limit_ms: u64, mut ask: impl FnMut() -> Option<T>) -> Option<T> {
+    let end = abi::now_ms() + limit_ms;
+    loop {
+        let result = ask();
+        if result.is_some() || abi::now_ms() >= end {
+            return result;
+        }
+        abi::sleep_ms(1);
+    }
+}
+
+/// Carry out a step of an update to its end.
+fn update(step: UpdateStep, data: &[u8], limit_ms: u64) -> Result<usize, Refusal> {
+    let answer = wait_for(limit_ms, || {
+        let (answer, taken) = abi::update(step, data);
+        (answer != UpdateAnswer::Wait).then_some((answer, taken))
+    });
+    let (answer, taken) = answer.ok_or(Refusal::Storage)?;
+    Err(match answer {
+        UpdateAnswer::Done => return Ok(taken),
+        UpdateAnswer::Wait | UpdateAnswer::Disk => Refusal::Storage,
+        UpdateAnswer::Unsupported => Refusal::Unsupported,
+        UpdateAnswer::OnTrial => Refusal::SystemOnTrial,
+        UpdateAnswer::Older => Refusal::OlderImage,
+        UpdateAnswer::NotAnImage => Refusal::Image(Reject::NotAnImage),
+        UpdateAnswer::WrongSignature => Refusal::Image(Reject::WrongSignature),
+        UpdateAnswer::WrongPlatform => Refusal::Image(Reject::WrongPlatform),
+        UpdateAnswer::WrongPayload => Refusal::Image(Reject::WrongPayload),
+        UpdateAnswer::WrongLength => Refusal::WrongLength,
+    })
+}
+
 impl Router for Gate {
     fn status(&mut self) -> Status {
         let network = abi::network();
@@ -183,12 +223,26 @@ impl Router for Gate {
         const SOCKETS: [&str; abi::SOCKETS] = ["wan", "lan0", "lan1", "lan2", "lan3", "lan4"];
         let sockets = SOCKETS.into_iter().zip(network.speeds);
         let sockets = sockets.filter(|(_, speed)| *speed != Network::NO_SOCKET);
+        let system = abi::system();
+        let version = system.version.and_then(|[major, minor, patch]| {
+            Some(Version {
+                major: major.try_into().ok()?,
+                minor: minor.try_into().ok()?,
+                patch,
+            })
+        });
         Status {
-            version: env!("CARGO_PKG_VERSION").parse().expect("version"),
-            slot: Slot::A,
-            system_on_trial: false,
+            version: version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").parse().expect("version")),
+            slot: system.slot.map(|s| if s == 0 { Slot::A } else { Slot::B }),
+            disk: match system.disk {
+                abi::Disk::Good => Disk::Good,
+                abi::Disk::Failing => Disk::Failing,
+                abi::Disk::Missing => Disk::Missing,
+                abi::Disk::ReadOnly => Disk::ReadOnly,
+            },
+            system_on_trial: system.on_trial,
             uptime_secs: now,
-            last_reset: "unknown".try_into().unwrap_or_default(),
+            last_reset: text(&system.last_start).try_into().unwrap_or_default(),
             config: ConfigStatus {
                 generation: self.generation,
                 trial: None,
@@ -279,7 +333,11 @@ impl Router for Gate {
     }
 
     fn store(&mut self, _document: &[u8]) -> Result<(), Failed> {
-        abi::change_config(ConfigChange::Keep, 0).map_err(|_| Failed)?;
+        let kept = wait_for(STORE_LIMIT_MS, || {
+            let result = abi::change_config(ConfigChange::Keep, 0);
+            (result != Err(Error::Pending)).then_some(result)
+        });
+        kept.and_then(Result::ok).ok_or(Failed)?;
         self.generation = self.load().ok_or(Failed)?;
         abi::log!("config: generation {} is confirmed", self.generation);
         Ok(())
@@ -290,19 +348,43 @@ impl Router for Gate {
         let _ = self.load();
     }
 
-    fn flash_begin(&mut self, _: &store::Block, _: bool) -> Result<(), Refusal> {
-        Err(Refusal::Unsupported)
+    fn flash_begin(&mut self, header: &store::Block, allow_older: bool) -> Result<(), Refusal> {
+        let step = if allow_older {
+            UpdateStep::BeginOlder
+        } else {
+            UpdateStep::Begin
+        };
+        update(step, header, STORE_LIMIT_MS)?;
+        abi::log!("an update begins");
+        Ok(())
     }
 
-    fn flash_data(&mut self, _: &[u8]) -> Result<(), Refusal> {
-        Err(Refusal::Unsupported)
+    fn flash_data(&mut self, mut data: &[u8]) -> Result<(), Refusal> {
+        let mut end = abi::now_ms() + STORE_LIMIT_MS;
+        while !data.is_empty() {
+            let taken = update(UpdateStep::Data, data, STORE_LIMIT_MS)?;
+            data = &data[taken..];
+            if taken > 0 {
+                end = abi::now_ms() + STORE_LIMIT_MS;
+            } else if abi::now_ms() >= end {
+                return Err(Refusal::Storage);
+            }
+            if !data.is_empty() {
+                abi::sleep_ms(1); // until the disk has made room
+            }
+        }
+        Ok(())
     }
 
     fn flash_finish(&mut self) -> Result<(), Refusal> {
-        Err(Refusal::Unsupported)
+        update(UpdateStep::Finish, &[], CHECK_LIMIT_MS)?;
+        abi::log!("the next start tries the new system");
+        Ok(())
     }
 
     fn flash_confirm(&mut self) -> Result<(), Refusal> {
-        Err(Refusal::Unsupported)
+        update(UpdateStep::Confirm, &[], STORE_LIMIT_MS)?;
+        abi::log!("this system is confirmed");
+        Ok(())
     }
 }

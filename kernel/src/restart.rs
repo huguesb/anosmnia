@@ -23,6 +23,27 @@ const WORDS: usize = TEXT / 4;
 
 const VALID: u32 = u32::from_be_bytes(*b"note");
 
+/// Text of a limited length, padded with zeros. The rest is cut off.
+pub struct Text<const N: usize>(pub [u8; N], usize);
+
+impl<const N: usize> Text<N> {
+    pub fn new() -> Self {
+        Self([0; N], 0)
+    }
+}
+
+impl<const N: usize> Write for Text<N> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes().filter(|b| matches!(b, b' '..=b'~')) {
+            if let Some(to) = self.0.get_mut(self.1) {
+                *to = b;
+                self.1 += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     /// There is no note, so the power was off.
@@ -132,20 +153,7 @@ pub fn note(kind: Kind, why: fmt::Arguments) {
 }
 
 fn write(kind: Kind, why: fmt::Arguments) {
-    struct Text([u8; TEXT], usize);
-    impl Write for Text {
-        fn write_str(&mut self, s: &str) -> fmt::Result {
-            // The end, such as the place of a panic, may be cut off.
-            for b in s.bytes().filter(|b| matches!(b, b' '..=b'~')) {
-                if let Some(to) = self.0.get_mut(self.1) {
-                    *to = b;
-                    self.1 += 1;
-                }
-            }
-            Ok(())
-        }
-    }
-    let mut text = Text([0; TEXT], 0);
+    let mut text = Text::<TEXT>::new();
     let _ = text.write_fmt(why);
     set(MAGIC, 0);
     set(KIND, kind as u32);

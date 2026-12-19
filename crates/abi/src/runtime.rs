@@ -1,8 +1,8 @@
 //! The user-mode side: start-up, panics and system call wrappers.
 
 use crate::{
-    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SERVICE_LEN,
-    ServiceStatus, sys,
+    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SERVICE_LEN, SYSTEM_LEN,
+    ServiceStatus, System, UpdateAnswer, UpdateStep, sys,
 };
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
@@ -79,6 +79,7 @@ fn result(r0: u32) -> Result<usize, Error> {
         -3 => Err(Error::TooLong),
         -4 => Err(Error::Unavailable),
         -5 => Err(Error::Refused),
+        -6 => Err(Error::Pending),
         _ => Ok(r0 as usize),
     }
 }
@@ -263,6 +264,23 @@ pub fn stage_config(offset: usize, part: &[u8]) -> Result<(), Error> {
 pub fn change_config(change: ConfigChange, len: usize) -> Result<(), Error> {
     // SAFETY: no pointers involved.
     result(unsafe { call(sys::CHANGE_CONFIG, [change as u32, len as u32, 0, 0]) }.0).map(|_| ())
+}
+
+/// The running system and its storage.
+pub fn system() -> System {
+    let mut bytes = [0; SYSTEM_LEN];
+    // Cannot fail: every service may ask, and the length is right.
+    let _ = fetch(sys::SYSTEM, None, &mut bytes);
+    System::decode(&bytes)
+}
+
+/// Carry out a step of an update. Also returns how many bytes of `data` were
+/// taken. Only for the admin service.
+pub fn update(step: UpdateStep, data: &[u8]) -> (UpdateAnswer, usize) {
+    let args = [step as u32, data.as_ptr() as u32, data.len() as u32, 0];
+    // SAFETY: the kernel only reads the data.
+    let (answer, taken) = unsafe { call(sys::UPDATE, args) };
+    (UpdateAnswer::from_number(answer), taken as usize)
 }
 
 /// Copy the end of the log, as much as fits. Only for the admin service.

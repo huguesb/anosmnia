@@ -44,7 +44,8 @@ impl Router for Fake {
     fn status(&mut self) -> Status {
         Status {
             version: "1.0.0".parse().unwrap(),
-            slot: Slot::A,
+            slot: Some(Slot::A),
+            disk: Disk::Good,
             system_on_trial: false,
             uptime_secs: 5,
             last_reset: "power".try_into().unwrap(),

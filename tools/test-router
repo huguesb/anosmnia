@@ -16,6 +16,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -158,9 +159,13 @@ def build(site, info):
         shutil.copy(f"{BUILD}/kernel-virt.bin", f"{OUT}/{site}.bin")
 
 
-def start(site, info, cores=2):
+def start(site, info, cores=2, installed=None):
+    """With `installed`, a kernel command line, the loader starts it from its disk."""
     log = f"{OUT}/{site}.log"
     disk = f"{OUT}/{site}.disk"
+    first = ["-kernel", f"{OUT}/{site}.bin"]
+    if installed is not None:
+        first = ["-kernel", f"{ROOT}/target/loader-virt.bin", "-append", installed]
     if not os.path.exists(disk):
         # Only our partition, which begins at 128 MiB. The rest is empty.
         entry = struct.pack("<B3xB3xII", 0, KIND, 262144, 176128)
@@ -168,10 +173,10 @@ def start(site, info, cores=2):
             f.write(bytes(446 + 2 * 16) + entry + bytes(16) + b"\x55\xaa")
             f.truncate(256 << 20)
     command = [
-        *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-smp", cores,
-        "-m", "256M", "-display", "none", "-monitor", "none",
+        *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", cores,
+        "-m", "256M", "-display", "none", "-monitor", "none", *first,
         "-chardev", f"socket,id=c,path={OUT}/{site}.sock,server=on,wait=off,logfile={log}", "-serial", "chardev:c",
-        "-global", "virtio-mmio.force-legacy=false", "-kernel", f"{OUT}/{site}.bin",
+        "-global", "virtio-mmio.force-legacy=false",
         *info["sites"][site]["qemu"].split(),
         "-drive", f"file={disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk",
     ]
@@ -198,7 +203,12 @@ def hub_peer(site, info):
 
 
 def tunnels_up(limit=40):
-    until("both hub tunnels are up", limit, lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
+    try:
+        until("both hub tunnels are up", limit, lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
+    except Failed:
+        print(on("hub", "wg", "show", root=True))
+        print(on("hub", "timeout", "12", "tcpdump", "-ni", "any", "-c", "20", "udp", root=True))
+        raise
     until("the site tunnel is up", limit, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
 
 
@@ -303,8 +313,8 @@ def changed(name, *changes):
     return f"{OUT}/{name}.toml"
 
 
-def generation():
-    ok, out = admin("hub", "10.99.0.2", "status")
+def generation(node="hub", address="10.99.0.2"):
+    ok, out = admin(node, address, "status")
     found = re.search(r"generation (\d+)", out)
     return int(found[1]) if ok and found else None
 
@@ -319,7 +329,7 @@ def administration():
     ok, out = admin("a-pc", lan, "status", key=ROUTER_KEYS["b"])
     check(not ok, "a router with another key is not trusted")
     check(tcp("b-pc", lan, 4747) == "refused", "the other site cannot connect")
-    check(admin("a-pc", lan, "flash", f"{OUT}/a.toml")[0] is False, "no updates yet")
+    check(admin("a-pc", lan, "flash", f"{OUT}/a.toml")[0] is False, "a file that is no image is refused")
     ok, out = admin("a-pc", lan, "config", "get")
     check(ok and open(f"{OUT}/a.toml").read() in out, "the config comes back as it was written")
     ok, out = admin("a-pc", lan, "leases")
@@ -416,6 +426,100 @@ def reboot():
     until("the LAN has the internet", 10, lambda: ping("a-pc", WEB))
 
 
+def cut_power(site):
+    """End QEMU at once. What it has not written is lost."""
+    for pid in sh("pgrep", "-f", f"path={OUT}/{site}.sock").stdout.split():
+        with open(f"/proc/{pid}/comm") as f:
+            if f.read().startswith("qemu"):
+                os.kill(int(pid), signal.SIGKILL)
+    ROUTERS[site].wait(10)
+
+
+def updates():
+    """Router a runs from its disk, and omniactl changes its config and system."""
+    lan, info = "10.1.0.1", json.loads(lab("info"))
+    keys = f"{ROOT}/target/test-keys"
+    if sh("cargo", "build", "--release", "-p", "mkdisk", cwd=ROOT).returncode or sh(f"{ROOT}/tools/build-loader", "virt").returncode:
+        raise Failed("mkdisk or the loader does not build")
+
+    def sign(version, key="one"):
+        out = f"{OUT}/{version}-{key}.img"
+        done = sh(OMNIACTL, "image", "sign", "--platform", "virt", "--version", version, "--signing-key",
+                  f"{keys}/{key}.key", f"{OUT}/a.bin", out)
+        check(done.returncode == 0, f"version {version} is signed with key {key}{done.stderr}")
+        return out
+
+    def restart(options=""):
+        ROUTERS["a"] = start("a", info, installed=options)
+        until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
+
+    def status(*wanted):
+        out = admin("a-pc", lan, "status")[1]
+        for w in wanted:
+            check(re.search(w, out), f"status: {w}" if re.search(w, out) else f"no {w!r} in the status:\n{out}")
+
+    def flash(image, *options):
+        ok, out = admin("a-pc", lan, "flash", image, *options, wait=120)
+        return ok, out.strip().splitlines()[-1]
+
+    cut_power("a")
+    done = sh(f"{ROOT}/target/release/mkdisk", f"{OUT}/a.disk", "--loader", f"{ROOT}/target/loader-virt.bin",
+              "--slot-a", sign("1.0.0"))
+    check(done.returncode == 0, f"a disk is made{done.stderr}")
+    restart()
+    status(r"1\.0\.0 in slot A\n", "last reset: power on", "disk +good")
+    first = generation("a-pc", lan)
+
+    record = '[[dns.record]]\nname = "stored"\naddress = "10.1.0.78"\n\n[tunnel]'
+    names = lambda: (on("a-pc", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "stored.a.home.arpa") or "").strip()
+    config_file = changed("stored", ("[tunnel]", record))
+    ok, out = admin("a-pc", lan, "config", "apply", config_file)
+    cut_power("a")
+    check(ok, f"a config is confirmed, and the power cut at once{'' if ok else ': ' + out}")
+    restart()
+    until("the name in it is known", 10, lambda: names() == "10.1.0.78")
+    check(generation("a-pc", lan) == first + 1, "it has the next generation")
+
+    # One on trial when the power fails.
+    trial = subprocess.Popen([*LAB, "exec", "a-pc", "timeout", "60", OMNIACTL, "--router", lan, "--router-key",
+                              ROUTER_KEYS["a"], "--key", f"{OUT}/laptop", "config", "apply",
+                              changed("bad", ("[tunnel]", record.replace("78", "79")), ('lan-to-router"\nfrom = "lan"\nto = "self"\nverdict = "accept"',
+                                      'lan-to-router"\nfrom = "lan"\nto = "self"\nprotocol = "udp"\nverdict = "accept"'))],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until("a config that locks the administrator out runs", 10, lambda: names() == "10.1.0.79")
+    cut_power("a")
+    trial.wait()
+    restart()
+    check(names() == "10.1.0.78" and generation("a-pc", lan) == first + 1, "after a loss of power, the stored one is back")
+
+    ok, out = flash(sign("0.9.0"))
+    check(not ok and "older" in out, f"an older version is refused: {out}")
+    ok, out = flash(sign("2.0.0", "wrong"))
+    check(not ok and "not signed" in out, f"one with a wrong signature is refused: {out}")
+    began = time.monotonic()
+    ok, out = flash(sign("2.0.0"))
+    os.system(f"cp {OUT}/a.log {OUT}/a-flash.log")
+    cut_power("a")
+    check(ok and "2.0.0 runs from slot B" in out, f"flash, with the power cut at once: {out}")
+    print(f"  that took {time.monotonic() - began:.1f} s")
+    restart("trial=15")
+    status(r"2\.0\.0 in slot B\n", "last reset: power on")
+    check(names() == "10.1.0.78", "the config is still there")
+
+    # An administrator who is gone after the restart.
+    path = sign("3.0.0")
+    with open(f"{OUT}/flash.log", "w") as out:
+        flashing = subprocess.Popen([*LAB, "exec", "a-pc", "timeout", "60", OMNIACTL, "--router", lan, "--router-key",
+                                     ROUTER_KEYS["a"], "--key", f"{OUT}/laptop", "flash", path], stdout=out, stderr=out)
+        until("version 3.0.0 is on trial", 30, lambda: "3.0.0 in slot A, on trial" in open(f"{OUT}/a.log").read())
+        sh("pkill", "-KILL", "-f", f"{OUT}/laptop flash")
+        flashing.wait()
+    until("the old version is back", 40, lambda: "2.0.0 in slot B" in admin("a-pc", lan, "status")[1])
+    status("last reset: a restart after 1[5-9] s: nobody has confirmed")
+    check(names() == "10.1.0.78", "with the config")
+    tunnels_up()
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -428,7 +532,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, reboot, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, reboot, updates, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 # Together these are all cases. Every group has its own network and routers.
 GROUPS = (
@@ -436,7 +540,7 @@ GROUPS = (
     ("services_fail", "one_address", "both_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("hub_moves", "forged_dns", "administration"),
-    ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot"),
+    ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot", "updates"),
 )
 
 

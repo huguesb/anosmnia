@@ -180,10 +180,24 @@ impl Health {
     }
 }
 
+/// Whether the router can store something.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Disk {
+    Good,
+    /// The last operation failed.
+    Failing,
+    /// There is none, or it was not set up.
+    Missing,
+    /// This system was built without the ability to write.
+    ReadOnly,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Status {
     pub version: Version,
-    pub slot: Slot,
+    /// `None` if it was not started from the disk.
+    pub slot: Option<Slot>,
+    pub disk: Disk,
     /// The running system waits to be confirmed.
     pub system_on_trial: bool,
     pub uptime_secs: u32,

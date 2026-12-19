@@ -23,6 +23,8 @@ pub struct Store {
     lengths: [usize; 3],
     running: usize,
     stored: usize,
+    /// Whether the disk may contain another document than `stored`.
+    replacing: bool,
     /// Services have to start again to notice a change.
     changed: bool,
     /// Those of the document that was read last.
@@ -42,6 +44,7 @@ impl Store {
             lengths: [0; 3],
             running: 0,
             stored: 0,
+            replacing: false,
             changed: false,
             settings,
         };
@@ -113,10 +116,23 @@ impl Store {
         self.switch(spare, net)
     }
 
-    /// Store the document that is running.
-    pub fn keep(&mut self) -> Result<(), Error> {
+    /// Store the document that is running. It stays on trial until this returns
+    /// `Ok`, and then it would survive losing power.
+    pub fn keep(&mut self, keeper: &mut Keeper) -> Result<(), Error> {
+        self.replacing = true;
+        keeper.keep_config(self.running())?;
+        self.replacing = false;
         self.stored = self.running;
         Ok(())
+    }
+
+    /// If storing a new document was given up, it may be on the disk all the same.
+    /// Store the old one again, so that a restart changes nothing.
+    pub fn settle(&mut self, keeper: &mut Keeper) {
+        if self.replacing && !self.is_on_trial() {
+            let stored = &self.documents[self.stored][..self.lengths[self.stored]];
+            self.replacing = keeper.keep_config(stored) == Err(Error::Pending);
+        }
     }
 
     /// Run the stored document again.

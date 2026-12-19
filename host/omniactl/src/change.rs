@@ -177,9 +177,10 @@ fn confirm_system(target: &Target, before: &Status, since: Stopwatch) -> Result<
     if status.system_on_trial {
         client.done(&Request::FlashConfirm)?;
     }
+    let slot = status.slot.ok_or("not started from a slot")?;
     println!(
-        "confirmed: version {} runs from slot {:?}",
-        status.version, status.slot
+        "confirmed: version {} runs from slot {slot:?}",
+        status.version
     );
     Ok(None)
 }

@@ -374,7 +374,7 @@ def k_config(t):
         with boot_kernel(t, disk, name) as m:
             log = m.wait("packets are handled by")
         healthy(log)
-        return re.search(r"config.*", log)[0]
+        return re.search(r"config[^,\n]*", log)[0]
     check(router("both") == "config stored: router newer", "not the latest")
     patch(disk, CONFIG + 4096 + 1, b"x")
     check(router("one") == "config stored: router older", "not the older one")

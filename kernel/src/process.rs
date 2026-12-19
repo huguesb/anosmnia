@@ -559,8 +559,8 @@ impl Kernel {
         if self.store.is_on_trial() && self.processes.iter().any(failed) {
             // Nobody is left who would take it back.
             if self.store.restore(&mut self.net).is_err() {
-                log!("the stored config does not work");
-                crate::platform::reset();
+                self.keeper
+                    .restart(format_args!("the stored config does not work"));
             }
         }
         if self.store.take_changed() {
@@ -579,6 +579,7 @@ impl Kernel {
                 p.unstored = !self.keeper.save(area, &p.saved.0[..p.saved.1]);
             }
         }
+        self.store.settle(&mut self.keeper);
         event = event.min(self.keeper.poll(now));
 
         if now >= self.next_check {
@@ -842,9 +843,22 @@ fn system_call(
         }
         sys::CHANGE_CONFIG if p.service.admin => done(match a0 {
             n if n == ConfigChange::Run as u32 => store.run(a1 as usize, net),
-            n if n == ConfigChange::Keep as u32 => store.keep(),
+            n if n == ConfigChange::Keep as u32 => store.keep(keeper),
             _ => store.restore(net),
         }),
+        sys::SYSTEM => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; abi::SYSTEM_LEN] = out.try_into().map_err(|_| "length")?;
+            *out = keeper.system().encode();
+            Ok(Outcome::Return(0))
+        }
+        sys::UPDATE if p.service.admin => {
+            let data = space.readable(a1, a2).ok_or(BAD_POINTER)?;
+            let (answer, taken) = keeper.update(a0, data);
+            p.frame.r[0] = answer as u32;
+            p.frame.r[1] = taken as u32;
+            Ok(Outcome::Done)
+        }
         sys::READ_LOG if p.service.admin => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))

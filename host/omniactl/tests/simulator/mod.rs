@@ -236,7 +236,8 @@ impl Router for Kernel {
     fn status(&mut self) -> Status {
         Status {
             version: self.version,
-            slot: self.slot,
+            slot: Some(self.slot),
+            disk: admin::Disk::Good,
             system_on_trial: false,
             uptime_secs: (self.born.elapsed() * RATE).as_secs() as u32,
             last_reset: self.last_reset.try_into().unwrap(),

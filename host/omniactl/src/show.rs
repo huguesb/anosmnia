@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use admin::{Health, Status, TunnelStatus};
+use admin::{Disk, Health, Status, TunnelStatus};
 
 pub fn status(s: &Status) -> String {
     let mut out = String::new();
@@ -10,10 +10,18 @@ pub fn status(s: &Status) -> String {
         let _ = writeln!(out, "{name:10} {value}");
     };
     let trial = if s.system_on_trial { ", ON TRIAL" } else { "" };
-    line(
-        "system",
-        format!("{} in slot {:?}{trial}", s.version, s.slot),
-    );
+    let place = match s.slot {
+        Some(slot) => format!("in slot {slot:?}"),
+        None => "not started from the disk".into(),
+    };
+    line("system", format!("{} {place}{trial}", s.version));
+    let disk = match s.disk {
+        Disk::Good => "good",
+        Disk::Failing => "FAILING",
+        Disk::Missing => "MISSING",
+        Disk::ReadOnly => "THIS SYSTEM CANNOT WRITE TO IT",
+    };
+    line("disk", disk.into());
     line(
         "up",
         format!("{} (last reset: {})", time(s.uptime_secs), s.last_reset),

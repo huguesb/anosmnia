@@ -72,6 +72,10 @@ impl<'m> Stored<'m> {
         memory.copy_from_slice(data);
         self.len = Some(data.len());
         self.state = State::Due;
+        // New contents get a new chance at once.
+        if core::mem::take(&mut self.failed) {
+            self.earliest = 0;
+        }
         Ok(())
     }
 

@@ -2,16 +2,14 @@
 //! `storage` does the work; without a disk the router runs all the same.
 
 use crate::platform::{self, Disk};
-use crate::restart::{self, Previous};
+use crate::restart::{self, Previous, Text};
 use crate::sync::{Lock, Once};
-use image::{Started, Trust};
-use storage::{Area, MEMORY, Refusal, Storage};
+use abi::{Error, UpdateAnswer, UpdateStep};
+use core::fmt::Write;
+use image::{Reject, Slot, Started, Trust};
+use storage::{Area, MEMORY, Progress, Refusal, Storage, Update};
 
 /// The public keys given to the build in IMAGE_KEYS.
-#[cfg_attr(
-    not(feature = "dev"),
-    expect(dead_code, reason = "for the admin service")
-)]
 const KEYS: Option<[[u8; 32]; 2]> = include!(concat!(env!("OUT_DIR"), "/keys.rs"));
 
 const _: () = assert!(config::MAX_DOCUMENT <= storage::CONFIG_SIZE);
@@ -42,10 +40,6 @@ pub use test::configure;
 
 pub struct Keeper {
     storage: Option<Storage<'static, Disk>>,
-    #[cfg_attr(
-        not(feature = "dev"),
-        expect(dead_code, reason = "for the admin service")
-    )]
     previous: Previous,
     /// Whether a stored config exists that this system cannot use.
     config_refused: bool,
@@ -110,6 +104,93 @@ impl Keeper {
         self.config_refused = true;
     }
 
+    /// Store a config. `Pending` means that this has begun: ask again until it is
+    /// done, which means that the config would survive losing power.
+    pub fn keep_config(&mut self, document: &[u8]) -> Result<(), Error> {
+        let storage = self.storage.as_mut().ok_or(Error::Unavailable)?;
+        if storage.is_stored(Area::Config, document) {
+            self.config_refused = false;
+            return Ok(());
+        }
+        match storage.write(Area::Config, document) {
+            Ok(()) if storage.progress(Area::Config) != Progress::Failed => Err(Error::Pending),
+            Err(Refusal::Busy) => Err(Error::Pending),
+            _ => Err(Error::Unavailable),
+        }
+    }
+
+    pub fn system(&self) -> abi::System {
+        let status = self.storage.as_ref().map(Storage::status);
+        let started = status.and_then(|s| s.started);
+        let mut last_start = Text::<{ abi::LAST_START_LEN }>::new();
+        let _ = write!(last_start, "{}", self.previous);
+        abi::System {
+            slot: started.map(|s| u8::from(s.slot == Slot::B)),
+            on_trial: self.storage.as_ref().is_some_and(Storage::on_trial),
+            version: status
+                .and_then(|s| s.version)
+                .map(|v| [v.major.into(), v.minor.into(), v.patch]),
+            disk: match status {
+                None => abi::Disk::Missing,
+                Some(s) if s.failing => abi::Disk::Failing,
+                Some(s) if !s.writable => abi::Disk::ReadOnly,
+                Some(_) => abi::Disk::Good,
+            },
+            last_start: last_start.0,
+        }
+    }
+
+    /// A step of an update, with the number of bytes taken from `data`. The first
+    /// one checks a signature, which takes 2 ms on the Omnia.
+    pub fn update(&mut self, step: u32, data: &[u8]) -> (UpdateAnswer, usize) {
+        let (Some(storage), Some(trust)) = (&mut self.storage, trust()) else {
+            return (UpdateAnswer::Unsupported, 0);
+        };
+        const BEGIN: u32 = UpdateStep::Begin as u32;
+        const BEGIN_OLDER: u32 = UpdateStep::BeginOlder as u32;
+        const DATA: u32 = UpdateStep::Data as u32;
+        const CONFIRM: u32 = UpdateStep::Confirm as u32;
+        let done = |result: Result<(), Refusal>| match result {
+            Ok(()) => UpdateAnswer::Done,
+            Err(refusal) => answer(refusal),
+        };
+        match step {
+            BEGIN | BEGIN_OLDER => {
+                let Some(header) = data.as_array() else {
+                    return (UpdateAnswer::NotAnImage, 0);
+                };
+                let begun = storage.begin_update(header, &trust, step == BEGIN_OLDER);
+                (done(begun), data.len())
+            }
+            DATA => match (storage.update(), storage.update_data(data)) {
+                (Update::Failed(failure), _) => (failed(failure), 0),
+                (_, Ok(taken)) => (UpdateAnswer::Done, taken),
+                (_, Err(refusal)) => (answer(refusal), 0),
+            },
+            CONFIRM => {
+                if !storage.on_trial() {
+                    return (UpdateAnswer::Done, 0);
+                }
+                let begun = done(storage.confirm());
+                let answer = match storage.progress(Area::Boot) {
+                    _ if begun != UpdateAnswer::Done => begun,
+                    Progress::Failed => UpdateAnswer::Disk,
+                    _ => UpdateAnswer::Wait,
+                };
+                (answer, 0)
+            }
+            _ => {
+                let answer = match storage.update() {
+                    Update::Ready => UpdateAnswer::Done,
+                    Update::Checking => UpdateAnswer::Wait,
+                    Update::Failed(failure) => failed(failure),
+                    Update::None | Update::Receiving(..) => UpdateAnswer::WrongLength,
+                };
+                (answer, 0)
+            }
+        }
+    }
+
     /// What a service saved, possibly in an earlier run.
     pub fn saved(&self, area: Area) -> &[u8] {
         let storage = self.storage.as_ref();
@@ -171,11 +252,34 @@ impl Keeper {
     }
 }
 
+fn answer(refusal: Refusal) -> UpdateAnswer {
+    match refusal {
+        Refusal::ReadOnly | Refusal::UnknownSlot => UpdateAnswer::Unsupported,
+        Refusal::Busy => UpdateAnswer::Wait,
+        Refusal::OnTrial => UpdateAnswer::OnTrial,
+        Refusal::Older => UpdateAnswer::Older,
+        Refusal::Image(reject) => rejected(reject),
+        Refusal::TooLong | Refusal::NoUpdate => UpdateAnswer::WrongLength,
+    }
+}
+
+fn failed(failure: storage::Failure) -> UpdateAnswer {
+    match failure {
+        storage::Failure::Disk => UpdateAnswer::Disk,
+        storage::Failure::Image(reject) => rejected(reject),
+    }
+}
+
+fn rejected(reject: Reject) -> UpdateAnswer {
+    match reject {
+        Reject::NotAnImage => UpdateAnswer::NotAnImage,
+        Reject::WrongSignature => UpdateAnswer::WrongSignature,
+        Reject::WrongPlatform => UpdateAnswer::WrongPlatform,
+        Reject::WrongPayload => UpdateAnswer::WrongPayload,
+    }
+}
+
 /// Which images this router accepts.
-#[cfg_attr(
-    not(feature = "dev"),
-    expect(dead_code, reason = "for the admin service")
-)]
 fn trust() -> Option<Trust> {
     Some(Trust {
         platform: image::platform(platform::NAME)?,
@@ -188,7 +292,6 @@ fn trust() -> Option<Trust> {
 #[cfg(feature = "dev")]
 mod test {
     use super::*;
-    use storage::Update;
 
     #[derive(Default)]
     pub struct Test {

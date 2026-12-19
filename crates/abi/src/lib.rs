@@ -110,8 +110,10 @@
 //! | [`sys::SAVED`] | buffer, capacity | length, `Empty` or `TooLong` |
 //! | [`sys::CONFIG`] | buffer, capacity | length, `Empty` or `TooLong` |
 //! | [`sys::STAGE_CONFIG`] | offset, part, length | 0 or `TooLong`; needs permission |
-//! | [`sys::CHANGE_CONFIG`] | [`ConfigChange`], length of the document | 0, `Refused` or `Unavailable`; needs permission |
+//! | [`sys::CHANGE_CONFIG`] | [`ConfigChange`], length of the document | 0, `Refused`, `Unavailable` or `Pending`; needs permission |
 //! | [`sys::READ_LOG`] | buffer, capacity | length; needs permission |
+//! | [`sys::SYSTEM`] | buffer of [`SYSTEM_LEN`] bytes, length | 0 |
+//! | [`sys::UPDATE`] | [`UpdateStep`], data, length | [`UpdateAnswer`] and the number of bytes taken; needs permission |
 //!
 //! # Randomness
 //!
@@ -187,6 +189,8 @@ pub mod sys {
     pub const STAGE_CONFIG: u32 = 17;
     pub const CHANGE_CONFIG: u32 = 18;
     pub const READ_LOG: u32 = 19;
+    pub const SYSTEM: u32 = 20;
+    pub const UPDATE: u32 = 21;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -205,6 +209,8 @@ pub enum Error {
     Unavailable = -4,
     /// The kernel cannot use these values.
     Refused = -5,
+    /// It has begun but is not finished. Ask again later.
+    Pending = -6,
 }
 
 /// What to do with a new configuration.
@@ -213,17 +219,20 @@ pub enum Error {
 pub enum ConfigChange {
     /// Run the staged document.
     Run = 0,
-    /// Store the one that is running.
+    /// Store the one that is running. That takes a while: repeat it as long as
+    /// the answer is `Pending`. After any other error, use `Restore`.
     Keep = 1,
     /// Run the stored one.
     Restore = 2,
 }
 
 mod network;
+mod system;
 pub use network::{
     Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
     ServiceStatus,
 };
+pub use system::{Disk, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
 
 /// Bytes in front of a received packet.
 pub const PACKET_HEADER: usize = 4;

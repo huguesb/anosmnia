@@ -17,6 +17,7 @@ They do not write to SPI flash.
   kernel      the real kernel, in a build that cannot write, starts from a slot
   k-update    the kernel stores its config, installs an update and keeps it
   k-trial     the kernel ends the trial of an update that nobody confirms
+  k-admin     omniactl changes the config and installs an update
   k-big       the kernel installs an image that fills a slot, while pings show
               whether that delays packets; borrows the lab's interface
   resets      resets at random times, most of them during writes, for N minutes
@@ -27,11 +28,11 @@ Files are loaded over TFTP once, at the start, which borrows the lab's interface
 """
 import argparse
 import collections
+import contextlib
 import importlib.machinery
 import importlib.util
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -39,6 +40,8 @@ import time
 import zlib
 
 sys.dont_write_bytecode = True
+import limit
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 source = importlib.machinery.SourceFileLoader("hwboot", f"{ROOT}/tools/hwboot")
 hwboot = importlib.util.module_from_spec(importlib.util.spec_from_loader("hwboot", source))
@@ -94,12 +97,17 @@ class Images:
         # A LAN that no other router on the test network has.
         with open(f"{ROOT}/crates/config/ingress.toml") as f:
             config = f.read().replace("10.1.0.", "10.87.0.")
+        tool, laptop = f"{ROOT}/target/debug/omniactl", f"{self.dir}/laptop"
+        if not os.path.exists(laptop):
+            run(tool, "keygen", "admin", laptop)
+        config = config.replace("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", run(tool, "pubkey", laptop))
         with open(f"{self.dir}/config.toml", "w") as f:
             f.write(config)
-        with open(f"{self.dir}/tunnel.key", "w") as f:
-            f.write(run("wg", "genkey"))
+        for name in ("tunnel", "admin"):
+            with open(f"{self.dir}/{name}.key", "w") as f:
+                f.write(run("wg", "genkey"))
         run(f"{ROOT}/tools/build", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}",
-            CONFIG=f"{self.dir}/config.toml", TUNNEL_KEY=f"{self.dir}/tunnel.key")
+            CONFIG=f"{self.dir}/config.toml", TUNNEL_KEY=f"{self.dir}/tunnel.key", ADMIN_KEY=f"{self.dir}/admin.key")
         self.writer = self.read(f"{ROOT}/target/kernel-omnia-write.bin")
         self.loader = self.read(f"{ROOT}/target/loader-omnia.bin")
         self.system = self.read(f"{ROOT}/target/testsystem-omnia.bin")
@@ -379,12 +387,83 @@ def k_trial(r, _):
     return "back to the old version"
 
 
+def on_the_lan(what):
+    """Run a part of this program in the namespace that has the lab's interface."""
+    return subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "180", "--",
+                             sys.executable, "-B", os.path.abspath(__file__), what],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+
+
+def k_admin(r, _):
+    r.prepare("k-one")
+    r.start("packets are handled by")
+    r.con.mark()
+    admin = on_the_lan("--admin")
+    text = admin.communicate()[0].strip()
+    log = r.wait("version 2.0.0 in slot B\\s")
+    check(admin.returncode == 0, f"{text}\n{log[-3000:]}")
+    check(starts(log) == "BB", f"started {starts(log)}")
+    r.prompt()
+    return "\n    ".join(text.splitlines())
+
+
+def admin():
+    """Runs in the namespace that has the lab's interface."""
+    out = f"{ROOT}/target/test-storage"
+    with open(f"{out}/admin.key") as f:
+        key = subprocess.run(["wg", "pubkey"], stdin=f, capture_output=True, text=True).stdout.strip()
+
+    def tool(*args):
+        began = time.monotonic()
+        done = subprocess.run([f"{ROOT}/target/debug/omniactl", "--router", "10.87.0.1", "--router-key", key, "--key",
+                               f"{out}/laptop", *args], capture_output=True, text=True)
+        return done.returncode == 0, done.stdout + done.stderr, time.monotonic() - began
+
+    def status(*wanted):
+        end = time.monotonic() + 40
+        while not (reply := tool("status"))[0] and time.monotonic() < end:
+            time.sleep(0.5)
+        for w in wanted:
+            check(re.search(w, reply[1]), f"no {w!r} in the status:\n{reply[1]}")
+
+    with address():
+        status(r"1\.0\.0 in slot A\n", "disk +good", "generation 1")
+        with open(f"{out}/config.toml") as f:
+            text = f.read()
+        with open(f"{out}/changed.toml", "w") as f:
+            f.write(text.replace("[tunnel]", '[[dns.record]]\nname = "stored"\naddress = "10.87.0.78"\n\n[tunnel]', 1))
+        # The WAN has to be there, or its return would not be checked.
+        status()
+        ok, text, took = tool("config", "apply", f"{out}/changed.toml")
+        check(ok, text)
+        print(f"config: {took:.1f} s: {text.splitlines()[-1]}")
+        ok, text, took = tool("flash", f"{out}/k-two.img")
+        check(ok, text)
+        print(f"flash: {took:.1f} s: {text.splitlines()[-1]}")
+        status(r"2\.0\.0 in slot B\n", "generation 2", r"last reset: a restart after \d+ s: requested by admin")
+        check(tool("reboot")[0], "no restart")
+        time.sleep(3)
+        status(r"2\.0\.0 in slot B\n", "generation 2", "disk +good")
+        name = subprocess.run(["dig", "@10.87.0.1", "+short", "+time=2", "stored.a.home.arpa"], capture_output=True, text=True)
+        check(name.stdout.strip() == "10.87.0.78", "the config is not the changed one")
+        print("both are kept after a restart")
+
+
+@contextlib.contextmanager
+def address():
+    """An address on the router's LAN."""
+    own = ["10.87.0.2/24", "dev", "enp197s0f0u2u2"]
+    subprocess.run(["sudo", "ip", "addr", "add", *own], check=True)
+    try:
+        yield
+    finally:
+        subprocess.run(["sudo", "ip", "addr", "del", *own])
+
+
 def k_big(r, _):
     r.prepare("k-one")
     log = r.start("all is well", 60, "healthy=2")
-    lab = subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "120", "--",
-                            sys.executable, "-B", os.path.abspath(__file__), "--pings"],
-                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    lab = on_the_lan("--pings")
     check("idle" in (idle := lab.stdout.readline()), f"no answer to pings: {idle}")
     log = r.type(f"update {r.library['big'][0]}", "update: (Ready|Failed)", 120)
     busy = lab.communicate("\n")[0]
@@ -396,10 +475,7 @@ def k_big(r, _):
 
 def pings():
     """Runs in the namespace that has the lab's interface."""
-    interface = "enp197s0f0u2u2"
-    address = ["10.87.0.2/24", "dev", interface]
-    subprocess.run(["sudo", "ip", "addr", "add", *address], check=True)
-    try:
+    with address():
         subprocess.run(["ping", "-c1", "-w20", "10.87.0.1"], check=True, stdout=subprocess.DEVNULL)
 
         def measure(name, end):
@@ -420,8 +496,6 @@ def pings():
 
         measure("idle", lambda: time.sleep(8))
         measure("during the update", sys.stdin.readline)
-    finally:
-        subprocess.run(["sudo", "ip", "addr", "del", *address])
 
 
 def resets(r, minutes):
@@ -472,6 +546,7 @@ CASES = {
     "kernel": kernel,
     "k-update": k_update,
     "k-trial": k_trial,
+    "k-admin": k_admin,
     "k-big": k_big,
     "resets": resets,
 }
@@ -506,6 +581,8 @@ def main():
     if any(n.startswith("k-") for n in names):
         files["k-one"] = images.sign(images.writer, "1.0.0")
         files["k-two"] = images.sign(images.writer, "2.0.0")
+        with open(f"{images.dir}/k-two.img", "wb") as f:
+            f.write(files["k-two"])
     print(f"building took {time.monotonic() - began:.1f} s", flush=True)
     router = Router(args.router, args.unit_file)
     start = time.monotonic()
@@ -519,7 +596,7 @@ def main():
             print(f"FAILED {name}: {e}")
             sys.exit(1)
         print(f"ok     {time.monotonic() - start:6.1f} s  {name}: {text}", flush=True)
-        if name not in ("rescue", "resets", "kernel", "k-update", "k-trial", "k-big"):
+        if name not in ("rescue", "resets", "kernel", "k-update", "k-trial", "k-admin", "k-big"):
             router.prompt()
     router.prepare("good")
     print(f"all good after {time.monotonic() - began:.1f} s; at U-Boot's prompt, with version 1.0.0 in slot A")
@@ -528,11 +605,9 @@ def main():
 if __name__ == "__main__":
     if sys.argv[1:] == ["--pings"]:
         sys.exit(pings())
-    if "OMNIA_SCOPE" not in os.environ and shutil.which("systemd-run"):
-        # A mistake must not use up the memory of the machine.
-        os.environ["OMNIA_SCOPE"] = "1"
-        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-q", f"--unit=test-storage-{os.getpid()}",
-                                  "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", sys.executable, *sys.argv])
+    if sys.argv[1:] == ["--admin"]:
+        sys.exit(admin())
+    limit.memory()
     try:
         main()
     except (Failed, hwboot.Failure) as e:

@@ -267,7 +267,7 @@ Because routers report their own address, `hubd` does not read WireGuard's state
 2. Record a health baseline: WAN lease, hub tunnel, site tunnel.
 3. Apply to the running system. The new config is held **in RAM only**; eMMC still holds the old one.
 4. A timer starts, 120 seconds by default.
-5. `omniactl` opens a **new** connection, checks that everything healthy in the baseline is healthy again, and sends a confirm. Only then is the config written to eMMC.
+5. `omniactl` opens a **new** connection, checks that everything healthy in the baseline is healthy again, and sends a confirm. Only then is the config written to eMMC. The answer to the confirm is sent once the card has it; if the card fails, the old config is restored and the answer says so.
 6. If the apply fails, or no confirm arrives in time, the router restores the old config.
 
 A crash or power cut during the trial also returns to the old config, because the new one was never stored. An existing connection cannot confirm, since it may survive a change that blocks new ones. An admin who expects a tunnel to stay down can override the health check explicitly.
@@ -331,7 +331,7 @@ Readable time for logs comes from SNTP through the hub tunnel. It is kept separa
 
 | Command | Role | Effect |
 |---|---|---|
-| `status` | read | Version, slot, uptime, last reset reason, links, WAN address, tunnels, DNS state, and for each service whether it runs, how often it restarted and why |
+| `status` | read | Version, slot, state of the disk, uptime, last reset reason, links, WAN address, tunnels, DNS state, and for each service whether it runs, how often it restarted and why |
 | `leases` | read | Addresses given to LAN clients, except fixed ones |
 | `logs` | read | Recent entries from the memory log |
 | `config get` | read | Config text, generation and hash; no secrets |
@@ -388,7 +388,7 @@ An image is a header (platform, version, length, hash) with an Ed25519 signature
 
 *Healthy*, for the purpose of attempt counts, means that all services have run for 30 seconds without a failure, and that the kernel could use the stored config, if there is one. It does not require WAN or LAN, so an ISP outage never causes a rollback. Repeated power cuts within seconds of start-up do count as failures; the loader cannot tell them from crashes. For that reason, running out of attempts never leads to rescue by itself: a router at a remote site must come back after unstable power.
 
-**Updating.** `flash` writes the unused slot, verifies it by reading it back, marks it trial and reboots. `omniactl` reconnects, compares health with the state before the update and confirms. Without a confirm in 10 minutes, the kernel resets and the old slot returns. The running slot, and any slot while the system is on trial, cannot be overwritten. A kernel that hangs is reset by the watchdog, which was demonstrated on this hardware.
+**Updating.** `flash` writes the unused slot, verifies it by reading it back, marks it trial and reboots. `omniactl` reconnects, compares health with the state before the update and confirms. Without a confirm in 10 minutes, the kernel resets and the old slot returns. The running slot, and any slot while the system is on trial, cannot be overwritten. The admin service hands each part to the kernel and waits until there is room, until the check is over, and until a confirm is on the card; other admin sessions wait meanwhile. On router b, `omniactl flash` took 12 s for a system of 0.9 MB, including the restart. A kernel that hangs is reset by the watchdog, which was demonstrated on this hardware.
 
 **Reason of the last restart.** The kernel keeps a note in a page of RAM that nothing else uses, and renews it every second. After a reset it tells whether the restart was planned or a failure, with the text, or came without a word, as from the watchdog. Without a note, the power was off.
 

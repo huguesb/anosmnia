@@ -67,7 +67,7 @@ fn main(env: Env) -> ! {
     let listener = NoiseListener::new(SecretKey::from_bytes(*key), common::random as fn(&mut [u8]));
     let mut admin = Admin {
         tcp: Stack::new(),
-        server: admin::Server::new(abi::now_ms(), listener, false),
+        server: admin::Server::new(abi::now_ms(), listener, abi::system().on_trial),
         clients: [None; CLIENTS],
         gate,
         reboot_at: None,
@@ -87,7 +87,9 @@ fn main(env: Env) -> ! {
         }
         admin.receive(now);
         admin.tcp.poll(now, &mut Segments);
-        admin.server.poll(now, &mut admin.gate);
+        if admin.server.poll(now, &mut admin.gate) {
+            abi::reboot(); // nobody has confirmed this system
+        }
         for place in 0..CLIENTS {
             admin.serve(place, now);
         }

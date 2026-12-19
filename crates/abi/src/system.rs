@@ -1,0 +1,166 @@
+//! The running system and its storage, for the admin service.
+
+/// Length of an encoded [`System`].
+pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN;
+/// Room for why the router started.
+pub const LAST_START_LEN: usize = 64;
+
+/// The state of the disk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Disk {
+    /// The last operation succeeded.
+    Good = 0,
+    /// The last operation failed.
+    Failing = 1,
+    /// There is none, or not one that was set up for this system.
+    Missing = 2,
+    /// The kernel was built without the code to write to it.
+    ReadOnly = 3,
+}
+
+/// The running system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct System {
+    /// 0 for A and 1 for B, unless something other than our loader started it.
+    pub slot: Option<u8>,
+    /// Whether it still waits to be confirmed.
+    pub on_trial: bool,
+    /// Major, minor and patch, if it was started from a slot.
+    pub version: Option<[u32; 3]>,
+    /// State of the disk.
+    pub disk: Disk,
+    /// Why the router started, as text padded with zeros. A long one is cut off.
+    pub last_start: [u8; LAST_START_LEN],
+}
+
+impl System {
+    /// Slot or 255, trial, disk, whether there is a version, the version with the
+    /// low bytes first, and the text.
+    pub fn encode(&self) -> [u8; SYSTEM_LEN] {
+        let mut out = [0; SYSTEM_LEN];
+        out[0] = self.slot.unwrap_or(u8::MAX);
+        out[1] = self.on_trial.into();
+        out[2] = self.disk as u8;
+        out[3] = self.version.is_some().into();
+        for (i, n) in self.version.unwrap_or_default().iter().enumerate() {
+            out[4 + 4 * i..][..4].copy_from_slice(&n.to_le_bytes());
+        }
+        out[16..].copy_from_slice(&self.last_start);
+        out
+    }
+
+    /// The reverse.
+    pub fn decode(b: &[u8; SYSTEM_LEN]) -> Self {
+        let number = |i: usize| u32::from_le_bytes(core::array::from_fn(|k| b[4 + 4 * i + k]));
+        Self {
+            slot: (b[0] < 2).then_some(b[0]),
+            on_trial: b[1] != 0,
+            version: (b[3] != 0).then(|| core::array::from_fn(number)),
+            disk: match b[2] {
+                0 => Disk::Good,
+                1 => Disk::Failing,
+                2 => Disk::Missing,
+                _ => Disk::ReadOnly,
+            },
+            last_start: core::array::from_fn(|i| b[16 + i]),
+        }
+    }
+}
+
+/// A step of an update of the system.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum UpdateStep {
+    /// Begin with the first block of an image, which has the signature. An update
+    /// that is not complete is given up.
+    Begin = 0,
+    /// The same, but accept an older version than the running one.
+    BeginOlder = 1,
+    /// Take the next part of the payload, or some of it.
+    Data = 2,
+    /// Ask whether everything is written, checked, and marked for the next start.
+    Finish = 3,
+    /// Keep the running system. Repeat it until the answer is not `Wait`.
+    Confirm = 4,
+}
+
+/// The answer to an [`UpdateStep`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum UpdateAnswer {
+    /// It is done, and would survive losing power where that matters.
+    Done = 0,
+    /// Ask again later.
+    Wait = 1,
+    /// There is no disk, no code to write to it, no key to check an image with, or
+    /// the system was not started from a slot.
+    Unsupported = 2,
+    /// The running system must be confirmed first.
+    OnTrial = 3,
+    /// The image is older than the running system.
+    Older = 4,
+    /// The first block is not that of an image.
+    NotAnImage = 5,
+    /// Not signed with a key that this router accepts.
+    WrongSignature = 6,
+    /// For another kind of router.
+    WrongPlatform = 7,
+    /// What is on the disk is not what was signed, or it is too large.
+    WrongPayload = 8,
+    /// More data than announced, or no update has begun.
+    WrongLength = 9,
+    /// The disk failed.
+    Disk = 10,
+}
+
+impl UpdateAnswer {
+    /// The reverse of `as u32`.
+    pub fn from_number(n: u32) -> Self {
+        match n {
+            0 => Self::Done,
+            1 => Self::Wait,
+            2 => Self::Unsupported,
+            3 => Self::OnTrial,
+            4 => Self::Older,
+            5 => Self::NotAnImage,
+            6 => Self::WrongSignature,
+            7 => Self::WrongPlatform,
+            8 => Self::WrongPayload,
+            9 => Self::WrongLength,
+            _ => Self::Disk,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_system_survives_encoding() {
+        let some = System {
+            slot: Some(1),
+            on_trial: true,
+            version: Some([1, 2, 70_000]),
+            disk: Disk::ReadOnly,
+            last_start: [b'x'; LAST_START_LEN],
+        };
+        let none = System {
+            slot: None,
+            version: None,
+            disk: Disk::Missing,
+            ..some
+        };
+        for system in [some, none] {
+            assert_eq!(System::decode(&system.encode()), system);
+        }
+    }
+
+    #[test]
+    fn answers_survive_as_numbers() {
+        for n in 0..=10 {
+            assert_eq!(UpdateAnswer::from_number(n) as u32, n);
+        }
+    }
+}
