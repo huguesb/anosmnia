@@ -126,7 +126,7 @@ impl Caller<'_> {
                 return;
             }
             // There is a limit for the log, and we have something to say.
-            sys::LOG if any % 256 != 0 => return,
+            sys::LOG if !any.is_multiple_of(256) => return,
             sys::WAIT => {
                 // Never for long.
                 let until = abi::now_us() + u64::from(self.random.below(300));
@@ -278,10 +278,10 @@ fn main(env: Env) -> ! {
     loop {
         c.step();
         count = count.wrapping_add(1);
-        if count % 1000 == 0 && !c.wild {
+        if count.is_multiple_of(1000) && !c.wild {
             c.config();
         }
-        if count % 50_000 == 0 {
+        if count.is_multiple_of(50_000) {
             abi::log!("calls={count} worked={:#x}", c.worked);
         }
         if c.wild && c.random.below(3000) == 0 {
