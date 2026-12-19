@@ -198,11 +198,25 @@ impl<const PEERS: usize> Handshaker<PEERS> {
         }
     }
 
+    /// Takes the first report about a peer after a start. Without a session it
+    /// asks for one, whether there is traffic or not.
+    pub fn resume(&mut self, now: u64, report: &PeerReport) {
+        self.report(now, report);
+        if report.session_age.is_none()
+            && let Some(peer) = self.peer(report.peer.into())
+        {
+            peer.start_trying(now);
+        }
+    }
+
     /// Uses a new address for a peer, from DNS or the lookup service. Pass
     /// `Command::SetEndpoint` to the data path as well.
     pub fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
-        if let Some(p) = self.peer(peer.into()) {
-            p.endpoint = Some(endpoint);
+        if let Some(p) = self.peer(peer.into())
+            && p.endpoint.replace(endpoint).is_none()
+        {
+            // Earlier tries had nowhere to go, so this one need not wait.
+            p.next_try = 0;
         }
     }
 

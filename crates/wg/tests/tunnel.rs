@@ -513,6 +513,32 @@ fn stops_trying_and_starts_again() {
 }
 
 #[test]
+fn starts_without_traffic_as_soon_as_the_endpoint_is_known() {
+    let mut net = Net::new(
+        16,
+        Setup {
+            knows_endpoint: [false; 2],
+            ..Setup::default()
+        },
+    );
+    let now = net.time;
+    let (peer, endpoint) = (0, net.nodes[1].address);
+    let node = &mut net.nodes[0];
+    let report = node.data.report(now, peer).unwrap();
+    assert!(!report.handshake_wanted);
+    node.control.as_mut().unwrap().resume(now, &report);
+    net.run(1000);
+    assert_eq!(net.nodes[0].sent_handshakes, 0);
+
+    let node = &mut net.nodes[0];
+    let command = Command::SetEndpoint { peer, endpoint };
+    node.data.apply(now, &command).unwrap();
+    node.control.as_mut().unwrap().set_endpoint(peer, endpoint);
+    net.run(50);
+    assert!(net.session_age(0).is_some() && net.session_age(1).is_some());
+}
+
+#[test]
 fn a_passive_side_learns_the_endpoint() {
     let mut net = Net::new(
         15,

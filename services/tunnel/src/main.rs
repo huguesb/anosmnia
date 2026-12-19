@@ -62,7 +62,8 @@ fn main(mut env: Env) -> ! {
     };
     for peer in [HUB, SITE] {
         if let Some(report) = report(peer) {
-            tunnel.handshaker.report(abi::now_ms(), &report);
+            // The kernel may have asked for a handshake before we could hear it.
+            tunnel.handshaker.resume(abi::now_ms(), &report);
         }
     }
     loop {
