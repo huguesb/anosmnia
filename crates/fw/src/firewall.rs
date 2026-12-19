@@ -355,7 +355,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     /// Replaces a refused packet with an answer to its sender.
     fn answer(&mut self, from: Iface, buf: &mut [u8], a: Answer, now: u64) -> Option<Egress> {
         // Errors about our own packets have nobody to go to.
-        let own = self.port(from)?.addr?.0;
+        let own = self.port(from)?.addr;
         let to = Ipv4::parse(buf)?.src();
         let hop = self.routes.lookup(to)?.hop(to)?;
         if hop.iface != from || !self.answers.take(ANSWER_LIMIT, now) {
@@ -363,7 +363,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         }
         let len = match a {
             Answer::Reset => tcp::make_reset(buf),
-            Answer::Icmp(e) => icmp::make_error(buf, e, own),
+            Answer::Icmp(e) => icmp::make_error(buf, e, own?.0),
             Answer::Probe(_) => None,
         }?;
         Some(Egress {
