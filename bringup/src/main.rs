@@ -83,8 +83,11 @@ extern "C" fn kmain(dtb: *const u8) -> ! {
     timer::init();
     println!("\nbringup {}", env!("CARGO_PKG_VERSION"));
     let (mode, snoop) = choose_mode();
-    let (pool, wan_rings, lan_rings) =
-        (&raw const POOL_MEMORY, WAN_RINGS.range(), LAN_RINGS.range());
+    let (pool, wan_rings, lan_rings) = (
+        &raw const POOL_MEMORY,
+        WAN_RINGS.range(0),
+        LAN_RINGS.range(0),
+    );
     let start = pool.addr();
     let end = start + size_of::<PoolMemory<BUFFERS>>();
     // SAFETY: called once, first thing. The linker script gives DMA memory whole
@@ -116,7 +119,7 @@ extern "C" fn kmain(dtb: *const u8) -> ! {
         // SAFETY: `cpu::start` mapped the registers and all DMA memory as the
         // windows say, except in mode xl, whose purpose is to show what that
         // does to packet data. Each port is started once with its own rings.
-        unsafe { Mvneta::new(port, mac, rings, &POOL, 64, &windows) }.expect("Ethernet port")
+        unsafe { Mvneta::new(port, mac, rings, &POOL, 64, 0, &windows) }.expect("Ethernet port")
     };
     let wan = port(Port::Wan, wan_mac, &WAN_RINGS, wan_rings);
     let mut lan = port(Port::Lan, lan_mac, &LAN_RINGS, lan_rings);

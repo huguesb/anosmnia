@@ -33,6 +33,9 @@ pub fn init() {}
 
 pub fn init_caches() {}
 
+/// All devices are at fixed places.
+pub fn read_device_tree(_blob: &[u8]) {}
+
 fn timer_khz() -> u32 {
     let hz: u32;
     // SAFETY: read of the architected timer frequency.
@@ -116,7 +119,7 @@ pub unsafe fn start_second_core() {
 ///
 /// # Safety
 /// Must be called at most once per device.
-pub unsafe fn net_device(index: usize) -> Option<(NetDevice, u32)> {
+pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
     // QEMU fills the slots from the last to the first.
     let slot = (0..VIRTIO_SLOTS)
         .rev()
@@ -125,5 +128,5 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, u32)> {
         .nth(index)?;
     // SAFETY: as above, and called once per device.
     let device = unsafe { NetDevice::new(VIRTIO + slot * VIRTIO_STRIDE, index)? };
-    Some((device, VIRTIO_IRQ + slot as u32))
+    Some((device, Some(VIRTIO_IRQ + slot as u32)))
 }

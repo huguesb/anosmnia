@@ -50,17 +50,18 @@ fn read_device_tree(phys: usize) {
     // SAFETY: called once during boot. The boot protocol puts a device tree at
     // this address. Its size is only trusted once the magic number matches, and
     // capped to what the window shows.
-    let tree = unsafe {
+    let blob = unsafe {
         let ptr = mem::map_dtb_for_boot(phys);
         let header = core::slice::from_raw_parts(ptr, fdt::HEADER_LEN);
         fdt::total_size(header)
             .filter(|&size| size <= 2 << 20)
-            .and_then(|size| fdt::Fdt::new(core::slice::from_raw_parts(ptr, size)))
+            .map(|size| core::slice::from_raw_parts(ptr, size))
     };
-    let Some(tree) = tree else {
+    let Some((blob, tree)) = blob.and_then(|b| Some((b, fdt::Fdt::new(b)?))) else {
         log!("no valid device tree at {phys:#x}");
         return;
     };
+    platform::read_device_tree(blob);
     log!("model: {}", tree.prop_str("", "model").unwrap_or("?"));
     let own = mem::footprint();
     match tree.memory() {

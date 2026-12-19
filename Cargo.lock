@@ -573,6 +573,7 @@ dependencies = [
  "arch-armv7",
  "fdt",
  "hal",
+ "plat-omnia",
 ]
 
 [[package]]

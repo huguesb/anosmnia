@@ -26,13 +26,17 @@ SECTIONS
     }
     /* Not zeroed at boot: process memory and packet buffers. */
     .noinit (NOLOAD) : { *(.noinit .noinit.*) . = ALIGN(4096); }
-    /* Each stack grows down towards an unmapped page. */
+    /* What Ethernet controllers may access. Aligned to the size of the packet
+       buffers, so that one address window covers those. */
+    .dma (NOLOAD) : ALIGN(0x800000) { *(.dma.pool) *(.dma) . = ALIGN(4096); }
+    /* Each stack grows down towards an unmapped page. The first is large because
+       start-up builds large values on it. */
     .stacks (NOLOAD) : {
         . += 0x1000;
         __stacks_start = .;
-        . += 0x8000; __stack0_top = .;
+        . += 0x100000; __stack0_top = .;
         . += 0x1000;
-        . += 0x8000; __stack1_top = .;
+        . += 0x10000; __stack1_top = .;
         . += 0x1000;
         . += 0x2000; __exc0_top = .;
         . += 0x1000;

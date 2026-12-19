@@ -12,7 +12,9 @@
 //! - `watchdog_service`: postpone the hardware reset
 //! - `reset`: restart the machine, at once if possible
 //! - `start_second_core`: let it run `secondary_start`
-//! - `NetDevice`, `net_device`: the Ethernet driver and its instances
+//! - `read_device_tree`: take what the drivers need, while it is mapped
+//! - `NetDevice`, `net_device`: the Ethernet driver and its instances, 0 for
+//!   the WAN and 1 for the LAN, with an interrupt number unless it is polled
 
 #[cfg(feature = "omnia")]
 mod omnia;

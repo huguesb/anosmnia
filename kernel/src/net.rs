@@ -13,24 +13,26 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 use hal::{Buf, Consumer, NetDev, Pool, PoolMemory, Producer, Spsc};
 
 pub const DEVICES: usize = 2;
-const BUFFERS: usize = 512;
+/// Fills the receive rings of both devices four times over. Four times their
+/// total size is also what link.ld aligns them to: 8 MiB.
+pub const BUFFERS: usize = 4096;
 /// Buffers that received frames cannot use up, so that sending still works.
-#[cfg_attr(feature = "omnia", allow(dead_code))]
-const RESERVE: usize = 64;
+pub const RESERVE: usize = 64;
 const BATCH: usize = 32;
 /// While frames keep coming, the first core looks for them at this interval
 /// instead of being interrupted for each.
 const POLL_US: u64 = 250;
+const LINK_CHECK_US: u64 = 200_000;
 
 const RING: usize = 256;
 /// A frame, with the number of the device it came from or goes to.
 type Item = (usize, Buf);
 type Ring = Spsc<Item, RING>;
 
-#[unsafe(link_section = ".noinit")]
+#[unsafe(link_section = ".dma.pool")]
 static MEMORY: PoolMemory<BUFFERS> = PoolMemory::new();
 // SAFETY: this is the only pool using this memory.
-static POOL: Pool<BUFFERS> = unsafe { Pool::new(&MEMORY) };
+pub static POOL: Pool<BUFFERS> = unsafe { Pool::new(&MEMORY) };
 static TO_HOST: Once<Ring> = Once::new(Spsc::new());
 static FROM_HOST: Once<Ring> = Once::new(Spsc::new());
 
@@ -41,14 +43,24 @@ static HOST_POLLS: AtomicBool = AtomicBool::new(false);
 /// Counts rounds of the second core.
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
+/// Address and size of the packet buffers.
+#[cfg(feature = "omnia")]
+pub fn pool_memory() -> (usize, usize) {
+    ((&raw const MEMORY).addr(), size_of::<PoolMemory<BUFFERS>>())
+}
+
 /// Take a buffer for a received frame.
-#[cfg_attr(feature = "omnia", allow(dead_code))] // until there is a driver
+#[cfg(feature = "virt")]
 pub fn receive_buffer() -> Option<Buf> {
     POOL.alloc(RESERVE)
 }
 
 pub struct Forwarder {
     devices: [Option<NetDevice>; DEVICES],
+    links: [bool; DEVICES],
+    next_link_check: u64,
+    /// Some device has no interrupt, so somebody has to keep looking.
+    polled: bool,
     to_host: Producer<'static, Item, RING>,
     from_host: Consumer<'static, Item, RING>,
 }
@@ -59,6 +71,7 @@ impl Forwarder {
     fn poll(&mut self) -> bool {
         let mut busy = false;
         let mut delivered = false;
+        self.check_links();
         for (i, device) in self.devices.iter_mut().enumerate() {
             let Some(device) = device else { continue };
             device.ack_interrupt();
@@ -88,6 +101,22 @@ impl Forwarder {
             }
         }
         busy
+    }
+}
+
+impl Forwarder {
+    fn check_links(&mut self) {
+        let now = platform::now_us();
+        if now < self.next_link_check {
+            return;
+        }
+        self.next_link_check = now + LINK_CHECK_US;
+        for (i, device) in self.devices.iter_mut().enumerate() {
+            let up = device.as_mut().is_some_and(NetDev::link_up);
+            if core::mem::replace(&mut self.links[i], up) != up {
+                crate::log!("net{i}: link {}", if up { "up" } else { "down" });
+            }
+        }
     }
 }
 
@@ -127,7 +156,7 @@ pub fn run_second_core() -> ! {
         ROUNDS.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "selftest")]
         crate::selftest::run_second_core();
-        if !forwarder.poll() {
+        if !forwarder.poll() && !forwarder.polled {
             cpu::wait_for_interrupt();
         }
     }
@@ -138,6 +167,7 @@ pub struct Host {
     from_forwarder: Consumer<'static, Item, RING>,
     /// The devices, if this core has to run them itself.
     local: Option<Forwarder>,
+    polled: bool,
     irqs: [Option<u32>; DEVICES],
     /// When to poll next. `None`: when interrupted.
     next_poll: Option<u64>,
@@ -162,14 +192,24 @@ impl Host {
         for (i, (slot, irq)) in devices.iter_mut().zip(&mut irqs).enumerate() {
             // SAFETY: each device is set up once.
             if let Some((device, line)) = unsafe { platform::net_device(i) } {
-                crate::log!("net{i}: ready, interrupt {line}");
+                match line {
+                    Some(line) => crate::log!("net{i}: ready, interrupt {line}"),
+                    None => crate::log!("net{i}: ready, polled"),
+                }
                 *slot = Some(device);
-                *irq = Some(line);
+                *irq = line;
             }
         }
+        let polled = devices
+            .iter()
+            .zip(&irqs)
+            .any(|(d, i)| d.is_some() && i.is_none());
 
         *HANDOVER.lock() = Some(Forwarder {
             devices,
+            links: [false; DEVICES],
+            next_link_check: 0,
+            polled,
             to_host,
             from_host,
         });
@@ -190,6 +230,7 @@ impl Host {
         Self {
             to_forwarder,
             from_forwarder,
+            polled: polled && local.is_some(),
             local,
             irqs,
             next_poll: Some(0),
@@ -226,7 +267,7 @@ impl Host {
                 }
             }
             self.next_poll = Some(now + POLL_US);
-            if !busy {
+            if !busy && !self.polled {
                 HOST_POLLS.store(false, Ordering::Relaxed);
                 fence(Ordering::SeqCst);
                 if self.from_forwarder.is_empty() {

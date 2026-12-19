@@ -178,10 +178,11 @@ impl Rings {
         }))
     }
 
-    /// Address and size, for [`DmaWindows::new`].
-    pub fn range(&self) -> (u32, u32) {
+    /// Physical address and size, for [`DmaWindows::new`]. `offset` is the
+    /// distance from physical to virtual addresses, as in [`Mvneta::new`].
+    pub fn range(&self, offset: usize) -> (u32, u32) {
         (
-            self as *const Self as usize as u32,
+            (self as *const Self as usize - offset) as u32,
             size_of::<Self>() as u32,
         )
     }
@@ -262,6 +263,8 @@ pub struct Mvneta<const N: usize> {
     pool: &'static Pool<N>,
     /// Buffers to leave in the pool for others when refilling the ring.
     reserve: usize,
+    /// Distance from physical to virtual addresses of all DMA memory.
+    offset: usize,
     rx: NonNull<[RxDesc; RX_RING]>,
     tx: NonNull<[TxDesc; TX_RING]>,
     /// The buffers behind the descriptors. The controller works through both
@@ -286,21 +289,24 @@ impl<const N: usize> Mvneta<N> {
     /// Stop whatever U-Boot left running, then start the port with its link
     /// down and only `windows` open for DMA. Frames for `mac` and broadcasts are
     /// received. Refilling the ring leaves `reserve` buffers in the pool.
+    /// `offset` is the distance from physical to virtual addresses of DMA memory.
     ///
     /// # Safety
     /// - The SoC registers must be mapped strongly ordered, and no other
     ///   `Mvneta` may exist for `port` or use `rings`.
-    /// - `rings` and the pool's memory must be identity-mapped in the way the
-    ///   coherency attribute of `windows` requires; see [`Coherency`].
+    /// - `rings` and the pool's memory must be mapped `offset` above their
+    ///   physical addresses, in the way the coherency attribute of `windows`
+    ///   requires; see [`Coherency`].
     pub unsafe fn new(
         port: Port,
         mac: [u8; 6],
         rings: &'static Rings,
         pool: &'static Pool<N>,
         reserve: usize,
+        offset: usize,
         windows: &DmaWindows,
     ) -> Result<Self, InitError> {
-        let (base, len) = rings.range();
+        let (base, len) = rings.range(offset);
         if !windows.contains(base, len) {
             return Err(InitError::Window);
         }
@@ -318,6 +324,7 @@ impl<const N: usize> Mvneta<N> {
             regs,
             pool,
             reserve,
+            offset,
             // SAFETY: both fields lie inside `rings`, which is never null.
             rx: unsafe { NonNull::new_unchecked(&raw mut (*memory).rx) },
             // SAFETY: as above.
@@ -470,19 +477,19 @@ impl<const N: usize> Mvneta<N> {
 
     fn start_queues(&mut self, windows: &DmaWindows) -> Result<(), InitError> {
         let r = self.regs;
-        r.write(RXQ_BASE, self.rx.addr().get() as u32);
+        r.write(RXQ_BASE, (self.rx.addr().get() - self.offset) as u32);
         r.write(RXQ_SIZE, RX_RING as u32 | ((RX_ROOM / 8) as u32) << 19);
         r.write(RXQ_THRESHOLD, 1);
         // No packet offset, no hardware buffer pools.
         r.modify(RXQ_CONFIG, 0xf00 | 1, 0);
         r.write(TOKEN_CONFIG, 0x03ff_ffff);
         r.write(TOKEN_COUNT, 0x3fff_ffff);
-        r.write(TXQ_BASE, self.tx.addr().get() as u32);
+        r.write(TXQ_BASE, (self.tx.addr().get() - self.offset) as u32);
         r.write(TXQ_SIZE, TX_RING as u32);
 
         for index in 0..RX_RING {
             let buf = self.pool.alloc(self.reserve).ok_or(InitError::NoBuffers)?;
-            if !windows.contains(buf.as_ptr().addr() as u32, RX_ROOM as u32) {
+            if !windows.contains(self.phys(&buf), RX_ROOM as u32) {
                 return Err(InitError::Window);
             }
             self.arm(index, buf);
@@ -498,6 +505,12 @@ impl<const N: usize> Mvneta<N> {
         Ok(())
     }
 
+    /// Address of the first data byte, as the controller sees it.
+    #[inline(always)]
+    fn phys(&self, buf: &Buf) -> u32 {
+        (buf.as_ptr().addr() - self.offset) as u32
+    }
+
     /// Put an empty buffer behind receive descriptor `index`.
     #[inline(always)]
     fn arm(&mut self, index: usize, buf: Buf) {
@@ -506,7 +519,7 @@ impl<const N: usize> Mvneta<N> {
         // this descriptor now: it is either new or was just completed.
         unsafe {
             let desc = self.rx.cast::<RxDesc>().add(index).as_ptr();
-            (&raw mut (*desc).buffer).write_volatile(buf.as_ptr().addr() as u32);
+            (&raw mut (*desc).buffer).write_volatile(self.phys(&buf));
         }
         self.rx_bufs[index] = Some(buf);
     }
@@ -709,7 +722,7 @@ impl<const N: usize> NetDev for Mvneta<N> {
             let desc = self.tx.cast::<TxDesc>().add(index).as_ptr();
             (&raw mut (*desc).command).write_volatile(TXD_FIRST_LAST_PAD | TXD_NO_L4_CHECKSUM);
             (&raw mut (*desc).size).write_volatile((frame.len() as u32) << 16);
-            (&raw mut (*desc).buffer).write_volatile(frame.as_ptr().addr() as u32);
+            (&raw mut (*desc).buffer).write_volatile(self.phys(&frame));
         }
         self.tx_bufs[index] = Some(frame);
         self.tx_next = (index + 1) % TX_RING;

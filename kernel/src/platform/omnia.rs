@@ -1,9 +1,18 @@
 //! Turris Omnia (Marvell Armada 385, two Cortex-A9 cores).
 
+use crate::mem::phys;
+use crate::net::{BUFFERS, POOL, RESERVE, pool_memory};
+use crate::sync::{Lock, Once};
 use arch_armv7::a9::{self, Timers};
 use arch_armv7::gic::Gic;
 use arch_armv7::{cpu, read, write};
+use core::mem::MaybeUninit;
 use hal::{Buf, NetDev};
+use plat_omnia::link::Link;
+use plat_omnia::mbus::{self, DmaWindows};
+use plat_omnia::mdio::Mdio;
+use plat_omnia::mvneta::{Mvneta, Port, Rings};
+use plat_omnia::{dt, phy, switch::Switch};
 
 pub const NAME: &str = "omnia";
 
@@ -13,6 +22,8 @@ const UART0: usize = 0xf101_2000; // 16550, 4-byte stride, baud set by U-Boot
 const SYSTEM: usize = 0xf101_8000;
 const TIMERS: usize = 0xf102_0000; // also watchdog and CPU reset
 const PMSU: usize = 0xf102_2000; // power management unit
+const ETHERNET: usize = 0xf103_0000; // eth1 (LAN) and eth2 (WAN)
+const MDIO: usize = 0xf107_2000;
 
 pub const DEVICES: &[(usize, usize)] = &[
     (L2_CACHE, 0x1000),
@@ -21,6 +32,8 @@ pub const DEVICES: &[(usize, usize)] = &[
     (SYSTEM, 0x1000),
     (TIMERS, 0x1000),
     (PMSU, 0x1000),
+    (ETHERNET, 0x8000),
+    (MDIO, 0x1000),
 ];
 
 // SAFETY: the A9's own GIC and timers; mapped as part of DEVICES.
@@ -148,32 +161,105 @@ unsafe fn map_boot_rom() {
     }
 }
 
-/// There is no Ethernet driver yet.
-pub enum NetDevice {}
+/// Station addresses of the WAN and the LAN port, set by U-Boot.
+static MACS: Lock<[Option<[u8; 6]>; 2]> = Lock::new([None; 2]);
 
+/// Take what the drivers need from the device tree, which is untrusted input.
+pub fn read_device_tree(blob: &[u8]) {
+    *MACS.lock() = ["ethernet@34000", "ethernet@30000"].map(|n| dt::mac_address(blob, n));
+}
+
+#[unsafe(link_section = ".dma")]
+static RINGS: [Rings; 2] = [const { Rings::new() }; 2];
+
+type Ethernet = Mvneta<BUFFERS>;
+/// A place for the drivers, which are too large for a stack.
+static ETHERNETS: [Once<MaybeUninit<Ethernet>>; 2] =
+    [const { Once::new(MaybeUninit::uninit()) }; 2];
+
+pub struct NetDevice {
+    port: &'static mut Ethernet,
+    /// The way to the PHY, for the WAN. The link to the LAN switch is fixed.
+    phy: Option<Mdio>,
+}
+
+/// Set up the WAN (0) or the LAN (1). The controllers have no interrupt here:
+/// they are polled.
+///
 /// # Safety
-/// Must be called at most once per device.
-pub unsafe fn net_device(_index: usize) -> Option<(NetDevice, u32)> {
-    None
+/// Must be called at most once per device, on the first core, with the final
+/// page tables.
+pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
+    let port = *[Port::Wan, Port::Lan].get(index)?;
+    let Some(mac) = MACS.lock()[index] else {
+        crate::log!("net{index}: no MAC address in the device tree");
+        return None;
+    };
+    // All memory of the kernel is mapped at one distance.
+    let (memory, len) = pool_memory();
+    let offset = memory - phys(memory);
+    let pool = (phys(memory) as u32, len as u32);
+    let rings = &RINGS[index];
+    let ranges = [pool, rings.range(offset)];
+    let Some(windows) = DmaWindows::new(&ranges, true, &mbus::dram_banks()) else {
+        crate::log!("net{index}: no DMA windows for this memory layout");
+        return None;
+    };
+    mbus::enable_sync_barrier();
+    // SAFETY: the registers are mapped strongly ordered, and the pool and rings
+    // cached and shareable, as the windows say. The boot code has made the
+    // cores and the snoop control unit take part in coherency. Each port and
+    // its rings are used once, as the caller promises.
+    let port = unsafe { Mvneta::new(port, mac, rings, &POOL, RESERVE, offset, &windows) };
+    let port = match port {
+        // SAFETY: as above.
+        Ok(port) => unsafe { ETHERNETS[index].take() }.write(port),
+        Err(e) => {
+            crate::log!("net{index}: {e:?}");
+            return None;
+        }
+    };
+    // SAFETY: the bus is only used here and by the WAN device. The LAN is set
+    // up after the WAN, before that device is in use, and lets go of the bus.
+    let mut mdio = unsafe { Mdio::new() };
+    let phy = if index == 0 {
+        if let Err(e) = phy::init(&mut mdio) {
+            crate::log!("net{index}: PHY: {e:?}");
+        }
+        Some(mdio)
+    } else {
+        match Switch::new(&mut mdio) {
+            Ok(_) => port.set_link(Link::GIGABIT),
+            Err(e) => crate::log!("net{index}: switch: {e:?}"),
+        }
+        None
+    };
+    Some((NetDevice { port, phy }, None))
 }
 
 impl NetDev for NetDevice {
     fn mac(&self) -> [u8; 6] {
-        match *self {}
+        self.port.mac()
     }
+
     fn link_up(&mut self) -> bool {
-        match *self {}
+        if let Some(mdio) = &mut self.phy {
+            self.port.set_link(phy::link(mdio).unwrap_or(Link::DOWN));
+        }
+        self.port.link_up()
     }
-    fn receive(&mut self, _: usize, _: impl FnMut(Buf)) -> usize {
-        match *self {}
+
+    fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize {
+        self.port.receive(budget, sink)
     }
-    fn transmit(&mut self, _: Buf) -> Result<(), Buf> {
-        match *self {}
+
+    fn transmit(&mut self, frame: Buf) -> Result<(), Buf> {
+        self.port.transmit(frame)
     }
+
     fn flush(&mut self) {
-        match *self {}
+        self.port.flush();
     }
-    fn ack_interrupt(&mut self) {
-        match *self {}
-    }
+
+    fn ack_interrupt(&mut self) {}
 }

@@ -10,9 +10,9 @@
 //! eMMC (0xd8000) --8 data lines, 3.3 V-- 8 GB card, not removable
 //! ```
 //!
-//! Hardware addresses are compiled in. The caller supplies an identity-mapped
-//! address space: device registers strongly ordered, and DMA memory mapped as
-//! [`mvneta::Coherency`] says.
+//! Hardware addresses are compiled in. The caller supplies the address space:
+//! device registers identity-mapped and strongly ordered, and DMA memory at a
+//! fixed offset, mapped as [`mvneta::Coherency`] says.
 #![cfg_attr(not(test), no_std)]
 #![warn(missing_docs, clippy::undocumented_unsafe_blocks)]
 

@@ -18,6 +18,8 @@ pub trait NetDev {
     /// The station address.
     fn mac(&self) -> [u8; 6];
 
+    /// Whether frames can pass. Also brings the device in line with a changed
+    /// link, so call it a few times per second.
     fn link_up(&mut self) -> bool;
 
     /// Pass up to `budget` received frames to `sink` and give the device fresh

@@ -210,8 +210,8 @@ pub unsafe fn build() -> [Result<Space, &'static str>; SERVICES.len()] {
     add(rodata, data, Kind::KernelRodata);
     add(data, stacks - PAGE, Kind::KernelData);
     for (top, size) in [
-        (symbol!(__stack0_top), 0x8000),
-        (symbol!(__stack1_top), 0x8000),
+        (symbol!(__stack0_top), 0x10_0000),
+        (symbol!(__stack1_top), 0x1_0000),
         (symbol!(__exc0_top), 0x2000),
         (symbol!(__exc1_top), 0x2000),
     ] {
