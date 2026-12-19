@@ -40,25 +40,34 @@ pub enum Area {
     Boot,
     TimeMark,
     Config,
+    /// The same config for an older system in the other slot.
+    OlderConfig,
     Leases,
     /// The router's own keys. Written once; see [`Storage::create_secrets`].
     Secrets,
 }
 
-const AREAS: usize = 5;
+const AREAS: usize = 6;
 /// Most bytes in each of them.
-const SIZES: [usize; AREAS] = [BootState::SIZE, 64, CONFIG_SIZE, LEASES_SIZE, SECRETS_SIZE];
+const SIZES: [usize; AREAS] = [
+    BootState::SIZE,
+    64,
+    CONFIG_SIZE,
+    CONFIG_SIZE,
+    LEASES_SIZE,
+    SECRETS_SIZE,
+];
 pub const CONFIG_SIZE: usize = 64 << 10;
 pub const LEASES_SIZE: usize = 96 << 10;
 pub const SECRETS_SIZE: usize = 65;
 /// Shortest time between two writes in microseconds. Leases change often, and
 /// writes wear out the card.
-const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 300_000_000, 0];
+const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 0, 300_000_000, 0];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
 
 /// Memory that a [`Storage`] needs.
-pub const MEMORY: usize = SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + SIZES[4] + INPUT;
+pub const MEMORY: usize = SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + SIZES[4] + SIZES[5] + INPUT;
 
 /// How often to look whether the disk has finished, in microseconds.
 const POLL_US: u64 = 50;
@@ -221,6 +230,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.boot_state,
             layout.time_mark,
             layout.config,
+            layout.older_config,
             layout.leases,
             layout.secrets,
         ];

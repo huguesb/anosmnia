@@ -326,7 +326,15 @@ Because routers report their own address, `hubd` does not read WireGuard's state
 
 A crash or power cut during the trial also returns to the old config, because the new one was never stored. An existing connection cannot confirm, since it may survive a change that blocks new ones. An admin who expects a tunnel to stay down can override the health check explicitly.
 
-**Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read. After a schema change, the last config in the old schema is also kept, so that a later fall back to the older slot still finds one it can use.
+**Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read.
+
+**Going back to an older system.** The loader may start the other slot long after an update was confirmed, when the new system fails three times or its image is damaged. The system there may know only the previous schema. So the kernel stores every config twice: as it is, and in the previous schema, in an area of its own. The rules:
+
+- Both have the same generation and the same text. What is new in the schema is left out of the older form, so the older system has the current keys, rules and tunnels, not those from before the update. A config counts as stored when both are on the card.
+- At every start the kernel compares the two and writes what is missing, so this also holds after an update or a power cut.
+- A system that cannot read the config uses the other copy, says so in the log, and leaves both alone until an administrator applies a new config.
+- If leaving something out would allow more than the config says, the older form must have something stricter instead (`Document::write_previous`). Schema 1 has no `[private]`. Software for it never had those protections, so nothing can be done there.
+- Only one step back is possible: a system whose schema is two older finds no config. An update cannot get there, because no system reads a config that is two schemas older either.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 
@@ -413,12 +421,13 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Config | 4 MB | Two alternating records |
 | Time mark | 0.5 MB | Two alternating records, section 8.3 |
 | Leases | 0.5 MB | Two alternating records |
-| Free | 15 MB | Endpoints, random seed |
+| Older config | 4 MB | Two alternating records: the config in the previous schema, section 7 |
+| Free | 11 MB | Endpoints, random seed |
 | Slot A, slot B | 32 MB each | Signed images |
 
 Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).
 
-Records carry a sequence number and checksum. The highest valid one wins, so an interrupted write leaves the previous record intact. SPI NOR is not written after the one environment change in section 2.2.
+Records carry a sequence number and checksum. The highest valid one wins, so an interrupted write leaves the previous record intact. What cannot be read is tried three times before the older record is used, and the log says so. SPI NOR is not written after the one environment change in section 2.2.
 
 ### 10.2 Why a loader
 
@@ -428,7 +437,7 @@ It moves itself out of the way, then loads the image to the address where U-Boot
 
 ### 10.3 Images
 
-An image is a header (platform, version, length, hash) with an Ed25519 signature, then the kernel. The signing key stays on the admin's machine. The loader and kernel contain two public keys, so one can be replaced. The signature is checked twice: before anything is written, and by the loader on every boot. The hash of the payload is checked after reading the slot back, before it is marked bootable. Installing an older version needs an explicit flag.
+An image is a header (platform, version, length, hash) with an Ed25519 signature, then the kernel. The signing key stays on the admin's machine. The loader and kernel contain two public keys, so one can be replaced. The signature is checked twice: before anything is written, and by the loader on every boot. The hash of the payload is checked after reading the slot back, before it is marked bootable. Installing an older version needs an explicit flag, and so does any version if that of the running system could not be read.
 
 ### 10.4 Boot sequence
 

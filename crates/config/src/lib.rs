@@ -30,8 +30,13 @@ pub use check::Invalid;
 pub use schema::*;
 pub use value::{Key, Mac, Net, Ports};
 
-/// The schema this code writes. It also reads the previous one.
-pub const SCHEMA: u16 = 2;
+/// The schema this code writes. It also reads the previous one, and can write it for
+/// an older system in the other slot.
+pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
+/// Builds for a test pretend that there is a newer schema. It has the same contents.
+const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
+/// The previous schema, and how many bytes at the end it does not have.
+const PREVIOUS: (u16, usize) = if NEXT { (2, 0) } else { (1, NOT_IN_SCHEMA_1) };
 /// Bytes at the end of the binary part that schema 1 does not have yet. Zeros
 /// stand for the defaults: an absent value or an empty list.
 const NOT_IN_SCHEMA_1: usize = 2;
@@ -167,8 +172,8 @@ impl<'a> Document<'a> {
         }
         let schema = u16::from_le_bytes([s0, s1]);
         let missing = match schema {
-            1 => NOT_IN_SCHEMA_1,
             SCHEMA => 0,
+            _ if schema == PREVIOUS.0 => PREVIOUS.1,
             _ => return Err(Error::UnknownSchema(schema)),
         };
         let size = |b| usize::try_from(u32::from_le_bytes(b)).map_err(|_| Error::Malformed);
@@ -199,6 +204,26 @@ impl<'a> Document<'a> {
         out: &mut [u8],
     ) -> Result<usize, Error> {
         config.check()?;
+        Self::write_as((SCHEMA, 0), generation, config, text, out)
+    }
+
+    /// Writes the same for a system that knows only the previous schema. That one
+    /// does without what is new. If a future schema has something without which
+    /// more would be allowed than before, this must put something stricter there.
+    pub fn write_previous(mut self, out: &mut [u8]) -> Result<usize, Error> {
+        if !NEXT {
+            self.config.private = Private::default();
+        }
+        Self::write_as(PREVIOUS, self.generation, &self.config, self.text, out)
+    }
+
+    fn write_as(
+        (schema, missing): (u16, usize),
+        generation: u32,
+        config: &Config,
+        text: &str,
+        out: &mut [u8],
+    ) -> Result<usize, Error> {
         let end = out.len().min(MAX_DOCUMENT);
         let out = out.get_mut(..end).ok_or(Error::TooLarge)?;
         let (header, rest) = out
@@ -207,6 +232,7 @@ impl<'a> Document<'a> {
         let body = postcard::to_slice(config, rest)
             .map_err(|_| Error::TooLarge)?
             .len();
+        let body = body.checked_sub(missing).ok_or(Error::Malformed)?;
         let used = body.checked_add(text.len()).ok_or(Error::TooLarge)?;
         rest.get_mut(body..used)
             .ok_or(Error::TooLarge)?
@@ -214,7 +240,7 @@ impl<'a> Document<'a> {
         let size = |n: usize| u32::try_from(n).map_err(|_| Error::TooLarge);
         let fields: [&[u8]; 6] = [
             MAGIC,
-            &SCHEMA.to_le_bytes(),
+            &schema.to_le_bytes(),
             &[0, 0],
             &generation.to_le_bytes(),
             &size(body)?.to_le_bytes(),

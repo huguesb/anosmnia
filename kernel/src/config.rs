@@ -1,5 +1,8 @@
 //! The configuration: the document that is running and the one that is stored.
 //! They differ while a new one is on trial.
+//!
+//! The stored one is on the disk twice: as it is, and in the previous schema, for an
+//! older system in the other slot. The loader may start that one at any time.
 
 use crate::net::Host;
 use crate::storage::Keeper;
@@ -7,23 +10,27 @@ use crate::sync::Once;
 use abi::Error;
 use config::{Document, MAX_DOCUMENT};
 use router::Settings;
+use storage::Area;
 
 /// The document in the image, for a router that has none stored. May be empty.
 pub static IN_IMAGE: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"));
 
-type Documents = [[u8; MAX_DOCUMENT]; 3];
+type Documents = [[u8; MAX_DOCUMENT]; 4];
 
 #[unsafe(link_section = ".noinit")]
-static DOCUMENTS: Once<Documents> = Once::new([[0; MAX_DOCUMENT]; 3]);
+static DOCUMENTS: Once<Documents> = Once::new([[0; MAX_DOCUMENT]; 4]);
 static SETTINGS: Once<Settings> = Once::new(Settings::NONE);
 
 pub struct Store {
-    /// One place for each document, and one for the next.
+    /// One place for each document, one for the next, and one for the copy in the
+    /// previous schema.
     documents: &'static mut Documents,
     lengths: [usize; 3],
     running: usize,
     stored: usize,
-    /// Whether the disk may contain another document than `stored`.
+    /// Which document that copy was made from, and its length.
+    older: Option<(usize, usize)>,
+    /// Whether the disk may contain something else than `stored`.
     replacing: bool,
     /// Services have to start again to notice a change.
     changed: bool,
@@ -44,14 +51,24 @@ impl Store {
             lengths: [0; 3],
             running: 0,
             stored: 0,
+            older: None,
             replacing: false,
             changed: false,
             settings,
         };
-        if let Some(stored) = keeper.config() {
-            if store.begin(stored, " stored") {
-                return store;
-            }
+        let stored = keeper.config(Area::Config);
+        if stored.is_some_and(|c| store.begin(c, " stored")) {
+            // A newer system may have written it, or this one is new.
+            store.replacing = true;
+            return store;
+        }
+        // The other copy stays on the disk until there is a new config, since the
+        // newer system may return.
+        let older = keeper.config(Area::OlderConfig);
+        if older.is_some_and(|c| store.begin(c, " stored for older systems")) {
+            return store;
+        }
+        if stored.or(older).is_some() {
             keeper.refuse_config();
         }
         if !store.begin(IN_IMAGE, " from the image") {
@@ -99,6 +116,7 @@ impl Store {
     /// Take a part of a new document. It is not trusted.
     pub fn stage(&mut self, offset: usize, part: &[u8]) -> Result<(), Error> {
         let spare = self.spare();
+        self.older.take_if(|(from, _)| *from == spare);
         let end = offset.checked_add(part.len());
         end.and_then(|end| self.documents[spare].get_mut(offset..end))
             .ok_or(Error::TooLong)?
@@ -120,7 +138,9 @@ impl Store {
     /// `Ok`, and then it would survive losing power.
     pub fn keep(&mut self, keeper: &mut Keeper) -> Result<(), Error> {
         self.replacing = true;
-        keeper.keep_config(self.running())?;
+        // This one first: when the other is stored, all is done.
+        keeper.keep_config(Area::OlderConfig, self.in_previous_schema(self.running)?)?;
+        keeper.keep_config(Area::Config, self.running())?;
         self.replacing = false;
         self.stored = self.running;
         Ok(())
@@ -131,8 +151,30 @@ impl Store {
     pub fn settle(&mut self, keeper: &mut Keeper) {
         if self.replacing && !self.is_on_trial() {
             let stored = &self.documents[self.stored][..self.lengths[self.stored]];
-            self.replacing = keeper.keep_config(stored) == Err(Error::Pending);
+            let config = keeper.keep_config(Area::Config, stored);
+            let older = self
+                .in_previous_schema(self.stored)
+                .and_then(|older| keeper.keep_config(Area::OlderConfig, older));
+            self.replacing = [config, older].contains(&Err(Error::Pending));
         }
+    }
+
+    /// The same document for a system that does not know our schema.
+    #[inline(never)] // it needs much of the stack
+    fn in_previous_schema(&mut self, which: usize) -> Result<&[u8], Error> {
+        let [documents @ .., out] = &mut *self.documents;
+        let len = match self.older {
+            Some((from, len)) if from == which => len,
+            _ => {
+                let document = Document::parse(&documents[which][..self.lengths[which]]);
+                document
+                    .and_then(|d| d.write_previous(out))
+                    .inspect_err(|e| log!("config for older systems: {e}"))
+                    .map_err(|_| Error::Refused)?
+            }
+        };
+        self.older = Some((which, len));
+        Ok(&out[..len])
     }
 
     /// Run the stored document again. This cannot fail: the end of a trial is what

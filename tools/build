@@ -13,6 +13,7 @@
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
 #   ADMIN_KEY=FILE      the same for the admin protocol
+# NEXT_SCHEMA=1 pretends that there is a newer config schema, to test the way back from one.
 # BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
 # Produces target/kernel-<platform>[-write][-selftest].{elf,bin}, or the same in BUILD_DIR.
@@ -28,6 +29,9 @@ features="$p"
 name="kernel-$p"
 if [ -n "${RELEASE:-}" ] && [ -n "${TUNNEL_KEY:-}${ADMIN_KEY:-}" ]; then
   echo "a release must not contain keys" >&2; exit 2
+fi
+if [ -n "${RELEASE:-}" ] && [ -n "${NEXT_SCHEMA:-}" ]; then
+  echo "a release must have the real config schema" >&2; exit 2
 fi
 case "$p" in
   virt) features+=",disk-write"; export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}" ;;

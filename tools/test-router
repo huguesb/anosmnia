@@ -297,9 +297,9 @@ def services_fail():
           lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
 
 
-def admin(node, router, *args, site="a", key=None, wait=60):
+def admin(node, router, *args, site="a", key=None, wait=60, tool=None):
     """Run omniactl. Returns whether it succeeded, and all of its output."""
-    command = [OMNIACTL, "--router", router, "--router-key", key or ROUTER_KEYS[site], "--key", f"{OUT}/laptop", *args]
+    command = [tool or OMNIACTL, "--router", router, "--router-key", key or ROUTER_KEYS[site], "--key", f"{OUT}/laptop", *args]
     done = sh(*LAB, "exec", node, "timeout", wait, *command)
     return done.returncode == 0, done.stdout + done.stderr
 
@@ -618,6 +618,87 @@ def updates():
     tunnels_up()
 
 
+def older_system():
+    """After an update, a config is stored that the system in the other slot cannot
+    read. When the loader goes back to that one, it must have the same config."""
+    lan, info, keys = "10.1.0.1", json.loads(lab("info")), f"{ROOT}/target/test-keys"
+    # The newer system and its omniactl: the same, but with another config schema.
+    folder = f"{ROOT}/target/next-schema"
+    env = os.environ | {"NEXT_SCHEMA": "1", "BUILD_DIR": folder, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key",
+                        "ADMIN_KEY": f"{OUT}/a.identity"}
+    with open(f"{ROOT}/target/test-router/lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        for command, more in (([f"{ROOT}/tools/build", "virt"], {}),
+                              (["cargo", "build", "--release", "-p", "omniactl"], {"CARGO_TARGET_DIR": f"{folder}/host"}),
+                              (["cargo", "build", "--release", "-p", "mkdisk"], {}), ([f"{ROOT}/tools/build-loader", "virt"], {})):
+            done = sh(*command, env=(env if command[-1] in ("virt", "omniactl") and "loader" not in command[0] else os.environ) | more, cwd=ROOT)
+            if done.returncode:
+                raise Failed(f"{command} fails: {done.stderr}")
+        shutil.copy(f"{folder}/kernel-virt.bin", f"{OUT}/newer.bin")
+    tool = f"{folder}/host/release/omniactl"
+    for version, kernel in (("1.0.0", "a"), ("2.0.0", "newer")):
+        done = sh(OMNIACTL, "image", "sign", "--platform", "virt", "--version", version, "--signing-key", f"{keys}/one.key",
+                  f"{OUT}/{kernel}.bin", f"{OUT}/{version}.img")
+        check(done.returncode == 0, f"version {version} is signed{done.stderr}")
+
+    def restart():
+        ROUTERS["a"] = start("a", info, installed="")
+        until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
+
+    def runs(version, address):
+        out = admin("a-pc", lan, "status")[1]
+        check(f"{version} in slot" in out, f"version {version} runs" if f"{version} in slot" in out else out)
+        name = lambda: (on("a-pc", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "stored.a.home.arpa") or "").strip()
+        until(f"its config has the address {address}", 10, lambda: name() == address)
+
+    def config(name, address, tool):
+        record = f'[[dns.record]]\nname = "stored"\naddress = "{address}"\n\n[tunnel]'
+        ok, out = admin("a-pc", lan, "config", "apply", changed(name, ("[tunnel]", record)), tool=tool)
+        check(ok, f"a config with the address {address} is stored{'' if ok else ': ' + out}")
+
+    cut_power("a")
+    done = sh(f"{ROOT}/target/release/mkdisk", f"{OUT}/a.disk", "--loader", f"{ROOT}/target/loader-virt.bin", "--slot-a", f"{OUT}/1.0.0.img")
+    check(done.returncode == 0, f"a disk is made{done.stderr}")
+    restart()
+    config("first", "10.1.0.71", OMNIACTL)
+    ok, out = admin("a-pc", lan, "flash", f"{OUT}/2.0.0.img", wait=120)
+    check(ok, f"the newer system is confirmed{'' if ok else ': ' + out}")
+    runs("2.0.0", "10.1.0.71")
+    # More than once, so that both copies in the record are in the new schema.
+    for n in (72, 73, 74):
+        config("newer", f"10.1.0.{n}", tool)
+    cut_power("a")
+    with open(f"{OUT}/a.disk", "rb") as disk:
+        disk.seek((262144 + 4096) * 512)
+        found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
+    check(found == [b"\3", b"\3"], f"both copies are in the new schema: {found}")
+    shutil.copy(f"{OUT}/a.disk", f"{OUT}/newer.disk")
+
+    # Its image is damaged.
+    with open(f"{OUT}/a.disk", "r+b") as disk:
+        disk.seek((262144 + 110592 + 100) * 512)
+        disk.write(bytes(4096))
+    restart()
+    runs("1.0.0", "10.1.0.74")
+    check("stored for older systems" in open(f"{OUT}/a.log").read(), "from the copy in its schema")
+    config("again", "10.1.0.75", OMNIACTL)
+    cut_power("a")
+    restart()
+    runs("1.0.0", "10.1.0.75")
+
+    # It fails three times, here for lack of power.
+    cut_power("a")
+    shutil.copy(f"{OUT}/newer.disk", f"{OUT}/a.disk")
+    for _ in range(3):
+        os.unlink(f"{OUT}/a.log")
+        ROUTERS["a"] = start("a", info, installed="")
+        until("the newer system starts", 10, lambda: os.path.exists(f"{OUT}/a.log") and "version 2.0.0 in slot B" in open(f"{OUT}/a.log").read())
+        cut_power("a")
+    restart()
+    runs("1.0.0", "10.1.0.74")
+    tunnels_up()
+
+
 def first_start():
     """One image without config or keys, on two routers. Each makes its own keys,
     as after an installation, and they never appear anywhere else."""
@@ -737,7 +818,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, attack, trial_and_lease, reboot, updates, first_start, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, first_start, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -749,6 +830,7 @@ GROUPS = (
     ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot", "updates"),
     ("first_start",),
     ("attack", "trial_and_lease"),
+    ("older_system",),
 )
 
 
@@ -757,7 +839,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefg'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefgh'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:

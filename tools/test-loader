@@ -378,6 +378,10 @@ def k_config(t):
     patch(disk, CONFIG + 4096 + 1, b"x")
     check(router("one") == "config stored: router older", "not the older one")
     patch(disk, CONFIG, b"x")
+    # The one for older systems is as good.
+    check("config stored for older systems: router" in router("spare"), "not the one for older systems")
+    for half in (0, 4096):
+        patch(disk, CONFIG + 10240 + half, b"x")
     # Whether the image has one depends on who built it.
     check(re.match("config(: none| from the image)", router("none")), "not the one from the image")
     # One that is intact, but no use to this version.
@@ -387,7 +391,7 @@ def k_config(t):
         time.sleep(2)
         check("all is well" not in m.log(), "a system that cannot read its config is not healthy")
     patch(disk, CONFIG, bytes(BLOCK))
-    return "latest, older, none"
+    return "latest, older, the one for older systems, none"
 
 
 def k_broken(t):

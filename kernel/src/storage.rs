@@ -116,6 +116,7 @@ impl Keeper {
                 Area::Boot,
                 Area::TimeMark,
                 Area::Config,
+                Area::OlderConfig,
                 Area::Leases,
                 Area::Secrets,
             ] {
@@ -205,9 +206,10 @@ impl Keeper {
         self.public = Some(PublicKeys { origin, tunnel });
     }
 
-    /// The config that was confirmed last.
-    pub fn config(&self) -> Option<&[u8]> {
-        self.storage.as_ref()?.read(Area::Config)
+    /// The config that was confirmed last. `area` is where it is for this system or
+    /// for an older one.
+    pub fn config(&self, area: Area) -> Option<&[u8]> {
+        self.storage.as_ref()?.read(area)
     }
 
     /// This system cannot use the stored config.
@@ -217,14 +219,14 @@ impl Keeper {
 
     /// Store a config. `Pending` means that this has begun: ask again until it is
     /// done, which means that the config would survive losing power.
-    pub fn keep_config(&mut self, document: &[u8]) -> Result<(), Error> {
+    pub fn keep_config(&mut self, area: Area, document: &[u8]) -> Result<(), Error> {
         let storage = self.storage.as_mut().ok_or(Error::Unavailable)?;
-        if storage.is_stored(Area::Config, document) {
-            self.config_refused = false;
+        if storage.is_stored(area, document) {
+            self.config_refused &= area != Area::Config;
             return Ok(());
         }
-        match storage.write(Area::Config, document) {
-            Ok(()) if storage.progress(Area::Config) != Progress::Failed => Err(Error::Pending),
+        match storage.write(area, document) {
+            Ok(()) if storage.progress(area) != Progress::Failed => Err(Error::Pending),
             Err(Refusal::Busy) => Err(Error::Pending),
             _ => Err(Error::Unavailable),
         }

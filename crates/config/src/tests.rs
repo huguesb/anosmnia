@@ -106,6 +106,14 @@ fn the_previous_schema_is_read() {
     let read = Document::parse(&bytes).unwrap();
     assert_eq!((read.generation, read.text), (7, text));
     assert_eq!(read.config, config);
+    // This is also what an older system gets, without what it does not know.
+    let new = Document {
+        config: example(),
+        ..read
+    };
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = new.write_previous(&mut out).unwrap();
+    assert_eq!(out[..len], bytes);
     // Neither more nor less may be missing.
     for wrong in [&binary[..end - 1], &binary, &[]] {
         assert_eq!(Document::parse(&old(wrong)), Err(Error::Malformed));

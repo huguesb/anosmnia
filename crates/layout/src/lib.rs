@@ -9,7 +9,7 @@
 //! | 1024 | 512 KiB | not used |
 //! | 2048 | 1 MiB | secrets |
 //! | 4096 | 4 MiB | config |
-//! | 12288 | 16 MiB | runtime state: time mark, DHCP leases; the rest is not used |
+//! | 12288 | 16 MiB | runtime state: time mark, DHCP leases, and from 14336 on 4 MiB for the config in the previous schema; the rest is not used |
 //! | 45056 | 32 MiB | slot A |
 //! | 110592 | 32 MiB | slot B |
 #![cfg_attr(not(test), no_std)]
@@ -69,6 +69,8 @@ pub struct Layout {
     /// The mark of the time stamps in WireGuard handshakes.
     pub time_mark: Region,
     pub leases: Region,
+    /// The config for an older system in the other slot.
+    pub older_config: Region,
     pub slot_a: Region,
     pub slot_b: Region,
 }
@@ -94,6 +96,7 @@ impl Layout {
             config: area(4096, 8192)?,
             time_mark: area(12_288, 1024)?,
             leases: area(13_312, 1024)?,
+            older_config: area(14_336, 8192)?,
             slot_a: area(45_056, 65_536)?,
             slot_b: area(110_592, 65_536)?,
         })
@@ -135,6 +138,7 @@ mod tests {
             layout.config,
             layout.time_mark,
             layout.leases,
+            layout.older_config,
             layout.slot_a,
             layout.slot_b,
         ];
@@ -142,7 +146,7 @@ mod tests {
         for pair in areas.windows(2) {
             assert!(pair[0].first + pair[0].blocks <= pair[1].first);
         }
-        assert_eq!(areas[6].first + areas[6].blocks, first + BLOCKS);
+        assert_eq!(areas[7].first + areas[7].blocks, first + BLOCKS);
         assert_eq!(layout.slot_a.blocks as usize * BLOCK, SLOT_SIZE);
     }
 
