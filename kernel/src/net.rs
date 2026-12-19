@@ -549,7 +549,10 @@ impl Host {
                 // When the queue is full, the frame is dropped and counted.
                 let _ = queues[q].push(&frame);
             }
-            self.next_poll = Some(now + POLL_US);
+            // With one core, packets could take all of it. Leave some to the
+            // services, counting from now since this may have taken long.
+            let end = platform::now_us();
+            self.next_poll = Some(end + POLL_US.max((end - now) / 4));
             self.polled |= self.monitor.is_stuck(busy);
             if !busy && !self.polled {
                 HOST_POLLS.store(false, Ordering::Relaxed);
