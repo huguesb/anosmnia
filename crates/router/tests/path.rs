@@ -981,6 +981,26 @@ fn packets_wait_for_a_session_and_never_leave_in_the_clear() {
 }
 
 #[test]
+fn packets_that_waited_for_a_session_go_first() {
+    let [mut a, mut b] = [site(1), site(2)];
+    let packet = |id| udp("10.1.0.20:4000", "10.2.0.20:5000", &content(id));
+    // Only one packet would wait for the address of the gateway.
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.output(WAN);
+    for id in 0..5 {
+        a.input(LAN, &packet(id));
+    }
+    let endpoint = |a| format!("{a}:51900");
+    a.install(SITE_PEER, Role::Initiator, [1, 2], &endpoint(WAN_B));
+    b.install(SITE_PEER, Role::Responder, [2, 1], &endpoint(WAN_A));
+    a.input(LAN, &packet(5));
+    for (_, frame) in core::mem::take(&mut a.io.sent) {
+        b.input(WAN, &frame[14..]);
+    }
+    assert_eq!(sent_ids(&mut b, LAN), [0, 1, 2, 3, 4, 5]);
+}
+
+#[test]
 fn a_peer_only_sends_from_its_own_addresses() {
     let [mut a, b] = two_sites();
     // B's router is taken over and sends with a hub address.

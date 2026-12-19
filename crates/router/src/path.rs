@@ -680,6 +680,8 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     #[inline]
     fn seal(&mut self, io: &mut impl Io, peer: u8, mut packet: Buf, now: u64) {
         let Some(tunnels) = self.tunnels else { return };
+        // There may be a session since the last look. Those that wait go first.
+        self.send_pending(io, peer, now);
         let len = packet.len();
         let room = tunnels.sealed_len(len);
         if packet.grow_front(wg::HEADER_LEN).is_none() || packet.set_len(room).is_none() {
