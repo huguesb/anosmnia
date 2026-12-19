@@ -66,6 +66,12 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
     config.nas = None;
     config.lan.address = "10.1.0.2/24".parse().unwrap();
     config.wan.mtu = 1400;
+    config.shaping = Some(
+        toml::from_str(
+            "rate_kbit = 20000\ndefault = 'b'\n[[class]]\nname = 'a'\nguaranteed_kbit = 5000\n[[class]]\nname = 'b'\nguaranteed_kbit = 1000\n",
+        )
+        .unwrap(),
+    );
     config.tunnel.as_mut().unwrap().mtu = 1300;
     let memory = Box::leak(Box::new(PoolMemory::new()));
     // SAFETY: fresh memory, filled once.
@@ -478,6 +484,8 @@ fn step(s: &mut Site, i: &mut Input, fixed: &Fixed) {
             return s.frame(from, &frame);
         }
         47..52 => {
+            // What waits for its turn at the slow line may come too late to be opened.
+            s.io.renewed |= s.router.poll(&mut s.io, now) == now + 1;
             s.io.now += u64::from(i.u16());
             let now = s.io.now;
             s.router.poll(&mut s.io, now);

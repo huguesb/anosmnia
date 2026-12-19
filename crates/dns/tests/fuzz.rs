@@ -166,38 +166,100 @@ fn server() {
     assert!(total[0] > 0 && total[1] > 0);
 }
 
+/// The messages of a TCP stream that arrives in pieces, against those that it has
+/// when read at once. Pieces are as long as the first bytes say.
+pub fn fuzz_stream(data: &[u8]) {
+    let (sizes, stream) = data.split_at(data.len().min(8));
+    let mut wanted = vec![];
+    let mut all = stream;
+    let ends = loop {
+        match all.split_first_chunk() {
+            None => break false,
+            Some((len, rest)) => {
+                let len = usize::from(u16::from_be_bytes(*len));
+                if len == 0 || len > 64 {
+                    break true;
+                }
+                let Some((message, rest)) = rest.split_at_checked(len) else {
+                    break false;
+                };
+                wanted.push(message);
+                all = rest;
+            }
+        }
+    };
+    let mut seen = vec![];
+    let mut collector = Stream::<64>::new();
+    let (mut rest, mut bad) = (stream, false);
+    let mut sizes = sizes.iter().cycle();
+    'pieces: while let Some(size) = sizes.next().filter(|_| !rest.is_empty()) {
+        let (mut piece, more) = rest.split_at(rest.len().min(1 + usize::from(*size)));
+        rest = more;
+        while !piece.is_empty() {
+            let before = piece.len();
+            match collector.receive(&mut piece) {
+                Ok(Some(m)) => seen.push(m.to_vec()),
+                Ok(None) => assert!(piece.is_empty()),
+                Err(_) => {
+                    bad = true;
+                    break 'pieces;
+                }
+            }
+            assert!(piece.len() < before);
+        }
+    }
+    assert_eq!(seen, wanted);
+    // A bad length shows once a byte after it is there, or at once.
+    assert!(!bad || ends);
+}
+
 #[test]
 fn stream() {
     let mut rng = Rng(0x5eed);
     for _ in 0..iterations() {
-        let mut stream = Stream::<64>::new();
-        for _ in 0..rng.below(20) {
-            let bytes: Vec<u8> = (0..rng.below(30))
-                .map(|_| if rng.percent(60) { 0 } else { rng.next() as u8 })
-                .collect();
-            let mut rest = &bytes[..];
-            while !rest.is_empty() {
-                let before = rest.len();
-                match stream.receive(&mut rest) {
-                    Ok(Some(m)) => assert!((1..=64).contains(&m.len())),
-                    Ok(None) => assert!(rest.is_empty()),
-                    Err(_) => break,
-                }
-                assert!(rest.len() < before);
-            }
-        }
+        let bytes: Vec<u8> = (0..rng.below(300))
+            .map(|_| if rng.percent(60) { 0 } else { rng.next() as u8 })
+            .collect();
+        fuzz_stream(&bytes);
     }
 }
 
-/// For fuzz/: a new server for each input.
+/// For fuzz/: a new server for each input. Some have many clients that wait already.
 pub fn fuzz_fresh(data: &[u8]) {
+    let Some((&mode, data)) = data.split_first() else {
+        return;
+    };
+    if mode & 7 == 7 {
+        return fuzz_stream(data);
+    }
     let mut memory = vec![0; 3000];
     let mut server = Server::new(config(), &mut memory, 0);
+    if mode & 7 == 6 {
+        let mut io = Recorder::new(1);
+        for n in 0..u16::from(mode) * 2 {
+            let query = Msg::query(n, &format!("n{}.example.com", n / 3), A).encode();
+            let client = Client {
+                address: [192, 168, 10, (n / 30) as u8].into(),
+                port: n,
+                asked: std::net::Ipv4Addr::UNSPECIFIED,
+                tcp: false,
+                origin: Origin::Lan,
+            };
+            server.receive_query(0, client, &query, &mut io);
+        }
+        for (to, m) in io.sent.drain(..) {
+            if let Destination::Client(_) = to {
+                assert_eq!(m[3] & 15, SERVFAIL as u8);
+            }
+        }
+    }
     fuzz(&mut server, &mut 0, data);
 }
 
 /// For fuzz/, to start from.
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut rng = Rng(0x5eed);
-    (0..100).map(|_| input(&mut rng)).collect()
+    (0..100)
+        .map(|n| [vec![n * 2 + 1 + n % 2], input(&mut rng)].concat())
+        .collect()
 }

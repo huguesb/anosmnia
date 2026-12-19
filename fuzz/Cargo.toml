@@ -51,6 +51,20 @@ test = false
 doc = false
 
 [[bin]]
+name = "rules"
+path = "fuzz_targets/rules.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "shape"
+path = "fuzz_targets/shape.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
 name = "firewall"
 path = "fuzz_targets/firewall.rs"
 required-features = ["fuzz"]

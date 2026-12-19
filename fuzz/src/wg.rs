@@ -147,7 +147,9 @@ fn attack(i: &mut Input) {
                         .extract_if(.., |p| *p != inner || !a.under_way.contains(p))
                     {
                         assert_eq!(p[12..14], own.address.octets()[..2], "a foreign address");
-                        assert!(inner.starts_with(&p));
+                        // The padding counts if the length says so.
+                        let zeros = std::iter::repeat_n(&0, 15);
+                        assert!(p.iter().zip(inner.iter().chain(zeros)).all(|(a, b)| a == b));
                     }
                 }
             }

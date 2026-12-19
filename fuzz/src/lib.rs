@@ -13,6 +13,8 @@ mod firewall;
 mod input;
 mod packets;
 mod router;
+mod rules;
+mod shape;
 mod tcp;
 mod tls;
 mod wg;
@@ -35,6 +37,8 @@ pub const TARGETS: &[Target] = targets! {
     "wire" wire::run, wire::seeds;
     "firewall" firewall::run, firewall::seeds;
     "router" router::run, router::seeds;
+    "rules" rules::run, rules::seeds;
+    "shape" shape::run, shape::seeds;
     "wg" wg::run, wg::seeds;
     "dhcp_client" dhcp::client, dhcp::client_seeds;
     "dhcp_server" dhcp::server, dhcp::server_seeds;
