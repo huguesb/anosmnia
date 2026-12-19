@@ -1,6 +1,6 @@
 # Installing on a router
 
-Status: carried out once, on 2026-12-19, on the test router on serial line b, with a small test system in slot A. OpenWrt 25.12.6 was freshly installed there. Any other router needs the owner's approval first, and the open points at the end settled.
+Status: carried out once, on 2026-12-19, on the test router on serial line b, with a small test system in slot A. OpenWrt 25.12.6 was freshly installed there. `tools/test-storage` tests updates, rollback, damaged images, rescue and resets during writes on that router. Any other router needs the owner's approval first, and the open points at the end settled.
 
 Block numbers count 512-byte blocks from the start of the eMMC. They hold for OpenWrt's official image; check each router before relying on them.
 
@@ -81,7 +81,7 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 
 The loader never writes outside partition 3. The boot script writes nothing. A request for rescue is passed in memory.
 
-Do not use `mmc write` in U-Boot 2026.10 as it is: it sometimes fails, in our test for 55 of 95 writes of 1 MiB and 18 of 20 of 4 MiB, because U-Boot leaves the controller on the wrong clock edge (erratum FE-2946959). If it must be used, enter `mw.l 0xf1018454 2` first and read back the result. With that, none of the same writes failed.
+Do not use `mmc write` in U-Boot 2026.10 as it is: it sometimes fails, in our test for 55 of 95 writes of 1 MiB and 18 of 20 of 4 MiB, because U-Boot leaves the controller on the wrong clock edge (erratum FE-2946959). If it must be used, enter `mw.l 0xf1018454 2` first and read back the result. With that, none of the same writes failed. A fix in U-Boot belongs in `drivers/mmc/mv_sdhci.c`, which never sets this register. Linux clears bits 0 and 2 for this card's mode, and so does our driver.
 
 ## Back to OpenWrt
 
