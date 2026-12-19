@@ -1,0 +1,121 @@
+#!/usr/bin/env python3
+"""Check the whole tree, fastest checks first, and keep track of the time taken.
+
+  tools/check            formatting, lints, host tests, builds, short QEMU tests
+  tools/check --full     also the long QEMU tests: timing, updates, two routers
+  tools/check --router a|b   also the kernel tests on a real router
+  tools/check --times    show how long each step usually takes
+
+Stops at the first group that fails. Output of a step is in target/check/. Every
+time is added to ~/.local/state/omnia/devloop.tsv, and a step that takes much
+longer than usual is pointed out: the edit and test cycle must stay fast.
+"""
+import argparse
+import concurrent.futures
+import json
+import os
+import statistics
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = f"{ROOT}/target/check"
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+TIMES = f"{STATE}/omnia/devloop.tsv"
+ARM = ["--release", "--target", "armv7a-none-eabi"]
+STRICT = ["--", "-D", "warnings"]
+
+
+def host_packages():
+    """Everything except programs that only exist for the router's CPU."""
+    listing = subprocess.run(["cargo", "metadata", "--no-deps", "--offline", "--format-version", "1"],
+                             cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    names = []
+    for p in json.loads(listing)["packages"]:
+        place = os.path.relpath(p["manifest_path"], ROOT).split("/")
+        if place[0] in ("crates", "host") and p["name"] != "abi":
+            names += ["-p", p["name"]]
+    return names
+
+
+def history():
+    times = {}
+    if os.path.exists(TIMES):
+        with open(TIMES) as f:
+            for line in f:
+                _, _, step, seconds, result = line.rstrip("\n").split("\t")
+                if result == "ok":
+                    times.setdefault(step, []).append(float(seconds))
+    return times
+
+
+def step(name, command, env=None):
+    log = f"{OUT}/{name.replace(' ', '-')}.log"
+    start = time.monotonic()
+    with open(log, "w") as f:
+        done = subprocess.run(command, cwd=ROOT, stdout=f, stderr=f, env={**os.environ, **(env or {})})
+    return name, time.monotonic() - start, done.returncode == 0, log
+
+
+def group(steps, usual, commit):
+    """Run steps at the same time; true if all succeed."""
+    good = True
+    with concurrent.futures.ThreadPoolExecutor(len(steps)) as pool:
+        for job in concurrent.futures.as_completed([pool.submit(step, *s) for s in steps]):
+            name, seconds, ok, log = job.result()
+            good &= ok
+            note = ""
+            if len(usual.get(name, [])) >= 3:
+                normal = statistics.median(usual[name][-20:])
+                if ok and seconds > 1.5 * normal + 1:
+                    note = f"  SLOW: usually {normal:.1f} s"
+            print(f"{'ok    ' if ok else 'FAILED'} {seconds:6.1f} s  {name}{note}", flush=True)
+            if not ok:
+                with open(log) as f:
+                    print("".join(f.readlines()[-25:]), f"\n(all of it: {log})", sep="")
+            os.makedirs(os.path.dirname(TIMES), exist_ok=True)
+            with open(TIMES, "a") as f:
+                f.write(f"{int(time.time())}\t{commit}\t{name}\t{seconds:.1f}\t{'ok' if ok else 'failed'}\n")
+    return good
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("--full", action="store_true")
+    parser.add_argument("--router", choices=["a", "b"])
+    parser.add_argument("--times", action="store_true")
+    args = parser.parse_args()
+    usual = history()
+    if args.times:
+        for name, t in sorted(usual.items(), key=lambda i: -statistics.median(i[1][-20:])):
+            print(f"{statistics.median(t[-20:]):7.1f} s  last {t[-1]:6.1f} s  best {min(t):6.1f} s  {len(t):4} runs  {name}")
+        return
+    os.makedirs(OUT, exist_ok=True)
+    commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
+    host = host_packages()
+    services = {"SERVICE_DIR": f"{ROOT}/target/services"}
+    groups = [
+        [("format", ["cargo", "fmt", "--all", "--", "--check"])],
+        [("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT])],
+        [("host tests", ["cargo", "test", *host, "--no-fail-fast"])],
+        [("build omnia", ["tools/build", "omnia"])],
+        [("lint kernel omnia", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "omnia", *STRICT], services)],
+        [("build virt", ["tools/build", "virt"])],
+        [("lint kernel virt", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "virt", *STRICT], services)],
+        [("kernel tests, short", ["tools/test-kernel", "--short"])],
+    ]
+    if args.full:
+        groups += [[("kernel tests, long", ["tools/test-kernel", "--long"])],
+                   [("two routers", ["tools/test-router"])],
+                   [("loader and updates", ["tools/test-loader"])]]
+    if args.router:
+        groups.append([(f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router])])
+    start = time.monotonic()
+    good = all(group(g, usual, commit) for g in groups)
+    print(f"{'all good' if good else 'FAILED'} after {time.monotonic() - start:.1f} s")
+    sys.exit(not good)
+
+
+if __name__ == "__main__":
+    main()
