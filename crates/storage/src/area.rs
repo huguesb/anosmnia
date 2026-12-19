@@ -79,6 +79,14 @@ impl<'m> Stored<'m> {
         Ok(())
     }
 
+    /// Write the same again.
+    #[cfg(feature = "fetch")]
+    pub fn repeat(&mut self) {
+        if self.state == State::Stored && self.len.is_some() {
+            (self.state, self.earliest) = (State::Due, 0);
+        }
+    }
+
     pub fn is_writing(&self) -> bool {
         self.state == State::Writing
     }

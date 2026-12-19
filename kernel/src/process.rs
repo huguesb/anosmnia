@@ -594,6 +594,9 @@ impl Kernel {
                 self.keeper
                     .restart(format_args!("requested on the console"));
             }
+            if line == "cut" {
+                platform::reset(); // as sudden as a loss of power
+            }
             let name = line.strip_prefix("stop ");
             let found = |p: &&mut Process| Some(p.service.name) == name;
             if let Some(p) = self.processes.iter_mut().find(found) {

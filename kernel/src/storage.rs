@@ -300,7 +300,14 @@ mod test {
         steps: u32,
         spent: u64,
         longest: u64,
+        /// Store the config again and again.
+        repeat: bool,
+        /// When it was stored last.
+        stored_at: Option<u64>,
     }
+
+    /// Whoever waits for a config to be stored must have time to see it.
+    const REPEAT_US: u64 = 3_000;
 
     /// Take "trial=SECONDS" and "healthy=SECONDS" from the kernel command line.
     pub fn configure(command_line: &str) {
@@ -319,6 +326,7 @@ mod test {
     impl Keeper {
         /// "update BLOCK": install the image that begins there. "confirm": keep
         /// this system. "keep": store the config of the image. "storage": print the state.
+        /// "repeat": from now on, store the config again and again.
         pub fn command(&mut self, line: &str) {
             let Some(storage) = &mut self.storage else {
                 return;
@@ -340,6 +348,7 @@ mod test {
                     log!("keep: {result:?}");
                 }
                 ("confirm", _) => log!("confirm: {:?}", storage.confirm()),
+                ("repeat", _) => self.test.repeat = true,
                 ("storage", _) => {
                     log!("last start: {}", self.previous);
                     log!("{:?}, trial {}", storage.status(), storage.on_trial());
@@ -357,6 +366,13 @@ mod test {
             }
             let update = storage.update();
             let test = &mut self.test;
+            if test.repeat {
+                if storage.progress(Area::Config) != Progress::Stored {
+                    test.stored_at = None;
+                } else if now - *test.stored_at.get_or_insert(now) >= REPEAT_US {
+                    storage.repeat(Area::Config);
+                }
+            }
             if matches!(update, Update::Receiving(..) | Update::Checking) {
                 let took = platform::now_us() - now;
                 test.steps += 1;

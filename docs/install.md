@@ -114,6 +114,5 @@ source 0x1800000
 
 ## Open points
 
-- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. Neither QEMU nor a reset can show whether that works: a reset leaves the card powered.
-- The kernel has no storage code yet. It cannot install or confirm an update, or report that it is healthy.
+- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. Neither QEMU nor a reset can show whether that works: a reset leaves the card powered. `tools/test-storage b --unit-file FILE power` tests it with someone who pulls the plug when asked; not done yet.
 - Router a. Nothing has been tested there.

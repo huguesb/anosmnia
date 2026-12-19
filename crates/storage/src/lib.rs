@@ -252,6 +252,16 @@ impl<'m, D: StepDev> Storage<'m, D> {
         area.replace(data)
     }
 
+    /// Stores an area again as it is, for tests.
+    #[cfg(feature = "fetch")]
+    pub fn repeat(&mut self, area: Area) {
+        if self.writable
+            && let Some(area) = self.areas.get_mut(area as usize)
+        {
+            area.repeat();
+        }
+    }
+
     fn check_writable(&self) -> Result<(), Refusal> {
         self.writable.then_some(()).ok_or(Refusal::ReadOnly)
     }

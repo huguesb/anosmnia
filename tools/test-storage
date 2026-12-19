@@ -20,6 +20,9 @@ They do not write to SPI flash.
   k-admin     omniactl changes the config and installs an update
   k-big       the kernel installs an image that fills a slot, while pings show
               whether that delays packets; borrows the lab's interface
+  power       someone pulls the plug when asked, --cuts times, while the kernel
+              stores configs and installs updates; run it alone. With --simulate,
+              sudden resets take the place of the cuts. Leaves the router running
   resets      resets at random times, most of them during writes, for N minutes
               (default 3; at most a few hundred ms after the system starts)
 
@@ -41,6 +44,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 import limit
+import powercuts
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 source = importlib.machinery.SourceFileLoader("hwboot", f"{ROOT}/tools/hwboot")
@@ -560,8 +564,11 @@ def main():
     parser.add_argument("cases", nargs="*", metavar="CASE")
     parser.add_argument("--unit-file", required=True)
     parser.add_argument("--minutes", type=float, default=3)
+    parser.add_argument("--cuts", type=int, default=25)
+    parser.add_argument("--simulate", action="store_true")
     args = parser.parse_args()
-    unknown = set(args.cases) - set(CASES)
+    power = args.cases == ["power"]
+    unknown = set() if power else set(args.cases) - set(CASES)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
     names = args.cases or list(CASES)
@@ -580,6 +587,8 @@ def main():
         files["kernel"] = images.sign(images.kernel, "0.1.0")
     if "big" in names or "k-big" in names:
         files["big"] = images.test_system("6.0.0", size=BIG)
+    if power:
+        files = {"state": images.state, "k-one": images.sign(images.writer, "1.0.0")}
     if any(n.startswith("k-") for n in names):
         files["k-one"] = images.sign(images.writer, "1.0.0")
         files["k-two"] = images.sign(images.writer, "2.0.0")
@@ -590,6 +599,8 @@ def main():
     start = time.monotonic()
     router.load(files, images.loader)
     print(f"loading took {time.monotonic() - start:.1f} s", flush=True)
+    if power:
+        return powercuts.PowerCuts(router, images, sys.modules[__name__], args.simulate).run(args.cuts)
     for name in names:
         start = time.monotonic()
         try:
