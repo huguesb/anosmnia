@@ -106,6 +106,12 @@ class PowerCuts:
         self.log.write(self.con.poll())
         self.log.flush()
 
+    def mark(self):
+        """Forget earlier output, but never a restart that is still to be noticed."""
+        self.poll()
+        if self.con.seen.count(RESET) <= self.con.seen.count(PLANNED):
+            self.con.seen = b""
+
     def seen(self):
         return self.con.seen.decode(errors="replace").replace("\r", "")
 
@@ -140,6 +146,7 @@ class PowerCuts:
         if resets > 1:
             self.remark(f"it started {resets} times before it ran")
         self.up_since, self.down_since = time.monotonic(), None
+        self.con.seen = b""  # this restart has been noticed
 
     def remark(self, text):
         self.remarks.append(f"cut {self.count}: {text}")
@@ -154,7 +161,7 @@ class PowerCuts:
         lines = []
         reader = threading.Thread(target=lambda: lines.extend(tool.stdout), daemon=True)
         reader.start()
-        self.con.mark()
+        self.mark()
         began, failed_at = time.monotonic(), None
         while True:
             try:
@@ -380,8 +387,13 @@ class PowerCuts:
             self.con.seen = self.con.seen[len(self.before_cut()):]
             if not self.con.seen:
                 print("    the router is gone: put the plug back now", flush=True)
+            hint = time.monotonic() + 60
             while RESET not in self.con.seen:
                 self.poll()
+                if time.monotonic() > hint:
+                    self.check(not self.simulate, "it does not start again")
+                    print("    still nothing on the console. If the router has power, pull the plug and put it back", flush=True)
+                    hint += 60
                 time.sleep(0.05)
             print("    it has power again; leave it alone until you are asked", flush=True)
             self.wait_until_up()
