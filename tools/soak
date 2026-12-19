@@ -94,6 +94,9 @@ RECOVERY = 150  # seconds that everything may take to work again
 RESTARTS = 18  # times less often than the rest
 # Must stay zero in every job, whatever happens.
 WRONG = "tcp_bad", "udp_bad", "udp_repeated", "checksum_errors"
+# Until the random numbers are ready, the tunnel service cannot answer the kernel, which
+# asks for a handshake again and again when there is traffic for the other site.
+EXPECTED = re.compile(r"last start:|^\[ +\d\.\d+\] queue 0: full, refused")
 COMPLAINTS = re.compile(r"PANIC|FAULT|DAMAGED|stuck|failed|refused|no CPU time|lines dropped")
 # A dropped packet of this kind means that a table is full.
 FULL = "dropped: table full", "dropped: zone limit", "dropped: source limit"
@@ -682,7 +685,7 @@ class Soak:
         new = lines[lines.index(last) + 1:] if last in lines else lines
         self.logs[site] = lines[-1] if lines else None
         append(f"{self.out}/{site}-log.txt", "".join(f"{line}\n" for line in new))
-        bad = [line for line in new if COMPLAINTS.search(line) and "last start:" not in line]
+        bad = [line for line in new if COMPLAINTS.search(line) and not EXPECTED.search(line)]
         if bad:
             raise Fault(f"{site}: in the log: {bad[:5]}")
 
