@@ -29,6 +29,9 @@ their own router and the other site's, and addresses on LAN and WAN are renewed 
 time. In turn come: a config that is kept, one that locks the administrator out, new WAN
 addresses, an outage of the hub, an update to the other version, a restart, and power cuts.
 
+It gets a hundred times the CPU weight of other programs, and records how busy the machine
+is. If its hosts still could not run for a second, a silence then is not blamed on a router.
+
 It is a fault if, apart from a disturbance and the time to recover from it, something
 gets no answer for more than 10 seconds or a connection breaks; and at any time if a byte
 is wrong, a packet comes twice, a router lets something out that it must not, restarts by
@@ -83,6 +86,7 @@ SITES = "a", "b"
 PORT = 5300
 VERSIONS = "1.0.0", "1.1.0"
 SAMPLE = 60  # seconds
+STALL = 1  # seconds without CPU time for a host of the test, after which it cannot blame a router
 CAPTURES = 120  # seconds between looks at what the routers have sent to the WAN
 SILENT = 10  # seconds without an answer that are a fault
 RECOVERY = 150  # seconds that everything may take to work again
@@ -150,6 +154,14 @@ def hwboot():
 def slept():
     """How long this machine has been suspended since it started."""
     return time.clock_gettime(time.CLOCK_BOOTTIME) - time.monotonic()
+
+
+def cpu_waits():
+    """For how many seconds something in our control group has waited for a CPU."""
+    with open("/proc/self/cgroup") as f:
+        group = f.read().strip().split("::")[1]
+    with open(f"/sys/fs/cgroup{group}/cpu.pressure") as f:
+        return int(re.match(r"some .*total=(\d+)", f.readline())[1]) / 1e6
 
 
 # --- Preparation ---
@@ -271,6 +283,7 @@ class Node:
     def __init__(self, name, jobs, errors):
         self.name, self.jobs, self.heard = name, {}, time.monotonic()
         self.answers, self.changed, self.last = {}, threading.Condition(), 0
+        self.worst, self.stalled = 0, float("-inf")  # the longest stall since the last sample; when there was a bad one
         self.process = subprocess.Popen(
             [*test.LAB, "exec", name, sys.executable, "-B", f"{ROOT}/tools/lab/steady.py", json.dumps(jobs)],
             text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errors)
@@ -281,6 +294,9 @@ class Node:
             line = json.loads(line)
             with self.changed:
                 if "jobs" in line:
+                    if line["stall"] > STALL:
+                        self.stalled = time.monotonic()
+                    self.worst = max(self.worst, line["stall"])
                     self.jobs, self.heard = line["jobs"], time.monotonic()
                 else:
                     self.answers[line["id"]] = line
@@ -342,6 +358,7 @@ class Soak:
         self.book, self.out, self.rounds = load(name), folder(name), rounds
         self.bench, self.routers = self.book["bench"], self.book["routers"]
         self.nodes, self.held, self.boots, self.logs, self.leases = {}, None, {}, {}, {}
+        self.excused, self.waited = 0, (cpu_waits(), time.monotonic())
         self.base = self.book["jobs"]
         self.start, self.before = time.monotonic(), self.book["ran"]
         self.next_sample = self.next_captures = 0
@@ -554,6 +571,11 @@ class Soak:
                 self.asleep, self.boots = slept(), dict.fromkeys(SITES)
                 self.settle()
                 broken, missing = self.broken(), self.missing()
+            if self.stalled() > self.excused:
+                self.say("this machine had no CPU time for the test, so what was silent or broke does not count")
+                self.book["stalls"] = self.book.get("stalls", 0) + 1
+                self.settle()
+                self.excused, broken, missing = time.monotonic(), self.broken(), self.missing()
             self.look(SILENT)
             if self.broken() != broken:
                 raise Fault(f"connections broke: {self.broken()}, before: {broken}")
@@ -568,6 +590,20 @@ class Soak:
         for name, n in self.missing().items():
             self.book["quiet"][name] = self.book["quiet"].get(name, 0) + n - missing.get(name, 0)
 
+    def stalled(self):
+        """When a host of the test last got no CPU time."""
+        return max(node.stalled for node in self.nodes.values())
+
+    def machine(self):
+        """How busy this machine was since the last time, and how long the test had to wait for it."""
+        waited, now = cpu_waits(), time.monotonic()
+        share = (waited - self.waited[0]) / (now - self.waited[1])
+        self.waited = waited, now
+        worst = max(node.worst for node in self.nodes.values())
+        for node in self.nodes.values():
+            node.worst = 0
+        return {"load": round(os.getloadavg()[0], 1), "waited": round(share, 3), "stall": worst}
+
     def status(self, site):
         """One failure may be bad luck."""
         for _ in range(2):
@@ -578,7 +614,7 @@ class Soak:
         raise Fault(f"{site}: no status: {out.strip()}")
 
     def sample(self):
-        line = {"t": round(time.time())}
+        line = {"t": round(time.time()), "machine": self.machine()}
         for s in SITES:
             asked = time.time()
             now = self.status(s)
@@ -862,6 +898,8 @@ def run(name, rounds=None):
             # What is not a Fault is about this test or this machine.
             kind = "" if isinstance(e, Fault) else f"the test itself failed: {type(e).__name__}: "
             soak.book["fault"] = f"{kind}{e}"
+            if soak.nodes and soak.stalled() > time.monotonic() - 60:
+                soak.book["fault"] += " (this machine gave the test no CPU time in the minute before: perhaps not the router)"
             soak.say(f"FAULT during {soak.book['now']!r}: {soak.book['fault']}")
             soak.evidence()
             soak.save()
@@ -920,6 +958,8 @@ def start(args):
     with contextlib.suppress(FileNotFoundError):
         os.unlink(f"{out}/output.txt")
     sh("systemd-run", "--user", f"--unit={name}", f"--description=Omnia routers, long run in {out}",
+       # Beside the other groups, not among them: so the weight counts against all that you run.
+       "-p", "Slice=-.slice", "-p", "CPUWeight=10000",
        "-p", "KillMode=mixed", "-p", "TimeoutStopSec=120", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0",
        "-p", f"StandardOutput=append:{out}/output.txt", "-p", f"StandardError=append:{out}/output.txt",
        "-p", f"ExecStopPost={program} clean --name {args.name}",
@@ -961,6 +1001,10 @@ def status(args):
         lines = [json.loads(line) for line in f]
     for s in SITES if lines else ():
         trends(s, [(x["t"], x[s]) for x in lines])
+    if busy := [x["machine"] for x in lines if "machine" in x]:
+        print(f"\nthis machine: load {statistics.median(m['load'] for m in busy)}, at most {max(m['load'] for m in busy)}; the test waited for a "
+              f"CPU in {100 * statistics.mean(m['waited'] for m in busy):.1f} % of the time, its hosts for {max(m['stall'] for m in busy)} s at most, "
+              f"and {book.get('stalls', 0)} times for so long that it did not count")
     if test.sh("loginctl", "show-user", "-P", "Linger", str(os.getuid())).stdout.strip() != "yes":
         print("\nit ends when you log out: loginctl enable-linger prevents that")
 

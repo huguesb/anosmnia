@@ -13,7 +13,8 @@ questions that must be answered, and commands. See tools/soak.
 Questions are asked every 5 seconds, or as often as EVERY says.
 
 Every second, a line of JSON on the output says what each job has counted since the
-start. A line {"id", "run": [...], "timeout"} on the input runs a command, and
+start, and "stall", the longest time since the line before that this program did not
+run when it should have. A line {"id", "run": [...], "timeout"} on the input runs a command, and
 {"id", "try": {"kind", "to", ...}} one question. The answer has the same id. This
 program ends when its input does.
 """
@@ -218,6 +219,27 @@ def checksum_errors():
     return total
 
 
+class Pulse:
+    """Notices when this machine does not let the program run."""
+
+    def __init__(self):
+        self.last, self.worst = time.monotonic(), 0
+        threading.Thread(target=self.beat, daemon=True).start()
+
+    def beat(self):
+        while True:
+            time.sleep(0.05)
+            now = time.monotonic()
+            self.worst = max(self.worst, now - self.last - 0.05)
+            self.last = now
+
+    def stall(self):
+        # The beat itself may still be waiting for its turn.
+        worst = max(self.worst, time.monotonic() - self.last - 0.05)
+        self.worst = 0
+        return round(worst, 2)
+
+
 class Server:
     def __init__(self, port):
         self.checksums = checksum_errors()
@@ -272,8 +294,9 @@ def main():
             say({"id": order["id"], "code": None, "out": f"no end after {order['timeout']} s"})
 
     def report():
+        pulse = Pulse()
         while True:
-            say({"jobs": {name: job.report() for name, job in jobs.items()}})
+            say({"jobs": {name: job.report() for name, job in jobs.items()}, "stall": pulse.stall()})
             time.sleep(1)
 
     for job in json.loads(sys.argv[1]):
