@@ -410,13 +410,17 @@ struct DiskLoader<'a>(&'a mut Disk);
 impl DiskLoader<'_> {
     fn state(&mut self) -> Option<BootState> {
         let mut out = [0; BLOCK];
-        BootState::decode(Record::open(self.0, STATE).read(self.0, &mut out).ok()??)
+        BootState::decode(
+            Record::open(self.0, STATE, BootState::SIZE)
+                .read(self.0, &mut out)
+                .ok()??,
+        )
     }
 }
 
 impl Loader for DiskLoader<'_> {
     fn save(&mut self, state: &BootState) -> bool {
-        let mut record = Record::open(self.0, STATE);
+        let mut record = Record::open(self.0, STATE, BootState::SIZE);
         record.write(self.0, &state.encode()).is_ok()
     }
 

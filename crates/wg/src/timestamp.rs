@@ -17,6 +17,10 @@ const MARGIN_S: u64 = 600;
 /// TAI64 label of 1970, plus the ten seconds TAI was ahead then.
 const TAI64_EPOCH: u64 = (1 << 62) + 10;
 
+/// No clock gets this far (the year 2242). A mark beyond it is not ours, and close to
+/// the largest number there would be no timestamps left.
+pub const MARK_LIMIT_S: u64 = 1 << 33;
+
 pub struct Timestamps {
     base_s: u64,
     started: u64,
@@ -26,7 +30,8 @@ pub struct Timestamps {
 }
 
 impl Timestamps {
-    /// `mark_s` is the stored mark, or for a new device any past date.
+    /// `mark_s` is the stored mark, below [`MARK_LIMIT_S`], or for a new device any
+    /// past date.
     pub fn new(now_ms: u64, mark_s: u64) -> Self {
         Self {
             base_s: mark_s,

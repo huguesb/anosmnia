@@ -159,7 +159,11 @@ impl Stored {
 /// The latest contents of a region, and the way to replace them.
 pub struct Record {
     region: Region,
+    /// Longer contents than this are not ours.
+    most: usize,
     current: Option<Stored>,
+    /// The next write gets the number after this one.
+    last: u64,
     outdated: bool,
     writing: Option<Writing>,
 }
@@ -188,34 +192,59 @@ enum Next {
     Finish,
 }
 
+/// Whether number `a` was given out after `b`. They wrap around, so that there is
+/// always a next one, whatever is on the disk.
+fn is_after(a: u64, b: u64) -> bool {
+    a.wrapping_sub(b).cast_signed() > 0
+}
+
 impl Record {
-    /// Looks for the newest valid copy. A copy that cannot be read, after some
-    /// attempts, counts as damaged, so that one bad half never hides the other.
-    pub fn open<D: BlockDev>(dev: &mut D, region: Region) -> Self {
-        let mut record = Self {
+    fn empty(region: Region, most: usize) -> Self {
+        Self {
             region,
+            most,
             current: None,
+            last: 0,
             outdated: false,
             writing: None,
-        };
+        }
+    }
+
+    /// Looks for the newest valid copy with at most `most` bytes. A copy that
+    /// cannot be read, after some attempts, counts as damaged, so that one bad half
+    /// never hides the other. The same goes for a longer copy, whose data is not even
+    /// read: a damaged length must not cost seconds.
+    pub fn open<D: BlockDev>(dev: &mut D, region: Region, most: usize) -> Self {
+        let mut record = Self::empty(region, most);
         let found = [Half::First, Half::Second].map(|half| record.look(dev, half));
-        let sequence = |s: &Stored| s.sequence;
         for half in &found {
             if let Found::Valid(stored) = half
-                && Some(stored.sequence) > record.current.as_ref().map(sequence)
+                && (record.current).is_none_or(|c| is_after(stored.sequence, c.sequence))
             {
                 record.current = Some(*stored);
             }
         }
-        // A write that was cut off leaves the header of a copy that is older still.
-        let newer = |found: &Found| match found {
-            Found::Damaged(number) => *number >= record.current.as_ref().map(sequence),
-            _ => false,
-        };
-        record.outdated = record.current.is_some()
-            && found
-                .iter()
-                .any(|f| newer(f) || matches!(f, Found::Damaged(None)));
+        for half in &found {
+            let number = match *half {
+                Found::Damaged(number) => number,
+                // After the first write, both have contents. A card may return zeros
+                // for what it has lost.
+                Found::Blank if record.current.is_some_and(|c| c.sequence != 1) => None,
+                Found::Blank | Found::Valid(_) => continue,
+            };
+            if let Some(current) = &record.current {
+                // A write that was cut off leaves the header of a copy that is older
+                // still.
+                record.outdated |= number.is_none_or(|n| !is_after(current.sequence, n));
+            } else if let Some(n) = number.filter(|n| is_after(*n, record.last)) {
+                // If it can be read again one day, it must not count as newer than
+                // what is written now.
+                record.last = n;
+            }
+        }
+        if let Some(current) = &record.current {
+            record.last = current.sequence;
+        }
         record
     }
 
@@ -227,13 +256,8 @@ impl Record {
 
     /// How many of the two copies are valid, or `None` if nothing was ever written
     /// here: both headers can be read and are zero.
-    pub fn copies<D: BlockDev>(dev: &mut D, region: Region) -> Option<u8> {
-        let record = Self {
-            region,
-            current: None,
-            outdated: false,
-            writing: None,
-        };
+    pub fn copies<D: BlockDev>(dev: &mut D, region: Region, most: usize) -> Option<u8> {
+        let record = Self::empty(region, most);
         let found = [Half::First, Half::Second].map(|half| record.look(dev, half));
         if found.iter().all(|f| matches!(f, Found::Blank)) {
             return None;
@@ -245,7 +269,8 @@ impl Record {
     /// The most data one write can store.
     pub fn capacity(&self) -> usize {
         let blocks = usize::try_from(self.half_blocks()).unwrap_or(0);
-        blocks.saturating_sub(1).saturating_mul(BLOCK)
+        let room = blocks.saturating_sub(1).saturating_mul(BLOCK);
+        room.min(self.most)
     }
 
     /// The size of the current contents, or `None` if nothing valid is stored.
@@ -300,7 +325,7 @@ impl Record {
                 Some(Half::First) => Half::Second,
                 _ => Half::First,
             },
-            sequence: self.current.map_or(0, |s| s.sequence).saturating_add(1),
+            sequence: self.last.wrapping_add(1),
             len: u32::try_from(len).ok()?,
             hash: [0; 32],
         };
@@ -345,6 +370,7 @@ impl Record {
             }
             Next::Finish => {
                 self.current = Some(writing.new);
+                self.last = writing.new.sequence;
                 return None;
             }
         };

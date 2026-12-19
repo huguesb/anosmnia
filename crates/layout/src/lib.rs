@@ -76,14 +76,18 @@ pub struct Layout {
 }
 
 impl Layout {
-    /// The layout on the disk with this first block.
+    /// The layout on the disk with this first block: in the first partition that can
+    /// be ours.
     pub fn find(first: &Block) -> Option<Self> {
         let all = partitions(first)?;
-        Self::new(all.iter().find(|p| p.kind == KIND)?.region)
+        let ours = all.iter().filter(|p| p.kind == KIND);
+        ours.filter_map(|p| Self::new(p.region)).next()
     }
 
-    /// The layout in a given partition, if that is large enough.
+    /// The layout in a given partition, if that is large enough and does not contain
+    /// the partition table.
     pub fn new(partition: Region) -> Option<Self> {
+        (partition.first > 0).then_some(())?;
         let area = |from, blocks| {
             Some(Region {
                 first: partition.at(from, blocks)?,
@@ -156,5 +160,9 @@ mod tests {
         assert_eq!(Layout::find(&disk(&[(0x83, 512, BLOCKS)])), None);
         assert_eq!(Layout::find(&disk(&[(KIND, 512, BLOCKS - 1)])), None);
         assert_eq!(Layout::find(&disk(&[(KIND, u32::MAX, BLOCKS)])), None);
+        assert_eq!(Layout::find(&disk(&[(KIND, 0, BLOCKS)])), None);
+        // Another entry may be the right one.
+        let table = disk(&[(KIND, 0, 0), (KIND, 9, 9), (KIND, 512, BLOCKS)]);
+        assert_eq!(Layout::find(&table).unwrap().boot_state.first, 512);
     }
 }

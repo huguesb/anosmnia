@@ -89,7 +89,7 @@ impl Simulator {
     /// `document` is the stored config, `image` is in slot A.
     pub fn start(secret: [u8; 32], trust: Trust, document: &[u8], image: &[u8]) -> Self {
         let mut disk = Disk(vec![[0; BLOCK]; 500]);
-        Record::open(&mut disk, CONFIG)
+        Record::open(&mut disk, CONFIG, config::MAX_DOCUMENT)
             .write(&mut disk, document)
             .unwrap();
         let (header, payload) = image.split_first_chunk().unwrap();
@@ -162,7 +162,7 @@ impl Drop for Simulator {
 
 impl Loader for Shared {
     fn save(&mut self, state: &BootState) -> bool {
-        let mut record = Record::open(&mut self.disk, STATE);
+        let mut record = Record::open(&mut self.disk, STATE, BootState::SIZE);
         record.write(&mut self.disk, &state.encode()).is_ok()
     }
     fn check(&mut self, slot: Slot) -> Check {
@@ -176,13 +176,13 @@ impl Loader for Shared {
 impl Shared {
     fn state(&mut self) -> Option<BootState> {
         let mut out = [0; BLOCK];
-        let record = Record::open(&mut self.disk, STATE);
+        let record = Record::open(&mut self.disk, STATE, BootState::SIZE);
         BootState::decode(record.read(&mut self.disk, &mut out).ok()??)
     }
 
     fn document(&mut self) -> Vec<u8> {
         let mut out = vec![0; config::MAX_DOCUMENT];
-        let record = Record::open(&mut self.disk, CONFIG);
+        let record = Record::open(&mut self.disk, CONFIG, config::MAX_DOCUMENT);
         record
             .read(&mut self.disk, &mut out)
             .unwrap()
@@ -304,7 +304,7 @@ impl Router for Kernel {
     }
     fn store(&mut self, document: &[u8]) -> Result<(), Refusal> {
         let disk = &mut self.shared().disk;
-        Record::open(disk, CONFIG)
+        Record::open(disk, CONFIG, config::MAX_DOCUMENT)
             .write(disk, document)
             .map_err(|_| Refusal::Storage)
     }

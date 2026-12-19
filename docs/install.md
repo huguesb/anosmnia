@@ -127,6 +127,7 @@ source 0x1800000
 | `boot.scr` is damaged in step 4 | The same | Start OpenWrt at the prompt, as above |
 | The loader cannot read the eMMC, or hangs | Resets, at most 60 s apart | Start OpenWrt at the prompt |
 | The new system does not work | After 3 starts the other slot is tried. With one slot filled, the same image starts again and again | Start OpenWrt at the prompt. Fill both slots before a router leaves the bench |
+| Entry 3 of the partition table is lost or wrong | The loader restarts again and again, and does not ask for rescue: it cannot tell whether there is a good image | Serial console or rescue shell; write block 0 again |
 | Neither slot has a good image | Rescue shell; the router does not route | Someone on site, with the serial console |
 | The loader was built with the wrong public keys | It trusts no image, so rescue | Test the exact `loader.bin` from RAM first |
 | `loader.bin` is missing or cannot be read | Rescue shell, after three attempts | As above |

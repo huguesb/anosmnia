@@ -67,7 +67,7 @@ fn main(started: u32, _: usize) -> ! {
     let action = str::from_utf8(action).unwrap_or("").trim_ascii();
     println!("system {} in slot {slot:?}, trial {trial}", running.version);
     let mut buffer = [0; BootState::SIZE];
-    let record = Record::open(&mut disk, layout.boot_state);
+    let record = Record::open(&mut disk, layout.boot_state, BootState::SIZE);
     let stored = record.read(&mut disk, &mut buffer).expect("boot state");
     // The loader starts a system even if nothing valid is stored.
     let state = stored

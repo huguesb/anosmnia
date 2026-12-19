@@ -13,6 +13,7 @@ with host/mkdisk, signed with the keys of tools/test-keys. The cases:
   k-trial     the kernel ends the trial of an update that nobody confirms
   k-config    a confirmed config is stored, and damage to it is survived
   k-broken    the kernel runs without a disk, and with one that fails
+  k-damage    the kernel starts with whatever random damage to the disk has left
   k-cut       power is cut after every write of an update by the kernel
   confirm     an update is installed, confirmed, and stays after a restart
   emmc        the same on an emulated eMMC card with the router's driver
@@ -39,6 +40,7 @@ import base64
 import concurrent.futures
 import contextlib
 import hashlib
+import ipaddress
 import itertools
 import os
 import random
@@ -51,6 +53,7 @@ import sys
 import tempfile
 import threading
 import time
+import tomllib
 
 sys.dont_write_bytecode = True
 import limit
@@ -63,6 +66,8 @@ BLOCK = 512
 AREA = 262144
 STATE = AREA
 CONFIG = AREA + 4096
+TIME_MARK = AREA + 12288
+LEASES = AREA + 13312
 OLDER_CONFIG = AREA + 14336
 # Space behind all partitions, for updates.
 SPARE = 440000
@@ -444,6 +449,102 @@ def k_broken(t):
     return "routes without a disk and with a broken one"
 
 
+def k_damage(t, points):
+    """Random damage to everything that is read at the start, always with a new seed."""
+    signed = [t.images.sign(t.images.kernel, v) for v in ("1.0.0", "1.1.0")]
+    base = t.disk(*signed)
+    configs = [config_file(t, name, n) for n, name in ((1, "older"), (2, "newer"))]
+    pool = tomllib.loads(open(f"{t.dir}/config.toml").read())["dhcp"]
+    first, last = (int(ipaddress.ip_address(pool[k])) for k in ("first", "last"))
+    leases = b"\1" + b"".join(struct.pack(">IHIIB", a, 0x0200, a, 3600, 6) + b"h%05d" % (a % 100000)
+                              for a in range(first, last + 1))
+    # Where the two copies are, how far apart, and the contents.
+    areas = {"state": (STATE, 512, [peek(base, STATE + 1, 8)] * 2),
+             "mark": (TIME_MARK, 512, [struct.pack("<Q", 1_800_000_000 + n) for n in range(2)]),
+             "leases": (LEASES, 512, [leases] * 2),
+             "config": (CONFIG, 4096, configs), "older": (OLDER_CONFIG, 4096, configs)}
+    for first, step, contents in areas.values():
+        for i, data in enumerate(contents):
+            patch(base, first + i * step, record(i + 8, data))
+
+    def hurt(r, disk, block, data):
+        """Damage a copy. Returns whether it is still valid, with other contents."""
+        kind = r.randrange(6)
+        if kind == 0:
+            patch(disk, block, bytes(BLOCK))
+        elif kind == 1:
+            patch(disk, block, r.randbytes(130 * BLOCK))
+        elif kind == 2 and data:
+            bad = bytearray(data)
+            for _ in range(r.randrange(1, 40)):
+                bad[r.randrange(len(bad))] = r.randrange(256)
+            if data in configs:
+                bad = resign(bytes(bad[:-32]))
+            patch(disk, block, record(r.choice((10, 2**62, 2**64 - 1)), bytes(bad)))
+            return True
+        elif kind == 3 and data:  # a length that would take long to read
+            patch(disk, block, b"OREC" + struct.pack("<IQ", r.randrange(2**21), 9))
+        else:  # one bit of the hash or signature, or of the data
+            at = block * BLOCK + r.choice((r.randrange(16, 48) if data else r.randrange(BLOCK),
+                                           BLOCK + r.randrange(len(data or t.images.kernel))))
+            with open(disk, "r+b") as f:
+                f.seek(at)
+                old = f.read(1)[0]
+                f.seek(at)
+                f.write(bytes([old ^ 1 << r.randrange(8)]))
+        return False
+
+    def one(seed):
+        r = random.Random(seed)
+        name = f"damage-{seed}"
+        disk = copy(base, f"{t.dir}/{name}.disk")
+        slots = [s for s in "AB" if r.random() < 0.65 or hurt(r, disk, SLOTS[s], None)]
+        best, foreign = 0, False
+        for area, (first, step, contents) in areas.items():
+            for i, data in enumerate(contents):
+                intact = r.random() < 0.5
+                if not intact and hurt(r, disk, first + i * step, data):
+                    foreign |= area in ("config", "older")
+                elif intact and area in ("config", "older"):
+                    best = max(best, i + 1)
+        table = r.choice(["good"] * 8 + ["gone", "beyond"])
+        with open(disk, "r+b") as f:
+            f.seek(446 + 2 * 16 + 4)  # the third entry
+            if table == "gone":
+                f.write(bytes(1))
+            elif table == "beyond":
+                f.seek(4, os.SEEK_CUR)
+                f.write(struct.pack("<I", 2**31))
+        with boot_kernel(t, disk, name) as m:
+            if table != "good" or not slots:
+                why = {"gone": "no partition for us", "beyond": "the disk cannot be read", "good": "asking for rescue"}
+                log = m.wait(why[table] + "; restarting" if table != "good" else why[table])
+                check(starts(log) == "", f"{name}: started")
+                kept = "nothing to start"
+            else:
+                log = m.wait("packets are handled by" if foreign else "all is well")
+                if foreign:
+                    time.sleep(2)
+                    log = m.log()
+                check(starts(log) in slots, f"{name}: started {starts(log)}, good are {slots}")
+                config = re.search(r"config (?:stored|stored for older systems): router (\w+), ", log)
+                kept = config[1] if config else "no config"
+                wanted = ("no config", "older", "newer")[best]
+                check(foreign or kept == wanted, f"{name}: {kept} instead of {wanted}")
+            try:
+                healthy(log)
+            except Failed as e:
+                raise Failed(f"{name}: {e}") from None
+        os.unlink(disk)
+        os.unlink(f"{t.dir}/{name}")
+        return kept
+
+    seeds = [random.randrange(10**9) for _ in range(points or 60)]
+    with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() // 2)) as pool:
+        kept = list(pool.map(one, seeds))
+    return ", ".join(f"{kept.count(k)} times {k}" for k in sorted(set(kept)))
+
+
 def confirm(t, card=False):
     disk = t.disk(t.images.test_system("1.0.0"))
     update = t.images.test_system("2.0.0")
@@ -818,6 +919,7 @@ CASES = {
     "k-trial": k_trial,
     "k-config": k_config,
     "k-broken": k_broken,
+    "k-damage": None,
     "k-cut": None,
     "confirm": confirm,
     "emmc": lambda t: confirm(t, card=True),
@@ -836,7 +938,7 @@ CASES = {
 }
 
 
-LONG = ("hang", "slow", "cut", "cut-panic", "kill", "k-cut")
+LONG = ("hang", "slow", "cut", "cut-panic", "kill", "k-cut", "k-damage")
 
 
 def main():
@@ -852,6 +954,7 @@ def main():
         parser.error(f"unknown case: {', '.join(unknown)}")
     CASES["cut"] = lambda t: cut(t, "confirm", args.points)
     CASES["k-cut"] = lambda t: k_cut(t, args.points)
+    CASES["k-damage"] = lambda t: k_damage(t, args.points)
     CASES["cut-panic"] = lambda t: cut(t, "panic", args.points)
     os.makedirs(WORK, exist_ok=True)
     images = Images(not args.no_build)
@@ -868,7 +971,7 @@ def main():
 
     names = args.cases or [n for n in CASES if not (args.short and n in LONG)]
     # These use many processes.
-    alone = [n for n in names if n in ("cut", "cut-panic", "kill", "k-cut")]
+    alone = [n for n in names if n in ("cut", "cut-panic", "kill", "k-cut", "k-damage")]
     failed = 0
 
     def report(name, result):

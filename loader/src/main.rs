@@ -116,7 +116,7 @@ fn prepare(start: u64) -> Result<Machine, &'static str> {
     disk.read(0, &mut first)
         .map_err(|_| "the partition table cannot be read")?;
     let layout = Layout::find(&first).ok_or("the disk has no partition for us")?;
-    let state = Record::open(&mut disk, layout.boot_state);
+    let state = Record::open(&mut disk, layout.boot_state, BootState::SIZE);
     // SAFETY: free memory on both platforms, by their memory maps: the loader has
     // moved out of it, and `main` checked that the device tree is elsewhere.
     // Called once, so this is the only reference.

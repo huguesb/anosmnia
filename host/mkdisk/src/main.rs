@@ -182,12 +182,12 @@ fn build(options: &Options) -> Result<()> {
         fill(Slot::B, path)?;
         state.b = full;
     }
-    Record::open(&mut disk, layout.boot_state)
+    Record::open(&mut disk, layout.boot_state, BootState::SIZE)
         .write(&mut disk, &state.encode())
         .map_err(|e| format!("boot state: {e:?}"))?;
     if let Some(path) = &options.config {
         let document = first_config(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        Record::open(&mut disk, layout.config)
+        Record::open(&mut disk, layout.config, MAX_DOCUMENT)
             .write(&mut disk, &document)
             .map_err(|e| format!("config: {e:?}"))?;
     }
@@ -231,18 +231,18 @@ mod tests {
         assert_eq!((table[0].region, table[1].kind), (BOOT, 0));
         let layout = Layout::find(&first).unwrap();
 
-        let record = Record::open(&mut disk, layout.boot_state);
+        let record = Record::open(&mut disk, layout.boot_state, BootState::SIZE);
         let mut buffer = [0; BootState::SIZE];
         let state = record.read(&mut disk, &mut buffer).unwrap().unwrap();
         let state = BootState::decode(state).unwrap();
         assert_eq!((state.active, state.b), (Slot::A, SlotState::Empty));
 
         let mut document = vec![0; MAX_DOCUMENT];
-        let record = Record::open(&mut disk, layout.config);
+        let record = Record::open(&mut disk, layout.config, MAX_DOCUMENT);
         let document = record.read(&mut disk, &mut document).unwrap().unwrap();
         assert_eq!(Document::parse(document).unwrap().generation, 1);
         // The router makes its keys itself.
-        assert_eq!(Record::copies(&mut disk, layout.secrets), None);
+        assert_eq!(Record::copies(&mut disk, layout.secrets, BLOCK), None);
 
         let mut slot = [0; 3 * BLOCK];
         disk.read(layout.slot_a.first, &mut slot).unwrap();

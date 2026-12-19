@@ -106,7 +106,8 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
     let built = BUILD_TIME.parse().expect("build time");
     let stored = abi::saved(&mut [0; 8])
         .as_array()
-        .map(|b| u64::from_le_bytes(*b));
+        .map(|b| u64::from_le_bytes(*b))
+        .filter(|mark| *mark < wg::MARK_LIMIT_S);
     let timestamps = Timestamps::new(abi::now_ms(), stored.unwrap_or(0).max(built));
 
     let hub = config

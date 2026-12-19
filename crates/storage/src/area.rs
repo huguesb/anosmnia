@@ -37,14 +37,14 @@ pub(crate) struct Stored<'m> {
 
 impl<'m> Stored<'m> {
     pub fn open<D: BlockDev>(dev: &mut D, region: Region, memory: &'m mut [u8]) -> Self {
-        let mut record = Record::open(dev, region);
+        let mut record = Record::open(dev, region, memory.len());
         let mut read = record.read(dev, memory).map(|d| d.map(|d| d.len()));
         for _ in 1..ATTEMPTS {
             if read.is_ok() {
                 break;
             }
             // If this copy has become unreadable, there may be the other one.
-            record = Record::open(dev, region);
+            record = Record::open(dev, region, memory.len());
             read = record.read(dev, memory).map(|d| d.map(|d| d.len()));
         }
         let len = read.ok().flatten();

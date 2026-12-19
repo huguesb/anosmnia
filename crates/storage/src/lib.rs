@@ -234,7 +234,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.leases,
             layout.secrets,
         ];
-        let copies = Record::copies(&mut disk, layout.secrets);
+        let copies = Record::copies(&mut disk, layout.secrets, SECRETS_SIZE);
         let mut rest = memory;
         let areas = core::array::from_fn(|i| {
             let size = SIZES.get(i).copied().unwrap_or(0);

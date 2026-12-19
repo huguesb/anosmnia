@@ -57,6 +57,42 @@ fn hostile_binary_parts_never_panic() {
     assert!(accepted > 0); // some changes, such as a letter in a name, are harmless
 }
 
+/// Several changes at once, as after damage to the disk but with a correct hash. What
+/// is accepted can be written again.
+#[test]
+fn whatever_is_accepted_is_a_config() {
+    let good = document(&example());
+    let mut random = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        (random >> 16) as usize % n
+    };
+    let body = good.len() - EXAMPLE.len() - HASH;
+    let mut accepted = 0;
+    for _ in 0..5000 {
+        let mut bad = good.clone();
+        for _ in 0..=next(3) {
+            let at = next(body);
+            match next(4) {
+                0 => bad[at] = next(256) as u8,
+                1 => bad[at] ^= 1 << next(8),
+                2 => bad.copy_within(at..at + next(good.len() - at), next(at + 1)),
+                _ => bad.truncate(HEADER + HASH + next(good.len())),
+            }
+            bad.resize(good.len(), 0);
+        }
+        rehash(&mut bad);
+        if let Ok(document) = Document::parse(&bad) {
+            accepted += 1;
+            document.config.check().unwrap();
+            document.write_previous(&mut vec![0; MAX_DOCUMENT]).unwrap();
+        }
+    }
+    assert!(accepted > 0);
+}
+
 #[test]
 fn another_schema_is_named() {
     let mut bytes = document(&example());

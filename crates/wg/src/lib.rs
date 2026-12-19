@@ -81,7 +81,7 @@ pub use data::{
     SealError, Sealed, Sealing,
 };
 pub use noise::{PublicKey, Random, Secret, SecretKey};
-pub use timestamp::Timestamps;
+pub use timestamp::{MARK_LIMIT_S, Timestamps};
 
 /// More peers than this cannot be addressed: the low bits of a session index
 /// name the peer.

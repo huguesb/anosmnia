@@ -1,10 +1,14 @@
 use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ops::Range;
 use std::rc::Rc;
 
 use ed25519_dalek::SigningKey;
 use image::{Check, Loader, SlotState, Start, boot, platform, verify};
 
 use super::*;
+
+mod damage;
 
 const FIRST: usize = 512;
 
@@ -29,6 +33,28 @@ struct Model {
     flaky: Vec<u32>,
     writes: u32,
     requests: u32,
+    /// Only for the test of damage: the blocks that may be used, and what was in
+    /// those that were changed.
+    allowed: Option<Range<u32>>,
+    before: HashMap<usize, Block>,
+}
+
+impl Model {
+    fn read(&self, at: usize) -> Result<Block, ()> {
+        let own = |range: &Range<u32>| at == 0 || range.contains(&(at as u32));
+        assert!(self.allowed.as_ref().is_none_or(own), "read block {at}");
+        self.blocks.get(at).copied().ok_or(())
+    }
+
+    fn change(&mut self, at: usize, block: Block) -> Result<(), ()> {
+        let place = self.blocks.get_mut(at).ok_or(())?;
+        let before = core::mem::replace(place, block);
+        if let Some(range) = &self.allowed {
+            assert!(range.contains(&(at as u32)), "wrote block {at}");
+            self.before.entry(at).or_insert(before);
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -105,7 +131,10 @@ impl StepDev for Disk {
             Request::Read(at) => {
                 let at = at as usize;
                 let late = model.unflushed.iter().rfind(|(n, _)| *n == at);
-                *block = late.map_or(model.blocks[at], |(_, b)| *b);
+                match late {
+                    Some((_, late)) => *block = *late,
+                    None => *block = model.read(at)?,
+                }
             }
             Request::Write(at) => {
                 model.writes += 1;
@@ -113,7 +142,7 @@ impl StepDev for Disk {
             }
             Request::Flush => {
                 for (at, block) in core::mem::take(&mut model.unflushed) {
-                    model.blocks[at] = block;
+                    model.change(at, block)?;
                 }
             }
         }
@@ -128,7 +157,7 @@ impl BlockDev for Disk {
     fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), ()> {
         let model = self.0.borrow();
         for (at, block) in (first as usize..).zip(data.as_chunks_mut::<BLOCK>().0) {
-            *block = model.blocks[at];
+            *block = model.read(at)?;
         }
         Ok(())
     }
@@ -136,7 +165,7 @@ impl BlockDev for Disk {
     fn write(&mut self, first: u32, data: &[u8]) -> Result<(), ()> {
         let mut model = self.0.borrow_mut();
         for (at, block) in (first as usize..).zip(data.as_chunks::<BLOCK>().0) {
-            model.blocks[at] = *block;
+            model.change(at, *block)?;
         }
         Ok(())
     }
@@ -215,13 +244,14 @@ struct TestLoader(Disk, Layout);
 
 impl Loader for TestLoader {
     fn save(&mut self, state: &BootState) -> bool {
-        let mut record = store::Record::open(&mut self.0, self.1.boot_state);
+        let mut record = store::Record::open(&mut self.0, self.1.boot_state, BootState::SIZE);
         record.write(&mut self.0, &state.encode()).is_ok()
     }
 
     fn check(&mut self, slot: Slot) -> Check {
         match verify(&mut self.0, self.1.slot(slot), &trust()) {
             Ok(_) => Check::Good,
+            Err(image::Error::Device(())) => Check::Unreadable,
             Err(_) => Check::Bad,
         }
     }
@@ -229,18 +259,22 @@ impl Loader for TestLoader {
 
 /// What the loader starts, as the running system learns it.
 fn load(disk: &Disk) -> Started {
-    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
-    let mut disk = disk.clone();
-    let mut buffer = [0; BootState::SIZE];
-    let record = store::Record::open(&mut disk, layout.boot_state);
-    let state = record.read(&mut disk, &mut buffer).unwrap();
-    match boot(
-        state.and_then(BootState::decode),
-        &mut TestLoader(disk, layout),
-    ) {
+    match loader(disk) {
         Start::Image { slot, trial } => Started { slot, trial },
         other => panic!("{other:?}"),
     }
+}
+
+fn loader(disk: &Disk) -> Start {
+    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+    let mut disk = disk.clone();
+    let mut buffer = [0; BootState::SIZE];
+    let record = store::Record::open(&mut disk, layout.boot_state, BootState::SIZE);
+    let state = record.read(&mut disk, &mut buffer).unwrap_or(None);
+    boot(
+        state.and_then(BootState::decode),
+        &mut TestLoader(disk, layout),
+    )
 }
 
 /// Sends an update as fast as it is taken.
@@ -622,7 +656,10 @@ fn secrets_are_safe_before_they_are_used() {
             }
             run(&mut storage, &disk, &mut 0);
             assert_eq!(storage.secrets(), Secrets::Stored);
-            assert_eq!(Record::copies(&mut disk.clone(), region), Some(2));
+            assert_eq!(
+                Record::copies(&mut disk.clone(), region, SECRETS_SIZE),
+                Some(2)
+            );
             if complete {
                 assert!(used);
                 break;
@@ -646,7 +683,10 @@ fn secrets_that_exist_are_never_replaced() {
     let mut storage = open(&disk, Some(A));
     assert_eq!(storage.read(Area::Secrets), Some(&[5; SECRETS_SIZE][..]));
     run(&mut storage, &disk, &mut 0);
-    assert_eq!(Record::copies(&mut disk.clone(), region), Some(2));
+    assert_eq!(
+        Record::copies(&mut disk.clone(), region, SECRETS_SIZE),
+        Some(2)
+    );
 
     // Whatever cannot be read is left as it is.
     let refuses = || {

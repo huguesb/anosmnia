@@ -455,7 +455,7 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 
 Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).
 
-Records carry a sequence number and checksum. The highest valid one wins, so an interrupted write leaves the previous record intact. What cannot be read is tried three times before the older record is used, and the log says so. SPI NOR is not written after the one environment change in section 2.2.
+Records carry a sequence number and checksum. The newest valid one wins, so an interrupted write leaves the previous record intact. A record that claims to be longer than its contents can be counts as damaged and is not read. What cannot be read is tried three times before the older record is used, and the log says so. SPI NOR is not written after the one environment change in section 2.2.
 
 ### 10.2 Why a loader
 
