@@ -8,6 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use config::{Hash, Key, Label, Mac, Name, Net, Role};
 
+use crate::lan::BlockRefusal;
+
 /// A change of the preshared keys. It takes effect when a config names the key, or at
 /// once if the running one already does and the key was missing.
 pub enum PresharedChange<'a> {
@@ -143,6 +145,8 @@ pub enum Refusal {
     MissingKey(Name),
     /// About a change of the preshared keys.
     Preshared(PresharedRefusal),
+    /// About a host on the LAN.
+    Block(BlockRefusal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -202,6 +206,7 @@ impl Refusal {
             Self::Preshared(PresharedRefusal::BadName) => 422,
             Self::Preshared(PresharedRefusal::Damaged) => 500,
             Self::Preshared(_) => 409,
+            Self::Block(refusal) => refusal.code(),
             Self::NoLength => 411,
             Self::Unhealthy(_) => 412,
             Self::WrongLength => 413,
@@ -277,6 +282,7 @@ impl fmt::Display for Refusal {
                 return write!(f, "the config needs the preshared key {name}, which the router does not have");
             }
             Self::Preshared(refusal) => refusal.text(),
+            Self::Block(refusal) => return refusal.fmt(f),
         })
     }
 }
@@ -342,6 +348,7 @@ pub struct Status {
     pub wan: Option<WanLease>,
     pub links: Vec<Link, 8>,
     pub lan_leases: u16,
+    pub blocked_hosts: u16,
     pub hub: Option<TunnelStatus>,
     pub site: Option<TunnelStatus>,
     pub preshared: Preshared,

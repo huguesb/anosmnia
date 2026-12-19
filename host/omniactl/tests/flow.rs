@@ -174,6 +174,43 @@ fn a_config_is_applied_confirmed_and_read_back() {
 }
 
 #[test]
+fn a_device_is_blocked_after_a_question() {
+    let b = Bench::new();
+    let list = b.good(&["hosts", "--split"]);
+    for line in [
+        "10.1.0.77       02:00:00:00:00:07 printer              16m40s",
+        "1.0k    1.5k    2.0M",
+        "down internet 2.0M, other site 0, hub 3.0k, router 0",
+    ] {
+        assert!(list.contains(line), "{line}: {list}");
+    }
+    // Nobody answers the question.
+    b.fails(&["block", "printer", "--for", "2h"], "nothing was changed");
+    b.fails(&["block", "10.1.0.99", "--yes"], "no such host");
+    let done = b.good(&["block", "printer", "--for", "2h", "--yes"]);
+    assert!(
+        done.contains("02:00:00:00:00:07 is blocked for 2h0m"),
+        "{done}"
+    );
+    b.status_has("leases, 1 BLOCKED");
+    let list = b.good(&["hosts"]);
+    assert!(
+        list.contains("BLOCKED for another 2h0m, 0s ago by laptop"),
+        "{list}"
+    );
+    // This one has a fixed address in the config.
+    let done = b.good(&["block", "nas", "--yes"]);
+    assert!(
+        done.contains("FIXED ADDRESS") && done.contains("for good"),
+        "{done}"
+    );
+    b.fails(&["unblock", "10.1.0.78", "--yes"], "no such host");
+    b.good(&["unblock", "02:00:00:00:00:07", "--yes"]);
+    b.good(&["unblock", "nas", "--yes"]);
+    assert!(!b.good(&["hosts"]).contains("BLOCKED"));
+}
+
+#[test]
 fn a_config_that_cuts_off_the_admin_is_taken_back() {
     let b = Bench::new();
     let away = b.config("10.1.0.1/24", "10.1.0.2/24");

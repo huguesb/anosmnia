@@ -3,7 +3,7 @@
 use core::fmt::Write;
 use core::net::Ipv4Addr;
 
-use config::{AdminKey, Config, SshKey};
+use config::{AdminKey, Config, FixedLease, Net, SshKey};
 use heapless::{String, Vec};
 
 /// What `omniactl` calls every router. It has checked the key, and may have come here
@@ -19,6 +19,9 @@ pub struct Access {
     /// The router's own.
     pub addresses: Vec<Ipv4Addr, 2>,
     names: Vec<Name, 2>,
+    pub lan: Option<Net>,
+    /// Hosts on the LAN that the config names.
+    pub fixed: Vec<FixedLease, 64>,
 }
 
 impl Access {
@@ -38,6 +41,8 @@ impl Access {
             ]
             .into_iter()
             .collect(),
+            lan: Some(config.lan.address),
+            fixed: config.dhcp.fixed.clone(),
         }
     }
 

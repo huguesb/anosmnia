@@ -1,0 +1,304 @@
+//! The devices on the LAN, as text, and which of them somebody means.
+
+use std::fmt::Write as _;
+use std::io::Write as _;
+
+use admin::{Host, LeaseKind, Stored};
+use config::Mac;
+
+use crate::client::{self, Client, Refused};
+use crate::show::time;
+use crate::{Error, Result};
+
+/// Devices choose their own names. Nothing in them may control the terminal.
+fn clean(text: &str) -> String {
+    let safe = |c: char| if c.is_ascii_graphic() { c } else { '?' };
+    text.chars().map(safe).collect()
+}
+
+fn name(host: &Host) -> String {
+    host.name.as_ref().map_or("-".into(), |n| clean(n))
+}
+
+fn address(host: &Host) -> String {
+    host.address.map_or("-".into(), |a| a.to_string())
+}
+
+fn mac(host: &Host) -> String {
+    host.mac.map_or("others".into(), |m| m.to_string())
+}
+
+/// In the largest unit that leaves a number of at least 1.
+fn bytes(count: u64) -> String {
+    const UNITS: [&str; 5] = ["k", "M", "G", "T", "P"];
+    if count < 1000 {
+        return count.to_string();
+    }
+    let mut value = count as f64;
+    let mut unit = "";
+    for next in UNITS {
+        // What would be rounded to 1000 counts as the next unit.
+        if value < 999.95 {
+            break;
+        }
+        (value, unit) = (value / 1000.0, next);
+    }
+    format!("{value:.1}{unit}")
+}
+
+fn lease(host: &Host) -> String {
+    match (host.lease, host.lease_seconds_left) {
+        (Some(LeaseKind::Fixed), _) => "fixed".into(),
+        (Some(LeaseKind::Dynamic), left) => time(left.unwrap_or(0)),
+        (None, _) => "-".into(),
+    }
+}
+
+pub fn table(hosts: &mut [Host], split: bool) -> String {
+    // The sum of all others comes last.
+    hosts.sort_by_key(|h| {
+        (
+            h.mac.is_none(),
+            h.address.is_none(),
+            h.address,
+            h.mac.map(|m| m.0),
+        )
+    });
+    let mut out = format!(
+        "{:15} {:17} {:20} {:7} {:7} {:>7} {:>7} {:>7} {:>7}\n",
+        "ADDRESS", "MAC", "NAME", "LEASE", "SEEN", "UP/s", "DOWN/s", "UP", "DOWN"
+    );
+    for host in &*hosts {
+        let seen = host.seen_secs_ago.map_or("-".into(), time);
+        let traffic = host.traffic.unwrap_or_default();
+        let _ = writeln!(
+            out,
+            "{:15} {:17} {:20} {:7} {:7} {:>7} {:>7} {:>7} {:>7}",
+            address(host),
+            mac(host),
+            name(host),
+            lease(host),
+            seen,
+            bytes(traffic.up_per_second.into()),
+            bytes(traffic.down_per_second.into()),
+            bytes(traffic.up.total()),
+            bytes(traffic.down.total()),
+        );
+        let sides = [("up", traffic.up), ("down", traffic.down)];
+        for (way, s) in sides.into_iter().filter(|(_, s)| split && s.total() > 0) {
+            let [internet, site, hub, router] = [s.internet, s.site, s.hub, s.router].map(bytes);
+            let _ = writeln!(
+                out,
+                "    {way:4} internet {internet}, other site {site}, hub {hub}, router {router}"
+            );
+        }
+        if let Some(b) = &host.blocked {
+            let end = b
+                .seconds_left
+                .map_or("for good".into(), |s| format!("for another {}", time(s)));
+            let tries = b.last_try.as_ref().map_or(String::new(), |t| {
+                let safe = |c: char| {
+                    if c == ' ' || c.is_ascii_graphic() {
+                        c
+                    } else {
+                        '?'
+                    }
+                };
+                format!(", the last to {}", t.chars().map(safe).collect::<String>())
+            });
+            let _ = writeln!(
+                out,
+                "    BLOCKED {end}, {} ago by {}; {} frames dropped{tries}",
+                time(b.secs_ago),
+                clean(&b.by),
+                b.dropped,
+            );
+        }
+    }
+    out
+}
+
+pub fn list(client: &mut Client) -> Result<Vec<Host>> {
+    client::parse(&client.get("/hosts")?.body)
+}
+
+/// The host with this MAC address, IP address or name.
+fn find(hosts: &[Host], wanted: &str) -> Result<Host> {
+    if let Ok(mac) = wanted.to_ascii_lowercase().parse::<Mac>() {
+        let known = hosts.iter().find(|h| h.mac == Some(mac));
+        return Ok(known.cloned().unwrap_or_else(|| Host {
+            mac: Some(mac),
+            ..Host::default()
+        }));
+    }
+    let is_wanted = |h: &&Host| {
+        let named = h
+            .name
+            .as_ref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(wanted));
+        let there = wanted.parse().is_ok_and(|a| h.address == Some(a));
+        h.mac.is_some() && (named || there)
+    };
+    let found: Vec<&Host> = hosts.iter().filter(is_wanted).collect();
+    match found[..] {
+        [one] => Ok(one.clone()),
+        [] => Err(format!("no such host: {wanted:?}").into()),
+        _ => {
+            // Each device can call itself as it likes.
+            let mut text = String::from("several hosts match, so give the MAC address of one:");
+            for host in found {
+                let _ = write!(text, "\n  {}", describe(host));
+            }
+            Err(text.into())
+        }
+    }
+}
+
+fn describe(host: &Host) -> String {
+    let kind = match host.lease {
+        Some(LeaseKind::Fixed) => ", FIXED ADDRESS in the config",
+        Some(LeaseKind::Dynamic) => ", dynamic address",
+        None => "",
+    };
+    let seen = match host.seen_secs_ago {
+        Some(s) => format!(", seen {} ago", time(s)),
+        None => ", not seen since the router started".into(),
+    };
+    format!("{} {} {}{kind}{seen}", mac(host), address(host), name(host))
+}
+
+fn agrees(question: &str) -> Result<()> {
+    eprint!("{question} [y/N] ");
+    std::io::stderr().flush()?;
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line)?;
+    match line.trim() {
+        "y" | "Y" | "yes" => Ok(()),
+        _ => Err("nothing was changed".into()),
+    }
+}
+
+/// Reads times such as "90s", "30m", "2h" and "7d".
+pub fn seconds(text: &str) -> std::result::Result<u32, String> {
+    let (number, unit) = text.split_at(text.len() - text.chars().last().map_or(0, char::len_utf8));
+    let unit = match unit {
+        "s" => 1,
+        "m" => 60,
+        "h" => 3600,
+        "d" => 86_400,
+        _ => return Err("expected a time such as 90s, 30m, 2h or 7d".into()),
+    };
+    let number: Option<u32> = number.parse().ok();
+    let seconds = number.and_then(|n| n.checked_mul(unit));
+    seconds.ok_or_else(|| "expected a time such as 90s, 30m, 2h or 7d".into())
+}
+
+fn report(done: &str, body: &[u8]) -> Result<()> {
+    println!("{done}");
+    if !client::parse::<Stored>(body)?.stored {
+        eprintln!("THE DISK DOES NOT WORK: this is lost when the router restarts");
+    }
+    Ok(())
+}
+
+pub fn block(client: &mut Client, wanted: &str, time_left: Option<u32>, yes: bool) -> Result<()> {
+    let host = find(&list(client)?, wanted)?;
+    let until = time_left.map_or("for good".into(), |s| format!("for {}", time(s)));
+    println!("{}", describe(&host));
+    if !yes {
+        agrees(&format!("Block this device {until}?"))?;
+    }
+    let path = format!("/hosts/{}/block", mac(&host));
+    let time_left = time_left.map(|s| format!("seconds={s}"));
+    let query = |force: bool| {
+        let fields = time_left
+            .clone()
+            .into_iter()
+            .chain(force.then(|| "force=1".into()));
+        fields.collect::<Vec<String>>().join("&")
+    };
+    let target = |force| {
+        format!("{path}?{}", query(force))
+            .trim_end_matches('?')
+            .to_string()
+    };
+    let answer = client.ask("PUT", &target(yes), &[]).or_else(|e: Error| {
+        if yes || e.downcast_ref::<Refused>().is_none_or(|r| r.code != 428) {
+            return Err(e);
+        }
+        eprintln!("{e}");
+        agrees("Block it all the same?")?;
+        client.ask("PUT", &target(true), &[])
+    })?;
+    report(&format!("{} is blocked {until}", mac(&host)), &answer.body)
+}
+
+pub fn unblock(client: &mut Client, wanted: &str, yes: bool) -> Result<()> {
+    let mut hosts = list(client)?;
+    hosts.retain(|h| h.blocked.is_some());
+    let host = find(&hosts, wanted)?;
+    println!("{}", describe(&host));
+    if !yes {
+        agrees("Let this device in again?")?;
+    }
+    let answer = client.ask("DELETE", &format!("/hosts/{}/block", mac(&host)), &[])?;
+    report(
+        &format!("{} is not blocked any more", mac(&host)),
+        &answer.body,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn host(n: u8, name: &str, address: Option<[u8; 4]>) -> Host {
+        Host {
+            mac: Some(Mac([2, 0, 0, 0, 0, n])),
+            name: Some(name.try_into().unwrap()),
+            address: address.map(Into::into),
+            ..Host::default()
+        }
+    }
+
+    #[test]
+    fn a_host_is_found_only_if_there_is_no_doubt() {
+        let hosts = [
+            host(1, "nas", Some([10, 1, 0, 2])),
+            host(2, "tv", Some([10, 1, 0, 3])),
+            host(3, "nas", Some([10, 1, 0, 4])),
+        ];
+        let found = |wanted: &str| find(&hosts, wanted).map(|h| h.mac.unwrap().0[5]);
+        assert_eq!(found("TV").unwrap(), 2);
+        assert_eq!(found("10.1.0.4").unwrap(), 3);
+        assert_eq!(found("02:00:00:00:00:AA").unwrap(), 0xaa);
+        let text = found("nas").unwrap_err().to_string();
+        assert!(
+            text.contains("00:01 10.1.0.2") && text.contains("00:03 10.1.0.4"),
+            "{text}"
+        );
+        assert!(found("10.1.0.9").is_err() && found("").is_err() && found("-").is_err());
+    }
+
+    #[test]
+    fn names_cannot_control_the_terminal() {
+        let mut hosts = [host(1, "\x1b[2Jé x", None)];
+        let text = table(&mut hosts, false);
+        assert!(text.contains(" ?[2J??x "), "{text}");
+        assert!(!text.contains('\x1b') && !describe(&hosts[0]).contains('\x1b'));
+    }
+
+    #[test]
+    fn times_and_amounts() {
+        assert_eq!(seconds("2h"), Ok(7200));
+        assert_eq!(seconds("7d"), Ok(604_800));
+        for bad in ["", "h", "5", "-1h", "1.5h", "2 h", "99999999d", "5é"] {
+            assert!(seconds(bad).is_err(), "{bad}");
+        }
+        let shown = [0, 999, 1000, 999_949, 999_950, 1_500_000_000, u64::MAX].map(bytes);
+        assert_eq!(
+            shown,
+            ["0", "999", "1.0k", "999.9k", "1.0M", "1.5G", "18446.7P"]
+        );
+    }
+}

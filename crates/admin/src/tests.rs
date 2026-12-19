@@ -776,6 +776,241 @@ fn large_answers_share_their_memory() {
     assert_eq!(b.ask(&mut admin, "GET /leases", b"").0, 200);
 }
 
+fn mac(n: u8) -> [u8; 6] {
+    [2, 0, 0, 0, 0, n]
+}
+
+/// A host that was heard three seconds after the start.
+fn report(n: u8, address: std::net::Ipv4Addr) -> hosts::Report {
+    hosts::Report {
+        mac: Some(mac(n)),
+        address: Some(address),
+        seen_secs: 3,
+        up: [1, 2, 3, 4],
+        down: [10, 20, 30, 40],
+        rates: [5, 6],
+        dropped: 0,
+        tried: None,
+    }
+}
+
+fn hosts_of(b: &mut Bench) -> Vec<Host> {
+    let mut c = b.connect(READER).unwrap();
+    let (code, text) = b.ask(&mut c, "GET /hosts", b"");
+    b.server.disconnect(c.id);
+    assert_eq!(code, 200);
+    serde_json::from_str(&text).unwrap()
+}
+
+#[test]
+fn hosts_are_listed_once_with_all_there_is_to_know() {
+    let mut b = Bench::new();
+    b.router.leases = 0;
+    let nas = b.router.access().fixed[0].clone();
+    let all = hosts_of(&mut b);
+    assert_eq!((all.len(), all[0].mac), (1, Some(nas.mac)));
+    assert_eq!((all[0].seen_secs_ago, all[0].traffic), (None, None));
+
+    b.router.leases = 2; // for the same device, which was not heard
+    b.router.hosts = vec![
+        report(1, address(50)),
+        hosts::Report {
+            mac: Some(nas.mac.0),
+            ..report(0, nas.address)
+        },
+        hosts::Report {
+            mac: None,
+            ..report(0, address(0))
+        },
+    ];
+    let all = hosts_of(&mut b);
+    assert_eq!(all.len(), 3 + 2);
+    assert_eq!(all[0].address, Some(address(50)));
+    assert_eq!((all[0].lease, &all[0].name), (None, &None));
+    let traffic = all[0].traffic.unwrap();
+    assert_eq!((traffic.up_per_second, traffic.down_per_second), (5, 6));
+    let sides = Sides {
+        internet: 10,
+        router: 20,
+        hub: 30,
+        site: 40,
+    };
+    assert_eq!((traffic.down, traffic.down.total()), (sides, 100));
+    assert_eq!(all[1].lease, Some(LeaseKind::Fixed));
+    assert_eq!(all[1].name.as_deref(), Some(&*nas.name));
+    assert_eq!(all[2].mac, None);
+    assert_eq!(all[3].lease, Some(LeaseKind::Dynamic));
+    assert_eq!(all[3].name.as_ref().unwrap().len(), 63);
+}
+
+#[test]
+fn a_full_list_of_hosts_fits() {
+    let mut b = Bench::new();
+    b.router.hosts = (0..hosts::PLACES as u32)
+        .map(|n| {
+            let [_, _, high, low] = n.to_be_bytes();
+            hosts::Report {
+                mac: Some([2, 0, 0, 0, high, low]),
+                up: [u64::MAX >> 20; 4],
+                down: [u64::MAX >> 20; 4],
+                ..report(0, address(0))
+            }
+        })
+        .collect();
+    assert!(hosts_of(&mut b).len() >= hosts::PLACES);
+}
+
+#[test]
+fn a_host_is_blocked_and_unblocked() {
+    let mut b = Bench::new();
+    b.router.leases = 0;
+    b.router.hosts = vec![report(1, address(50)), report(9, address(ADMIN))];
+    let mut c = b.connect(ADMIN).unwrap();
+    let ok = |stored| (200, format!("{{\n  \"stored\": {stored}\n}}"));
+    let path = "/hosts/02:00:00:00:00:01/block";
+    assert_eq!(
+        b.ask(&mut c, &format!("PUT {path}?seconds=3600"), b""),
+        ok(true)
+    );
+    b.router.hosts[0].dropped = 7;
+    b.router.hosts[0].tried = Some(hosts::Tried {
+        address: address(1),
+        protocol: 17,
+        port: 53,
+    });
+    let all = hosts_of(&mut b);
+    let blocked = all[0].blocked.as_ref().unwrap();
+    assert_eq!((&*blocked.by, blocked.seconds_left), ("laptop", Some(3600)));
+    assert_eq!(blocked.dropped, 7);
+    assert_eq!(blocked.last_try.as_deref(), Some("10.1.0.1 UDP port 53"));
+    // For good, on a router with a broken disk.
+    b.router.refuse_store = true;
+    assert_eq!(b.ask(&mut c, &format!("PUT {path}"), b""), ok(false));
+    assert_eq!(b.router.blocks[0].left, None);
+    assert_eq!(b.ask(&mut c, &format!("DELETE {path}"), b""), ok(false));
+    assert!(b.router.blocks.is_empty());
+    assert_eq!(b.fails(&mut c, &format!("DELETE {path}"), b"").0, 404);
+    let lines = b.router.lines.concat();
+    for line in [
+        "laptop asks to block a host",
+        "02:00:00:00:00:01 is blocked for 3600 s",
+        "02:00:00:00:00:01 is not blocked any more",
+    ] {
+        assert!(lines.contains(line), "{lines}");
+    }
+    // It has never been heard, and is listed all the same.
+    b.ask(&mut c, "PUT /hosts/02:00:00:00:00:77/block", b"");
+    let all = hosts_of(&mut b);
+    let unheard = |h: &Host| h.blocked.is_some() && h.mac == Some(config::Mac(mac(0x77)));
+    assert!(all.iter().any(unheard));
+}
+
+#[test]
+fn mistakes_with_blocks_are_refused() {
+    let mut b = Bench::new();
+    let nas = b.router.access().fixed[0].clone();
+    b.router.hosts = vec![report(1, address(50)), report(9, address(ADMIN))];
+    let mut c = b.connect(ADMIN).unwrap();
+    let own = "PUT /hosts/02:00:00:00:00:09/block";
+    for (what, code, why) in [
+        (own.into(), 409, "that you are using"),
+        (format!("{own}?force=1"), 409, "that you are using"),
+        (
+            "PUT /hosts/ff:ff:ff:ff:ff:ff/block".into(),
+            422,
+            "address of the router",
+        ),
+        (
+            "PUT /hosts/01:00:5e:00:00:01/block".into(),
+            422,
+            "address of the router",
+        ),
+        (
+            "PUT /hosts/00:00:00:00:00:00/block?force=1".into(),
+            422,
+            "address of the router",
+        ),
+        ("PUT /hosts/tv/block".into(), 422, "address of the router"),
+        (
+            "PUT /hosts/02:00:00:00:00:01".into(),
+            404,
+            "no such resource",
+        ),
+        (
+            "PUT /hosts/02:00:00:00:00:01/block?seconds=9".into(),
+            422,
+            "lasts 10 to",
+        ),
+        (
+            "PUT /hosts/02:00:00:00:00:01/block?seconds=99999999".into(),
+            422,
+            "lasts 10 to",
+        ),
+        (
+            "PUT /hosts/02:00:00:00:00:01/block?seconds=-1".into(),
+            400,
+            "understand",
+        ),
+        (
+            "PUT /hosts/02:00:00:00:00:01/block?for=1h".into(),
+            400,
+            "understand",
+        ),
+        ("POST /hosts/02:00:00:00:00:01/block".into(), 405, "method"),
+        (
+            format!("PUT /hosts/{}/block", nas.mac),
+            428,
+            "which has a fixed",
+        ),
+    ] {
+        let (found, text) = b.fails(&mut c, &what, b"");
+        assert!(
+            found == code && text.contains(why),
+            "{what}: {found} {text}"
+        );
+    }
+    assert!(b.router.blocks.is_empty());
+    let forced = format!("PUT /hosts/{}/block?force=1", nas.mac);
+    assert_eq!(b.ask(&mut c, &forced, b"").0, 200);
+
+    // Somebody else takes the administrator's address. That does not protect him.
+    b.router.hosts.push(report(7, address(ADMIN)));
+    assert!(b.fails(&mut c, own, b"").1.contains("cannot tell"));
+    let other = "PUT /hosts/02:00:00:00:00:07/block";
+    assert!(b.fails(&mut c, other, b"").1.contains("cannot tell"));
+    assert_eq!(b.ask(&mut c, &format!("{other}?force=1"), b"").0, 200);
+    // Nobody knows where the administrator is.
+    b.router.hosts.clear();
+    assert!(b.fails(&mut c, own, b"").1.contains("cannot tell"));
+
+    let mut reader = b.connect(READER).unwrap();
+    for method in ["PUT", "DELETE"] {
+        let what = format!("{method} /hosts/02:00:00:00:00:01/block");
+        assert_eq!(b.fails(&mut reader, &what, b"").0, 403);
+    }
+}
+
+/// Whoever comes through a tunnel cannot lock himself out.
+#[test]
+fn an_administrator_from_elsewhere_blocks_whom_he_likes() {
+    let mut b = Bench::new();
+    let id = b
+        .server
+        .connect(b.now, "10.99.0.5".parse().unwrap())
+        .unwrap();
+    let mut c = Client {
+        id,
+        tls: client(ADMIN),
+        text: vec![],
+        reboot: false,
+    };
+    assert!(b.exchange(&mut c));
+    assert_eq!(
+        b.ask(&mut c, "PUT /hosts/02:00:00:00:00:09/block", b"").0,
+        200
+    );
+}
+
 fn read(text: &str) -> Result<Head<'_>, Refusal> {
     assert_eq!(head_len(text.as_bytes()), Some(text.len()));
     parse(text.as_bytes())

@@ -2,13 +2,15 @@
 
 use abi::{ConfigChange, Error, Network, PresharedAnswer, ServiceState, UpdateAnswer, UpdateStep};
 use admin::{
-    Access, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Preshared, PresharedChange,
-    PresharedRefusal, Refusal, Router, SAVED, Service, Status, TunnelStatus, WanLease,
+    Access, BlockRefusal, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Preshared,
+    PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Service, Status, TunnelStatus,
+    WanLease,
 };
 use common::lease::Lease;
-use config::{Document, Key, MAX_POOL, Mac, Name, Net};
+use config::{Document, Key, MAX_POOL, Mac, Name, Net, is_label};
 use core::net::Ipv4Addr;
 use heapless::Vec;
+use hosts::{Blocks, Command, Report};
 use image::{Reject, Slot, Version};
 use wg::PeerReport;
 
@@ -36,6 +38,8 @@ pub struct Gate {
     /// Room for the log.
     log: &'static mut [u8],
     leases: [Option<Entry>; MAX_POOL],
+    /// Room for the blocked hosts.
+    blocks: [u8; Blocks::SIZE],
 }
 
 /// A lease of the LAN.
@@ -59,6 +63,7 @@ impl Gate {
             document,
             log,
             leases: [None; MAX_POOL],
+            blocks: [0; Blocks::SIZE],
         };
         // We may have failed while a new one was on trial.
         let on_trial = abi::system().config_on_trial;
@@ -89,9 +94,10 @@ impl Gate {
         let place = place.or_else(|| self.leases.iter().position(Option::is_none));
         let Some(place) = place else { return };
         self.leases[place] = lease.owner.map(|o| {
-            let mut name = [0; 63];
-            let name_len = o.name.len().min(63);
-            name[..name_len].copy_from_slice(&o.name.as_bytes()[..name_len]);
+            // The device chose it. Nothing else may get into our answers or onto the disk.
+            let given = if is_label(o.name) { o.name } else { "" };
+            let (mut name, name_len) = ([0; 63], given.len());
+            name[..name_len].copy_from_slice(given.as_bytes());
             Entry {
                 address: lease.address,
                 hwaddr: o.hwaddr,
@@ -101,6 +107,25 @@ impl Gate {
             }
         });
     }
+}
+
+impl Entry {
+    /// `None` if it has ended.
+    fn lease(&self, now: u32) -> Option<admin::Lease> {
+        let seconds_left = self.expiry_secs.checked_sub(now).filter(|s| *s > 0)?;
+        Some(admin::Lease {
+            address: self.address,
+            mac: Mac(self.hwaddr),
+            seconds_left,
+            name: text(&self.name[..self.name_len])
+                .try_into()
+                .unwrap_or_default(),
+        })
+    }
+}
+
+fn now_secs() -> u32 {
+    (abi::now_ms() / 1000) as u32
 }
 
 /// Text up to the first zero.
@@ -169,7 +194,7 @@ fn update(step: UpdateStep, data: &[u8], limit_ms: u64) -> Result<usize, Refusal
 impl Router for Gate {
     fn status(&mut self) -> Status {
         let network = abi::network();
-        let now = (abi::now_ms() / 1000) as u32;
+        let now = now_secs();
         let mut published = [0; 2];
         let mut dns = false;
         let mut services = Vec::new();
@@ -243,6 +268,7 @@ impl Router for Gate {
                 })
                 .collect(),
             lan_leases: published[1] as u16,
+            blocked_hosts: self.blocks().list().len() as u16,
             hub: tunnel(HUB, self.preshared[0].as_ref()),
             site: tunnel(SITE, self.preshared[1].as_ref()),
             preshared: self.preshared(),
@@ -277,15 +303,38 @@ impl Router for Gate {
     }
 
     fn leases(&mut self, each: &mut dyn FnMut(&admin::Lease)) {
-        let now = (abi::now_ms() / 1000) as u32;
-        for e in self.leases.iter().flatten().filter(|e| e.expiry_secs > now) {
-            each(&admin::Lease {
-                address: e.address,
-                mac: Mac(e.hwaddr),
-                seconds_left: e.expiry_secs - now,
-                name: text(&e.name[..e.name_len]).try_into().unwrap_or_default(),
-            });
-        }
+        let now = now_secs();
+        let leases = self.leases.iter().flatten();
+        leases.filter_map(|e| e.lease(now)).for_each(|l| each(&l));
+    }
+
+    fn lease_of(&mut self, mac: Mac) -> Option<admin::Lease> {
+        let mut theirs = self.leases.iter().flatten().filter(|e| e.hwaddr == mac.0);
+        theirs.find_map(|e| e.lease(now_secs()))
+    }
+
+    fn host(&mut self, n: usize) -> Option<Report> {
+        let mut bytes = [0; Report::LEN];
+        abi::host(n, &mut bytes).then(|| Report::decode(&bytes))?
+    }
+
+    fn blocks(&mut self) -> Blocks {
+        Blocks::decode(abi::blocks(&mut self.blocks)).unwrap_or_default()
+    }
+
+    fn change_block(&mut self, command: Command) -> Result<bool, Refusal> {
+        abi::change_block(&command.encode()).map_err(|e| {
+            Refusal::Block(match e {
+                Error::Full => BlockRefusal::Full,
+                Error::Empty => BlockRefusal::NotBlocked,
+                _ => BlockRefusal::BadAddress,
+            })
+        })?;
+        let stored = wait_for(STORE_LIMIT_MS, || {
+            let result = abi::blocks_stored();
+            (result != Err(Error::Pending)).then_some(result.is_ok())
+        });
+        Ok(stored == Some(true))
     }
 
     fn access(&mut self) -> Access {

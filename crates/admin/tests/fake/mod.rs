@@ -13,6 +13,8 @@ use tls::client::connect;
 use tls::client::rustls::ClientConnection;
 use tls::{PrivateKey, Provider};
 
+use hosts::{Blocks, Command, Report};
+
 use super::*;
 
 const EXAMPLE: &str = include_str!("../../../config/example.toml");
@@ -112,6 +114,8 @@ pub struct Fake {
     /// Lines that were added to the log.
     pub lines: Vec<String>,
     pub leases: usize,
+    pub hosts: Vec<Report>,
+    pub blocks: Vec<hosts::Block>,
     pub preshared: Vec<(config::Name, [u8; 32])>,
 }
 
@@ -133,6 +137,8 @@ impl Default for Fake {
             log: b"log text".to_vec(),
             lines: vec![],
             leases: 2,
+            hosts: vec![],
+            blocks: vec![],
             preshared: ["hub-1", "site-1"]
                 .map(|n| (n.try_into().unwrap(), [1; 32]))
                 .into(),
@@ -173,6 +179,7 @@ impl Router for Fake {
             wan: None,
             links: Small::new(),
             lan_leases: 0,
+            blocked_hosts: 0,
             hub: None,
             site: None,
             preshared: Preshared::default(),
@@ -199,6 +206,33 @@ impl Router for Fake {
                 name: "x".repeat(63).as_str().try_into().unwrap(),
             });
         }
+    }
+    fn lease_of(&mut self, mac: config::Mac) -> Option<Lease> {
+        let mut found = None;
+        self.leases(&mut |l| {
+            if l.mac == mac {
+                found = Some(l.clone());
+            }
+        });
+        found
+    }
+    fn host(&mut self, n: usize) -> Option<Report> {
+        self.hosts.get(n).copied()
+    }
+    fn blocks(&mut self) -> Blocks {
+        let mut blocks = Blocks::default();
+        for b in &self.blocks {
+            blocks.change(Command::Block(b.clone())).unwrap();
+        }
+        blocks
+    }
+    fn change_block(&mut self, command: Command) -> Result<bool, Refusal> {
+        let mut blocks = self.blocks();
+        blocks
+            .change(command)
+            .map_err(|_| Refusal::Block(BlockRefusal::NotBlocked))?;
+        self.blocks = blocks.list().to_vec();
+        Ok(!self.refuse_store)
     }
     fn generation(&mut self) -> u32 {
         Document::parse(&self.stored).unwrap().generation

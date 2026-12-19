@@ -4,6 +4,7 @@
 mod change;
 mod client;
 mod files;
+mod hosts;
 mod keys;
 mod show;
 mod time;
@@ -105,6 +106,34 @@ enum Command {
     Keys,
     /// List the addresses given to LAN clients, except fixed ones.
     Leases,
+    /// List the devices on the LAN with what they sent and received through the router,
+    /// in bytes since it started. Traffic between two devices on the LAN does not pass
+    /// through the router, so it is not seen.
+    Hosts {
+        /// Show what went to the internet, the other site, the hub and the router itself.
+        #[arg(long)]
+        split: bool,
+    },
+    /// Cut a device off: no address, no DNS, no way through the router, also for what is
+    /// open now. It still reaches others on the LAN, and can come back under another MAC
+    /// address, as phones do by themselves.
+    Block {
+        /// Its MAC address, or its address or name if only one host has that.
+        host: String,
+        /// For how long: 30m, 2h, 7d. The router has no clock, so the time while it is
+        /// without power does not count. Without this, until you unblock it.
+        #[arg(long = "for", value_parser = hosts::seconds)]
+        time: Option<u32>,
+        /// Do not ask, not even about a host with a fixed address.
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Let a blocked device in again.
+    Unblock {
+        host: String,
+        #[arg(long)]
+        yes: bool,
+    },
     /// Show the router's recent log.
     Logs,
     /// Install an image, restart, and confirm it once everything works again.
@@ -363,6 +392,14 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{ip:15} {mac} {left:6} s {}", lease.name);
             }
         }
+        Command::Hosts { split } => {
+            let mut all = hosts::list(&mut target.connect()?)?;
+            print!("{}", hosts::table(&mut all, split));
+        }
+        Command::Block { host, time, yes } => {
+            hosts::block(&mut target.connect()?, &host, time, yes)?;
+        }
+        Command::Unblock { host, yes } => hosts::unblock(&mut target.connect()?, &host, yes)?,
         Command::Logs => {
             let log = target.connect()?.get("/logs")?.body;
             print!("{}", String::from_utf8_lossy(&log).replace('\x1b', "?"));

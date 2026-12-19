@@ -404,6 +404,7 @@ impl<const N: usize> Server<N> {
             let context = Context {
                 now_ms,
                 who,
+                address: session.address,
                 clients: &clients,
                 client: id,
                 newest: self.last_id,

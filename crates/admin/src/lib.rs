@@ -4,11 +4,13 @@
 //! | Request | Role | |
 //! |---|---|---|
 //! | `GET /status`, `/leases`, `/keys` | read | JSON |
+//! | `GET /hosts` | read | JSON: who is on the LAN |
 //! | `GET /logs`, `/config` | read | text |
 //! | `PUT /config?seconds=N`, `&without_me=1` | admin | runs a config document for so long |
 //! | `POST /config/confirm?hash=H`, `&force=1` | admin | keeps it, over a new connection |
 //! | `POST /config/revert` | admin | returns to the stored one |
 //! | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | changes the preshared keys |
+//! | `PUT /hosts/MAC/block`, `?seconds=N`, `&force=1`, `DELETE /hosts/MAC/block` | admin | blocks a host on the LAN |
 //! | `PUT /image`, `?older=1` | admin | installs a system |
 //! | `POST /image/confirm` | admin | keeps the running system |
 //! | `POST /reboot` | admin | |
@@ -34,6 +36,7 @@ extern crate alloc;
 mod access;
 mod connections;
 mod http;
+mod lan;
 mod limits;
 mod message;
 mod server;
@@ -43,6 +46,7 @@ mod work;
 pub use abi::admin::{HEAP, PORT, SAVED};
 pub use access::{Access, HOST};
 pub use connections::{Connections, Restart};
+pub use lan::{BlockRefusal, Blocked, Host, LeaseKind, Sides, Stored, Traffic};
 pub use limits::DIRECTIONS;
 pub use message::*;
 pub use server::{MAX_OUT, Server, Step};

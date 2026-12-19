@@ -10,6 +10,7 @@ workspace = true
 abi = { path = "../abi" }
 config = { path = "../config" }
 heapless = { version = "0.9", features = ["serde"] }
+hosts = { path = "../hosts" }
 image = { path = "../image" }
 postcard = { version = "1", default-features = false }
 serde = { version = "1", default-features = false, features = ["alloc", "derive"] }

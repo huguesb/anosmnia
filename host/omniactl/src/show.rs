@@ -73,7 +73,11 @@ pub fn status(s: &Status) -> String {
         };
         line("link", format!("{} {speed}", link.name));
     }
-    line("LAN", format!("{} leases", s.lan_leases));
+    let blocked = match s.blocked_hosts {
+        0 => String::new(),
+        n => format!(", {n} BLOCKED"),
+    };
+    line("LAN", format!("{} leases{blocked}", s.lan_leases));
     line("hub", tunnel(s.health.hub, s.hub.as_ref()));
     line("site", tunnel(s.health.site, s.site.as_ref()));
     let peers = [("hub", &s.hub), ("site", &s.site)];
@@ -157,7 +161,7 @@ fn tunnel(up: bool, status: Option<&TunnelStatus>) -> String {
     format!("{state}, {endpoint}, handshake {age}, received {received}, sent {sent} bytes")
 }
 
-fn time(seconds: u32) -> String {
+pub fn time(seconds: u32) -> String {
     let (minutes, s) = (seconds / 60, seconds % 60);
     let (hours, m) = (minutes / 60, minutes % 60);
     let (d, h) = (hours / 24, hours % 24);

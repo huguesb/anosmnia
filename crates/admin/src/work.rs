@@ -2,15 +2,18 @@
 
 use alloc::vec::Vec;
 use core::fmt::Write;
+use core::net::Ipv4Addr;
 
 use abi::admin::SAVED;
-use config::{AdminKey, Document, Key, MAX_DOCUMENT, Name, Role};
+use config::{AdminKey, Document, Key, MAX_DOCUMENT, Mac, Name, Role};
 use heapless::String;
+use hosts::{Blocks, Command, Report};
 use store::{BLOCK, Block};
 use zeroize::Zeroize;
 
 use crate::access::Access;
 use crate::http::{Answer, Request};
+use crate::lan;
 use crate::message::{
     Applied, Connected, HashText, Health, Lease, Preshared, PresharedChange, PresharedRefusal,
     Refusal, Status,
@@ -41,6 +44,14 @@ pub trait Router {
     fn logs(&mut self) -> &[u8];
     /// Calls this for each lease of the LAN.
     fn leases(&mut self, each: &mut dyn FnMut(&Lease));
+
+    /// The lease of a host.
+    fn lease_of(&mut self, mac: Mac) -> Option<Lease>;
+    /// What is known about the host in this place; see `hosts::Census`.
+    fn host(&mut self, n: usize) -> Option<Report>;
+    fn blocks(&mut self) -> Blocks;
+    /// It takes effect at once. Returns whether it is stored.
+    fn change_block(&mut self, command: Command) -> Result<bool, Refusal>;
 
     /// The generation of the stored config; 0 if there is none.
     fn generation(&mut self) -> u32;
@@ -76,6 +87,8 @@ pub trait Router {
 pub struct Context<'a> {
     pub now_ms: u64,
     pub who: &'a AdminKey,
+    /// Where he is.
+    pub address: Ipv4Addr,
     /// Everyone who is connected.
     pub clients: &'a [Connected],
     /// Number of the connection, and of the newest one.
@@ -200,6 +213,16 @@ impl Work {
             }
             Request::Keys => return Ok(Answer::json(200, &router.status().keys)),
             Request::Leases => return leases(context.room, router),
+            Request::Hosts => return lan::list(&context, router),
+            Request::Block {
+                mac,
+                seconds,
+                force,
+            } => {
+                let stored = lan::block(&context, *mac, *seconds, *force, router)?;
+                return Ok(Answer::json(200, &stored));
+            }
+            Request::Unblock(mac) => return Ok(Answer::json(200, &lan::unblock(*mac, router)?)),
             Request::Logs => {
                 let log = router.logs();
                 fits(log.len(), context.room)?;
@@ -451,7 +474,7 @@ fn collect(
 #[derive(serde::Serialize)]
 struct Done {}
 
-fn fits(len: usize, room: usize) -> Result<(), Refusal> {
+pub fn fits(len: usize, room: usize) -> Result<(), Refusal> {
     (len <= room).then_some(()).ok_or(Refusal::NoMemory)
 }
 

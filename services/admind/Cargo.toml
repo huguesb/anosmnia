@@ -11,6 +11,7 @@ common = { path = "../common" }
 config = { path = "../../crates/config" }
 erase = { path = "../../crates/erase" }
 heapless = { version = "0.9", default-features = false }
+hosts = { path = "../../crates/hosts" }
 image = { path = "../../crates/image" }
 linked_list_allocator = "0.10.6"
 store = { path = "../../crates/store" }

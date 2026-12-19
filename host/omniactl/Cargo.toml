@@ -27,4 +27,5 @@ zeroize = "1.9"
 
 [dev-dependencies]
 heapless = "0.9"
+hosts = { path = "../../crates/hosts" }
 tempfile = "3"

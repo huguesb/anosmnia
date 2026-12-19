@@ -4,8 +4,9 @@
 
 use alloc::vec::Vec;
 
-use config::{Hash, Name};
+use config::{Hash, Mac, Name};
 
+use crate::lan::BlockRefusal;
 use crate::message::{HashText, PresharedRefusal, Refusal};
 
 /// Longest head: the first line and the headers, with the empty line at the end.
@@ -134,9 +135,18 @@ fn is_name(byte: u8) -> bool {
 pub enum Request {
     Status,
     Leases,
+    Hosts,
     Keys,
     Logs,
     Config,
+    /// Shuts a host out of the LAN port, for a time or for good. `force` accepts one that
+    /// the config names.
+    Block {
+        mac: Mac,
+        seconds: Option<u32>,
+        force: bool,
+    },
+    Unblock(Mac),
     /// Runs the config in the body for so many seconds, or as long as it says itself.
     /// `without_me` accepts that the client's own key cannot change anything with it.
     Apply {
@@ -164,7 +174,7 @@ pub enum Request {
 impl Request {
     pub fn role(&self) -> config::Role {
         match self {
-            Self::Status | Self::Leases | Self::Keys | Self::Logs | Self::Config => {
+            Self::Status | Self::Leases | Self::Hosts | Self::Keys | Self::Logs | Self::Config => {
                 config::Role::Read
             }
             _ => config::Role::Admin,
@@ -174,7 +184,11 @@ impl Request {
     /// What it changes, for the log.
     pub fn change(&self) -> Option<&'static str> {
         Some(match self {
-            Self::Status | Self::Leases | Self::Keys | Self::Logs | Self::Config => return None,
+            Self::Status | Self::Leases | Self::Hosts | Self::Keys | Self::Logs | Self::Config => {
+                return None;
+            }
+            Self::Block { .. } => "block a host",
+            Self::Unblock(_) => "unblock a host",
             Self::Apply { .. } => "try a config",
             Self::Confirm { .. } => "keep the config",
             Self::Revert => "take the config back",
@@ -203,14 +217,12 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
     let request = match (head.method, head.path) {
         (Get, "/status") => Request::Status,
         (Get, "/leases") => Request::Leases,
+        (Get, "/hosts") => Request::Hosts,
         (Get, "/keys") => Request::Keys,
         (Get, "/logs") => Request::Logs,
         (Get, "/config") => Request::Config,
         (Put, "/config") => Request::Apply {
-            seconds: match fields.take("seconds") {
-                Some(n) => Some(n.parse().map_err(|_| Refusal::Malformed)?),
-                None => None,
-            },
+            seconds: fields.number("seconds")?,
             without_me: fields.flag("without_me")?,
         },
         (Post, "/config/confirm") => Request::Confirm {
@@ -230,12 +242,20 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
         (Post, "/psk/discard-damaged") => Request::DiscardPreshared,
         (Put, path) if path.starts_with(PRESHARED) => Request::AddPreshared(name(path)?),
         (Delete, path) if path.starts_with(PRESHARED) => Request::RemovePreshared(name(path)?),
+        (Put, path) if path.starts_with(HOSTS) => Request::Block {
+            mac: host(path)?,
+            seconds: fields.number("seconds")?,
+            force: fields.flag("force")?,
+        },
+        (Delete, path) if path.starts_with(HOSTS) => Request::Unblock(host(path)?),
         (
             _,
-            "/status" | "/leases" | "/keys" | "/logs" | "/config" | "/config/confirm"
+            "/status" | "/leases" | "/hosts" | "/keys" | "/logs" | "/config" | "/config/confirm"
             | "/config/revert" | "/image" | "/image/confirm" | "/reboot",
         ) => return Err(Refusal::WrongMethod),
-        (_, path) if path.starts_with(PRESHARED) => return Err(Refusal::WrongMethod),
+        (_, path) if path.starts_with(PRESHARED) || path.starts_with(HOSTS) => {
+            return Err(Refusal::WrongMethod);
+        }
         _ => return Err(Refusal::NotFound),
     };
     if fields.0.iter().any(Option::is_some) {
@@ -245,6 +265,16 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
 }
 
 const PRESHARED: &str = "/psk/";
+const HOSTS: &str = "/hosts/";
+
+/// The host in "/hosts/MAC/block".
+fn host(path: &str) -> Result<Mac, Refusal> {
+    let mac = path
+        .strip_prefix(HOSTS)
+        .and_then(|p| p.strip_suffix("/block"));
+    let mac = mac.ok_or(Refusal::NotFound)?.parse();
+    mac.map_err(|_| Refusal::Block(BlockRefusal::BadAddress))
+}
 
 /// The name of a preshared key.
 fn name(path: &str) -> Result<Name, Refusal> {
@@ -271,6 +301,13 @@ impl<'a> Fields<'a> {
         let mut places = self.0.iter_mut();
         let found = places.find_map(|f| f.take_if(|(n, _)| *n == name));
         found.map(|(_, value)| value)
+    }
+
+    fn number<T: core::str::FromStr>(&mut self, name: &str) -> Result<Option<T>, Refusal> {
+        let number = self
+            .take(name)
+            .map(|n| n.parse().ok().ok_or(Refusal::Malformed));
+        number.transpose()
     }
 
     fn flag(&mut self, name: &str) -> Result<bool, Refusal> {
@@ -361,6 +398,7 @@ fn reason(code: u16) -> &'static str {
         413 => "Content Too Large",
         421 => "Misdirected Request",
         422 => "Unprocessable Content",
+        428 => "Precondition Required",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",

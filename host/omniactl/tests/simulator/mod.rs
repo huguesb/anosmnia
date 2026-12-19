@@ -64,6 +64,7 @@ pub struct Shared {
     /// How many configs were put to the test.
     trials: usize,
     pub preshared: Vec<(String, [u8; 32])>,
+    blocks: hosts::Blocks,
     /// The original LAN address: with any other, the test cannot reach us.
     home: config::Net,
 }
@@ -106,6 +107,7 @@ impl Simulator {
             stop: false,
             started: Vec::new(),
             trials: 0,
+            blocks: hosts::Blocks::default(),
             preshared: ["hub-1", "site-1"].map(|n| (n.into(), [1; 32])).into(),
             home: Document::parse(document).unwrap().config.lan.address,
         }));
@@ -262,6 +264,7 @@ impl Router for Kernel {
             }),
             links: heapless::Vec::new(),
             lan_leases: 3,
+            blocked_hosts: self.blocks().list().len() as u16,
             hub: None,
             site: None,
             preshared: self.preshared(),
@@ -285,6 +288,32 @@ impl Router for Kernel {
             seconds_left: 1000,
             name: "printer".try_into().unwrap(),
         });
+    }
+    fn lease_of(&mut self, mac: config::Mac) -> Option<Lease> {
+        let mut found = None;
+        self.leases(&mut |l| found = Some(l.clone()));
+        found.filter(|l| l.mac == mac)
+    }
+    /// One device without a lease.
+    fn host(&mut self, n: usize) -> Option<hosts::Report> {
+        (n == 0).then(|| hosts::Report {
+            mac: Some([2, 0, 0, 0, 0, 8]),
+            address: Some("10.1.0.78".parse().unwrap()),
+            seen_secs: 1,
+            up: [1500, 0, 0, 0],
+            down: [2_000_000, 0, 3000, 0],
+            rates: [0, 1000],
+            dropped: 0,
+            tried: None,
+        })
+    }
+    fn blocks(&mut self) -> hosts::Blocks {
+        hosts::Blocks::decode(&self.shared().blocks.encode()).unwrap()
+    }
+    fn change_block(&mut self, command: hosts::Command) -> Result<bool, Refusal> {
+        let done = self.shared().blocks.change(command);
+        done.map_err(|_| Refusal::Block(BlockRefusal::NotBlocked))?;
+        Ok(true)
     }
     fn log(&mut self, _: std::fmt::Arguments<'_>) {}
     fn logs(&mut self) -> &[u8] {
