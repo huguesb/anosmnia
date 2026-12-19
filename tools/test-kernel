@@ -339,8 +339,10 @@ def stuck_line(name, cores):
                 m.other.recv(2048)  # until then the device must keep sending
         m.wait_log("interrupt is stuck, polling instead", 5)
         rtt = m.check_echo("while a line is stuck")
-        m.wait_failures(3, 30)
-        m.wait_uptime(3.1, 30)
+        # Simulated time is slow, and slower when the host is busy.
+        limit = 180 if simulated else 30
+        m.wait_failures(3, limit)
+        m.wait_uptime(3.1, limit)
         return f"{check_isolation(m.log(), 5_000 if simulated else 50_000, 3)}; echo in {rtt:.0f} us"
 
 
