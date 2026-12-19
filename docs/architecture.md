@@ -450,6 +450,90 @@ Readable time for logs comes from SNTP through the hub tunnel. It is kept separa
 
 The serial console prints logs and accepts no commands.
 
+### 9.1 HTTPS in place of Noise (design, not built yet)
+
+The owner wants to debug with curl and other standard tools, and to log in with SSH keys. So the protocol above gives way to HTTP/1.1 over mutually authenticated TLS 1.3, on the same port. Role checks, trials, limits, SYN cookies, ranks and separate queues for each direction stay. `omniactl` speaks the same HTTPS. Noise remains for WireGuard only.
+
+A prototype on a PC answered curl 8.24 with OpenSSL 4.1. The figures below come from it, unless something else is said.
+
+**TLS: rustls 0.23.** It has a server for `no_std` that works on buffers of ours and does no input or output, and it forbids unsafe code in itself. It needs an allocator and a set of algorithms, which we supply from crates that we mostly use already: `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`, `sha2`, and new `hmac` and `ml-kem`. `embedded-tls` has no server. `rustls-rustcrypto` is an early version of what we need, with much that we do not.
+
+| Choice | Value | Reason |
+|---|---|---|
+| Version | 1.3 only | |
+| Key exchange | X25519MLKEM768 only | A plain X25519 session could be recorded now and read by a future quantum computer. With one group, an old client fails visibly and does not get a weaker session in silence |
+| Cipher | ChaCha20-Poly1305 with SHA-256 only | No AES instructions on this CPU, and table-based AES leaks through the cache |
+| Resumption, tickets, early data | None | Every connection proves the key again. Early data could be replayed |
+| Router's signature | Ed25519 | |
+
+OpenSSL offers this group by default since 3.5 of April 2025 ([NEWS](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md)). curl uses what its TLS library offers. It does not work with OpenSSL 3.0 to 3.4, nor, by reports not checked here, with the curl that comes with macOS (LibreSSL 3.3); curl from Homebrew does. `omniactl` has its own TLS and works everywhere.
+
+Signatures stay classical: SSH keys are. That matters only once an attacker has a quantum computer during the login. It does not expose recorded traffic.
+
+**Who the client is.** The config takes the line from an SSH `.pub` file:
+
+```toml
+[[admin.key]]
+ssh = "ssh-ed25519 AAAA... me@laptop"
+role = "admin"
+```
+
+The client shows a self-signed certificate. The router looks only at its public key and refuses keys that are not in the list, before it checks the signature that TLS demands. Name, validity, issuer and extensions are ignored, so there is no CA and no clock.
+
+| SSH key | |
+|---|---|
+| Ed25519 | Yes |
+| ECDSA P-256 | Yes: 66 KB of code, and 7 million instructions more for each login |
+| RSA | Proposed: no. 101 KB of code with numbers of variable length on the heap. Works in the prototype, about as fast as P-256, and can be added |
+| Keys on a security key (`sk-...`) | No. They sign in a format of their own, which TLS does not have |
+| Keys only in an agent, or on a smart card | Not with curl. `omniactl` could ask the agent to sign with Ed25519 and P-256; left for later |
+
+`omniactl curl-key KEY DIR` makes what curl needs from an OpenSSH private key: the certificate and the key in PEM (PKCS#8). New files only, readable by the owner only, in a folder that nobody else can write to. If the SSH key has a passphrase, the copy is encrypted with it too, and curl asks for it. It is still a second copy of the SSH key. Whoever does not want that makes another SSH key for the router.
+
+A signature for TLS cannot be used for an SSH login, or the other way round: what is signed begins with different fixed text.
+
+**Who the router is.** At its first start the router makes an Ed25519 key in place of its present admin key, with the same care: both copies stored before use, damaged keys never replaced silently, public part on the console. The certificate is made from it at each start and not stored. It carries the router's addresses and names from the config, and is valid until 9999. The console prints the hash of the public key in curl's form. Two ways work:
+
+```
+curl -k --pinnedpubkey sha256//PIN ...      # -k: only the pin counts, whatever the address
+curl --cacert router.pem ...               # from omniactl, which checks the pin first
+```
+
+With a wrong pin curl ends before it sends a request (tried). The pin survives changes of the address, the file does not.
+
+**HTTP.** Requests have no chunked bodies, no folded headers and no pipelining. The parser is our own, small, without allocation, and fuzzed: at most 4 KiB of headers and 32 of them; one `Content-Length`, digits only; anything unusual ends the connection. Answers are JSON, except the config and the log, which are text.
+
+| Request | Role | |
+|---|---|---|
+| `GET /status`, `/leases`, `/keys` | read | JSON |
+| `GET /logs`, `/config` | read | Text; the config as it was written, its generation in a header |
+| `PUT /config?seconds=N` | admin | Starts a trial. The body is what `omniactl config pack FILE` prints |
+| `POST /config/confirm?hash=H`, `&force=1` | admin | As now, over a new connection. curl makes one each time |
+| `POST /config/revert` | admin | |
+| `PUT /image`, `?older=1` | admin | `curl -T IMAGE`. The header block is checked before the rest is taken. The answer comes when the image has been read back |
+| `POST /image/confirm`, `/reboot` | admin | |
+
+A refusal has a fitting status code and `{"error": "..."}`. A client that asks with `Expect: 100-continue`, as curl does for large bodies, is refused before it sends them.
+
+A TOML parser in the router would let curl send the file itself. It would add 500 KB of code to the admin service, where this section otherwise needs about 600. So `omniactl` keeps translating, and the router still has no text parser for configs.
+
+**Browsers.** If somebody installs such a certificate in a browser, any web page could make it send requests to the router. So a request is refused if it has `Origin`, `Referer`, `Cookie` or any `Sec-` header, one of which every browser sends, or if `Host` is not an address or name of the router. The latter also stops names that are pointed at the router (DNS rebinding). `OPTIONS` is unknown, no answer allows other origins, and all have `Cache-Control: no-store` and `nosniff`.
+
+**Memory.** The admin service gets a heap of fixed size in its own memory, which no other service has. A connection took at most 17 KB of it in the handshake and 4 KB after, plus our input buffer: 4 KiB until the client is known, then 17 KiB, the largest TLS record. A stranger can thus make the service hold about 21 KB. Eight connections need less than 320 KB. The heap gets 512 KB, and a new connection is only taken if there is room for its largest need. Should it run out all the same, or rustls panic, only this service restarts, as now: a config on trial is taken back, routing goes on. The allocator is the only new unsafe code in the service, from an established crate.
+
+**CPU time.** Counted in emulated ARM instructions, without NEON. The checking of an image signature takes 2.0 ms on router b and 2.9 million instructions, which gives the estimate; it is to be measured there.
+
+| | Million instructions | Estimate |
+|---|---|---|
+| X25519 and ML-KEM-768 | 6.3 | 4.4 ms |
+| All that a stranger can cause | 9.3 | 6.5 ms |
+| Complete login, Ed25519 | 12.5 | 9 ms |
+| Complete login, P-256 | 19.5 | 14 ms |
+
+With Noise, a stranger caused about one X25519 operation, 2.6 million. The limits remain: 5 connections a second from one direction and as many again in reserve, so a flood from the LAN costs 65 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share. The load tests are repeated with real TLS clients.
+
+**Tests.** The present cases for limits, ranks and trials, moved to HTTPS. The lab uses the real curl and openssl: wrong key, no certificate, TLS 1.2, plain X25519, wrong pin, browser headers, image upload, slow and cut connections. HTTP parser and certificate reader are fuzzed; the whole server is fed changed recordings.
+
 ## 10. Storage, boot and rollback
 
 ### 10.1 eMMC layout
