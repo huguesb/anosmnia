@@ -111,7 +111,7 @@ public keys: admin sha256//...
 
 1. Copy both from the console, not from the network. Whoever could change them there could pose as the router.
 2. Check from the LAN: `omniactl --router-key sha256//... --router ADDRESS --key ~/.ssh/id_ed25519 keys` only gets an answer from a router that has the private key. It must show the same tunnel key.
-3. Store the preshared keys that the config names, from the LAN: `omniactl psk add hub-1 FILE`, with a file made by `wg genpsk`. Until then those tunnels stay down, and the console says so. The hub and the other site need the same keys.
+3. Store the preshared keys that the config names, from the LAN: `omniactl psk add hub-1 FILE`, with a file made by `(umask 077; wg genpsk > FILE)`. Like ssh, `omniactl` refuses private and preshared keys that others may read. Until then those tunnels stay down, and the console says so. The hub and the other site need the same keys.
 4. Give the tunnel key to the hub and put it into the other site's config, with `omniactl config apply`.
 
 If the console says `keys: DAMAGED`, both copies are unreadable. The router never replaces them by itself, because the fault may be temporary: restart it first. To give up the old keys, write zeros to blocks 264192 to 266239 with the router stopped. It then makes new ones, and the steps above are due again.

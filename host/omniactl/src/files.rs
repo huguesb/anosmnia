@@ -2,6 +2,7 @@
 
 use std::fs::File;
 use std::io::Read;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 use crate::Result;
@@ -29,7 +30,13 @@ pub fn read(path: &Path, what: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The same for text.
+/// Whether others than the owner may read this file, or change it.
+pub fn is_shared(path: &Path) -> bool {
+    let about = path.metadata();
+    about.is_ok_and(|about| about.is_file() && about.mode() & 0o077 != 0)
+}
+
+/// The same as `read` for text.
 pub fn read_text(path: &Path, what: &str, limit: usize) -> Result<String> {
     let text = String::from_utf8(read(path, what, limit)?);
     text.map_err(|_| format!("{}: not text", path.display()).into())

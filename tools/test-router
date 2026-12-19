@@ -1227,6 +1227,7 @@ def preshared_keys():
     def genpsk(name):
         keys[name] = sh("wg", "genpsk").stdout.strip()
         with open(f"{OUT}/{name}.psk", "w") as f:
+            os.fchmod(f.fileno(), 0o600)
             f.write(keys[name] + "\n")
         return f"{OUT}/{name}.psk"
 
@@ -1276,6 +1277,7 @@ def preshared_keys():
     ok, out = ask("config", "apply", first)
     check(not ok and "hub-1, which the router does not have" in out, "a config that needs a missing one is refused")
     with open(f"{OUT}/zero.psk", "w") as f:
+        os.fchmod(f.fileno(), 0o600)
         f.write("A" * 43 + "=\n")
     ok, out = ask("psk", "add", "hub-1", f"{OUT}/zero.psk")
     check(not ok and "all zeros" in out, "so is a key of zeros, which protects nothing")

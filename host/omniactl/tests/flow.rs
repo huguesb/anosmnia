@@ -205,12 +205,20 @@ fn a_config_that_breaks_the_hub_tunnel_needs_permission() {
     b.status_has("generation 2\n");
 }
 
+fn allow(path: &str, mode: u32) {
+    let permissions = std::os::unix::fs::PermissionsExt::from_mode(mode);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
 #[test]
 fn a_preshared_key_is_replaced_by_one_with_another_name() {
     let b = Bench::new();
     let file = b.dir.path().join("psk");
     let path = file.to_str().unwrap();
     std::fs::write(&file, "not a key\n").unwrap();
+    allow(path, 0o640);
+    b.fails(&["psk", "add", "hub-2", path], "others may read this key");
+    allow(path, 0o600);
     b.fails(&["psk", "add", "hub-2", path], "not a preshared key");
     std::fs::write(&file, format!("{}\n", config::Key([5; 32]))).unwrap();
     b.fails(&["psk", "add", "hub-1", path], "under a new name");
@@ -275,6 +283,7 @@ fn files_that_cannot_be_right_are_not_read() {
     let large = path("large");
     let file = std::fs::File::create(&large).unwrap();
     file.set_len(layout::SLOT_SIZE as u64 + 1).unwrap();
+    allow(&large, 0o600);
     // If this goes wrong, it must not take all memory of the machine.
     let run = |arguments: &[&str]| {
         let mut command = Command::new("sh");
@@ -322,6 +331,9 @@ fn strangers_get_nothing_and_readers_cannot_write() {
     let key = b.dir.path().join("second").to_str().unwrap().to_string();
     let public = ssh_key("ecdsa", &key);
     b.fails(&["--key", &key, "status"], "does not know your key");
+    allow(&key, 0o604);
+    b.fails(&["--key", &key, "status"], "others may read this key");
+    allow(&key, 0o600);
     let wrong = tls::PrivateKey::ed25519(&[5; 32]).pin().to_string();
     let unexpected = "does not have the expected key";
     b.fails(&["--router-key", &wrong, "status"], unexpected);

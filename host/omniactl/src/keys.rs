@@ -35,6 +35,16 @@ fn create(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(file.sync_all()?)
 }
 
+/// Reads a file with a secret. Like ssh, refuses one that others may read.
+fn read_secret(path: &Path, limit: usize) -> Result<Zeroizing<String>> {
+    if crate::files::is_shared(path) {
+        let path = path.display();
+        return Err(format!("{path}: others may read this key; run: chmod 600 {path}").into());
+    }
+    let text = crate::files::read_text(path, "a key", limit)?;
+    Ok(Zeroizing::new(text))
+}
+
 /// Makes a key to sign images with.
 pub fn generate(path: &Path) -> Result<Key> {
     let mut secret = Zeroizing::new([0; 32]);
@@ -45,7 +55,12 @@ pub fn generate(path: &Path) -> Result<Key> {
     public(path)
 }
 
+/// Those of the tests come from git, which makes files that all may read. So this only
+/// warns.
 pub fn signing(path: &Path) -> Result<SigningKey> {
+    if crate::files::is_shared(path) {
+        eprintln!("warning: others may read {}", path.display());
+    }
     let text = Zeroizing::new(crate::files::read_text(path, "a key", 1024)?);
     let secret = text.trim().strip_prefix(SIGNING);
     let secret = secret.ok_or_else(|| format!("{}: not an {SIGNING}", path.display()))?;
@@ -59,7 +74,7 @@ pub fn public(path: &Path) -> Result<Key> {
 
 /// A key as "wg genpsk" prints it.
 pub fn preshared(path: &Path) -> Result<Zeroizing<String>> {
-    let text = Zeroizing::new(crate::files::read_text(path, "a key", 1024)?);
+    let text = read_secret(path, 1024)?;
     let key = text.trim().parse::<Key>();
     key.map_err(|_| format!("{}: not a preshared key", path.display()))?;
     Ok(Zeroizing::new(text.trim().into()))
@@ -81,7 +96,7 @@ impl Identity {
     /// one.
     pub fn read(path: &Path) -> Result<Self> {
         let at = |what: &str| format!("{}: {what}", path.display());
-        let text = Zeroizing::new(crate::files::read_text(path, "a key", 64 << 10)?);
+        let text = read_secret(path, 64 << 10)?;
         let mut key = ssh_key::PrivateKey::from_openssh(text.as_bytes())
             .map_err(|_| at("not a private SSH key in OpenSSH's own format"))?;
         let mut passphrase = None;
