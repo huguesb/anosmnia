@@ -146,6 +146,15 @@ impl Client {
         Ok(())
     }
 
+    /// Takes what has arrived, without sending anything, as that is not possible any more.
+    fn last_words(&mut self) {
+        let StreamOwned { conn, sock } = &mut self.stream;
+        while conn.read_tls(sock).is_ok_and(|n| n > 0) && conn.process_new_packets().is_ok() {
+            // It ends with an error, as more may come. What was there is kept.
+            let _ = conn.reader().read_to_end(&mut self.rest);
+        }
+    }
+
     /// Whether something has arrived that was not read yet.
     fn has_answer(&self) -> Result<bool> {
         let socket = &self.stream.sock;
@@ -181,7 +190,14 @@ impl Client {
                 if self.has_answer()? {
                     break;
                 }
-                self.stream.write_all(part).map_err(explain)?;
+                if let Err(e) = self.stream.write_all(part) {
+                    // It may have refused and hung up just now. Its reason has arrived then.
+                    self.last_words();
+                    if self.rest.is_empty() {
+                        return Err(explain(e));
+                    }
+                    break;
+                }
             }
             (code, head) = self.head()?;
         }
@@ -240,4 +256,50 @@ impl Client {
 pub fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
     from_slice(body)
         .map_err(|e| format!("the answer makes no sense (different version?): {e}").into())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+
+    use super::*;
+
+    /// A router that refuses an upload says why and hangs up, maybe between two looks.
+    #[test]
+    fn a_refusal_is_read_even_if_nothing_can_be_sent_any_more() {
+        let key = PrivateKey::ed25519(&[1; 32]);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = Target {
+            address: listener.local_addr().unwrap().to_string(),
+            router_key: key.pin(),
+            key: key.clone(),
+        };
+        let router = std::thread::spawn(move || {
+            let provider = tls::provider(keys::random);
+            let clients = [key.public().id()];
+            let server = tls::Server::new(&provider, &key, &[], &["router"], &clients).unwrap();
+            let (mut socket, _) = listener.accept().unwrap();
+            let mut connection = server.accept().unwrap();
+            while connection.client().is_none() {
+                let (mut bytes, mut out) = ([0; 1024], vec![]);
+                let count = socket.read(&mut bytes).unwrap();
+                connection
+                    .receive(&bytes[..count], &mut out, &mut vec![])
+                    .1
+                    .unwrap();
+                socket.write_all(&out).unwrap();
+            }
+            let mut out = [0; 256];
+            let len = connection
+                .send(b"HTTP/1.1 409 Conflict\r\n\r\n", &mut out)
+                .unwrap();
+            socket.write_all(&out[..len]).unwrap();
+        });
+        let mut client = Client::connect(&target).unwrap();
+        router.join().unwrap();
+        let sent = (0..1000).try_for_each(|_| client.stream.write_all(&[0; PIECE]));
+        assert!(sent.is_err());
+        client.last_words();
+        assert_eq!(client.head().unwrap().0, 409);
+    }
 }
