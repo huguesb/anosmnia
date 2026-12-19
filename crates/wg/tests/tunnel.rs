@@ -553,6 +553,104 @@ fn a_passive_side_learns_the_endpoint() {
     );
     net.connect();
 }
+/// A packet with id `id` from node 0, ready for sealing.
+fn plain(id: u64) -> Vec<u8> {
+    let mut buf = vec![0xee; HEADER_LEN];
+    buf.extend(packet(0, 1, id, 100));
+    buf.resize(100 + DATA_OVERHEAD + 12, 0xee);
+    buf
+}
+
+#[test]
+fn in_three_parts_the_order_is_that_of_the_first() {
+    let mut net = Net::new(17, Setup::default());
+    net.connect();
+    let now = net.time;
+    let (a, b) = (&net.nodes[0], &net.nodes[1]);
+    let mut messages: Vec<_> = (0..10)
+        .map(|id| {
+            let mut buf = plain(id);
+            (a.data.begin_seal(now, 0, &mut buf, 100).unwrap(), buf)
+        })
+        .collect();
+    for (sealing, buf) in messages.iter_mut().rev() {
+        assert!(a.data.encrypt(sealing, buf));
+    }
+    let counters = messages.iter().map(|(sealing, buf)| {
+        let sealed = a.data.finish_seal(now, sealing);
+        assert_eq!((sealed.len, sealed.to), (buf.len(), b.address));
+        u64::from_le_bytes(buf[8..16].try_into().unwrap())
+    });
+    let counters: Vec<_> = counters.collect();
+    assert!(counters.is_sorted_by(|a, b| a + 1 == *b));
+
+    // The same message twice, both under way at once: only one is accepted.
+    for (id, (_, buf)) in messages.iter().enumerate() {
+        let mut copies = [buf.clone(), buf.clone()];
+        let openings = copies
+            .each_ref()
+            .map(|c| b.data.begin_open(now, c).unwrap());
+        for (o, c) in openings.iter().zip(&mut copies) {
+            b.data.decrypt(o, c).unwrap();
+        }
+        let results = [0, 1].map(|i| b.data.finish_open(now, a.address, &openings[i], &copies[i]));
+        let opened = results[0].clone().unwrap();
+        assert_eq!(packet_id(&copies[0][opened.packet]), id as u64);
+        assert_eq!(results[1], Err(OpenError::Replayed));
+    }
+}
+
+#[test]
+fn a_forged_message_changes_nothing() {
+    let mut net = Net::new(18, Setup::default());
+    net.connect();
+    let now = net.time;
+    let (a, b) = (&net.nodes[0], &net.nodes[1]);
+    let mut good = plain(1);
+    a.data.seal(now, 0, &mut good, 100).unwrap();
+    // The attacker claims a counter far ahead, which would close the window.
+    let mut forged = good.clone();
+    forged[8..16].copy_from_slice(&1_000_000u64.to_le_bytes());
+    let before = b.data.report(now + 1, 0);
+    let opening = b.data.begin_open(now, &forged).unwrap();
+    assert_eq!(
+        b.data.decrypt(&opening, &mut forged),
+        Err(OpenError::Forged)
+    );
+    assert_eq!(b.data.report(now + 1, 0), before);
+    assert!(b.data.open(now, a.address, &mut good).is_ok());
+}
+
+#[test]
+fn a_session_may_end_between_the_parts() {
+    let mut net = Net::new(19, Setup::default());
+    net.connect();
+    let now = net.time;
+    let (a, b) = (&net.nodes[0], &net.nodes[1]);
+    let (mut sent, mut kept) = (plain(1), plain(2));
+    a.data.seal(now, 0, &mut sent, 100).unwrap();
+    let sealing = a.data.begin_seal(now, 0, &mut kept, 100).unwrap();
+    let opening = b.data.begin_open(now, &sent).unwrap();
+    let mut opened = sent.clone();
+    let late = b.data.begin_open(now, &sent).unwrap();
+    b.data.decrypt(&late, &mut opened).unwrap();
+    for data in [&a.data, &b.data] {
+        data.apply(now, &Command::Forget { peer: 0 }).unwrap();
+    }
+    // Nothing is encrypted without the key, so the packet can be sealed again.
+    assert!(!a.data.encrypt(&sealing, &mut kept));
+    assert_eq!(
+        kept[HEADER_LEN..HEADER_LEN + 100],
+        plain(2)[HEADER_LEN..HEADER_LEN + 100]
+    );
+    assert_eq!(
+        b.data.decrypt(&opening, &mut sent),
+        Err(OpenError::NoSession)
+    );
+    let result = b.data.finish_open(now, a.address, &late, &opened);
+    assert_eq!(result, Err(OpenError::Replayed));
+}
+
 /// Two threads seal and two open while the session is replaced again and again:
 /// each time `pace` more packets were sealed, or as fast as possible if zero.
 /// Every packet is offered twice. Returns packets sealed and delivered, and the

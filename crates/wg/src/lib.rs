@@ -42,7 +42,9 @@
 //! **Two cores.** Every `DataPath` method takes `&self` and may run on both
 //! cores at once, for the same peer too. There are no locks on the packet path.
 //! Counters are handed out atomically; packets sealed in parallel may leave out
-//! of order, which the receiver's replay window absorbs.
+//! of order, which the receiver's replay window absorbs. To share the work and
+//! keep the order, call the three parts of `seal` and `open` instead: the first
+//! and the last on one core, in order, and the cipher in between on any.
 //!
 //! **Time** is a monotonic `now_ms: u64`, the same clock on both sides.
 //!
@@ -75,8 +77,8 @@ pub use allowed::Cidr;
 pub use boundary::{COMMAND_LEN, Command, NewSession, PeerReport, REPORT_LEN, Role};
 pub use control::{Dropped, HANDSHAKE_MAX, Handshaker, PeerIdentity, Reply};
 pub use data::{
-    ApplyError, DATA_OVERHEAD, DataPath, Due, HEADER_LEN, OpenError, Opened, PeerRoutes, SealError,
-    Sealed,
+    ApplyError, DATA_OVERHEAD, DataPath, Due, HEADER_LEN, OpenError, Opened, Opening, PeerRoutes,
+    SealError, Sealed, Sealing,
 };
 pub use noise::{PublicKey, Random, Secret, SecretKey};
 pub use timestamp::Timestamps;

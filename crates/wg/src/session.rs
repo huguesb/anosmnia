@@ -33,6 +33,7 @@ pub(crate) enum Direction {
 }
 
 /// A consistent copy of what one packet needs, keys aside.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct View {
     version: u32,
     pub local_index: u32,

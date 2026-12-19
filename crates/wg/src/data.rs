@@ -6,10 +6,11 @@ use crate::message::DATA;
 use crate::replay::COUNTER_LIMIT;
 use crate::session::{Direction, Slot, View};
 use crate::{ConfigError, MAX_PEERS, time};
-use aead::{Aead, TAG_LEN, counter_nonce};
+use aead::{Aead, Key, TAG_LEN, counter_nonce};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use zeroize::Zeroizing;
 
 /// Bytes in front of the tunnelled packet.
 pub const HEADER_LEN: usize = 16;
@@ -50,6 +51,28 @@ pub struct Opened {
     /// The tunnelled packet within the buffer; empty for a keepalive.
     pub packet: Range<usize>,
 }
+
+/// The session and counter of one message. Holds no key: whoever needs one
+/// reads it from the slot, and gets none once the session is gone.
+#[derive(Clone, Copy, Debug)]
+struct Session {
+    peer: u8,
+    slot: u8,
+    view: View,
+    counter: u64,
+}
+
+/// A packet between `begin_seal` and `finish_seal`.
+#[derive(Clone, Copy, Debug)]
+pub struct Sealing {
+    session: Session,
+    len: usize,
+    sealed: Sealed,
+}
+
+/// A message between `begin_open` and `finish_open`.
+#[derive(Clone, Copy, Debug)]
+pub struct Opening(Session);
 
 /// Why a data message was dropped. The buffer's contents are then undefined.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,14 +342,14 @@ impl Peer {
     }
 
     /// Current session if it may still be used for sending.
-    fn sending(&self, now: u64) -> Option<(&Slot, View)> {
+    fn sending(&self, now: u64) -> Option<(u8, &Slot, View)> {
         let id = self.roles().current;
         let slot = self.slot(id)?;
         let view = slot.view()?;
         // The second look at the roles makes sure the slot was not given to a
         // session that may not send yet.
         let usable = view.age(now) < time::REJECT_AFTER && self.roles().current == id;
-        usable.then_some((slot, view))
+        usable.then_some((id, slot, view))
     }
 
     fn sent(&self, now: u64, len: usize, jitter: u32) {
@@ -372,7 +395,7 @@ impl Peer {
             peer: id,
             handshake_wanted,
             endpoint: self.endpoint(),
-            session_age: self.sending(now).map(|(_, view)| view.age(now)),
+            session_age: self.sending(now).map(|(.., view)| view.age(now)),
             timestamp,
             last_receive: self.last_receive.get().map(|t| now.saturating_sub(t)),
             sent_bytes: self.sent_bytes.load(Ordering::Relaxed),
@@ -498,18 +521,40 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
         buf: &mut [u8],
         len: usize,
     ) -> Result<Sealed, SealError> {
-        let peer = self.peer(peer).ok_or(SealError::NoPeer)?;
+        // Tried again only if the session was replaced under our hands.
+        for _ in 0..3 {
+            let sealing = self.begin_seal(now, peer, buf, len)?;
+            if self.encrypt(&sealing, buf) {
+                return Ok(self.finish_seal(now, &sealing));
+            }
+        }
+        Err(SealError::NoSession)
+    }
+
+    /// The first of three parts of `seal`: chooses the session and the counter
+    /// and writes the header. The packet itself stays as it is.
+    ///
+    /// The order of these calls is the order of the counters, so messages
+    /// should also be sent in this order.
+    pub fn begin_seal(
+        &self,
+        now: u64,
+        peer: u8,
+        buf: &mut [u8],
+        len: usize,
+    ) -> Result<Sealing, SealError> {
+        let id = peer;
+        let peer = self.peer(id).ok_or(SealError::NoPeer)?;
         let total = self.sealed_len(len);
         let buf = buf.get_mut(..total).ok_or(SealError::Size)?;
         let to = peer.endpoint().ok_or(SealError::NoEndpoint)?;
 
-        // Tried again only if the session was replaced under our hands.
+        // As in `seal`.
         let ready = (0..3).find_map(|_| {
-            let (slot, view) = peer.sending(now)?;
-            let key = slot.key(&view, Direction::Send)?;
-            Some((slot.next_counter(&view)?, view, key))
+            let (slot_id, slot, view) = peer.sending(now)?;
+            Some((slot.next_counter(&view)?, slot_id, view))
         });
-        let Some((counter, view, key)) = ready.filter(|(c, ..)| *c < COUNTER_LIMIT) else {
+        let Some((counter, slot, view)) = ready.filter(|(c, ..)| *c < COUNTER_LIMIT) else {
             raise(&peer.handshake_wanted);
             return Err(SealError::NoSession);
         };
@@ -521,7 +566,7 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
         let (header, body) = buf
             .split_first_chunk_mut::<HEADER_LEN>()
             .ok_or(SealError::Size)?;
-        let (plain, tag) = body
+        let (plain, _) = body
             .split_last_chunk_mut::<TAG_LEN>()
             .ok_or(SealError::Size)?;
         let [kind, index, count @ ..] = header.as_chunks_mut::<4>().0 else {
@@ -533,19 +578,66 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
             .as_flattened_mut()
             .copy_from_slice(&counter.to_le_bytes());
         plain.get_mut(len..).unwrap_or_default().fill(0);
-        *tag = self.aead.seal(&key, &counter_nonce(counter), &[], plain);
-        peer.sent(now, len, view.local_index >> 8);
-        Ok(Sealed { len: total, to })
+        Ok(Sealing {
+            session: Session {
+                peer: id,
+                slot,
+                view,
+                counter,
+            },
+            len,
+            sealed: Sealed { len: total, to },
+        })
+    }
+
+    /// The second part, which takes nearly all of the time and may run on any
+    /// core: encrypts the packet in place. Returns false, with the packet as it
+    /// was, if the session is gone; then start again with `begin_seal`.
+    pub fn encrypt(&self, sealing: &Sealing, buf: &mut [u8]) -> bool {
+        let body = buf
+            .get_mut(..sealing.sealed.len)
+            .and_then(|b| b.get_mut(HEADER_LEN..));
+        let Some((plain, tag)) = body.and_then(|b| b.split_last_chunk_mut::<TAG_LEN>()) else {
+            return false;
+        };
+        let Some(key) = self.key(&sealing.session, Direction::Send) else {
+            return false;
+        };
+        let nonce = counter_nonce(sealing.session.counter);
+        *tag = self.aead.seal(&key, &nonce, &[], plain);
+        true
+    }
+
+    /// The last part: the message is about to be sent.
+    pub fn finish_seal(&self, now: u64, sealing: &Sealing) -> Sealed {
+        let Session { peer, view, .. } = &sealing.session;
+        if let Some(peer) = self.peer(*peer) {
+            peer.sent(now, sealing.len, view.local_index >> 8);
+        }
+        sealing.sealed
+    }
+
+    /// The key of a session, if its slot still holds that session. The copy is
+    /// erased when it is dropped.
+    fn key(&self, session: &Session, direction: Direction) -> Option<Zeroizing<Key>> {
+        let slot = self.peer(session.peer)?.slot(session.slot)?;
+        slot.key(&session.view, direction)
     }
 
     /// Opens a data message, the UDP payload `buf` received from `from`, in
     /// place.
     pub fn open(&self, now: u64, from: SocketAddrV4, buf: &mut [u8]) -> Result<Opened, OpenError> {
-        let (header, body) = buf
-            .split_first_chunk_mut::<HEADER_LEN>()
-            .ok_or(OpenError::Malformed)?;
-        let (plain, tag) = body
-            .split_last_chunk_mut::<TAG_LEN>()
+        let opening = self.begin_open(now, buf)?;
+        self.decrypt(&opening, buf)?;
+        self.finish_open(now, from, &opening, buf)
+    }
+
+    /// The first of three parts of `open`: finds the session. Changes nothing,
+    /// because nothing in the message can be trusted yet.
+    pub fn begin_open(&self, now: u64, buf: &[u8]) -> Result<Opening, OpenError> {
+        let header = buf
+            .first_chunk::<HEADER_LEN>()
+            .filter(|_| buf.len() >= DATA_OVERHEAD)
             .ok_or(OpenError::Malformed)?;
         let header = u128::from_le_bytes(*header);
         let (kind, index, counter) = (header as u32, (header >> 32) as u32, (header >> 64) as u64);
@@ -563,16 +655,55 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
             .view()
             .filter(|v| v.local_index == index && v.age(now) < time::REJECT_AFTER)
             .ok_or(OpenError::NoSession)?;
-        let key = slot
-            .key(&view, Direction::Receive)
-            .ok_or(OpenError::NoSession)?;
         if !slot.is_new(counter) {
             return Err(OpenError::Replayed);
         }
+        Ok(Opening(Session {
+            peer: id,
+            slot: slot_id,
+            view,
+            counter,
+        }))
+    }
+
+    /// The second part, which takes nearly all of the time and may run on any
+    /// core: checks and decrypts the message in place.
+    pub fn decrypt(&self, Opening(session): &Opening, buf: &mut [u8]) -> Result<(), OpenError> {
+        let (plain, tag) = buf
+            .get_mut(HEADER_LEN..)
+            .and_then(|b| b.split_last_chunk_mut::<TAG_LEN>())
+            .ok_or(OpenError::Malformed)?;
+        let key = self
+            .key(session, Direction::Receive)
+            .ok_or(OpenError::NoSession)?;
         self.aead
-            .open(&key, &counter_nonce(counter), &[], plain, tag)
-            .map_err(|_| OpenError::Forged)?;
-        if !slot.accept(&view, counter) {
+            .open(&key, &counter_nonce(session.counter), &[], plain, tag)
+            .map_err(|_| OpenError::Forged)
+    }
+
+    /// The last part, only after `decrypt` found the message authentic: accepts
+    /// its counter, once, and draws the conclusions.
+    pub fn finish_open(
+        &self,
+        now: u64,
+        from: SocketAddrV4,
+        Opening(session): &Opening,
+        buf: &[u8],
+    ) -> Result<Opened, OpenError> {
+        let &Session {
+            peer: id,
+            slot: slot_id,
+            ref view,
+            counter,
+        } = session;
+        let peer = self.peer(id).ok_or(OpenError::NoSession)?;
+        let slot = peer.slot(slot_id).ok_or(OpenError::NoSession)?;
+        let plain = buf
+            .get(HEADER_LEN..)
+            .and_then(|b| b.split_last_chunk::<TAG_LEN>())
+            .map(|(plain, _)| plain)
+            .ok_or(OpenError::Malformed)?;
+        if !slot.accept(view, counter) {
             return Err(OpenError::Replayed);
         }
 
