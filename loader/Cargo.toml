@@ -1,0 +1,55 @@
+[package]
+name = "loader"
+version.workspace = true
+edition.workspace = true
+description = "Chooses, checks and starts one of two system images"
+
+[features]
+# Exactly one platform must be selected.
+omnia = []
+virt = ["dep:plat-virt"]
+# Lets the loader write to the disk of a router. Off by default, so that a build
+# for tests from RAM cannot change anything. tools/build-loader sets it for QEMU.
+write = ["plat-omnia/emmc-write"]
+
+[dependencies]
+image = { path = "../crates/image" }
+layout = { path = "../crates/layout" }
+plat-omnia = { path = "../crates/plat-omnia" }
+plat-virt = { path = "../crates/plat-virt", optional = true }
+sha2 = { version = "0.11", default-features = false }
+store = { path = "../crates/store" }
+
+[build-dependencies]
+base64ct = { version = "1", features = ["std"] }
+
+[lints]
+workspace = true
+
+[lib]
+test = false
+bench = false
+
+[[bin]]
+name = "loader"
+path = "src/main.rs"
+test = false
+bench = false
+
+# A small system for testing the loader and updates.
+[[bin]]
+name = "testsystem"
+test = false
+bench = false
+
+# Starts an image without a disk, for testing on a router.
+[[bin]]
+name = "ramboot"
+test = false
+bench = false
+
+# A test of the disk drivers.
+[[bin]]
+name = "disktest"
+test = false
+bench = false

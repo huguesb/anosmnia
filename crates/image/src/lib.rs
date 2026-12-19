@@ -37,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use store::{BLOCK, Block, BlockDev, Region};
 
-pub use slots::{BootState, Check, Loader, NotReady, Slot, SlotState, Start, TRIES, boot};
+pub use slots::{BootState, Check, Loader, NotReady, Slot, SlotState, Start, Started, TRIES, boot};
 pub use update::{Error, Update, verify};
 
 const MAGIC: &[u8; 4] = b"OIMG";

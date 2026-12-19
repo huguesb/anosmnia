@@ -484,3 +484,15 @@ fn power_loss_at_any_step_of_an_update_leaves_a_system_that_starts() {
     }
     assert!(cuts > 10, "{cuts}");
 }
+
+#[test]
+fn the_started_slot_is_passed_on() {
+    for slot in [Slot::A, Slot::B] {
+        for trial in [false, true] {
+            let started = Started { slot, trial };
+            assert_eq!(Started::decode(started.encode()), Some(started));
+        }
+    }
+    assert_eq!(Started::decode(0), None);
+    assert_eq!(Started::decode(0x4f42_0004), None);
+}

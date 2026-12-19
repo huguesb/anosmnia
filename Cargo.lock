@@ -559,6 +559,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "layout"
+version = "0.1.0"
+dependencies = [
+ "image",
+ "store",
+]
+
+[[package]]
 name = "libc"
 version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -569,6 +577,19 @@ name = "linux-raw-sys"
 version = "0.12.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
+
+[[package]]
+name = "loader"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "image",
+ "layout",
+ "plat-omnia",
+ "plat-virt",
+ "sha2",
+ "store",
+]
 
 [[package]]
 name = "lock_api"

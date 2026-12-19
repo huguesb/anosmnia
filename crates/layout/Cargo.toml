@@ -1,0 +1,11 @@
+[package]
+name = "layout"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+image = { path = "../image" }
+store = { path = "../store" }

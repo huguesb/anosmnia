@@ -225,6 +225,31 @@ pub enum Start {
     Retry,
 }
 
+/// What the loader tells the system it starts, as the value of register r1.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Started {
+    pub slot: Slot,
+    pub trial: bool,
+}
+
+impl Started {
+    /// In the upper half, so that a value left there by U-Boot is not mistaken
+    /// for ours.
+    const MAGIC: u32 = 0x4f42 << 16;
+
+    pub fn encode(self) -> u32 {
+        Self::MAGIC | u32::from(self.trial) << 1 | u32::from(self.slot == Slot::B)
+    }
+
+    /// `None` if the system was not started by the loader.
+    pub fn decode(value: u32) -> Option<Self> {
+        (value & !3 == Self::MAGIC).then_some(Self {
+            slot: if value & 1 == 0 { Slot::A } else { Slot::B },
+            trial: value & 2 != 0,
+        })
+    }
+}
+
 /// Decides what to start. `stored` is the state found on the device, if any.
 pub fn boot(stored: Option<BootState>, loader: &mut impl Loader) -> Start {
     // If no slot is known to be good, both must get their turn.

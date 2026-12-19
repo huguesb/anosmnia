@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+# Build the loader and its test programs: tools/build-loader omnia|virt
+# IMAGE_KEYS holds the two public keys that may sign images, separated by a
+# comma, as printed by "omniactl pubkey".
+# DISK_WRITE=1 lets an omnia build write to the eMMC. Without it, that code is
+# not compiled at all.
+# RAM_IMAGE is the absolute path of a signed image to put into ramboot.
+# Produces target/{loader,testsystem,ramboot,disktest}-<platform>.{elf,bin}
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+p="${1:?usage: tools/build-loader omnia|virt}"
+target=armv7a-none-eabi
+features="$p"
+if [ "$p" = virt ] || [ -n "${DISK_WRITE:-}" ]; then features+=",write"; fi
+[ -n "${IMAGE_KEYS:-}" ] || echo "no IMAGE_KEYS: this loader will not start anything" >&2
+
+host=$(rustc -vV | sed -n 's/^host: //p')
+objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
+cargo build --release -p loader --target "$target" --features "$features"
+for name in loader testsystem ramboot disktest; do
+  cp "target/$target/release/$name" "target/$name-$p.elf"
+  "$objcopy" -O binary "target/$name-$p.elf" "target/$name-$p.bin"
+  stat -c '%n %s bytes' "target/$name-$p.bin"
+done
