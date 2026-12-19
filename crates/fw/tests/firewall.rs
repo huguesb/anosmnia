@@ -162,6 +162,40 @@ fn tcp_lifecycle() {
     assert_eq!(f.flows(), 0);
 }
 
+/// Whoever knows the addresses and ports can send this from outside.
+#[test]
+fn a_forged_reset_does_not_end_an_idle_connection() {
+    let mut f = router(1);
+    let (c, s, nat) = ("192.168.1.20:4000", "93.184.216.34:443", "100.64.0.11:4000");
+    open_tcp(&mut f, c, s);
+    for (flags, seq) in [(RST, 0), (RST, 1_000_000), (RST | ACK, 499), (0x11, 7)] {
+        let forged = tcp_with(s, nat, flags, seq, 100, b"");
+        receive(&mut f, WAN, &forged, 1000).on(LAN); // the host knows better
+    }
+    let mut buf = [0; 100];
+    for now in [130_000, 300_000, 7_000_000] {
+        f.poll(&mut buf, now);
+    }
+    let data = tcp_with(c, s, ACK, 105, 500, b"still here");
+    receive(&mut f, LAN, &data, 7_000_000).on(WAN);
+}
+
+#[test]
+fn a_refused_connection_lets_nothing_in() {
+    let mut f = router(1);
+    let (c, s, nat) = ("192.168.1.20:4000", "93.184.216.34:443", "100.64.0.11:4000");
+    for _ in 0..2 {
+        receive(&mut f, LAN, &tcp_with(c, s, SYN, 99, 0, b""), 0).on(WAN);
+        let refusal = tcp_with(s, nat, RST | ACK, 0, 100, b"");
+        receive(&mut f, WAN, &refusal, 0).on(LAN);
+        for flags in [ACK, SYN_ACK, RST] {
+            let more = tcp_with(s, nat, flags, 1, 100, b"");
+            let dropped = Out::Dropped(Reason::Invalid);
+            assert_eq!(receive(&mut f, WAN, &more, 0), dropped);
+        }
+    }
+}
+
 #[test]
 fn bad_tcp_flags_are_dropped() {
     let mut f = router(1);

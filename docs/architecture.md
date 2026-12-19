@@ -207,6 +207,7 @@ Recommendation: bring the driver up with descriptors and buffers in non-cacheabl
 - Ordered rules matching zone, address set, protocol, port set and connection state, with verdicts accept, drop and reject, plus counters and rate limits.
 - Source NAT to the WAN address, and port forwards. No NAT between the two sites.
 - Stateful tracking with a fixed table, timeouts, and a per-source limit on new entries.
+- TCP packets that would end a connection early (reset, FIN), or open one, only count if their sequence or acknowledgement number fits. Others pass, and the host decides, but the router's own record stays as it was. Otherwise anyone who knows the addresses and ports could end an idle connection. After a real reset, packets still pass for 10 s, as in Linux, so that a reset that was lost can be repeated. After a refused connection only a new attempt passes.
 - TCP segment size clamping for tunnels.
 - Shaping: one egress rate limit on WAN with a few priority classes and fair queueing.
 - Anti-spoofing: a packet must arrive on the interface its source address is routed to.

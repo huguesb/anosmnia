@@ -472,7 +472,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         };
         let current = f.epoch == self.epoch;
         // A new connection may reuse the ports of a closed one.
-        let reopened = f.state == State::Closed
+        let reopened = matches!(f.state, State::Closed | State::Refused)
             && dir == 0
             && matches!(kind, Kind::Tcp { flags, .. }
                 if flags & (tcp::flags::SYN | tcp::flags::ACK) == tcp::flags::SYN);

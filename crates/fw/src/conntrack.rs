@@ -98,25 +98,31 @@ pub enum State {
     Free,
     /// No answer seen yet. For TCP, a SYN was sent.
     Opening,
+    /// TCP: the other side has sent a SYN too, which acknowledges nothing.
+    Crossed,
     /// TCP: SYN-ACK seen.
     Answered,
     /// TCP: handshake done. Others: packets seen both ways.
     Established,
     /// TCP: one side has finished.
     HalfClosed,
-    /// TCP: both sides have finished, or a reset was seen.
+    /// TCP: both sides have finished, or a reset was seen. More may follow for a
+    /// moment: the last acknowledgements, or data that crossed the reset and is
+    /// answered with another one.
     Closed,
+    /// TCP: the SYN was answered with a reset. Nothing can follow but another SYN.
+    Refused,
 }
 
 /// Longest silence before a flow is forgotten.
 fn timeout(proto: u8, state: State) -> u32 {
     match (proto, state) {
         (_, State::Free) => 0,
-        (proto::TCP, State::Opening | State::Answered) => seconds(30),
+        (proto::TCP, State::Opening | State::Crossed | State::Answered) => seconds(30),
         // RFC 5382 asks for at least 2 hours and 4 minutes.
         (proto::TCP, State::Established) => seconds(7500),
         (proto::TCP, State::HalfClosed) => seconds(240),
-        (proto::TCP, State::Closed) => seconds(10),
+        (proto::TCP, State::Closed | State::Refused) => seconds(10),
         (proto::UDP, State::Opening) => seconds(30),
         // RFC 4787 asks for at least 2 minutes.
         (proto::UDP, _) => seconds(180),
@@ -125,8 +131,17 @@ fn timeout(proto: u8, state: State) -> u32 {
     }
 }
 
-/// Shortest silence after a reset that may be forged.
+/// Silence after a reset that may be forged.
 const DOUBTFUL_RESET: u32 = seconds(120);
+
+/// What is not yet acknowledged seldom exceeds this. A blind forger has to hit it
+/// among 2^32 sequence numbers.
+const WINDOW: u32 = 1 << 16;
+
+/// Whether a sequence number is one that may come next after `from`.
+fn fits(n: u32, from: u32) -> bool {
+    n.wrapping_sub(from) < WINDOW
+}
 
 pub const NO_RULE: u8 = u8::MAX;
 
@@ -139,7 +154,8 @@ pub struct Flow {
     pub epoch: u32,
     /// Next hop address of each direction.
     pub hops: [u32; 2],
-    /// Latest TCP acknowledgement number of each direction.
+    /// Latest TCP acknowledgement number of each direction: what the other side
+    /// sends next, as far as we know.
     pub acks: [u32; 2],
     /// Largest packet that the outgoing link of each direction can carry.
     pub mtu: [u16; 2],
@@ -164,70 +180,136 @@ impl Flow {
         let Kind::Tcp { flags: f, .. } = *kind else {
             return true;
         };
+        use State::{Answered, Crossed, Opening, Refused};
         const SYN_ACK: u8 = flags::SYN | flags::ACK;
         match (f & SYN_ACK, dir) {
-            _ if f & flags::RST != 0 => true,
+            _ if f & flags::RST != 0 => self.state != Refused,
             (flags::SYN, 0) => true,
-            (SYN_ACK, 0) => self.state == State::Answered,
-            (_, 0) => self.state != State::Opening,
+            (SYN_ACK, 0) => matches!(self.state, Crossed | Answered),
+            (_, 0) => !matches!(self.state, Opening | Crossed | Refused),
             // Both sides may open at once.
-            (flags::SYN, _) => matches!(self.state, State::Opening | State::Answered),
-            _ => self.state != State::Opening || f & flags::FIN == 0,
+            (flags::SYN, _) => matches!(self.state, Opening | Crossed | Answered),
+            _ => match self.state {
+                Opening | Crossed => f & flags::FIN == 0,
+                state => state != Refused,
+            },
         }
     }
 
     /// Follows the packet with a state change and a new expiry time.
+    ///
+    /// Anyone who knows the addresses and ports can send packets that look like
+    /// part of a TCP connection. So whatever could end the flow early must have a
+    /// sequence number that fits. If it does not, the packet passes all the same,
+    /// and the host there decides, but it changes nothing here.
     #[inline]
     pub fn advance(&mut self, dir: usize, kind: &Kind, now: u32) {
-        let mut limit = u32::MAX;
         if let Kind::Tcp { flags, seq, ack } = *kind {
-            limit = self.advance_tcp(dir, flags, seq, ack);
+            if flags & flags::RST != 0 {
+                return self.reset(dir, flags, seq, ack, now);
+            }
+            self.advance_tcp(dir, flags, seq, ack);
         } else if dir == 1 {
             self.state = State::Established;
         }
         let p = self.dirs[0].proto;
-        self.expires = now.saturating_add(timeout(p, self.state).min(limit));
+        self.expires = now.saturating_add(timeout(p, self.state));
     }
 
-    /// Returns an upper limit for the timeout.
+    /// The numbers in `acks` that this side sends, and those it is measured by.
     #[inline]
-    fn advance_tcp(&mut self, dir: usize, f: u8, seq: u32, ack: u32) -> u32 {
-        let [other, own] = match dir {
-            0 => [self.acks[1], 0],
-            _ => [self.acks[0], 1],
-        };
-        if f & flags::RST != 0 {
-            // An exact sequence number is what RFC 5961 demands of a reset.
-            // One that does not fit might be forged, so it must not close a
-            // flow that goes on.
-            let opening = matches!(self.state, State::Opening | State::Answered);
-            if opening || seq == other {
-                self.state = State::Closed;
-            }
-            return DOUBTFUL_RESET;
+    fn acks(&mut self, dir: usize) -> (&mut u32, &mut u32) {
+        let [first, second] = &mut self.acks;
+        match dir {
+            0 => (first, second),
+            _ => (second, first),
         }
-        if f & flags::ACK != 0 {
-            match own {
-                0 => self.acks[0] = ack,
-                _ => self.acks[1] = ack,
-            }
+    }
+
+    #[inline]
+    fn advance_tcp(&mut self, dir: usize, f: u8, seq: u32, ack: u32) {
+        use State::{Answered, Established, HalfClosed};
+        if matches!(self.state, State::Opening | State::Crossed | Answered) {
+            self.open(dir, f, seq, ack);
+        } else if f & flags::ACK != 0 {
+            *self.acks(dir).0 = ack;
         }
-        if f & flags::FIN != 0 && self.state != State::Closed {
-            self.fins |= if own == 0 { 1 } else { 2 };
+        if f & flags::FIN != 0
+            && matches!(self.state, Answered | Established | HalfClosed)
+            && fits(seq, *self.acks(dir).1)
+        {
+            self.fins |= if dir == 0 { 1 } else { 2 };
             self.state = if self.fins == 3 {
                 State::Closed
             } else {
-                State::HalfClosed
+                HalfClosed
             };
         }
-        self.state = match (self.state, own) {
-            (State::Opening, 1) if f & flags::SYN != 0 => State::Answered,
-            (State::Answered, 0) if f & (flags::SYN | flags::ACK) == flags::ACK => {
-                State::Established
+    }
+
+    /// The handshake. Each side has to show that it has seen the other's number.
+    fn open(&mut self, dir: usize, f: u8, seq: u32, ack: u32) {
+        let syn = f & flags::SYN != 0;
+        let after = seq.wrapping_add(u32::from(syn));
+        let state = self.state;
+        if f & flags::ACK == 0 {
+            match (dir, state) {
+                // The first SYN, or another attempt from the same port.
+                (0, _) => self.acks[1] = after,
+                (_, State::Opening) => self.state = State::Crossed,
+                _ => {}
             }
-            (s, _) => s,
+            return;
+        }
+        let (own, other) = self.acks(dir);
+        let answered = state == State::Answered;
+        // The answer to a SYN is another one, which may have come before this.
+        let too_early = if dir == 0 {
+            !answered
+        } else {
+            state == State::Opening && !syn
         };
-        u32::MAX
+        if too_early || !fits(ack, *own) {
+            return;
+        }
+        *own = ack;
+        if dir != 0 {
+            if syn || !answered {
+                *other = after;
+            }
+            self.state = State::Answered;
+        } else if !syn {
+            self.state = State::Established;
+        }
+    }
+
+    /// A reset never prolongs a flow. An exact sequence number, as RFC 5961 demands
+    /// it, ends the connection. Otherwise a host for which it is in the window
+    /// answers with an acknowledgement, if the connection goes on, and that makes up
+    /// for the shorter time.
+    #[cold]
+    fn reset(&mut self, dir: usize, f: u8, seq: u32, ack: u32, now: u32) {
+        let next = *self.acks(dir).1;
+        let limit = match (self.state, dir) {
+            // Not certain yet that it is the one who sent the SYN. The flow does not
+            // last long anyway.
+            (State::Opening | State::Crossed | State::Answered, 0) => return,
+            // It has no number that we could know, but must acknowledge the SYN.
+            (State::Opening | State::Crossed, _) => {
+                if f & flags::ACK == 0 || ack != self.acks[1] {
+                    return;
+                }
+                self.state = State::Refused;
+                timeout(proto::TCP, State::Refused)
+            }
+            _ if seq == next => {
+                self.state = State::Closed;
+                timeout(proto::TCP, State::Closed)
+            }
+            _ if fits(seq, next) => DOUBTFUL_RESET,
+            _ => return,
+        };
+        self.expires = self.expires.min(now.saturating_add(limit));
     }
 
     /// Worth keeping when the table is full.
@@ -622,36 +704,154 @@ mod tests {
         f
     }
 
+    const SYN_ACK: u8 = flags::SYN | flags::ACK;
+    const FIN: u8 = flags::FIN | flags::ACK;
+    const RST_ACK: u8 = flags::RST | flags::ACK;
+
     #[test]
     fn tcp_close() {
         let mut f = established();
-        let fin = flags::FIN | flags::ACK;
-        assert_eq!(tcp(&mut f, 0, fin, 101, 501).0, State::HalfClosed);
-        assert_eq!(tcp(&mut f, 0, fin, 101, 501).0, State::HalfClosed);
+        assert_eq!(tcp(&mut f, 0, FIN, 101, 501).0, State::HalfClosed);
+        assert_eq!(tcp(&mut f, 0, FIN, 101, 501).0, State::HalfClosed);
         assert_eq!(tcp(&mut f, 1, flags::ACK, 501, 102).0, State::HalfClosed);
-        assert_eq!(tcp(&mut f, 1, fin, 501, 102).0, State::Closed);
+        assert_eq!(tcp(&mut f, 1, FIN, 501, 102).0, State::Closed);
         assert_eq!(tcp(&mut f, 0, flags::ACK, 102, 502).0, State::Closed);
+    }
+
+    #[test]
+    fn a_forged_packet_does_not_end_a_connection() {
+        let up = (State::Established, seconds(7500));
+        // Too low, too high, or without a number.
+        for seq in [0, 500, 501 + WINDOW, 501 + (1 << 31)] {
+            for forged in [flags::RST, RST_ACK, FIN] {
+                let mut f = established();
+                assert_eq!(tcp(&mut f, 1, forged, seq, 101), up, "{forged:#x} {seq}");
+            }
+        }
+        // One in the window shortens the wait, until the host answers.
+        let mut f = established();
+        let doubtful = (State::Established, DOUBTFUL_RESET);
+        assert_eq!(tcp(&mut f, 1, flags::RST, 999, 0), doubtful);
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 101, 501), up);
+        // What the forger sends first does not help him.
+        tcp(&mut f, 1, flags::ACK, 7_000_000, 9_000_000);
+        assert_eq!(tcp(&mut f, 1, flags::RST, 7_000_000, 0), up);
+        // Nor does a reset keep a flow alive.
+        f.expires = 5;
+        assert_eq!(tcp(&mut f, 1, flags::RST, 999, 0).1, 5);
+    }
+
+    #[test]
+    fn a_forged_packet_does_not_disturb_the_handshake() {
+        let mut f = flow(1);
+        f.dirs[0].proto = proto::TCP;
+        let opening = tcp(&mut f, 0, flags::SYN, 100, 0);
+        assert_eq!(opening, (State::Opening, seconds(30)));
+        for (flags, seq, ack) in [
+            (flags::RST, 101, 0),
+            (RST_ACK, 0, 100),
+            (RST_ACK, 0, 102),
+            (SYN_ACK, 800, 90),
+            (SYN_ACK, 800, 101 + WINDOW),
+            (flags::RST, 801, 0),
+            (flags::ACK, 800, 99),
+            (flags::ACK, 800, 101),
+            (RST_ACK, 800, 99),
+        ] {
+            assert_eq!(tcp(&mut f, 1, flags, seq, ack), opening);
+        }
+        assert_eq!(tcp(&mut f, 1, SYN_ACK, 500, 101).0, State::Answered);
+        for (flags, seq, ack) in [
+            (SYN_ACK, 800, 99),
+            (flags::RST, 801, 0),
+            (RST_ACK, 0, 101),
+            (FIN, 900_000, 99),
+        ] {
+            assert_eq!(tcp(&mut f, 1, flags, seq, ack).0, State::Answered);
+        }
+        // A visitor from outside must have seen our answer.
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 101, 77).0, State::Answered);
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 101, 501).0, State::Established);
     }
 
     #[test]
     fn tcp_reset() {
         // The right sequence number is what the other side acknowledged.
-        let mut f = established();
-        assert_eq!(tcp(&mut f, 1, flags::RST, 501, 0).0, State::Closed);
-        // A wrong one only shortens the wait, until the flow goes on.
-        let mut f = established();
-        let doubtful = (State::Established, DOUBTFUL_RESET);
-        assert_eq!(tcp(&mut f, 1, flags::RST, 9999, 0), doubtful);
-        assert_eq!(
-            tcp(&mut f, 0, flags::ACK, 101, 501),
-            (State::Established, seconds(7500))
-        );
-        // A refused connection.
+        let closed = (State::Closed, seconds(10));
+        for (dir, seq) in [(0, 101), (1, 501)] {
+            let mut f = established();
+            assert_eq!(tcp(&mut f, dir, flags::RST, seq, 0), closed);
+            // Something may still be on its way, and be answered with a reset.
+            for (dir, flags) in [(1, flags::ACK), (0, FIN), (1, flags::RST)] {
+                let (seq, ack) = (1, 1);
+                assert!(f.accepts(dir, &Kind::Tcp { flags, seq, ack }));
+                assert_eq!(tcp(&mut f, dir, flags, seq, ack), closed);
+            }
+        }
+        // Between the answer and its acknowledgement.
         let mut f = flow(1);
         f.dirs[0].proto = proto::TCP;
         tcp(&mut f, 0, flags::SYN, 100, 0);
-        let reset = flags::RST | flags::ACK;
-        assert_eq!(tcp(&mut f, 1, reset, 0, 101).0, State::Closed);
+        let answered = tcp(&mut f, 1, SYN_ACK, 500, 101);
+        assert_eq!(answered, (State::Answered, seconds(30)));
+        // Somebody else may have sent another SYN that fits his reset.
+        assert_eq!(tcp(&mut f, 0, flags::RST, 101, 0), answered);
+        assert_eq!(tcp(&mut f, 1, flags::RST, 501, 0), closed);
+    }
+
+    #[test]
+    fn nothing_follows_a_refused_connection() {
+        let mut f = flow(1);
+        f.dirs[0].proto = proto::TCP;
+        tcp(&mut f, 0, flags::SYN, 100, 0);
+        let refused = (State::Refused, seconds(10));
+        assert_eq!(tcp(&mut f, 1, RST_ACK, 0, 101), refused);
+        for dir in [0, 1] {
+            for flags in [flags::ACK, SYN_ACK, FIN, flags::RST, RST_ACK] {
+                let (seq, ack) = (501, 101);
+                assert!(!f.accepts(dir, &Kind::Tcp { flags, seq, ack }));
+            }
+        }
+    }
+
+    /// The client gives up and tries again from the same port.
+    #[test]
+    fn another_attempt_from_the_same_port() {
+        let mut f = flow(1);
+        f.dirs[0].proto = proto::TCP;
+        tcp(&mut f, 0, flags::SYN, 100, 0);
+        tcp(&mut f, 1, SYN_ACK, 500, 101);
+        assert_eq!(tcp(&mut f, 0, flags::SYN, 100, 0).0, State::Answered);
+        assert_eq!(tcp(&mut f, 0, flags::SYN, 9_000_000, 0).0, State::Answered);
+        let answered = tcp(&mut f, 1, SYN_ACK, 700, 9_000_001);
+        assert_eq!(answered.0, State::Answered);
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 0, 701).0, State::Established);
+        // Also when the old connection was never closed.
+        tcp(&mut f, 0, flags::SYN, 5, 0);
+        tcp(&mut f, 1, SYN_ACK, 60, 6);
+        let up = (State::Established, seconds(7500));
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 6, 61), up);
+        assert_eq!(tcp(&mut f, 1, flags::RST, 61, 0).0, State::Closed);
+    }
+
+    /// Two hosts behind such firewalls may open a connection at the same time.
+    #[test]
+    fn both_sides_open_at_once() {
+        // The other side sees our SYN too, or only our answer to its own.
+        for last in [SYN_ACK, flags::ACK] {
+            let mut f = flow(1);
+            f.dirs[0].proto = proto::TCP;
+            tcp(&mut f, 0, flags::SYN, 100, 0);
+            let (flags, seq, ack) = (SYN_ACK, 100, 501);
+            assert!(!f.accepts(0, &Kind::Tcp { flags, seq, ack }));
+            assert_eq!(tcp(&mut f, 1, flags::SYN, 500, 0).0, State::Crossed);
+            assert!(f.accepts(0, &Kind::Tcp { flags, seq, ack }));
+            assert_eq!(tcp(&mut f, 0, SYN_ACK, 100, 501).0, State::Crossed);
+            let seq = if last == SYN_ACK { 500 } else { 501 };
+            assert_eq!(tcp(&mut f, 1, last, seq, 101).0, State::Answered);
+            let up = tcp(&mut f, 0, flags::ACK, 101, 501);
+            assert_eq!(up.0, State::Established);
+        }
     }
 
     #[test]

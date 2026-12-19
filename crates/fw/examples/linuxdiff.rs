@@ -103,15 +103,13 @@ fn packet(rng: &mut Rng, base: usize, sent: &[(Iface, Vec<u8>)]) -> (Iface, Vec<
     };
     let packet = match rng.below(3) {
         0 => udp(&src, &dst, &data),
-        // Sequence numbers from a small range, so that resets sometimes fit.
-        _ => tcp_with(
-            &src,
-            &dst,
-            flags,
-            rng.below(2) as u32,
-            rng.below(2) as u32,
-            &data,
-        ),
+        // Numbers that could belong to a connection. We are stricter than Linux
+        // about others. Resets fit exactly half the time.
+        _ => {
+            let first = if flags & 2 == 0 { 2 } else { 0 };
+            let (seq, ack) = (first + rng.below(2) as u32, 2 + rng.below(2) as u32);
+            tcp_with(&src, &dst, flags, seq, ack, &data)
+        }
     };
     (from, packet)
 }
