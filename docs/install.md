@@ -1,8 +1,8 @@
 # Installing on a router
 
-Status: a plan, not carried out. Nothing here has been written to a router. It needs the owner's approval, and the open points at the end settled first.
+Status: carried out once, on 2026-12-19, on the test router on serial line b, with a small test system in slot A. OpenWrt 25.12.6 was freshly installed there. Any other router needs the owner's approval first, and the open points at the end settled.
 
-Block numbers count 512-byte blocks from the start of the eMMC. They were read from router b; check router a before relying on them.
+Block numbers count 512-byte blocks from the start of the eMMC. They hold for OpenWrt's official image; check each router before relying on them.
 
 ## What is there now
 
@@ -32,22 +32,56 @@ Closing the network boot hole (architecture, section 2.2) is a separate decision
 
 All of this can be done from OpenWrt. Before step 1:
 
-- copy the first 128 MiB of the eMMC to another machine, and check the copy's hash;
+- copy the first 128 MiB of the eMMC to another machine, and check the copy's hash. OpenWrt keeps writing to partition 2, so hash the same bytes that are sent, not the eMMC a second time;
 - check that block 0 matches the table above and that blocks 262144 to 438271 are not in use;
 - connect the serial console.
 
-After each step, read back what was written and compare.
+After each step, read back what was written and compare. After steps 2 and 3, restart and see that OpenWrt still starts. After step 2, start the exact `loader.bin` from RAM, which shows that it accepts the image:
+
+```
+tools/hwboot b loader.bin --unit-file FILE --wait 'starting slot'
+```
+
+## The commands
+
+The loader must be built with `DISK_WRITE=1` and the right `IMAGE_KEYS`. On the build machine:
+
+```
+mkdisk disk --loader target/loader-omnia.bin --slot-a IMAGE
+dd if=disk of=area.bin bs=512 skip=262144 count=176128
+dd if=disk of=entry.bin bs=1 skip=478 count=16
+mkimage -A arm -T script -d loader/boot.cmd boot.scr
+```
+
+Copy `area.bin`, `entry.bin`, `boot.scr` and the loader, as `loader.bin`, to `/tmp` in OpenWrt and check their hashes there. `/tmp` is lost with every restart. OpenWrt has `wget` and `nc`, but no `sfdisk`. Then:
+
+```
+# Step 1
+dd if=/tmp/area.bin of=/dev/mmcblk0 bs=1M seek=128 conv=notrunc,fsync
+# Step 2
+dd if=/tmp/entry.bin of=/dev/mmcblk0 bs=1 seek=478 conv=notrunc,fsync
+# Step 3
+mkdir -p /tmp/p1; mount /dev/mmcblk0p1 /tmp/p1
+cp /tmp/p1/boot.scr /tmp/p1/openwrt.scr; cp /tmp/loader.bin /tmp/p1/
+sync; umount /tmp/p1
+# Step 4
+mount /dev/mmcblk0p1 /tmp/p1; cmp /tmp/p1/boot.scr /tmp/p1/openwrt.scr || exit
+cp /tmp/boot.scr /tmp/p1/boot.new; sync; mv /tmp/p1/boot.new /tmp/p1/boot.scr
+sync; umount /tmp/p1
+# Before reading back
+sync; echo 3 > /proc/sys/vm/drop_caches
+```
 
 ## What the running system writes
 
 | Who | When | Where |
 |---|---|---|
 | Loader | Every boot | Boot state: 2 blocks in blocks 262144 to 263167 |
-| Loader | No good image in either slot | Rescue flag: block 263168 |
-| Boot script | Rescue flag is set | Clears that block |
 | System | Update | The slot that is not running, and the boot state |
 
-The loader and the storage driver never write outside partition 3.
+The loader never writes outside partition 3. The boot script writes nothing. A request for rescue is passed in memory.
+
+Do not use `mmc write` in U-Boot 2026.10 as it is: it sometimes fails, in our test for 55 of 95 writes of 1 MiB and 18 of 20 of 4 MiB, because U-Boot leaves the controller on the wrong clock edge (erratum FE-2946959). If it must be used, enter `mw.l 0xf1018454 2` first and read back the result. With that, none of the same writes failed.
 
 ## Back to OpenWrt
 
@@ -61,7 +95,7 @@ source 0x1800000
 
 **For good.** In OpenWrt, copy `openwrt.scr` over `boot.scr`. Partition entry 3 and the area behind it do not disturb OpenWrt and may stay.
 
-**If neither script works.** Load `zImage` and the device tree by hand, as `openwrt.scr` does, or write back the copy of the first 128 MiB from the rescue shell (reset button, 7 LEDs).
+**If neither script works.** Load `zImage` and the device tree by hand, as `openwrt.scr` does, or write back the copy of the first 128 MiB from the rescue shell (reset button, 7 LEDs; on the serial console). Do not touch the button again while the rescue system starts: it would select another mode, and some of those erase the eMMC.
 
 ## What can go wrong
 
@@ -74,15 +108,11 @@ source 0x1800000
 | The new system does not work | After 3 starts the other slot is tried. With one slot filled, the same image starts again and again | Start OpenWrt at the prompt. Fill both slots before a router leaves the bench |
 | Neither slot has a good image | Rescue shell; the router does not route | Someone on site, with the serial console |
 | The loader was built with the wrong public keys | It trusts no image, so rescue | Test the exact `loader.bin` from RAM first |
+| `loader.bin` is missing or cannot be read | Rescue shell, after three attempts | As above |
 | An OpenWrt upgrade | May replace the partition table, which removes entry 3 **[assumption]** | Do not upgrade OpenWrt while both are installed |
 
 ## Open points
 
-None of these has been tested:
-
-- Writing to a real eMMC. The write code ran only against QEMU's emulated card and a model in unit tests.
-- The loader on a router with a disk of ours. In RAM on router b it started, read the eMMC, found no partition and reset. The hand-over to the kernel was tested separately, with an image inside the test program.
-- `loader/boot.cmd`, in any U-Boot. Test it at the prompt first, with the rescue flag clear and then set.
-- The rescue system on these routers, and that mode 6 in `omnia_reset` means the shell. The number is inferred: 7 LEDs, counted from 0, as U-Boot does for its memory speed mode.
-- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. QEMU cannot show whether that works.
+- Power cuts on real flash. The driver asks the card for reliable writes, which should protect neighbouring data. Neither QEMU nor a reset can show whether that works: a reset leaves the card powered.
 - The kernel has no storage code yet. It cannot install or confirm an update, or report that it is healthy.
+- Router a. Nothing has been tested there.
