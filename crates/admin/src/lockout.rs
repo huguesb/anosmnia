@@ -935,3 +935,32 @@ fn a_quick_client_gets_the_whole_answer() {
     peer.hear(&got);
     assert!(peer.read().ends_with("log text"));
 }
+
+/// A login takes a limited part of what has arrived. If the client has sent all that he
+/// wants to say with it, nothing else will wake us for the rest.
+#[test]
+fn a_long_request_right_after_the_login_is_answered() {
+    let mut s = Service::new();
+    let from = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 1);
+    let got = s.round(SECOND, LAN, &[segment(from, 1, 0, flags::SYN, &[])]);
+    let mut peer = Peer {
+        from,
+        direction: LAN,
+        seq: 2,
+        ack: answers(&got, from)[0].1,
+        tls: client(ADMIN),
+    };
+    peer.exchange(&mut s, SECOND).unwrap();
+    let head = b"PUT /config HTTP/1.1\r\nHost: router\r\nContent-Length: 6000\r\n\r\n";
+    let request = [&head[..], &[b'x'; 6000]].concat();
+    peer.tls.writer().write_all(&request).unwrap();
+    let mut segments = vec![];
+    for part in output(&mut peer.tls).chunks(1400) {
+        let kind = flags::ACK | flags::PSH;
+        segments.push(segment(from, peer.seq, peer.ack, kind, part));
+        peer.seq += part.len() as u32;
+    }
+    let got = s.round(SECOND, LAN, &segments);
+    peer.hear(&got);
+    assert!(peer.read().starts_with("HTTP/1.1 422 "));
+}

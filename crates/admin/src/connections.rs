@@ -131,6 +131,10 @@ impl<const N: usize> Connections<N> {
                 *direction = self.turns;
             }
             self.step(client, now_ms, router, io, &mut restart);
+            // If that was his login, the rest of what he has sent is due now.
+            while self.server.rank(client.number) > Some(Rank::New)
+                && self.step(client, now_ms, router, io, &mut restart)
+            {}
         }
         for client in self.clients.iter().flatten().copied() {
             let id = client.connection;
