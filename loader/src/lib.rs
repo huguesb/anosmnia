@@ -1,10 +1,11 @@
 //! What the loader shares with the programs that test it: start-up, console and
-//! the platform. They run with the MMU and the data cache off.
+//! the platform. They run with the data cache on, but hand over with it off.
 #![no_std]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 #[macro_use]
 pub mod console;
+pub mod cache;
 pub mod platform;
 
 use core::arch::{asm, global_asm};
@@ -31,6 +32,8 @@ macro_rules! entry {
         #[unsafe(no_mangle)]
         extern "C" fn start(started: u32, dtb: usize) -> ! {
             $crate::platform::init();
+            // SAFETY: boot.s has turned them off, and this is the only core running.
+            unsafe { $crate::cache::on() };
             $main(started, dtb)
         }
     };
@@ -43,8 +46,9 @@ macro_rules! entry {
 /// A program for this platform must be there, and `dtb` must be the boot
 /// loader's device tree.
 pub unsafe fn run(address: usize, started: u32, dtb: usize) -> ! {
-    // SAFETY: the new program was written with the data cache off, so memory has
-    // all of it. The instruction cache may hold what was there before.
+    cache::off();
+    // SAFETY: memory has all of the new program now. The instruction cache may hold
+    // what was there before.
     unsafe {
         asm!(
             "dsb",

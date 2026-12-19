@@ -11,7 +11,7 @@
 use image::{BootState, Check, Error, Slot, Start, Started, Trust};
 use layout::Layout;
 use loader::platform::{self, Disk};
-use loader::{println, run, trust};
+use loader::{cache, println, run, trust};
 use store::{BLOCK, BlockDev, Record};
 
 loader::entry!(main);
@@ -171,8 +171,9 @@ fn main(_: u32, dtb: usize) -> ! {
 /// Memory keeps its contents during a reset, but not without power. So nothing
 /// stored can make a router start its rescue system again and again.
 fn request_rescue() {
-    // SAFETY: free memory, as `prepare` says about the memory for the system. With
-    // the data cache off, this is stored before the reset.
+    // The reset would discard what is only in the cache.
+    cache::off();
+    // SAFETY: free memory, as `prepare` says about the memory for the system.
     unsafe { (platform::MESSAGE as *mut [u32; 2]).write_volatile(platform::RESCUE) };
 }
 

@@ -1,5 +1,7 @@
 //! Turris Omnia. U-Boot has set up the serial line and started the watchdog.
 
+use core::ops::Range;
+
 use plat_omnia::emmc::{Emmc, Omnia};
 use plat_omnia::{timer, wdt};
 
@@ -8,6 +10,10 @@ pub use plat_omnia::timer::now_us;
 
 pub const NAME: &str = "omnia";
 pub const SYSTEM: usize = 0x0100_0000;
+/// The part of the memory that every Omnia has.
+pub const MEMORY: Range<usize> = 0..0x4000_0000;
+/// The registers of the SoC.
+pub const DEVICES: Range<usize> = 0xf100_0000..0xf110_0000;
 /// Memory for the message to the boot script, which U-Boot and the programs it
 /// starts leave alone.
 pub const MESSAGE: usize = 0x0010_0000;
@@ -61,7 +67,7 @@ pub unsafe fn disk(index: usize) -> Result<Disk, Error> {
     if index > 0 {
         return Err(Error::Unsupported("second disk"));
     }
-    // SAFETY: without the MMU, all accesses are strongly ordered. The rest is
+    // SAFETY: accesses to devices are strongly ordered. The rest is
     // promised by the caller.
     Emmc::new(unsafe { Omnia::new() })
 }

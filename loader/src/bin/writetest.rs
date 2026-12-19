@@ -4,6 +4,8 @@
 #![no_main]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
+#[cfg(feature = "omnia")]
+use loader::cache;
 use loader::platform::{self, Disk, now_us};
 use loader::println;
 use store::{BLOCK, BlockDev};
@@ -93,11 +95,15 @@ impl Test {
         let start = now_us();
         #[cfg(feature = "omnia")]
         if self.disturb {
-            // Nearly every write fails with the clock setting of U-Boot.
+            // Nearly every write fails with the clock setting of U-Boot if the data
+            // also comes slowly.
             let ours = timing();
+            cache::off();
             set_timing(self.boot_timing);
             let result = self.disk.write(FIRST + at as u32, data);
             set_timing(ours);
+            // SAFETY: just turned off, and there is only this core.
+            unsafe { cache::on() };
             self.failures += u32::from(result.is_err());
         }
         self.disk.write(FIRST + at as u32, data)?;

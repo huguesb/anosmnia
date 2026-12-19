@@ -1,5 +1,5 @@
-@ Entry with the Linux ARM boot protocol: MMU and D-cache off, r2 = DTB. Both stay
-@ off, so there is nothing to clean up before the next program starts.
+@ Entry with the Linux ARM boot protocol: MMU and D-cache off, r2 = DTB. cache.rs
+@ turns them on.
     .section .text.boot, "ax"
     .arm
     .global _start

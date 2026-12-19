@@ -363,7 +363,7 @@ Records carry a sequence number and checksum. The highest valid one wins, so an 
 
 U-Boot could choose the slot in a script, but this build has neither signature checking nor boot counting enabled ([defconfig](https://github.com/u-boot/u-boot/blob/v2026.10/configs/turris_omnia_defconfig)). Shell logic for either would be fragile and hard to test. We recommend a small loader in Rust that shares the `image`, `store` and eMMC code with the kernel. U-Boot starts it with `bootz`, as it started our test kernel. It has no network code and should rarely change.
 
-It moves itself out of the way, then loads the image to the address where U-Boot would have put it. The MMU and data cache stay off, which leaves nothing to clean up before the kernel starts. The price is hashing at about 1 MB/s. It passes the slot, and whether it is on trial, to the kernel in register r1 (`image::Started`).
+It moves itself out of the way, then loads the image to the address where U-Boot would have put it. It uses the data cache, because hashing without it runs at about 1 MB/s, and turns it and the MMU off again before the kernel starts. It passes the slot, and whether it is on trial, to the kernel in register r1 (`image::Started`).
 
 ### 10.3 Images
 

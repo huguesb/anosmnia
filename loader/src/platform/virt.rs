@@ -3,6 +3,7 @@
 
 use core::arch::asm;
 use core::cell::UnsafeCell;
+use core::ops::Range;
 
 use plat_omnia::emmc::{self, Emmc, Host};
 use plat_virt::blk::{self, Memory, VirtioBlk};
@@ -14,6 +15,9 @@ pub use plat_virt::timer::now_us;
 
 pub const NAME: &str = "virt";
 pub const SYSTEM: usize = 0x4001_0000;
+/// The smallest size that the tests use.
+pub const MEMORY: Range<usize> = 0x4000_0000..0x5000_0000;
+pub const DEVICES: Range<usize> = 0..0x4000_0000;
 /// Memory for the message to a boot script. There is none here; tests look at it.
 pub const MESSAGE: usize = 0x43f0_0000;
 /// The test system finds updates on a second disk.
@@ -33,7 +37,7 @@ struct Global<T>(UnsafeCell<T>);
 unsafe impl<T> Sync for Global<T> {}
 
 static WATCHDOG: Global<Option<Watchdog>> = Global(UnsafeCell::new(None));
-static MEMORY: [Global<Memory>; 2] = [const { Global(UnsafeCell::new(Memory::new())) }; 2];
+static QUEUES: [Global<Memory>; 2] = [const { Global(UnsafeCell::new(Memory::new())) }; 2];
 
 pub fn init() {
     // SAFETY: runs first and once; without the MMU, all accesses are strongly
@@ -108,7 +112,7 @@ pub enum Error {
 /// # Safety
 /// Each disk may be used only once.
 pub unsafe fn disk(index: usize) -> Result<Disk, Error> {
-    // SAFETY: without the MMU, everything is mapped at its own address. The
+    // SAFETY: devices are mapped as such, at their own addresses. The
     // caller promises that nothing else uses the device.
     let controller = unsafe { Function::find(0x1b36, 7) };
     match (index, controller) {
@@ -117,7 +121,7 @@ pub unsafe fn disk(index: usize) -> Result<Disk, Error> {
             .map_err(Error::Emmc),
         _ => {
             let index = index - usize::from(controller.is_some());
-            let memory = MEMORY.get(index).ok_or(Error::None)?;
+            let memory = QUEUES.get(index).ok_or(Error::None)?;
             // SAFETY: as above, so this is the only reference to the memory.
             unsafe { VirtioBlk::new(index, &mut *memory.0.get(), 0) }
                 .map(Disk::Virtio)
