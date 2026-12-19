@@ -1,0 +1,12 @@
+[package]
+name = "fw"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+route = { path = "../route" }
+wire = { path = "../wire" }
+heapless = { version = "0.9", default-features = false }
+
+[lints]
+workspace = true

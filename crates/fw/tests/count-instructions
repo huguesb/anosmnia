@@ -1,0 +1,25 @@
+#!/bin/bash
+# Counts the ARM instructions that examples/bench executes per packet, under
+# qemu-arm. The code is built for the Cortex-A9 without unaligned access, as
+# the kernel is. Cache misses and pipeline stalls are not modelled.
+#
+# Needs: rustup target add armv7-unknown-linux-musleabihf
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+target=armv7-unknown-linux-musleabihf
+export RUSTFLAGS="-C linker=rust-lld -C target-cpu=cortex-a9 -C target-feature=${FEATURES-+strict-align}"
+# Rust warns that strict-align is not a stable feature.
+cargo build -q --release -p fw --example bench --target $target --target-dir target/count 2>/dev/null
+
+count() {
+    # One log line for each instruction.
+    qemu-arm -one-insn-per-tb -d exec,nochain -D /dev/stdout \
+        target/count/$target/release/examples/bench "$1" "$2" | grep -c '^Trace'
+}
+
+for scenario in ${@:-tcp-nat-1-flow path-1-flow direct-flow refused-by-policy new-udp-flow}; do
+    # The difference between two runs leaves out the start of the program.
+    few=$(count "$scenario" 1000)
+    many=$(count "$scenario" 3000)
+    echo "$scenario: $(((many - few) / 2000)) instructions per packet"
+done

@@ -1,0 +1,681 @@
+//! The flow table: fixed size, two keys per flow, no allocation.
+
+use crate::hash::Hasher;
+use crate::packet::{ECHO_REPLY, Key, Kind};
+use crate::policy::{MAX_ZONES, Zone};
+use route::Iface;
+use wire::checksum::Delta;
+use wire::proto;
+use wire::tcp::flags;
+
+/// Time in units of 1024 ms, which needs no division.
+pub fn ticks(ms: u64) -> u32 {
+    (ms >> 10) as u32
+}
+
+const fn seconds(s: u32) -> u32 {
+    s.saturating_mul(1000) >> 10
+}
+
+/// One direction of a flow: which packets it covers and what to do to them.
+/// It fills one cache line of the Cortex-A9.
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C, align(32))]
+pub struct Dir {
+    pub src: u32,
+    pub dst: u32,
+    pub ports: u32,
+    pub new_src: u32,
+    pub new_dst: u32,
+    pub new_ports: u32,
+    /// Effect of the changes on the IP and transport checksums.
+    pub ip_delta: Delta,
+    pub l4_delta: Delta,
+    pub proto: u8,
+    /// Interfaces that the packets come from and go to, or `SELF`.
+    pub from: u8,
+    pub to: u8,
+}
+
+/// Interface number of the router itself.
+pub const SELF: Iface = Iface(u8::MAX);
+
+impl Dir {
+    /// Packets with `key` leave with the addresses and ports of `new`.
+    pub fn new(key: Key, new: Key, from: Iface, to: Iface) -> Self {
+        let ip_delta = Delta::NONE.long(key.src, new.src).long(key.dst, new.dst);
+        let l4_delta = match key.proto {
+            proto::TCP | proto::UDP => ip_delta.long(key.ports, new.ports),
+            // ICMP has no pseudo-header.
+            proto::ICMP | ECHO_REPLY => Delta::NONE.long(key.ports, new.ports),
+            _ => Delta::NONE,
+        };
+        Self {
+            src: key.src,
+            dst: key.dst,
+            ports: key.ports,
+            new_src: new.src,
+            new_dst: new.dst,
+            new_ports: new.ports,
+            ip_delta,
+            l4_delta,
+            proto: key.proto,
+            from: from.0,
+            to: to.0,
+        }
+    }
+
+    pub fn key(&self) -> Key {
+        Key {
+            src: self.src,
+            dst: self.dst,
+            ports: self.ports,
+            proto: self.proto,
+        }
+    }
+
+    pub fn new_key(&self) -> Key {
+        Key {
+            src: self.new_src,
+            dst: self.new_dst,
+            ports: self.new_ports,
+            proto: self.proto,
+        }
+    }
+
+    pub fn input(self) -> Iface {
+        Iface(self.from)
+    }
+
+    pub fn output(self) -> Iface {
+        Iface(self.to)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum State {
+    #[default]
+    Free,
+    /// No answer seen yet. For TCP, a SYN was sent.
+    Opening,
+    /// TCP: SYN-ACK seen.
+    Answered,
+    /// TCP: handshake done. Others: packets seen both ways.
+    Established,
+    /// TCP: one side has finished.
+    HalfClosed,
+    /// TCP: both sides have finished, or a reset was seen.
+    Closed,
+}
+
+/// Longest silence before a flow is forgotten.
+fn timeout(proto: u8, state: State) -> u32 {
+    match (proto, state) {
+        (_, State::Free) => 0,
+        (proto::TCP, State::Opening | State::Answered) => seconds(30),
+        // RFC 5382 asks for at least 2 hours and 4 minutes.
+        (proto::TCP, State::Established) => seconds(7500),
+        (proto::TCP, State::HalfClosed) => seconds(240),
+        (proto::TCP, State::Closed) => seconds(10),
+        (proto::UDP, State::Opening) => seconds(30),
+        // RFC 4787 asks for at least 2 minutes.
+        (proto::UDP, _) => seconds(180),
+        (proto::ICMP | ECHO_REPLY, _) => seconds(30),
+        _ => seconds(600),
+    }
+}
+
+/// Shortest silence after a reset that may be forged.
+const DOUBTFUL_RESET: u32 = seconds(120);
+
+pub const NO_RULE: u8 = u8::MAX;
+
+#[derive(Clone, Copy, Default, Debug)]
+#[repr(C)]
+pub struct Flow {
+    pub dirs: [Dir; 2],
+    pub expires: u32,
+    /// The policy epoch that approved this flow.
+    pub epoch: u32,
+    /// Next hop address of each direction.
+    pub hops: [u32; 2],
+    /// Latest TCP acknowledgement number of each direction.
+    pub acks: [u32; 2],
+    /// Largest packet that the outgoing link of each direction can carry.
+    pub mtu: [u16; 2],
+    pub state: State,
+    /// TCP: directions that have finished.
+    pub fins: u8,
+    pub class: u8,
+    /// The rule that approved it, or `NO_RULE`.
+    pub rule: u8,
+    /// Hash of the first key; tells flows apart in the shaper.
+    pub hash: u32,
+    pub zone: u8,
+    pub next_free: u32,
+}
+
+impl Flow {
+    /// False for a TCP segment that cannot belong to a connection in this state.
+    /// An opening connection must be answered before it carries anything, and
+    /// only its initiator may open it again.
+    #[inline]
+    pub fn accepts(&self, dir: usize, kind: &Kind) -> bool {
+        let Kind::Tcp { flags: f, .. } = *kind else {
+            return true;
+        };
+        const SYN_ACK: u8 = flags::SYN | flags::ACK;
+        match (f & SYN_ACK, dir) {
+            _ if f & flags::RST != 0 => true,
+            (flags::SYN, 0) => true,
+            (SYN_ACK, 0) => self.state == State::Answered,
+            (_, 0) => self.state != State::Opening,
+            // Both sides may open at once.
+            (flags::SYN, _) => matches!(self.state, State::Opening | State::Answered),
+            _ => self.state != State::Opening || f & flags::FIN == 0,
+        }
+    }
+
+    /// Follows the packet with a state change and a new expiry time.
+    #[inline]
+    pub fn advance(&mut self, dir: usize, kind: &Kind, now: u32) {
+        let mut limit = u32::MAX;
+        if let Kind::Tcp { flags, seq, ack } = *kind {
+            limit = self.advance_tcp(dir, flags, seq, ack);
+        } else if dir == 1 {
+            self.state = State::Established;
+        }
+        let p = self.dirs[0].proto;
+        self.expires = now.saturating_add(timeout(p, self.state).min(limit));
+    }
+
+    /// Returns an upper limit for the timeout.
+    #[inline]
+    fn advance_tcp(&mut self, dir: usize, f: u8, seq: u32, ack: u32) -> u32 {
+        let [other, own] = match dir {
+            0 => [self.acks[1], 0],
+            _ => [self.acks[0], 1],
+        };
+        if f & flags::RST != 0 {
+            // An exact sequence number is what RFC 5961 demands of a reset.
+            // One that does not fit might be forged, so it must not close a
+            // flow that goes on.
+            let opening = matches!(self.state, State::Opening | State::Answered);
+            if opening || seq == other {
+                self.state = State::Closed;
+            }
+            return DOUBTFUL_RESET;
+        }
+        if f & flags::ACK != 0 {
+            match own {
+                0 => self.acks[0] = ack,
+                _ => self.acks[1] = ack,
+            }
+        }
+        if f & flags::FIN != 0 && self.state != State::Closed {
+            self.fins |= if own == 0 { 1 } else { 2 };
+            self.state = if self.fins == 3 {
+                State::Closed
+            } else {
+                State::HalfClosed
+            };
+        }
+        self.state = match (self.state, own) {
+            (State::Opening, 1) if f & flags::SYN != 0 => State::Answered,
+            (State::Answered, 0) if f & (flags::SYN | flags::ACK) == flags::ACK => {
+                State::Established
+            }
+            (s, _) => s,
+        };
+        u32::MAX
+    }
+
+    /// Worth keeping when the table is full.
+    fn assured(&self) -> bool {
+        matches!(self.state, State::Established | State::HalfClosed)
+    }
+}
+
+const WAYS: usize = 8;
+
+/// Eight index slots, one cache line. A slot is zero if free. Otherwise its low
+/// 20 bits hold `1 + 2 * flow + direction` and the others part of the hash.
+#[derive(Clone, Copy)]
+#[repr(align(32))]
+struct IndexLine([u32; WAYS]);
+
+const ID_BITS: u32 = 20;
+const ID_MASK: u32 = (1 << ID_BITS) - 1;
+
+/// Counters per row that estimate the number of flows per source address.
+const SOURCE_SLOTS: usize = 2048;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Full;
+
+/// Up to `FLOWS` flows, found through `LINES` index lines of eight slots. Half
+/// as many lines as flows gives an index that is at most half full.
+/// It is large: 144 bytes per flow. Its initial value is all zeros, so it takes
+/// no space in the image as a static.
+pub struct Table<const FLOWS: usize, const LINES: usize> {
+    flows: [Flow; FLOWS],
+    index: [IndexLine; LINES],
+    /// A source's flows are counted in one slot of each row. The lower of the
+    /// two is never less than the true number, and more only if other sources
+    /// share both slots.
+    sources: [[u32; SOURCE_SLOTS]; 2],
+    zones: [u32; MAX_ZONES],
+    hasher: Hasher,
+    len: u32,
+    /// Flows from here on have never been used.
+    fresh: u32,
+    /// Head of the list of used and freed flows, plus one.
+    free: u32,
+    cursor: usize,
+}
+
+impl<const FLOWS: usize, const LINES: usize> Default for Table<FLOWS, LINES> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
+    pub const fn new() -> Self {
+        assert!(FLOWS > 0 && FLOWS < (1 << (ID_BITS - 1)) - 1);
+        assert!(LINES > 0 && LINES <= u32::MAX as usize);
+        const DELTA: Delta = Delta::NONE;
+        const DIR: Dir = Dir {
+            src: 0,
+            dst: 0,
+            ports: 0,
+            new_src: 0,
+            new_dst: 0,
+            new_ports: 0,
+            ip_delta: DELTA,
+            l4_delta: DELTA,
+            proto: 0,
+            from: 0,
+            to: 0,
+        };
+        // All zeros, so that a static table takes no space in the image.
+        const FLOW: Flow = Flow {
+            dirs: [DIR; 2],
+            expires: 0,
+            epoch: 0,
+            hops: [0; 2],
+            acks: [0; 2],
+            mtu: [0; 2],
+            state: State::Free,
+            fins: 0,
+            class: 0,
+            rule: 0,
+            hash: 0,
+            zone: 0,
+            next_free: 0,
+        };
+        Self {
+            flows: [FLOW; FLOWS],
+            index: [IndexLine([0; WAYS]); LINES],
+            sources: [[0; SOURCE_SLOTS]; 2],
+            zones: [0; MAX_ZONES],
+            hasher: Hasher([0; 2]),
+            len: 0,
+            fresh: 0,
+            free: 0,
+            cursor: 0,
+        }
+    }
+
+    /// Sets the hash key and forgets all flows.
+    pub(crate) fn reset(&mut self, key: [u32; 2]) {
+        self.index.fill(IndexLine([0; WAYS]));
+        for f in self.flows.iter_mut().take(self.fresh as usize) {
+            f.state = State::Free;
+        }
+        self.sources = [[0; SOURCE_SLOTS]; 2];
+        self.zones = [0; MAX_ZONES];
+        (self.len, self.fresh, self.free) = (0, 0, 0);
+        self.hasher = Hasher(key);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len as usize
+    }
+
+    pub(crate) fn hasher(&self) -> Hasher {
+        self.hasher
+    }
+
+    pub(crate) fn get(&self, flow: usize) -> Option<&Flow> {
+        self.flows.get(flow).filter(|f| f.state != State::Free)
+    }
+
+    pub(crate) fn get_mut(&mut self, flow: usize) -> Option<&mut Flow> {
+        self.flows.get_mut(flow).filter(|f| f.state != State::Free)
+    }
+
+    #[inline]
+    fn hash(&self, k: &Key) -> u32 {
+        self.hasher.hash([k.src, k.dst, k.ports], k.proto)
+    }
+
+    /// The two lines that may hold a key.
+    #[inline]
+    fn lines(hash: u32) -> [usize; 2] {
+        let scale = |h: u32| (u64::from(h).wrapping_mul(LINES as u64) >> 32) as usize;
+        [scale(hash), scale(hash.wrapping_mul(0x9e37_79b1))]
+    }
+
+    /// Finds the flow and direction that a key belongs to. Reads one index
+    /// line, or two for a minority of keys, and the matching flow.
+    #[inline]
+    pub(crate) fn find(&self, key: &Key) -> Option<(usize, usize)> {
+        let hash = self.hash(key);
+        for line in Self::lines(hash) {
+            for &slot in &self.index.get(line)?.0 {
+                if (slot ^ hash << ID_BITS) & !ID_MASK != 0 || slot & ID_MASK == 0 {
+                    continue;
+                }
+                let id = (slot & ID_MASK).wrapping_sub(1) as usize;
+                let (flow, dir) = (id >> 1, id & 1);
+                let found = self.flows.get(flow).and_then(|f| f.dirs.get(dir));
+                if found.is_some_and(|d| d.key() == *key) {
+                    return Some((flow, dir));
+                }
+            }
+        }
+        None
+    }
+
+    fn index_insert(&mut self, key: &Key, id: usize) -> Result<(), Full> {
+        let hash = self.hash(key);
+        let free = |t: &Self, line: usize| {
+            let line = t.index.get(line);
+            line.map_or(0, |l| l.0.iter().filter(|s| **s == 0).count())
+        };
+        let [a, b] = Self::lines(hash);
+        // The emptier line, which keeps the load even. Prefer the first.
+        let line = if free(self, a) >= free(self, b) { a } else { b };
+        let slot = self
+            .index
+            .get_mut(line)
+            .and_then(|l| l.0.iter_mut().find(|s| **s == 0))
+            .ok_or(Full)?;
+        *slot = hash << ID_BITS | (id as u32).wrapping_add(1) & ID_MASK;
+        Ok(())
+    }
+
+    fn index_remove(&mut self, key: &Key, id: usize) {
+        let hash = self.hash(key);
+        let slot = hash << ID_BITS | (id as u32).wrapping_add(1) & ID_MASK;
+        for line in Self::lines(hash) {
+            if let Some(s) = self
+                .index
+                .get_mut(line)
+                .and_then(|l| l.0.iter_mut().find(|s| **s == slot))
+            {
+                *s = 0;
+                return;
+            }
+        }
+    }
+
+    fn source_slots(&mut self, src: u32) -> [&mut u32; 2] {
+        let h = self.hasher.hash([src, 0, 0], 0) as usize;
+        let [a, b] = &mut self.sources;
+        // Both positions are below SOURCE_SLOTS.
+        #[expect(clippy::indexing_slicing)]
+        [
+            &mut a[h % SOURCE_SLOTS],
+            &mut b[(h / SOURCE_SLOTS) % SOURCE_SLOTS],
+        ]
+    }
+
+    /// Flows opened by this address; see `sources`.
+    pub(crate) fn source_flows(&mut self, src: u32) -> u32 {
+        let [a, b] = self.source_slots(src);
+        (*a).min(*b)
+    }
+
+    pub(crate) fn zone_flows(&self, zone: Zone) -> u32 {
+        self.zones.get(usize::from(zone.0)).copied().unwrap_or(0)
+    }
+
+    /// Adds a flow that was opened from `zone`. Its keys must be new.
+    pub(crate) fn insert(&mut self, mut flow: Flow, zone: Zone) -> Result<usize, Full> {
+        let i = match self.free.checked_sub(1) {
+            Some(i) => i as usize,
+            None if (self.fresh as usize) < FLOWS => self.fresh as usize,
+            None => return Err(Full),
+        };
+        let keys = flow.dirs.map(|d| d.key());
+        let id = i.wrapping_mul(2);
+        self.index_insert(&keys[0], id)?;
+        if self.index_insert(&keys[1], id | 1).is_err() {
+            self.index_remove(&keys[0], id);
+            return Err(Full);
+        }
+        flow.hash = self.hash(&keys[0]);
+        flow.zone = zone.0;
+        for n in self.source_slots(keys[0].src) {
+            *n = n.saturating_add(1);
+        }
+        if let Some(n) = self.zones.get_mut(usize::from(zone.0)) {
+            *n = n.saturating_add(1);
+        }
+        self.len = self.len.saturating_add(1);
+        let place = self.flows.get_mut(i).ok_or(Full)?;
+        if self.free == 0 {
+            self.fresh = self.fresh.saturating_add(1);
+        } else {
+            self.free = place.next_free;
+        }
+        *place = flow;
+        Ok(i)
+    }
+
+    pub(crate) fn remove(&mut self, i: usize) {
+        let Some(f) = self.get(i) else { return };
+        let (keys, zone) = (f.dirs.map(|d| d.key()), f.zone);
+        let id = i.wrapping_mul(2);
+        self.index_remove(&keys[0], id);
+        self.index_remove(&keys[1], id | 1);
+        for n in self.source_slots(keys[0].src) {
+            *n = n.saturating_sub(1);
+        }
+        if let Some(n) = self.zones.get_mut(usize::from(zone)) {
+            *n = n.saturating_sub(1);
+        }
+        self.len = self.len.saturating_sub(1);
+        if let Some(f) = self.flows.get_mut(i) {
+            f.state = State::Free;
+            f.next_free = self.free;
+            self.free = (i as u32).wrapping_add(1);
+        }
+    }
+
+    /// The next flow in turn, for a sweep over the table in small steps.
+    pub(crate) fn next_in_turn(&mut self) -> usize {
+        let i = self.cursor;
+        let next = i.wrapping_add(1);
+        self.cursor = if next < (self.fresh as usize) {
+            next
+        } else {
+            0
+        };
+        i
+    }
+
+    /// Frees a place in a full table: an expired flow or, failing that, one
+    /// that was never answered. Looks at a limited number of flows.
+    pub(crate) fn make_room(&mut self, now: u32) {
+        const LOOK_AT: usize = 64;
+        let mut unanswered = None;
+        for _ in 0..LOOK_AT {
+            let i = self.next_in_turn();
+            let Some(f) = self.get(i) else { continue };
+            if f.expires < now {
+                return self.remove(i);
+            }
+            if !f.assured() {
+                unanswered = Some(i);
+            }
+        }
+        if let Some(i) = unanswered {
+            self.remove(i);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    fn key(n: u32) -> Key {
+        Key {
+            src: n % 97,
+            dst: 1 << 31 | n,
+            ports: n.wrapping_mul(77),
+            proto: proto::UDP,
+        }
+    }
+
+    fn flow(n: u32) -> Flow {
+        let k = key(n);
+        Flow {
+            dirs: [
+                Dir::new(k, k, Iface(0), Iface(1)),
+                Dir::new(k.reversed(), k.reversed(), Iface(1), Iface(0)),
+            ],
+            state: State::Opening,
+            ..Flow::default()
+        }
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(size_of::<Dir>(), 32);
+        assert_eq!(size_of::<Flow>(), 128);
+        assert_eq!(size_of::<IndexLine>(), 32);
+        // What every packet of a flow touches shares a line.
+        assert!(std::mem::offset_of!(Flow, rule) < 96);
+    }
+
+    /// Fills to capacity, then compares random changes with a map.
+    #[test]
+    fn matches_a_map() {
+        let mut t: Box<Table<1000, 500>> = Box::default();
+        t.reset([1, 2]);
+        let mut model = BTreeMap::new();
+        for n in 0..1000 {
+            model.insert(n, t.insert(flow(n), Zone((n % 3) as u8)).unwrap());
+        }
+        assert_eq!(t.insert(flow(1000), Zone::LAN), Err(Full));
+        let mut seed = 1u32;
+        for _ in 0..100_000 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let n = (seed >> 8) % 1500;
+            match model.remove(&n) {
+                Some(i) => {
+                    assert_eq!(t.find(&key(n)), Some((i, 0)));
+                    assert_eq!(t.find(&key(n).reversed()), Some((i, 1)));
+                    t.remove(i);
+                }
+                None if model.len() < 1000 => {
+                    assert_eq!(t.find(&key(n)), None);
+                    model.insert(n, t.insert(flow(n), Zone((n % 3) as u8)).unwrap());
+                }
+                None => {}
+            }
+            assert_eq!(t.len(), model.len());
+        }
+        for s in 0..97 {
+            let n = model.keys().filter(|n| *n % 97 == s).count();
+            assert!(t.source_flows(s) as usize >= n);
+        }
+        for z in 0..3 {
+            let n = model.keys().filter(|n| *n % 3 == z).count();
+            assert_eq!(t.zone_flows(Zone(z as u8)) as usize, n);
+        }
+        for i in model.into_values() {
+            t.remove(i);
+        }
+        assert_eq!((t.len(), t.source_flows(5)), (0, 0));
+        assert!(t.index.iter().all(|l| l.0 == [0; 8]));
+    }
+
+    fn tcp(f: &mut Flow, dir: usize, flags: u8, seq: u32, ack: u32) -> (State, u32) {
+        f.advance(dir, &Kind::Tcp { flags, seq, ack }, 0);
+        (f.state, f.expires)
+    }
+
+    fn established() -> Flow {
+        let mut f = flow(1);
+        f.dirs[0].proto = proto::TCP;
+        assert_eq!(tcp(&mut f, 0, flags::SYN, 100, 0).0, State::Opening);
+        let syn_ack = flags::SYN | flags::ACK;
+        assert_eq!(tcp(&mut f, 1, syn_ack, 500, 101).0, State::Answered);
+        let up = tcp(&mut f, 0, flags::ACK, 101, 501);
+        assert_eq!(up, (State::Established, seconds(7500)));
+        f
+    }
+
+    #[test]
+    fn tcp_close() {
+        let mut f = established();
+        let fin = flags::FIN | flags::ACK;
+        assert_eq!(tcp(&mut f, 0, fin, 101, 501).0, State::HalfClosed);
+        assert_eq!(tcp(&mut f, 0, fin, 101, 501).0, State::HalfClosed);
+        assert_eq!(tcp(&mut f, 1, flags::ACK, 501, 102).0, State::HalfClosed);
+        assert_eq!(tcp(&mut f, 1, fin, 501, 102).0, State::Closed);
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 102, 502).0, State::Closed);
+    }
+
+    #[test]
+    fn tcp_reset() {
+        // The right sequence number is what the other side acknowledged.
+        let mut f = established();
+        assert_eq!(tcp(&mut f, 1, flags::RST, 501, 0).0, State::Closed);
+        // A wrong one only shortens the wait, until the flow goes on.
+        let mut f = established();
+        let doubtful = (State::Established, DOUBTFUL_RESET);
+        assert_eq!(tcp(&mut f, 1, flags::RST, 9999, 0), doubtful);
+        assert_eq!(
+            tcp(&mut f, 0, flags::ACK, 101, 501),
+            (State::Established, seconds(7500))
+        );
+        // A refused connection.
+        let mut f = flow(1);
+        f.dirs[0].proto = proto::TCP;
+        tcp(&mut f, 0, flags::SYN, 100, 0);
+        let reset = flags::RST | flags::ACK;
+        assert_eq!(tcp(&mut f, 1, reset, 0, 101).0, State::Closed);
+    }
+
+    #[test]
+    fn full_table_gives_up_unanswered_flows() {
+        let mut t: Box<Table<100, 50>> = Box::default();
+        for n in 0..100 {
+            let state = match n {
+                40 => State::Opening,
+                _ => State::Established,
+            };
+            let expires = if n == 90 { 5 } else { 100 };
+            let f = Flow {
+                state,
+                expires,
+                ..flow(n)
+            };
+            t.insert(f, Zone::LAN).unwrap();
+        }
+        t.make_room(10); // looks at 0 to 63
+        assert_eq!((t.find(&key(40)), t.len()), (None, 99));
+        t.make_room(10); // finds 90
+        assert_eq!((t.find(&key(90)), t.len()), (None, 98));
+        t.make_room(10);
+        t.make_room(10);
+        assert_eq!(t.len(), 98);
+    }
+}
