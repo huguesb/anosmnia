@@ -160,7 +160,8 @@ impl Header {
         Ok(header)
     }
 
-    fn parse(block: &Block) -> Option<Self> {
+    /// Reads a header without checking who signed it.
+    pub fn parse(block: &Block) -> Option<Self> {
         let field = |at: usize| block.get(at..);
         let word = |at| Some(u32::from_le_bytes(*field(at)?.first_chunk()?));
         let half = |at| Some(u16::from_le_bytes(*field(at)?.first_chunk()?));

@@ -1,0 +1,571 @@
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use ed25519_dalek::SigningKey;
+use image::{Check, Loader, SlotState, Start, boot, platform, verify};
+
+use super::*;
+
+const FIRST: usize = 512;
+
+/// What a power cut does to writes that were not flushed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Cut {
+    Kept,
+    Lost,
+}
+
+/// A disk that takes some polls for every request.
+#[derive(Default)]
+struct Model {
+    blocks: Vec<Block>,
+    unflushed: Vec<(usize, Block)>,
+    request: Option<(Request, u32)>,
+    /// Requests until the power fails.
+    power: Option<u32>,
+    broken: bool,
+    bad: Vec<u32>,
+    writes: u32,
+    requests: u32,
+}
+
+#[derive(Clone)]
+struct Disk(Rc<RefCell<Model>>);
+
+impl Disk {
+    fn new() -> Self {
+        let mut blocks = vec![[0x77; BLOCK]; FIRST + layout::BLOCKS as usize];
+        let mut table = [0; BLOCK];
+        table[450] = layout::KIND;
+        table[454..458].copy_from_slice(&(FIRST as u32).to_le_bytes());
+        table[458..462].copy_from_slice(&layout::BLOCKS.to_le_bytes());
+        table[510..].copy_from_slice(&[0x55, 0xaa]);
+        blocks[0] = table;
+        Self(Rc::new(RefCell::new(Model {
+            blocks,
+            ..Model::default()
+        })))
+    }
+
+    fn restart(&self, cut: Cut) {
+        let mut model = self.0.borrow_mut();
+        model.power = None;
+        model.request = None;
+        let unflushed = core::mem::take(&mut model.unflushed);
+        if cut == Cut::Kept {
+            for (at, block) in unflushed {
+                model.blocks[at] = block;
+            }
+        }
+    }
+
+    fn set_power(&self, requests: u32) {
+        self.0.borrow_mut().power = Some(requests);
+    }
+
+    fn is_off(&self) -> bool {
+        self.0.borrow().power == Some(0)
+    }
+}
+
+impl StepDev for Disk {
+    type Error = ();
+
+    fn start(&mut self, request: Request) {
+        let mut model = self.0.borrow_mut();
+        assert_eq!(model.request, None, "one at a time");
+        model.request = Some((request, 3));
+        model.requests += 1;
+    }
+
+    fn poll(&mut self, block: &mut Block) -> Poll<Result<(), ()>> {
+        let mut model = self.0.borrow_mut();
+        let (request, left) = model.request.expect("a request");
+        if left > 0 {
+            model.request = Some((request, left - 1));
+            return Poll::Pending;
+        }
+        match &mut model.power {
+            Some(0) => return Poll::Pending,
+            Some(n) => *n -= 1,
+            None => {}
+        }
+        model.request = None;
+        if model.broken {
+            return Poll::Ready(Err(()));
+        }
+        match request {
+            Request::Read(at) if model.bad.contains(&at) => return Poll::Ready(Err(())),
+            Request::Read(at) => {
+                let at = at as usize;
+                let late = model.unflushed.iter().rfind(|(n, _)| *n == at);
+                *block = late.map_or(model.blocks[at], |(_, b)| *b);
+            }
+            Request::Write(at) => {
+                model.writes += 1;
+                model.unflushed.push((at as usize, *block));
+            }
+            Request::Flush => {
+                for (at, block) in core::mem::take(&mut model.unflushed) {
+                    model.blocks[at] = block;
+                }
+            }
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The disk for the parts of the loader, which wait.
+impl BlockDev for Disk {
+    type Error = ();
+
+    fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), ()> {
+        let model = self.0.borrow();
+        for (at, block) in (first as usize..).zip(data.as_chunks_mut::<BLOCK>().0) {
+            *block = model.blocks[at];
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, first: u32, data: &[u8]) -> Result<(), ()> {
+        let mut model = self.0.borrow_mut();
+        for (at, block) in (first as usize..).zip(data.as_chunks::<BLOCK>().0) {
+            model.blocks[at] = *block;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+const A: Started = Started {
+    slot: Slot::A,
+    trial: false,
+};
+
+fn open(disk: &Disk, started: Option<Started>) -> Storage<'static, Disk> {
+    try_open(disk, started, true).unwrap()
+}
+
+fn try_open(
+    disk: &Disk,
+    started: Option<Started>,
+    writable: bool,
+) -> Result<Storage<'static, Disk>, Missing> {
+    let memory = Box::leak(vec![0; MEMORY].into_boxed_slice());
+    Storage::open(disk.clone(), writable, started, memory, || 0)
+}
+
+/// Runs the storage until it has nothing to do, or the power fails.
+fn run(storage: &mut Storage<Disk>, disk: &Disk, now: &mut u64) {
+    while let Some(next) = storage.poll(*now) {
+        if disk.is_off() {
+            break;
+        }
+        assert!(next < *now + 400_000_000);
+        *now = next.max(*now + 1);
+    }
+}
+
+fn key(n: u8) -> SigningKey {
+    SigningKey::from_bytes(&[n; 32])
+}
+
+fn trust() -> Trust {
+    Trust {
+        platform: platform("test").unwrap(),
+        keys: [key(1), key(2)].map(|k| k.verifying_key().to_bytes()),
+    }
+}
+
+fn version(major: u16) -> Version {
+    Version {
+        major,
+        ..Version::default()
+    }
+}
+
+/// A signed header and its payload.
+fn sample(major: u16, len: usize) -> (Block, Vec<u8>) {
+    let payload: Vec<u8> = (0..len).map(|i| (i * i / 7) as u8 ^ major as u8).collect();
+    let header = Header::sign(trust().platform, version(major), &payload, &key(1));
+    (header.unwrap(), payload)
+}
+
+/// A disk with version 1 in slot A.
+fn installed() -> Disk {
+    let disk = Disk::new();
+    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+    let (header, payload) = sample(1, 1300);
+    let mut all = [&header[..], &payload[..]].concat();
+    all.resize(4 * BLOCK, 0);
+    disk.clone().write(layout.slot_a.first, &all).unwrap();
+    disk
+}
+
+struct TestLoader(Disk, Layout);
+
+impl Loader for TestLoader {
+    fn save(&mut self, state: &BootState) -> bool {
+        let mut record = store::Record::open(&mut self.0, self.1.boot_state);
+        record.write(&mut self.0, &state.encode()).is_ok()
+    }
+
+    fn check(&mut self, slot: Slot) -> Check {
+        match verify(&mut self.0, self.1.slot(slot), &trust()) {
+            Ok(_) => Check::Good,
+            Err(_) => Check::Bad,
+        }
+    }
+}
+
+/// What the loader starts, as the running system learns it.
+fn load(disk: &Disk) -> Started {
+    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+    let mut disk = disk.clone();
+    let mut buffer = [0; BootState::SIZE];
+    let record = store::Record::open(&mut disk, layout.boot_state);
+    let state = record.read(&mut disk, &mut buffer).unwrap();
+    match boot(
+        state.and_then(BootState::decode),
+        &mut TestLoader(disk, layout),
+    ) {
+        Start::Image { slot, trial } => Started { slot, trial },
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Sends an update as fast as it is taken.
+fn update(
+    storage: &mut Storage<Disk>,
+    disk: &Disk,
+    now: &mut u64,
+    (header, payload): &(Block, Vec<u8>),
+) -> Result<Update, Refusal> {
+    storage.begin_update(header, &trust(), false)?;
+    let mut rest = &payload[..];
+    while !rest.is_empty() && matches!(storage.update(), Update::Receiving(..)) {
+        let part = &rest[..rest.len().min(700)];
+        let taken = storage.update_data(part)?;
+        rest = &rest[taken..];
+        *now = storage.poll(*now).unwrap_or(*now).max(*now + 1);
+        if disk.is_off() {
+            break;
+        }
+    }
+    run(storage, disk, now);
+    Ok(storage.update())
+}
+
+#[test]
+fn contents_survive_a_restart() {
+    let disk = installed();
+    let (mut storage, now) = (open(&disk, Some(A)), &mut 0);
+    assert_eq!(storage.read(Area::Config), None);
+    let config = vec![7; 5000];
+    storage.write(Area::Config, &config).unwrap();
+    storage.write(Area::Leases, b"leases").unwrap();
+    assert_eq!(storage.progress(Area::Config), Progress::Pending);
+    assert!(!storage.is_stored(Area::Config, &config));
+    run(&mut storage, &disk, now);
+    assert!(storage.is_stored(Area::Config, &config));
+    let requests = disk.0.borrow().requests;
+    storage.write(Area::Config, &config).unwrap(); // no change
+    assert_eq!(storage.poll(*now), None);
+    assert_eq!(disk.0.borrow().requests, requests);
+
+    disk.restart(Cut::Lost);
+    let storage = open(&disk, Some(A));
+    assert_eq!(storage.read(Area::Config), Some(&config[..]));
+    assert_eq!(storage.read(Area::Leases), Some(&b"leases"[..]));
+    assert_eq!(storage.read(Area::TimeMark), None);
+    let too_long = vec![0; CONFIG_SIZE + 1];
+    let mut storage = storage;
+    assert_eq!(
+        storage.write(Area::Config, &too_long),
+        Err(Refusal::TooLong)
+    );
+}
+
+#[test]
+fn leases_are_written_rarely() {
+    let disk = installed();
+    let (mut storage, mut now) = (open(&disk, Some(A)), 0);
+    run(&mut storage, &disk, &mut now);
+    let before = disk.0.borrow().writes;
+    // A change every second for an hour.
+    for second in 0..3600u32 {
+        let end = u64::from(second) * 1_000_000;
+        while storage.poll(now).is_some_and(|next| next < end) {
+            now += 10;
+        }
+        now = now.max(end);
+        while storage.write(Area::Leases, &second.to_le_bytes()) == Err(Refusal::Busy) {
+            storage.poll(now);
+            now += 10;
+        }
+    }
+    let writes = disk.0.borrow().writes - before;
+    assert!((22..=26).contains(&writes), "{writes}");
+}
+
+#[test]
+fn an_update_is_tried_and_confirmed() {
+    let disk = installed();
+    assert_eq!(load(&disk), A);
+    let (mut storage, now) = (open(&disk, Some(A)), &mut 0);
+    let new = sample(2, 40_000);
+    assert_eq!(update(&mut storage, &disk, now, &new), Ok(Update::Ready));
+    assert_eq!(storage.status().other, Some(version(2)));
+    disk.restart(Cut::Lost);
+
+    let started = load(&disk);
+    assert_eq!((started.slot, started.trial), (Slot::B, true));
+    let mut storage = open(&disk, Some(started));
+    let status = storage.status();
+    assert_eq!(
+        (status.version, status.other),
+        (Some(version(2)), Some(version(1)))
+    );
+    assert!(storage.on_trial());
+    let next = sample(3, 10);
+    let refused = Err(Refusal::OnTrial);
+    assert_eq!(update(&mut storage, &disk, now, &next), refused);
+    storage.healthy(); // does not confirm it
+    run(&mut storage, &disk, now);
+    assert!(storage.on_trial());
+    storage.confirm().unwrap();
+    assert!(storage.on_trial(), "before it is stored");
+    run(&mut storage, &disk, now);
+    assert!(!storage.on_trial());
+    disk.restart(Cut::Lost);
+    for _ in 0..5 {
+        let started = load(&disk);
+        assert_eq!((started.slot, started.trial), (Slot::B, false));
+        let mut storage = open(&disk, Some(started));
+        storage.healthy();
+        run(&mut storage, &disk, now);
+    }
+    // Back into the first slot, and never to an older version.
+    let mut storage = open(&disk, Some(load(&disk)));
+    let old = sample(1, 10);
+    let older = Err(Refusal::Older);
+    assert_eq!(update(&mut storage, &disk, now, &old), older);
+    assert_eq!(update(&mut storage, &disk, now, &next), Ok(Update::Ready));
+}
+
+#[test]
+fn bad_updates_leave_the_other_slot_empty() {
+    let disk = installed();
+    load(&disk);
+    let (mut storage, now) = (open(&disk, Some(A)), &mut 0);
+    let (header, mut payload) = sample(2, 5000);
+    let mut wrong = header;
+    wrong[30] ^= 1;
+    let refused = Err(Refusal::Image(image::Reject::WrongSignature));
+    let bad = (wrong, payload.clone());
+    assert_eq!(update(&mut storage, &disk, now, &bad), refused);
+    assert_eq!(storage.update_data(&[1]), Err(Refusal::NoUpdate));
+
+    payload[4321] ^= 1;
+    let bad = (header, payload.clone());
+    let failed = Update::Failed(Failure::Image(image::Reject::WrongPayload));
+    assert_eq!(update(&mut storage, &disk, now, &bad), Ok(failed));
+    assert_eq!(storage.status().boot.b, SlotState::Empty);
+
+    // One that stops half way.
+    storage.begin_update(&header, &trust(), false).unwrap();
+    assert_eq!(storage.update_data(&[0; 5001]), Err(Refusal::TooLong));
+    assert_eq!(storage.update_data(&payload[..2000]), Ok(2000));
+    run(&mut storage, &disk, now);
+    assert_eq!(storage.update(), Update::Receiving(2000, 5000));
+    storage.abort_update();
+    run(&mut storage, &disk, now);
+    assert_eq!(storage.update(), Update::None);
+    disk.restart(Cut::Kept);
+    assert_eq!(load(&disk), A);
+
+    let good = sample(2, 5000);
+    assert_eq!(update(&mut storage, &disk, now, &good), Ok(Update::Ready));
+}
+
+/// Cuts the power after every request of an update that also stores a config and
+/// leases. Whatever is left must boot, with old or new contents.
+#[test]
+fn power_may_fail_at_any_time() {
+    let new = sample(2, 3000);
+    let mut results = Vec::new();
+    for cut in [Cut::Kept, Cut::Lost] {
+        for requests in 0.. {
+            let disk = installed();
+            load(&disk);
+            let now = &mut 0;
+            let mut storage = open(&disk, Some(A));
+            storage.write(Area::Config, &[1; 700]).unwrap();
+            run(&mut storage, &disk, now);
+            storage.write(Area::Config, &[2; 900]).unwrap();
+            storage.write(Area::Leases, &[3; 100]).unwrap();
+            disk.set_power(requests);
+            update(&mut storage, &disk, now, &new).unwrap();
+            let complete = !disk.is_off();
+            disk.restart(cut);
+
+            let started = load(&disk);
+            let updated = started.slot == Slot::B;
+            assert_eq!(updated, started.trial);
+            let storage = open(&disk, Some(started));
+            let config = storage.read(Area::Config).unwrap();
+            let is_new = config == [2; 900];
+            assert!(is_new || config == [1; 700]);
+            let leases = storage.read(Area::Leases);
+            assert!(leases.is_none() || leases == Some(&[3; 100]));
+            assert_eq!(
+                storage.status().version,
+                Some(version(1 + u16::from(updated)))
+            );
+            if complete {
+                assert!(updated && is_new && leases.is_some());
+                results.push(requests);
+                break;
+            }
+            // It was not confirmed.
+            assert_eq!(load(&disk), A);
+        }
+    }
+    assert!(results.iter().all(|n| *n > 30), "{results:?}");
+}
+
+#[test]
+fn goes_on_without_a_working_disk() {
+    let disk = installed();
+    disk.0.borrow_mut().broken = true;
+    let missing = |disk| try_open(disk, None, true).err();
+    assert_eq!(missing(&disk), Some(Missing::Unreadable));
+    disk.0.borrow_mut().broken = false;
+    let table = std::mem::replace(&mut disk.0.borrow_mut().blocks[0], [0; BLOCK]);
+    assert_eq!(missing(&disk), Some(Missing::NoPartition));
+    disk.0.borrow_mut().blocks[0] = table;
+
+    load(&disk);
+    let (mut storage, now) = (open(&disk, Some(A)), &mut 0);
+    run(&mut storage, &disk, now);
+    disk.0.borrow_mut().broken = true;
+    storage.write(Area::Config, &[1; 700]).unwrap();
+    for _ in 0..100 {
+        *now = storage.poll(*now).unwrap().max(*now + 1);
+    }
+    let status = storage.status();
+    assert!(status.failing && status.failures > 0);
+    assert!(u64::from(status.failures) <= 1 + *now / 10_000_000);
+    assert_eq!(storage.progress(Area::Config), Progress::Failed);
+    let new = sample(2, 3000);
+    storage.begin_update(&new.0, &trust(), false).unwrap();
+    while storage.update() == Update::Receiving(0, 3000) {
+        *now = storage.poll(*now).unwrap().max(*now + 1);
+    }
+    assert_eq!(storage.update(), Update::Failed(Failure::Disk));
+
+    // It recovers by itself.
+    disk.0.borrow_mut().broken = false;
+    run(&mut storage, &disk, now);
+    assert!(storage.is_stored(Area::Config, &[1; 700]));
+    assert!(!storage.status().failing);
+}
+
+#[test]
+fn damage_is_limited_to_one_area() {
+    let disk = installed();
+    load(&disk);
+    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+    let now = &mut 0;
+    let mut storage = open(&disk, Some(A));
+    for n in 1..3 {
+        storage.write(Area::Config, &[n; 700]).unwrap();
+        run(&mut storage, &disk, now);
+    }
+    storage.write(Area::TimeMark, b"mark").unwrap();
+    run(&mut storage, &disk, now);
+    // The newer copy cannot be read, then neither.
+    let half = layout.config.blocks / 2;
+    let first = layout.config.first;
+    disk.0.borrow_mut().bad = vec![first + half + 1];
+    let storage = open(&disk, Some(A));
+    assert_eq!(storage.read(Area::Config), Some(&[1; 700][..]));
+    disk.0.borrow_mut().bad.push(first);
+    let storage = open(&disk, Some(A));
+    assert_eq!(storage.read(Area::Config), None);
+    assert_eq!(storage.read(Area::TimeMark), Some(&b"mark"[..]));
+    assert_eq!(storage.status().version, Some(version(1)));
+}
+
+#[test]
+fn a_read_only_build_never_writes() {
+    let disk = installed();
+    load(&disk);
+    let mut storage = try_open(&disk, Some(A), false).unwrap();
+    let refused = Err(Refusal::ReadOnly);
+    assert_eq!(storage.write(Area::Config, b"x"), refused);
+    assert_eq!(storage.confirm(), refused);
+    let new = sample(2, 10);
+    assert_eq!(storage.begin_update(&new.0, &trust(), false), refused);
+    storage.healthy();
+    assert_eq!(storage.poll(0), None);
+    assert_eq!(disk.0.borrow().writes, 0);
+}
+
+#[test]
+fn a_system_without_a_slot_cannot_update() {
+    let disk = installed();
+    let mut storage = open(&disk, None);
+    let unknown = Err(Refusal::UnknownSlot);
+    assert_eq!(storage.confirm(), unknown);
+    let new = sample(2, 10);
+    assert_eq!(storage.begin_update(&new.0, &trust(), false), unknown);
+    storage.write(Area::Leases, b"x").unwrap();
+    run(&mut storage, &disk, &mut 0);
+    assert!(storage.is_stored(Area::Leases, b"x"));
+    // The loader's state is not ours to touch.
+    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+    assert_eq!(
+        disk.0.borrow().blocks[layout.boot_state.first as usize],
+        [0x77; BLOCK]
+    );
+}
+
+#[test]
+fn a_lost_state_does_not_confirm_a_trial() {
+    let disk = installed();
+    let trial = Started { trial: true, ..A };
+    let mut storage = open(&disk, Some(trial));
+    storage.healthy();
+    run(&mut storage, &disk, &mut 0);
+    assert!(storage.on_trial());
+    assert_eq!(disk.0.borrow().writes, 0);
+    storage.confirm().unwrap();
+    run(&mut storage, &disk, &mut 0);
+    assert!(!storage.on_trial());
+}
+
+#[cfg(feature = "fetch")]
+#[test]
+fn an_update_from_the_disk() {
+    let disk = installed();
+    load(&disk);
+    let (header, payload) = sample(2, 20_000);
+    let mut all = [&header[..], &payload[..]].concat();
+    all.resize(41 * BLOCK, 0);
+    let spare = disk.0.borrow().blocks.len() as u32;
+    let more = [disk.0.borrow().blocks.clone(), vec![[0; BLOCK]; 60]].concat();
+    disk.0.borrow_mut().blocks = more;
+    disk.clone().write(spare, &all).unwrap();
+    let mut storage = open(&disk, Some(A));
+    storage.update_from(spare, trust());
+    run(&mut storage, &disk, &mut 0);
+    assert_eq!(storage.update(), Update::Ready);
+    storage.update_from(spare + 1, trust());
+    run(&mut storage, &disk, &mut 0);
+    let refusal = Refusal::Image(image::Reject::NotAnImage);
+    assert_eq!(storage.take_refusal(), Some(refusal));
+}

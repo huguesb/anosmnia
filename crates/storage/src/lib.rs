@@ -1,0 +1,577 @@
+//! What the running system keeps on the disk: config, leases, the time mark, the
+//! state for the loader, and new images.
+//!
+//! The state is read once, before the system starts. After that every operation
+//! only asks for something, and [`Storage::poll`] does the work in steps that never
+//! wait for the disk. If the disk fails, the system goes on without it.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+
+mod area;
+#[cfg(feature = "fetch")]
+mod fetch;
+#[cfg(test)]
+mod tests;
+
+use core::task::Poll;
+
+use area::Stored;
+use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
+use layout::Layout;
+use store::{BLOCK, Block, BlockDev, Request, StepDev};
+
+pub use area::Progress;
+
+/// The things that are stored as records, the most urgent first.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Area {
+    /// Written by this crate itself; see [`BootState`].
+    Boot,
+    TimeMark,
+    Config,
+    Leases,
+}
+
+const AREAS: usize = 4;
+/// Most bytes in each of them.
+const SIZES: [usize; AREAS] = [BootState::SIZE, 64, CONFIG_SIZE, LEASES_SIZE];
+pub const CONFIG_SIZE: usize = 64 << 10;
+pub const LEASES_SIZE: usize = 32 << 10;
+/// Shortest time between two writes in microseconds. Leases change often, and
+/// writes wear out the card.
+const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 300_000_000];
+/// Space for the parts of an image that wait to be written.
+const INPUT: usize = 16 << 10;
+
+/// Memory that a [`Storage`] needs.
+pub const MEMORY: usize = SIZES[0] + SIZES[1] + SIZES[2] + SIZES[3] + INPUT;
+
+/// How often to look whether the disk has finished, in microseconds.
+const POLL_US: u64 = 50;
+/// Reading the state must not hold up the start for longer than this.
+const OPEN_LIMIT_US: u64 = 5_000_000;
+
+/// Why there is no storage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Missing {
+    /// The disk cannot be read.
+    Unreadable,
+    /// It has no partition for us.
+    NoPartition,
+}
+
+/// Why a request was not accepted.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Refusal {
+    /// This build cannot write to the disk.
+    ReadOnly,
+    /// Something else is in progress. Try again later.
+    Busy,
+    /// The running system waits to be confirmed.
+    OnTrial,
+    /// The loader did not start this system, so its slot is unknown.
+    UnknownSlot,
+    TooLong,
+    Image(image::Reject),
+    /// Older than the running version.
+    Older,
+    /// No update has begun.
+    NoUpdate,
+}
+
+/// Why an update has ended without a new image.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Failure {
+    /// The disk refused something.
+    Disk,
+    /// What was read back is not the image that was announced.
+    Image(image::Reject),
+}
+
+/// How far an update has got.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Update {
+    None,
+    /// Bytes accepted, and the length of the payload.
+    Receiving(u32, u32),
+    /// All is there, but not yet written and checked.
+    Checking,
+    /// The next start tries the new image.
+    Ready,
+    Failed(Failure),
+}
+
+/// What there is to say about the storage.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Status {
+    pub started: Option<Started>,
+    /// Versions of the running image and of what is in the other slot.
+    pub version: Option<Version>,
+    pub other: Option<Version>,
+    pub boot: BootState,
+    /// Operations that failed for good.
+    pub failures: u32,
+    /// Whether the last operation failed.
+    pub failing: bool,
+    pub writable: bool,
+}
+
+enum Stage {
+    None,
+    /// The loader must not start the slot any more. That has to be stored first.
+    Empty(Install),
+    /// The payload that the image still needs for its next step, if any.
+    Write(Install, usize),
+    /// The loader has to know about the new image.
+    Mark,
+    Ready,
+    Failed(Failure),
+}
+
+/// Whose request the disk works on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Job {
+    Area(usize),
+    Image,
+    #[cfg(feature = "fetch")]
+    Fetch,
+}
+
+pub struct Storage<'m, D> {
+    dev: D,
+    writable: bool,
+    layout: Layout,
+    areas: [Stored<'m>; AREAS],
+    started: Option<Started>,
+    versions: [Option<Version>; 2],
+    /// What the loader should find, and whether we had a reason to change it.
+    boot: BootState,
+    boot_changed: bool,
+
+    stage: Stage,
+    image_block: Block,
+    /// Parts of the payload that are not written yet, from the start.
+    input: &'m mut [u8],
+    waiting: usize,
+    accepted: u32,
+
+    job: Option<Job>,
+    area_block: Block,
+    failures: u32,
+    failing: bool,
+    #[cfg(feature = "fetch")]
+    fetch: fetch::Fetch,
+}
+
+impl<'m, D: StepDev> Storage<'m, D> {
+    /// Reads what is stored. This waits for the disk, but not for long. `started`
+    /// is what the loader said, and `memory` has [`MEMORY`] bytes. Unless the
+    /// device is `writable`, nothing is ever stored.
+    pub fn open(
+        mut dev: D,
+        writable: bool,
+        started: Option<Started>,
+        memory: &'m mut [u8],
+        now_us: impl Fn() -> u64,
+    ) -> Result<Self, Missing> {
+        let end = now_us().saturating_add(OPEN_LIMIT_US);
+        let mut disk = Waiting {
+            dev: &mut dev,
+            in_time: || now_us() < end,
+        };
+        let mut block = [0; BLOCK];
+        disk.read(0, &mut block).map_err(|()| Missing::Unreadable)?;
+        let layout = Layout::find(&block).ok_or(Missing::NoPartition)?;
+
+        let regions = [
+            layout.boot_state,
+            layout.time_mark,
+            layout.config,
+            layout.leases,
+        ];
+        let mut rest = memory;
+        let areas = core::array::from_fn(|i| {
+            let size = SIZES.get(i).copied().unwrap_or(0);
+            let region = regions.get(i).copied().unwrap_or(layout.leases);
+            let own = rest.split_off_mut(..size).unwrap_or_default();
+            Stored::open(&mut disk, region, own)
+        });
+        let mut version = |slot| {
+            let mut block = [0; BLOCK];
+            disk.read(layout.slot(slot).first, &mut block).ok()?;
+            Some(Header::parse(&block)?.version)
+        };
+        let versions = [version(Slot::A), version(Slot::B)];
+        let mut storage = Self {
+            dev,
+            writable,
+            layout,
+            areas,
+            started,
+            versions,
+            boot: BootState::UNKNOWN,
+            boot_changed: false,
+            stage: Stage::None,
+            image_block: [0; BLOCK],
+            input: rest,
+            waiting: 0,
+            accepted: 0,
+            job: None,
+            area_block: [0; BLOCK],
+            failures: 0,
+            failing: false,
+            #[cfg(feature = "fetch")]
+            fetch: fetch::Fetch::NONE,
+        };
+        if let Some(state) = storage.read(Area::Boot).and_then(BootState::decode) {
+            storage.boot = state;
+        }
+        Ok(storage)
+    }
+
+    /// What was stored, or what will be. `None` if there is nothing valid.
+    pub fn read(&self, area: Area) -> Option<&[u8]> {
+        self.areas.get(area as usize)?.data()
+    }
+
+    /// Replaces what is stored in an area. The write may wait some minutes, as
+    /// they are limited, and only the latest contents are written.
+    pub fn write(&mut self, area: Area, data: &[u8]) -> Result<(), Refusal> {
+        self.check_writable()?;
+        let area = self.areas.get_mut(area as usize).ok_or(Refusal::TooLong)?;
+        area.replace(data)
+    }
+
+    fn check_writable(&self) -> Result<(), Refusal> {
+        self.writable.then_some(()).ok_or(Refusal::ReadOnly)
+    }
+
+    pub fn progress(&self, area: Area) -> Progress {
+        let area = self.areas.get(area as usize);
+        area.map_or(Progress::Failed, Stored::progress)
+    }
+
+    /// Whether exactly this would survive losing power.
+    pub fn is_stored(&self, area: Area, data: &[u8]) -> bool {
+        self.progress(area) == Progress::Stored && self.read(area) == Some(data)
+    }
+
+    pub fn status(&self) -> Status {
+        let slot = self.started.map_or(self.boot.active, |s| s.slot);
+        let [a, b] = self.versions;
+        let (version, other) = if slot == Slot::A { (a, b) } else { (b, a) };
+        Status {
+            started: self.started,
+            version: version.filter(|_| self.started.is_some()),
+            other,
+            boot: self.boot,
+            failures: self.failures,
+            failing: self.failing,
+            writable: self.writable,
+        }
+    }
+
+    /// Whether the running system still has to be confirmed.
+    pub fn on_trial(&self) -> bool {
+        self.started.is_some_and(|s| s.trial)
+            && !self.started.is_some_and(|s| self.is_confirmed(s.slot))
+    }
+
+    fn is_confirmed(&self, slot: Slot) -> bool {
+        self.boot_is_stored() && matches!(self.boot.get(slot), image::SlotState::Confirmed { .. })
+    }
+
+    fn boot_is_stored(&self) -> bool {
+        self.is_stored(Area::Boot, &self.boot.encode())
+    }
+
+    fn set_boot(&mut self, boot: BootState) {
+        self.boot_changed |= self.writable && boot != self.boot;
+        self.boot = boot;
+    }
+
+    /// The system works: its starts no longer count against it.
+    pub fn healthy(&mut self) {
+        if let Some(started) = self.started {
+            self.set_boot(self.boot.healthy(started.slot));
+        }
+    }
+
+    /// The admin keeps the running system. [`Self::on_trial`] tells when that is
+    /// stored.
+    pub fn confirm(&mut self) -> Result<(), Refusal> {
+        self.check_writable()?;
+        let started = self.started.ok_or(Refusal::UnknownSlot)?;
+        self.set_boot(self.boot.confirm(started.slot));
+        self.boot_changed = true; // even if the stored state was lost
+        Ok(())
+    }
+
+    /// Begins to replace the image in the other slot. Checking the signature in
+    /// `signed`, the first block of the image, takes a while.
+    pub fn begin_update(
+        &mut self,
+        signed: &Block,
+        trust: &Trust,
+        allow_older: bool,
+    ) -> Result<(), Refusal> {
+        self.check_writable()?;
+        if self.job == Some(Job::Image) {
+            return Err(Refusal::Busy);
+        }
+        let started = self.started.ok_or(Refusal::UnknownSlot)?;
+        if self.on_trial() {
+            return Err(Refusal::OnTrial);
+        }
+        let boot = self.boot.begin_update(started.slot);
+        let boot = boot.map_err(|_| Refusal::OnTrial)?;
+        let oldest = self.status().version.filter(|_| !allow_older);
+        let slot = self.layout.slot(started.slot.other());
+        let install = Install::new::<()>(slot, signed, trust, oldest).map_err(|e| match e {
+            image::Error::Rejected(reject) => Refusal::Image(reject),
+            image::Error::Older | image::Error::Device(()) => Refusal::Older,
+        })?;
+        self.set_boot(boot);
+        *self.other_version(started) = None;
+        (self.waiting, self.accepted) = (0, 0);
+        self.stage = Stage::Empty(install);
+        Ok(())
+    }
+
+    fn other_version(&mut self, started: Started) -> &mut Option<Version> {
+        let [a, b] = &mut self.versions;
+        if started.slot == Slot::A { b } else { a }
+    }
+
+    /// Takes the next part of the payload. Returns how much of it, which is less
+    /// than all if the disk cannot keep up.
+    pub fn update_data(&mut self, data: &[u8]) -> Result<usize, Refusal> {
+        let (Stage::Empty(install) | Stage::Write(install, _)) = &self.stage else {
+            return Err(Refusal::NoUpdate);
+        };
+        let left = install.header().len.saturating_sub(self.accepted);
+        if usize::try_from(left).is_ok_and(|left| data.len() > left) {
+            return Err(Refusal::TooLong);
+        }
+        let room = self.input.get_mut(self.waiting..).unwrap_or_default();
+        let taken = room.len().min(data.len());
+        room.iter_mut().zip(data).for_each(|(o, b)| *o = *b);
+        self.waiting = self.waiting.saturating_add(taken);
+        let taken_u32 = u32::try_from(taken).unwrap_or(left);
+        self.accepted = self.accepted.saturating_add(taken_u32);
+        Ok(taken)
+    }
+
+    /// Gives up an update that is not complete. The other slot stays empty.
+    pub fn abort_update(&mut self) {
+        if matches!(self.stage, Stage::Empty(_) | Stage::Write(..)) {
+            self.stage = Stage::None;
+        }
+    }
+
+    pub fn update(&self) -> Update {
+        match &self.stage {
+            Stage::None => Update::None,
+            Stage::Empty(install) | Stage::Write(install, _) => {
+                let len = install.header().len;
+                if self.accepted < len {
+                    Update::Receiving(self.accepted, len)
+                } else {
+                    Update::Checking
+                }
+            }
+            Stage::Mark => Update::Checking,
+            Stage::Ready => Update::Ready,
+            Stage::Failed(failure) => Update::Failed(*failure),
+        }
+    }
+
+    fn fail_update(&mut self, failure: Failure) {
+        self.stage = Stage::Failed(failure);
+        if let Some(started) = self.started
+            && let Ok(boot) = self.boot.begin_update(started.slot)
+        {
+            self.set_boot(boot);
+        }
+    }
+
+    /// Does what is possible without waiting. Returns when to call again, unless
+    /// there is nothing to do.
+    pub fn poll(&mut self, now_us: u64) -> Option<u64> {
+        if let Some(job) = self.job {
+            let block = match job {
+                Job::Area(_) => &mut self.area_block,
+                Job::Image => &mut self.image_block,
+                #[cfg(feature = "fetch")]
+                Job::Fetch => &mut self.fetch.block,
+            };
+            let Poll::Ready(result) = self.dev.poll(block) else {
+                return Some(now_us.saturating_add(POLL_US));
+            };
+            self.job = None;
+            self.failing = result.is_err();
+            if result.is_err() {
+                self.failures = self.failures.saturating_add(1);
+                match job {
+                    Job::Area(i) => {
+                        if let Some(area) = self.areas.get_mut(i) {
+                            area.failed(now_us);
+                        }
+                        // The update cannot go on without the loader's state.
+                        if i == Area::Boot as usize
+                            && matches!(self.stage, Stage::Empty(_) | Stage::Mark)
+                        {
+                            self.fail_update(Failure::Disk);
+                        }
+                    }
+                    Job::Image => self.fail_update(Failure::Disk),
+                    #[cfg(feature = "fetch")]
+                    Job::Fetch => {
+                        self.fetch = fetch::Fetch::NONE;
+                        self.abort_update();
+                    }
+                }
+            }
+            #[cfg(feature = "fetch")]
+            if job == Job::Fetch {
+                self.fetch.loaded = !self.failing;
+            }
+        }
+        // Twice, because the end of an update is a reason to write the state.
+        let next = self.next(now_us).or_else(|| self.next(now_us));
+        #[cfg(feature = "fetch")]
+        let next = next.or_else(|| Some((Job::Fetch, self.next_fetch()?)));
+        if let Some((job, request)) = next {
+            self.job = Some(job);
+            self.dev.start(request);
+            return Some(now_us);
+        }
+        self.areas.iter().filter_map(Stored::due).min()
+    }
+
+    /// The next request, and whose it is.
+    fn next(&mut self, now_us: u64) -> Option<(Job, Request)> {
+        if self.boot_changed {
+            let state = self.boot.encode();
+            let [boot, ..] = &mut self.areas;
+            // If it is being written, the change follows later.
+            let _ = boot.replace(&state);
+        }
+
+        // First finish the write that has begun.
+        for writing in [true, false] {
+            for (i, area) in self.areas.iter_mut().enumerate() {
+                if area.is_writing() != writing {
+                    continue;
+                }
+                let interval = INTERVALS.get(i).copied().unwrap_or(0);
+                if let Some(request) = area.next(&mut self.area_block, now_us, interval) {
+                    return Some((Job::Area(i), request));
+                }
+            }
+        }
+        self.next_of_image().map(|request| (Job::Image, request))
+    }
+
+    fn next_of_image(&mut self) -> Option<Request> {
+        let boot_is_stored = self.boot_is_stored();
+        loop {
+            match core::mem::replace(&mut self.stage, Stage::None) {
+                Stage::Empty(install) if boot_is_stored => {
+                    self.stage = Stage::Write(install, 0);
+                }
+                Stage::Write(install, wanted) if wanted > self.waiting => {
+                    self.stage = Stage::Write(install, wanted);
+                    return None;
+                }
+                Stage::Write(mut install, wanted) => {
+                    self.take_input(wanted);
+                    match install.step(&mut self.image_block) {
+                        Ok(Need::Device(request)) => {
+                            self.stage = Stage::Write(install, 0);
+                            return Some(request);
+                        }
+                        Ok(Need::Payload(len)) => self.stage = Stage::Write(install, len),
+                        Ok(Need::Done) => {
+                            let started = self.started?;
+                            self.set_boot(self.boot.finish_update(started.slot));
+                            *self.other_version(started) = Some(install.header().version);
+                            self.stage = Stage::Mark;
+                            // The new state is stored first.
+                            return None;
+                        }
+                        Err(reject) => {
+                            self.fail_update(Failure::Image(reject));
+                            return None;
+                        }
+                    }
+                }
+                Stage::Mark if boot_is_stored => {
+                    self.stage = Stage::Ready;
+                    return None;
+                }
+                other => {
+                    self.stage = other;
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// Moves the start of the input into the block for the image.
+    fn take_input(&mut self, len: usize) {
+        if len == 0 {
+            return;
+        }
+        let part = self.input.get(..len).unwrap_or_default();
+        self.image_block
+            .iter_mut()
+            .zip(part)
+            .for_each(|(o, b)| *o = *b);
+        self.input.copy_within(len.min(self.input.len()).., 0);
+        self.waiting = self.waiting.saturating_sub(len);
+    }
+}
+
+/// Reads and waits for the result.
+struct Waiting<'a, D, F> {
+    dev: &'a mut D,
+    in_time: F,
+}
+
+impl<D: StepDev, F: Fn() -> bool> BlockDev for Waiting<'_, D, F> {
+    type Error = ();
+
+    fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), ()> {
+        for (at, block) in (first..).zip(data.as_chunks_mut::<BLOCK>().0) {
+            if !(self.in_time)() {
+                return Err(());
+            }
+            self.dev.start(Request::Read(at));
+            loop {
+                if let Poll::Ready(result) = self.dev.poll(block) {
+                    break result.map_err(|_| ())?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, _: u32, _: &[u8]) -> Result<(), ()> {
+        Err(())
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        Err(())
+    }
+}

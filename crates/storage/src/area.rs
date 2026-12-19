@@ -1,0 +1,112 @@
+//! One record, with a copy of its contents in memory.
+
+use store::{Block, BlockDev, Record, Region, Request};
+
+use crate::Refusal;
+
+/// After a failure, try again after this time.
+const RETRY_US: u64 = 10_000_000;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Progress {
+    /// It would survive losing power, or there is nothing to store.
+    Stored,
+    Pending,
+    /// The last attempt failed. There will be more.
+    Failed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Stored,
+    /// To be written.
+    Due,
+    Writing,
+}
+
+pub(crate) struct Stored<'m> {
+    record: Record,
+    memory: &'m mut [u8],
+    /// Length of the contents.
+    len: Option<usize>,
+    state: State,
+    /// No write before this time.
+    earliest: u64,
+    failed: bool,
+}
+
+impl<'m> Stored<'m> {
+    pub fn open<D: BlockDev>(dev: &mut D, region: Region, memory: &'m mut [u8]) -> Self {
+        let record = Record::open(dev, region);
+        let len = record.read(dev, memory).ok().flatten().map(|d| d.len());
+        Self {
+            record,
+            memory,
+            len,
+            state: State::Stored,
+            earliest: 0,
+            failed: false,
+        }
+    }
+
+    pub fn data(&self) -> Option<&[u8]> {
+        self.memory.get(..self.len?)
+    }
+
+    pub fn progress(&self) -> Progress {
+        match self.state {
+            State::Stored => Progress::Stored,
+            _ if self.failed => Progress::Failed,
+            _ => Progress::Pending,
+        }
+    }
+
+    pub fn replace(&mut self, data: &[u8]) -> Result<(), Refusal> {
+        if self.data() == Some(data) {
+            return Ok(());
+        }
+        if self.is_writing() {
+            return Err(Refusal::Busy);
+        }
+        let memory = self.memory.get_mut(..data.len()).ok_or(Refusal::TooLong)?;
+        memory.copy_from_slice(data);
+        self.len = Some(data.len());
+        self.state = State::Due;
+        Ok(())
+    }
+
+    pub fn is_writing(&self) -> bool {
+        self.state == State::Writing
+    }
+
+    /// When to write next, if the contents have changed.
+    pub fn due(&self) -> Option<u64> {
+        (self.state == State::Due).then_some(self.earliest)
+    }
+
+    /// The next request for a write, if one is due.
+    pub fn next(&mut self, block: &mut Block, now_us: u64, interval: u64) -> Option<Request> {
+        let data = self.memory.get(..self.len?)?;
+        match self.state {
+            State::Due if self.earliest <= now_us => {
+                self.record.start(data.len())?;
+                self.state = State::Writing;
+            }
+            State::Writing => {}
+            State::Due | State::Stored => return None,
+        }
+        let request = self.record.step(data, block);
+        if request.is_none() {
+            self.state = State::Stored;
+            self.earliest = now_us.saturating_add(interval);
+            self.failed = false;
+        }
+        request
+    }
+
+    pub fn failed(&mut self, now_us: u64) {
+        self.state = State::Due;
+        self.earliest = now_us.saturating_add(RETRY_US);
+        self.failed = true;
+    }
+}

@@ -1,0 +1,19 @@
+[package]
+name = "storage"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# Read an update from elsewhere on the disk, for tests.
+fetch = []
+
+[dependencies]
+image = { path = "../image" }
+layout = { path = "../layout" }
+store = { path = "../store" }
+
+[dev-dependencies]
+ed25519-dalek = { version = "3", default-features = false }
