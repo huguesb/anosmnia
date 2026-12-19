@@ -182,9 +182,12 @@ class Lab:
             self.ip("pub", "addr", "add", f"{address}/32", "dev", "lo")
             self.ip("isp", "route", "add", f"{address}/32", "via", "192.0.2.8")
         self.apply_isp_rules()
+        # Not the data between the sites, whose content nobody checks: it would fill
+        # the memory that all captures of this machine share.
+        bulk = f"udp src port {ROUTER_PORT} and udp dst port {ROUTER_PORT} and udp[8] = 4 and " + " and ".join(f"net {WAN[s]}.0/24" for s in SITES)
         for s in SITES:
             self.spawn("isp", f"capture-{s}", "tcpdump", "-Z", "root", "-i", f"wan-{s}", "-p", "-n", "-U",
-                       "--immediate-mode", "-s", 600, "-w", f"{self.dir}/wan-{s}.pcap")
+                       "--immediate-mode", "-s", 600, "-w", f"{self.dir}/wan-{s}.pcap", f"not ({bulk})")
             self.service("isp", "isp-dhcp", "dhcpd", self.dir, f"wan-{s}", s, f"{WAN[s]}.1")
             self.service("isp", "isp-forge", "forge", self.dir, f"wan-{s}")
         self.service("isp", "isp-dns", "dns", self.dir, "isp", ISP_DNS, *(f"{WAN[s]}.1" for s in SITES))

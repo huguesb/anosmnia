@@ -315,8 +315,8 @@ def tunnel_load():
     """Every byte between the sites is compared, while the tunnel of router a goes
     and comes back, services of both fail, and the line damages, repeats and
     reorders messages. LOAD_S makes it longer than the usual 10 seconds for each
-    of its two parts, up to 60: the captures of all that traffic are in memory."""
-    seconds = min(60, max(10, float(os.environ.get("LOAD_S", 0))))
+    of its two parts."""
+    seconds = max(10, float(os.environ.get("LOAD_S", 0)))
     flows = [*LAB, "exec", "{}-pc", "python3", "-B", f"{ROOT}/tools/lab/flows.py"]
     lan = SITES["a"]["lan"] + ".1"
     with open(f"{OUT}/load.toml", "w") as f:
