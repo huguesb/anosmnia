@@ -149,7 +149,7 @@ class PowerCuts:
 
     def ask(self, *args, stage=lambda *_: "nothing in particular", limit=400):
         """Run omniactl. Returns whether it succeeded, and its output."""
-        tool = self.lan.start("timeout", str(limit), f"{self.root}/target/debug/omniactl", "--router", ROUTER,
+        tool = self.lan.start("timeout", str(limit), self.images.omniactl, "--router", ROUTER,
                               "--router-key", self.key, "--key", f"{self.images.dir}/laptop", *args)
         lines = []
         reader = threading.Thread(target=lambda: lines.extend(tool.stdout), daemon=True)

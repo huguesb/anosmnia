@@ -36,6 +36,7 @@ import importlib.machinery
 import importlib.util
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -87,13 +88,18 @@ class Images:
         self.dir = f"{ROOT}/target/test-storage"
         os.makedirs(self.dir, exist_ok=True)
         run("cargo", "build", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "omniactl", "-p", "mkdisk")
+        # A test can take an hour. A build in the meantime must not change its tool.
+        self.omniactl = f"{self.dir}/omniactl"
+        if os.path.exists(self.omniactl):
+            os.unlink(self.omniactl)
+        shutil.copy(f"{ROOT}/target/debug/omniactl", self.omniactl)
         keys = f"{hwboot.STATE}/test-keys"
         os.makedirs(keys, mode=0o700, exist_ok=True)
         public = {}
         for name in ("one", "two", "wrong"):
             path = f"{keys}/{name}.key"
             make = ("pubkey",) if os.path.exists(path) else ("keygen", "signing")
-            public[name] = run(f"{ROOT}/target/debug/omniactl", *make, path)
+            public[name] = run(self.omniactl, *make, path)
         self.keys = keys
         run(f"{ROOT}/tools/build-loader", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}")
         run(f"{ROOT}/tools/build", "omnia")
@@ -101,7 +107,7 @@ class Images:
         # A LAN that no other router on the test network has.
         with open(f"{ROOT}/crates/config/ingress.toml") as f:
             config = f.read().replace("10.1.0.", "10.87.0.")
-        tool, laptop = f"{ROOT}/target/debug/omniactl", f"{self.dir}/laptop"
+        tool, laptop = self.omniactl, f"{self.dir}/laptop"
         if not os.path.exists(laptop):
             run(tool, "keygen", "admin", laptop)
         config = config.replace("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", run(tool, "pubkey", laptop))
@@ -142,7 +148,7 @@ class Images:
         plain, signed = f"{self.dir}/plain", f"{self.dir}/signed"
         with open(plain, "wb") as f:
             f.write(payload.ljust(size, b"\0"))
-        run(f"{ROOT}/target/debug/omniactl", "image", "sign", "--platform", "omnia", "--version", version,
+        run(self.omniactl, "image", "sign", "--platform", "omnia", "--version", version,
             "--signing-key", f"{self.keys}/{key}.key", plain, signed)
         return self.read(signed)
 
@@ -421,7 +427,7 @@ def admin():
 
     def tool(*args):
         began = time.monotonic()
-        done = subprocess.run([f"{ROOT}/target/debug/omniactl", "--router", "10.87.0.1", "--router-key", key, "--key",
+        done = subprocess.run([f"{out}/omniactl", "--router", "10.87.0.1", "--router-key", key, "--key",
                                f"{out}/laptop", *args], capture_output=True, text=True)
         return done.returncode == 0, done.stdout + done.stderr, time.monotonic() - began
 
