@@ -1,6 +1,8 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
+use store::{Request, StepDev};
+
 use super::*;
 
 const SIZE: usize = 4096;
@@ -308,4 +310,88 @@ fn writes_reliably_and_retries() {
     assert_eq!(model.blocks[1600], [1600u32 as u8 ^ 6; BLOCK]);
     let counts = model.log.iter().filter(|(index, _)| *index == 23);
     assert!(counts.take(2).all(|(_, argument)| argument >> 31 == 1));
+}
+
+/// Runs a request in steps. Returns the longest one in register accesses, as far
+/// as they are not due to waiting for an answer.
+fn in_steps(
+    fake: &Fake,
+    card: &mut Emmc<Fake>,
+    request: Request,
+    block: &mut Block,
+) -> (Result<(), Error>, u64) {
+    let mut longest = 0;
+    card.start(request);
+    loop {
+        let start = fake.0.borrow().now;
+        let result = card.poll(block);
+        longest = longest.max(fake.0.borrow().now - start);
+        if let Poll::Ready(result) = result {
+            return (result, longest);
+        }
+        fake.0.borrow_mut().now += 50;
+    }
+}
+
+#[test]
+fn steps_read_and_recover() {
+    use Fault::*;
+    for fault in [NoResponse, Silence, NoData, BadData, CardError] {
+        let (fake, mut card) = card();
+        fake.0.borrow_mut().faults = vec![(18, fault); 2];
+        let mut block = [0; BLOCK];
+        let (result, longest) = in_steps(&fake, &mut card, Request::Read(9), &mut block);
+        assert_eq!((result, block), (Ok(()), [9; BLOCK]), "{fault:?}");
+        assert_eq!(card.faults().count, 2);
+        assert!(longest < 800, "{fault:?}: {longest}");
+
+        fake.0.borrow_mut().faults = vec![(18, fault); 3];
+        let start = fake.0.borrow().now;
+        assert!(
+            in_steps(&fake, &mut card, Request::Read(9), &mut block)
+                .0
+                .is_err()
+        );
+        assert!(fake.0.borrow().now - start < 4_000_000);
+        assert_eq!(card.read(8, &mut block), Ok(()));
+    }
+    let (fake, mut card) = card();
+    fake.0.borrow_mut().faults = vec![(13, Silence); 1000];
+    fake.0.borrow_mut().faults.push((18, NoData));
+    let (result, _) = in_steps(&fake, &mut card, Request::Read(9), &mut [0; BLOCK]);
+    assert_eq!(result, Err(Error::Timeout("data")));
+    let outside = Request::Read(SIZE as u32);
+    let (result, _) = in_steps(&fake, &mut card, outside, &mut [0; BLOCK]);
+    assert_eq!(result, Err(Error::OutOfRange));
+}
+
+#[cfg(not(feature = "emmc-write"))]
+#[test]
+fn steps_cannot_write() {
+    let (fake, mut card) = card();
+    let before = fake.0.borrow().log.len();
+    let (result, _) = in_steps(&fake, &mut card, Request::Write(9), &mut [0; BLOCK]);
+    assert_eq!(result, Err(Error::ReadOnly));
+    assert_eq!(fake.0.borrow().log.len(), before);
+}
+
+#[cfg(feature = "emmc-write")]
+#[test]
+fn steps_write_reliably_and_recover() {
+    use Fault::*;
+    for fault in [NoResponse, Silence, NoData, CardError] {
+        let (fake, mut card) = card();
+        fake.0.borrow_mut().faults = vec![(25, fault), (23, Silence)];
+        let mut block = [0xa5; BLOCK];
+        let (result, longest) = in_steps(&fake, &mut card, Request::Write(9), &mut block);
+        assert_eq!(result, Ok(()), "{fault:?}");
+        assert!(longest < 800, "{fault:?}: {longest}");
+        let model = fake.0.borrow();
+        assert_eq!(model.blocks[9], [0xa5; BLOCK]);
+        assert_eq!(
+            (model.blocks[8], model.blocks[10]),
+            ([8; BLOCK], [10; BLOCK])
+        );
+        assert!(model.log.contains(&(23, 1 << 31 | 1)));
+    }
 }

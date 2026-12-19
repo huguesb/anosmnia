@@ -8,11 +8,12 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 use core::fmt;
+use core::task::Poll;
 
 use loader::platform::{self, Disk, now_us};
 use loader::println;
 use sha2::{Digest, Sha256};
-use store::{BLOCK, Block, BlockDev};
+use store::{BLOCK, Block, BlockDev, Request, StepDev};
 
 loader::entry!(main);
 
@@ -100,6 +101,45 @@ fn compare(disk: &mut Disk, buffer: &mut [u8]) -> Result<bool, platform::Error> 
     Ok(true)
 }
 
+/// Runs a request in steps. Adds up the time spent in them, and keeps the longest.
+fn steps(
+    disk: &mut Disk,
+    request: Request,
+    block: &mut Block,
+    spent: &mut (u64, u64),
+) -> Result<(), platform::Error> {
+    disk.start(request);
+    loop {
+        let start = now_us();
+        let result = disk.poll(block);
+        let took = now_us() - start;
+        *spent = (spent.0 + took, spent.1.max(took));
+        if let Poll::Ready(result) = result {
+            return result;
+        }
+    }
+}
+
+/// The same in steps that do not wait for the disk.
+fn compare_steps(disk: &mut Disk, buffer: &mut [u8]) -> Result<bool, platform::Error> {
+    const BLOCKS: u32 = 1000;
+    let whole = &mut buffer[..BLOCKS as usize * BLOCK];
+    disk.read(1, whole)?;
+    let (mut good, mut spent, start) = (true, (0, 0), now_us());
+    for (at, expected) in (1..).zip(whole.as_chunks::<BLOCK>().0) {
+        let mut block = [0; BLOCK];
+        steps(disk, Request::Read(at), &mut block, &mut spent)?;
+        good &= block == *expected;
+    }
+    println!(
+        "{BLOCKS} blocks in steps took {} us, {} of them in steps of at most {}",
+        now_us() - start,
+        spent.0,
+        spent.1
+    );
+    Ok(good)
+}
+
 fn speed(disk: &mut Disk, buffer: &mut [u8]) -> Result<bool, platform::Error> {
     // QEMU's card is slow, and its speed says nothing.
     const MB: usize = if cfg!(feature = "virt") { 8 } else { 64 };
@@ -137,9 +177,13 @@ fn write(disk: &mut Disk, buffer: &mut [u8]) -> Result<bool, platform::Error> {
     let back = &mut rest[..data.len()];
     disk.read(FIRST, back)?;
     let mut good = back == data;
-    // One block in the middle, and the neighbours of the whole.
-    disk.write(FIRST + 700, &[0xa5; BLOCK])?;
-    data[700 * BLOCK..][..BLOCK].fill(0xa5);
+    // Some blocks in the middle, and the neighbours of the whole.
+    for at in 700..800 {
+        let block = &mut [0xa5; BLOCK];
+        steps(disk, Request::Write(FIRST + at), block, &mut (0, 0))?;
+    }
+    steps(disk, Request::Flush, &mut [0; BLOCK], &mut (0, 0))?;
+    data[700 * BLOCK..800 * BLOCK].fill(0xa5);
     disk.read(FIRST, back)?;
     good &= back == data;
     let mut block = [0; BLOCK];
@@ -196,6 +240,7 @@ fn main(_: u32, _: usize) -> ! {
         println!("disk {index}: ready after {} us", now_us() - start);
         describe(&disk);
         report("compare", compare(&mut disk, buffer));
+        report("steps", compare_steps(&mut disk, buffer));
         table(&mut disk, buffer);
         report("speed", speed(&mut disk, buffer));
         #[cfg(feature = "virt")]

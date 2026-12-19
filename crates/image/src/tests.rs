@@ -100,7 +100,7 @@ fn install(disk: &mut Disk, slot: Slot, signed: &Block, data: &[u8]) -> Result<(
     for part in data.chunks(700) {
         update.write(disk, part)?;
     }
-    update.finish(disk, &trust())
+    Ok(update.finish()?)
 }
 
 #[test]

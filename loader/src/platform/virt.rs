@@ -5,11 +5,12 @@ use core::arch::asm;
 use core::cell::UnsafeCell;
 use core::ops::Range;
 
+use core::task::Poll;
 use plat_omnia::emmc::{self, Emmc, Host};
 use plat_virt::blk::{self, Memory, VirtioBlk};
 use plat_virt::pci::Function;
 use plat_virt::wdt::Watchdog;
-use store::BlockDev;
+use store::{Block, BlockDev, Request, StepDev};
 
 pub use plat_virt::timer::now_us;
 
@@ -151,6 +152,24 @@ impl BlockDev for Disk {
         match self {
             Self::Virtio(disk) => disk.flush().map_err(Error::Virtio),
             Self::Emmc(disk) => disk.flush().map_err(Error::Emmc),
+        }
+    }
+}
+
+impl StepDev for Disk {
+    type Error = Error;
+
+    fn start(&mut self, request: Request) {
+        match self {
+            Self::Virtio(disk) => disk.start(request),
+            Self::Emmc(disk) => disk.start(request),
+        }
+    }
+
+    fn poll(&mut self, block: &mut Block) -> Poll<Result<(), Error>> {
+        match self {
+            Self::Virtio(disk) => disk.poll(block).map_err(Error::Virtio),
+            Self::Emmc(disk) => disk.poll(block).map_err(Error::Emmc),
         }
     }
 }

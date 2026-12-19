@@ -2,7 +2,8 @@
 
 use core::ptr::NonNull;
 
-use store::{BLOCK, BlockDev};
+use core::task::{Poll, ready};
+use store::{BLOCK, Block, BlockDev, Request, StepDev};
 
 use crate::barrier;
 use crate::timer::now_us;
@@ -76,7 +77,7 @@ struct Used {
 }
 
 #[repr(C)]
-struct Request {
+struct Command {
     kind: u32,
     reserved: u32,
     sector: u64,
@@ -88,8 +89,10 @@ pub struct Memory {
     descriptors: [Descriptor; SIZE],
     available: Available,
     used: Used,
-    request: Request,
+    request: Command,
     status: u8,
+    /// Data of requests in steps.
+    block: Block,
 }
 
 impl Memory {
@@ -114,12 +117,13 @@ impl Memory {
                 index: 0,
                 ring: [(0, 0); SIZE],
             },
-            request: Request {
+            request: Command {
                 kind: 0,
                 reserved: 0,
                 sector: 0,
             },
             status: 0,
+            block: [0; BLOCK],
         }
     }
 }
@@ -153,6 +157,8 @@ pub struct VirtioBlk {
     index: u16,
     capacity: u64,
     ready: bool,
+    /// A request in steps, and since when it is with the device.
+    job: (Request, Option<u64>),
 }
 
 // SAFETY: `memory` is only used through this driver.
@@ -184,6 +190,7 @@ impl VirtioBlk {
             index: 0,
             capacity: 0,
             ready: false,
+            job: (Request::Flush, None),
         };
         disk.start().ok()?;
         Some(disk)
@@ -253,6 +260,18 @@ impl VirtioBlk {
     /// Runs one request to its end. `data` is the address and length of memory
     /// that the device may use until this returns, in the direction of `kind`.
     fn request(&mut self, kind: u32, first: u32, data: (usize, usize)) -> Result<(), Error> {
+        self.submit(kind, first, data)?;
+        let start = now_us();
+        loop {
+            if let Poll::Ready(result) = self.result(start) {
+                return result;
+            }
+        }
+    }
+
+    /// Hands a request to the device, which may use the memory at `data` until
+    /// there is a result.
+    fn submit(&mut self, kind: u32, first: u32, data: (usize, usize)) -> Result<(), Error> {
         if !self.ready {
             self.start()?;
         }
@@ -280,7 +299,7 @@ impl VirtioBlk {
                 2,
             ));
             (&raw mut (*table)[2]).write_volatile(descriptor(status, 1, TO_MEMORY, 0));
-            (&raw mut (*memory).request).write_volatile(Request {
+            (&raw mut (*memory).request).write_volatile(Command {
                 kind,
                 reserved: 0,
                 sector: first.into(),
@@ -294,25 +313,34 @@ impl VirtioBlk {
         }
         barrier();
         self.set(QUEUE_NOTIFY, 0);
+        Ok(())
+    }
 
-        let start = now_us();
-        // SAFETY: as above; the device writes this field, hence volatile.
-        while unsafe { (&raw const (*memory).used.index).read_volatile() } != self.index {
-            if now_us() - start > LIMIT_US {
-                // Take the memory back from the device before returning.
-                return match self.stop() {
-                    Ok(()) => Err(Error::Timeout),
-                    Err(_) => panic!("the disk does not give up our memory"),
-                };
+    /// Whether the device has finished what it got at the time `start`. After
+    /// that it no longer uses the memory.
+    fn result(&mut self, start: u64) -> Poll<Result<(), Error>> {
+        let memory = self.memory.as_ptr();
+        // SAFETY: the memory is ours; the device writes this field, hence
+        // volatile.
+        if unsafe { (&raw const (*memory).used.index).read_volatile() } != self.index {
+            if now_us() - start <= LIMIT_US {
+                return Poll::Pending;
             }
+            // Take the memory back from the device before returning.
+            return match self.stop() {
+                Ok(()) => Poll::Ready(Err(Error::Timeout)),
+                Err(_) => panic!("the disk does not give up our memory"),
+            };
         }
         barrier();
         self.set(INTERRUPT_ACK, self.get(INTERRUPT_STATUS));
         // SAFETY: as above.
-        match unsafe { (&raw const (*memory).status).read_volatile() } {
-            0 => Ok(()),
-            status => Err(Error::Failed(status)),
-        }
+        Poll::Ready(
+            match unsafe { (&raw const (*memory).status).read_volatile() } {
+                0 => Ok(()),
+                status => Err(Error::Failed(status)),
+            },
+        )
     }
 
     fn check_range(&self, first: u32, len: usize) -> Result<(), Error> {
@@ -364,5 +392,38 @@ impl BlockDev for VirtioBlk {
 
     fn flush(&mut self) -> Result<(), Error> {
         self.request(FLUSH, 0, (0, 0))
+    }
+}
+
+impl StepDev for VirtioBlk {
+    type Error = Error;
+
+    fn start(&mut self, request: Request) {
+        self.job = (request, None);
+    }
+
+    fn poll(&mut self, block: &mut Block) -> Poll<Result<(), Error>> {
+        let (request, submitted) = self.job;
+        // SAFETY: computes an address inside `Memory` without reading it.
+        let own = unsafe { &raw mut (*self.memory.as_ptr()).block };
+        let Some(start) = submitted else {
+            let (kind, first, len) = match request {
+                Request::Read(first) => (READ, first, BLOCK),
+                Request::Write(first) => (WRITE, first, BLOCK),
+                Request::Flush => (FLUSH, 0, 0),
+            };
+            self.check_range(first, len)?;
+            // SAFETY: the device is idle, so the memory is ours.
+            unsafe { own.write_volatile(*block) };
+            self.submit(kind, first, (own.expose_provenance(), len))?;
+            self.job.1 = Some(now_us());
+            return Poll::Pending;
+        };
+        ready!(self.result(start)?);
+        if matches!(request, Request::Read(_)) {
+            // SAFETY: the device is idle again.
+            *block = unsafe { own.read_volatile() };
+        }
+        Poll::Ready(Ok(()))
     }
 }

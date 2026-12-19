@@ -17,6 +17,7 @@
     )
 )]
 
+use core::task::Poll;
 use sha2::{Digest, Sha256};
 
 pub const BLOCK: usize = 512;
@@ -37,6 +38,40 @@ pub trait BlockDev {
 
     /// Returns once everything written so far would survive losing power.
     fn flush(&mut self) -> Result<(), Self::Error>;
+}
+
+/// One step of a longer job, for callers that must not wait. It concerns one
+/// block. The caller fills a buffer before a write and finds the result of a read
+/// there.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Request {
+    Read(u32),
+    Write(u32),
+    Flush,
+}
+
+impl Request {
+    /// Carries out the request and waits for the result.
+    pub fn run<D: BlockDev>(self, dev: &mut D, block: &mut Block) -> Result<(), D::Error> {
+        match self {
+            Self::Read(at) => dev.read(at, block),
+            Self::Write(at) => dev.write(at, block),
+            Self::Flush => dev.flush(),
+        }
+    }
+}
+
+/// A device that works on one request at a time while its owner does something
+/// else.
+pub trait StepDev {
+    type Error;
+
+    /// Begins with a request. The one before must have ended.
+    fn start(&mut self, request: Request);
+
+    /// Moves on as far as possible without waiting. `block` holds the data to
+    /// write until this is ready, or receives what was read.
+    fn poll(&mut self, block: &mut Block) -> Poll<Result<(), Self::Error>>;
 }
 
 /// A range of blocks.
@@ -122,6 +157,22 @@ impl Stored {
 pub struct Record {
     region: Region,
     current: Option<Stored>,
+    writing: Option<Writing>,
+}
+
+/// A write on its way.
+struct Writing {
+    new: Stored,
+    hash: Sha256,
+    next: Next,
+}
+
+enum Next {
+    /// The data from this position on, for this block.
+    Data(usize, u32),
+    Header,
+    FlushHeader,
+    Finish,
 }
 
 impl Record {
@@ -131,6 +182,7 @@ impl Record {
         let mut record = Self {
             region,
             current: None,
+            writing: None,
         };
         for half in [Half::First, Half::Second] {
             let found = record.check(dev, half);
@@ -179,34 +231,73 @@ impl Record {
     /// Replaces the contents. After an error, opening the record again finds
     /// either the old or the new data, complete.
     pub fn write<D: BlockDev>(&mut self, dev: &mut D, data: &[u8]) -> Result<(), Error<D::Error>> {
-        if data.len() > self.capacity() {
-            return Err(Error::TooLarge);
+        self.start(data.len()).ok_or(Error::TooLarge)?;
+        let mut block = [0; BLOCK];
+        while let Some(request) = self.step(data, &mut block) {
+            request.run(dev, &mut block).map_err(Error::Device)?;
         }
-        let mut new = Stored {
+        Ok(())
+    }
+
+    /// Prepares to replace the contents step by step. `None` if there is no room
+    /// for `len` bytes. An unfinished earlier write is given up.
+    pub fn start(&mut self, len: usize) -> Option<()> {
+        (self.half_blocks() > 0 && len <= self.capacity()).then_some(())?;
+        let new = Stored {
             half: match self.current.map(|s| s.half) {
                 Some(Half::First) => Half::Second,
                 _ => Half::First,
             },
             sequence: self.current.map_or(0, |s| s.sequence).saturating_add(1),
-            len: u32::try_from(data.len()).map_err(|_| Error::TooLarge)?,
+            len: u32::try_from(len).ok()?,
             hash: [0; 32],
         };
-        new.hash = Sha256::new_with_prefix(new.prefix())
-            .chain_update(data)
-            .finalize()
-            .into();
-        for (block, part) in (1..).zip(data.chunks(BLOCK)) {
-            let mut buffer = [0; BLOCK];
-            buffer.iter_mut().zip(part).for_each(|(o, b)| *o = *b);
-            let at = self.at(new.half, block).ok_or(Error::TooLarge)?;
-            dev.write(at, &buffer).map_err(Error::Device)?;
-        }
-        dev.flush().map_err(Error::Device)?;
-        let at = self.at(new.half, 0).ok_or(Error::TooLarge)?;
-        dev.write(at, &new.header()).map_err(Error::Device)?;
-        dev.flush().map_err(Error::Device)?;
-        self.current = Some(new);
-        Ok(())
+        self.writing = Some(Writing {
+            new,
+            hash: Sha256::new_with_prefix(new.prefix()),
+            next: Next::Data(0, 1),
+        });
+        Some(())
+    }
+
+    /// The next thing to do for a write, or `None` once the data is stored. Each
+    /// request must succeed before the next call; after an error, start again.
+    /// `data` must have the announced length and stay the same.
+    pub fn step(&mut self, data: &[u8], block: &mut Block) -> Option<Request> {
+        let mut writing = self.writing.take()?;
+        let half = writing.new.half;
+        let request = match writing.next {
+            Next::Data(from, n) => match data.get(from..).filter(|rest| !rest.is_empty()) {
+                Some(rest) => {
+                    let part = rest.get(..BLOCK).unwrap_or(rest);
+                    *block = [0; BLOCK];
+                    block.iter_mut().zip(part).for_each(|(o, b)| *o = *b);
+                    writing.hash.update(part);
+                    writing.next = Next::Data(from.checked_add(BLOCK)?, n.checked_add(1)?);
+                    Request::Write(self.at(half, n)?)
+                }
+                None => {
+                    writing.next = Next::Header;
+                    Request::Flush
+                }
+            },
+            Next::Header => {
+                writing.new.hash = writing.hash.finalize_reset().into();
+                *block = writing.new.header();
+                writing.next = Next::FlushHeader;
+                Request::Write(self.at(half, 0)?)
+            }
+            Next::FlushHeader => {
+                writing.next = Next::Finish;
+                Request::Flush
+            }
+            Next::Finish => {
+                self.current = Some(writing.new);
+                return None;
+            }
+        };
+        self.writing = Some(writing);
+        Some(request)
     }
 
     fn half_blocks(&self) -> u32 {

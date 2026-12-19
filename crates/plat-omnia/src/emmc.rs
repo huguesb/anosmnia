@@ -8,9 +8,11 @@
 //!
 //! Every wait has a time limit. A failed transfer is repeated a few times.
 
-use store::{BLOCK, BlockDev};
+use core::task::{Poll, ready};
+use store::{BLOCK, Block, BlockDev};
 
 mod omnia;
+mod steps;
 #[cfg(test)]
 mod tests;
 
@@ -126,12 +128,14 @@ enum Bus {
     Eight,
 }
 
+/// Response type of commands that keep the data lines busy.
+const NEEDS_BUSY: u32 = 3;
 const NO_RESPONSE: u32 = 0;
 const LONG: u32 = 1 | CHECK_CRC;
 /// Without checksum and command number.
 const PLAIN: u32 = 2;
 const SHORT: u32 = 2 | CHECK_CRC | CHECK_INDEX;
-const SHORT_BUSY: u32 = 3 | CHECK_CRC | CHECK_INDEX;
+const SHORT_BUSY: u32 = NEEDS_BUSY | CHECK_CRC | CHECK_INDEX;
 const CHECK_CRC: u32 = 1 << 3;
 const CHECK_INDEX: u32 = 1 << 4;
 const WITH_DATA: u32 = 1 << 5;
@@ -223,6 +227,7 @@ pub struct Emmc<H> {
     host: H,
     info: Info,
     faults: Faults,
+    job: steps::Job,
 }
 
 /// Transfers that failed and were repeated, whether or not that helped.
@@ -249,13 +254,19 @@ impl<H: Host> Emmc<H> {
             clock_hz: 0,
         };
         let faults = Faults::default();
-        let mut card = Self { host, info, faults };
-        let mut result = card.start();
+        let job = steps::Job::NONE;
+        let mut card = Self {
+            host,
+            info,
+            faults,
+            job,
+        };
+        let mut result = card.set_up();
         for _ in 1..ATTEMPTS {
             if matches!(result, Ok(()) | Err(Error::Unsupported(_))) {
                 break;
             }
-            result = card.start();
+            result = card.set_up();
         }
         result.map(|()| card)
     }
@@ -270,7 +281,7 @@ impl<H: Host> Emmc<H> {
         self.faults
     }
 
-    fn start(&mut self) -> Result<(), Error> {
+    fn set_up(&mut self) -> Result<(), Error> {
         let host = &mut self.host;
         host.write(CLOCK, RESET_ALL);
         self.wait(CLOCK, "controller reset", |v| v & RESET_ALL == 0)?;
@@ -377,17 +388,18 @@ impl<H: Host> Emmc<H> {
         Ok(base / (2 * divider).max(1))
     }
 
-    /// Sends a command and returns its response. For a transfer, the data comes
-    /// afterwards.
-    fn send(&mut self, command: Command) -> Result<[u32; 4], Error> {
+    /// Sends a command. Returns false if the bus is still in use.
+    fn issue(&mut self, command: Command) -> bool {
         let (index, argument, flags) = command.encode();
         let (mode, blocks) = command.transfer();
-        let busy = flags & 3 == 3;
+        let busy = flags & 3 == NEEDS_BUSY;
         let mut occupied = PRESENT_COMMAND_BUSY;
         if (busy || blocks > 0) && command != Command::Stop {
             occupied |= PRESENT_DATA_BUSY;
         }
-        self.wait(PRESENT, "bus", |v| v & occupied == 0)?;
+        if self.host.read(PRESENT) & occupied != 0 {
+            return false;
+        }
         self.host.write(STATUS, u32::MAX);
         if blocks > 0 {
             let size = u32::from(blocks) << 16 | BLOCK as u32;
@@ -395,16 +407,33 @@ impl<H: Host> Emmc<H> {
         }
         self.host.write(ARGUMENT, argument);
         self.host.write(COMMAND, (index << 8 | flags) << 16 | mode);
-        self.wait_status(STATUS_COMMAND_DONE, REGISTER_LIMIT_US, "command")?;
+        true
+    }
 
+    /// The response to the command just sent. For a transfer, the data comes
+    /// afterwards.
+    fn answer(&mut self, command: Command) -> Poll<Result<[u32; 4], Error>> {
+        let (_, _, flags) = command.encode();
+        let busy = flags & 3 == NEEDS_BUSY;
+        let end = if busy { STATUS_TRANSFER_DONE } else { 0 };
+        ready!(self.event(STATUS_COMMAND_DONE | end)?);
         let response = core::array::from_fn(|i| self.host.read(RESPONSE + 4 * i));
-        if busy {
-            self.wait_status(STATUS_TRANSFER_DONE, DATA_LIMIT_US, "card busy")?;
-        }
         if flags & CHECK_INDEX != 0 && response[0] & CARD_ERRORS != 0 {
-            return Err(Error::Card(response[0]));
+            return Poll::Ready(Err(Error::Card(response[0])));
         }
-        Ok(response)
+        Poll::Ready(Ok(response))
+    }
+
+    /// Sends a command and waits for the response.
+    fn send(&mut self, command: Command) -> Result<[u32; 4], Error> {
+        self.wait_for(REGISTER_LIMIT_US, "bus", |card| {
+            if card.issue(command) {
+                Poll::Ready(Ok(()))
+            } else {
+                Poll::Pending
+            }
+        })?;
+        self.wait_for(DATA_LIMIT_US, "command", |card| card.answer(command))
     }
 
     /// Waits until the card accepts a transfer.
@@ -412,7 +441,7 @@ impl<H: Host> Emmc<H> {
         let start = self.host.now_us();
         loop {
             let [status, ..] = self.send(Command::Status)?;
-            if status & CARD_READY != 0 && status >> 9 & 0xf == CARD_TRANSFER_STATE {
+            if accepts_transfer(status) {
                 return Ok(());
             }
             if self.host.now_us() - start > limit_us {
@@ -425,11 +454,22 @@ impl<H: Host> Emmc<H> {
         self.send(command)?;
         for block in data.as_chunks_mut::<BLOCK>().0 {
             self.wait_buffer(PRESENT_READ_READY)?;
-            for word in block.as_chunks_mut::<4>().0 {
-                *word = self.host.read(DATA).to_le_bytes();
-            }
+            self.take_block(block);
         }
         self.wait_status(STATUS_TRANSFER_DONE, DATA_LIMIT_US, "end of read")
+    }
+
+    fn take_block(&mut self, block: &mut Block) {
+        for word in block.as_chunks_mut::<4>().0 {
+            *word = self.host.read(DATA).to_le_bytes();
+        }
+    }
+
+    #[cfg(feature = "emmc-write")]
+    fn put_block(&mut self, block: &Block) {
+        for word in block.as_chunks::<4>().0 {
+            self.host.write(DATA, u32::from_le_bytes(*word));
+        }
     }
 
     fn read_chunk(&mut self, first: u32, data: &mut [u8]) -> Result<(), Error> {
@@ -451,9 +491,7 @@ impl<H: Host> Emmc<H> {
         self.send(Command::Write { first, blocks })?;
         for block in data.as_chunks::<BLOCK>().0 {
             self.wait_buffer(PRESENT_WRITE_READY)?;
-            for word in block.as_chunks::<4>().0 {
-                self.host.write(DATA, u32::from_le_bytes(*word));
-            }
+            self.put_block(block);
         }
         self.wait_status(STATUS_TRANSFER_DONE, WRITE_LIMIT_US, "end of write")?;
         self.wait_ready(WRITE_LIMIT_US)
@@ -468,8 +506,7 @@ impl<H: Host> Emmc<H> {
             let Err(error) = operation(self) else {
                 break;
             };
-            self.faults.count = self.faults.count.saturating_add(1);
-            self.faults.last = Some(error);
+            self.note(error);
             // Also after the last attempt, for the next operation.
             let recovered = self.recover();
             if attempt == ATTEMPTS {
@@ -478,6 +515,11 @@ impl<H: Host> Emmc<H> {
             recovered?;
         }
         Ok(())
+    }
+
+    fn note(&mut self, error: Error) {
+        self.faults.count = self.faults.count.saturating_add(1);
+        self.faults.last = Some(error);
     }
 
     fn recover(&mut self) -> Result<(), Error> {
@@ -503,33 +545,49 @@ impl<H: Host> Emmc<H> {
         Ok(())
     }
 
-    fn wait_buffer(&mut self, ready: u32) -> Result<(), Error> {
-        let start = self.host.now_us();
-        loop {
-            if self.host.read(PRESENT) & ready != 0 {
-                return Ok(());
-            }
-            let status = self.host.read(STATUS);
-            if status & STATUS_ERROR != 0 {
-                return Err(Error::Transfer(status));
-            }
-            if self.host.now_us() - start > DATA_LIMIT_US {
-                return Err(Error::Timeout("data"));
-            }
+    /// Whether the controller has room for a block to write, or a block that was
+    /// read.
+    fn buffer(&self, ready: u32) -> Poll<Result<(), Error>> {
+        if self.host.read(PRESENT) & ready != 0 {
+            return Poll::Ready(Ok(()));
+        }
+        match self.host.read(STATUS) {
+            status if status & STATUS_ERROR != 0 => Poll::Ready(Err(Error::Transfer(status))),
+            _ => Poll::Pending,
         }
     }
 
-    /// Waits for an event and clears it.
+    /// Looks for all of these events and clears them.
+    fn event(&mut self, events: u32) -> Poll<Result<(), Error>> {
+        let status = self.host.read(STATUS);
+        if status & STATUS_ERROR != 0 {
+            return Poll::Ready(Err(Error::Transfer(status)));
+        }
+        if status & events != events {
+            return Poll::Pending;
+        }
+        self.host.write(STATUS, events);
+        Poll::Ready(Ok(()))
+    }
+
+    fn wait_buffer(&mut self, ready: u32) -> Result<(), Error> {
+        self.wait_for(DATA_LIMIT_US, "data", |card| card.buffer(ready))
+    }
+
     fn wait_status(&mut self, event: u32, limit_us: u64, what: &'static str) -> Result<(), Error> {
+        self.wait_for(limit_us, what, |card| card.event(event))
+    }
+
+    fn wait_for<T>(
+        &mut self,
+        limit_us: u64,
+        what: &'static str,
+        mut poll: impl FnMut(&mut Self) -> Poll<Result<T, Error>>,
+    ) -> Result<T, Error> {
         let start = self.host.now_us();
         loop {
-            let status = self.host.read(STATUS);
-            if status & STATUS_ERROR != 0 {
-                return Err(Error::Transfer(status));
-            }
-            if status & event != 0 {
-                self.host.write(STATUS, event);
-                return Ok(());
+            if let Poll::Ready(result) = poll(self) {
+                return result;
             }
             if self.host.now_us() - start > limit_us {
                 return Err(Error::Timeout(what));
@@ -556,6 +614,11 @@ impl<H: Host> Emmc<H> {
         let start = self.host.now_us();
         while self.host.now_us() - start < us {}
     }
+}
+
+/// Whether a card status says that a transfer may begin.
+fn accepts_transfer(status: u32) -> bool {
+    status & CARD_READY != 0 && status >> 9 & 0xf == CARD_TRANSFER_STATE
 }
 
 impl<H: Host> BlockDev for Emmc<H> {

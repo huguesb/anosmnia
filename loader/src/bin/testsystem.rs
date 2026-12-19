@@ -159,12 +159,15 @@ fn update(storage: &mut Storage, layout: &Layout, slot: Slot, running: &Header, 
         storage.read_update(1 + n, &mut block);
         let left = (header.len - update.received()) as usize;
         let part = &block[..left.min(BLOCK)];
-        update.write(&mut storage.disk, part).expect("write");
+        if let Err(error) = update.write(&mut storage.disk, part) {
+            println!("update failed: {error:?}");
+            return;
+        }
         if !always {
             platform::feed();
         }
     }
-    if let Err(error) = update.finish(&mut storage.disk, &trust()) {
+    if let Err(error) = update.finish() {
         println!("update failed: {error:?}");
         return;
     }

@@ -38,7 +38,7 @@ use sha2::{Digest, Sha256};
 use store::{BLOCK, Block, BlockDev, Region};
 
 pub use slots::{BootState, Check, Loader, NotReady, Slot, SlotState, Start, Started, TRIES, boot};
-pub use update::{Error, Update, verify};
+pub use update::{Error, Install, Need, Update, verify};
 
 const MAGIC: &[u8; 4] = b"OIMG";
 const FORMAT: u32 = 1;
