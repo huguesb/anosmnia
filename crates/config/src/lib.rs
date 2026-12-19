@@ -21,9 +21,6 @@ mod check;
 mod schema;
 mod value;
 
-use postcard::Deserializer;
-use postcard::de_flavors::{Flavor, Slice};
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub use check::Invalid;
@@ -31,15 +28,11 @@ pub use schema::*;
 pub use value::{Key, Mac, Net, Ports};
 
 /// The schema this code writes. It also reads the previous one, and can write it for
-/// an older system in the other slot.
-pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
+/// an older system in the other slot. Schema 1 is the first one.
+pub const SCHEMA: u16 = if NEXT { 2 } else { 1 };
+const PREVIOUS: u16 = if SCHEMA > 1 { SCHEMA - 1 } else { SCHEMA };
 /// Builds for a test pretend that there is a newer schema. It has the same contents.
 const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
-/// The previous schema, and how many bytes at the end it does not have.
-const PREVIOUS: (u16, usize) = if NEXT { (2, 0) } else { (1, NOT_IN_SCHEMA_1) };
-/// Bytes at the end of the binary part that schema 1 does not have yet. Zeros
-/// stand for the defaults: an absent value or an empty list.
-const NOT_IN_SCHEMA_1: usize = 2;
 /// Upper limit for a whole document. The binary part alone cannot exceed
 /// 32 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
@@ -78,43 +71,6 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
-
-/// A binary part that is followed by some zeros.
-struct Padded<'a> {
-    bytes: Slice<'a>,
-    zeros: usize,
-}
-
-impl<'a> Flavor<'a> for Padded<'a> {
-    type Remainder = (&'a [u8], usize);
-    type Source = &'a [u8];
-
-    fn pop(&mut self) -> postcard::Result<u8> {
-        self.bytes.pop().or_else(|end| {
-            self.zeros = self.zeros.checked_sub(1).ok_or(end)?;
-            Ok(0)
-        })
-    }
-
-    fn try_take_n(&mut self, n: usize) -> postcard::Result<&'a [u8]> {
-        self.bytes.try_take_n(n)
-    }
-
-    fn finalize(self) -> postcard::Result<Self::Remainder> {
-        Ok((self.bytes.finalize()?, self.zeros))
-    }
-}
-
-/// Reads the binary part, which must be used up together with the zeros that
-/// are missing at its end.
-fn read(body: &[u8], missing: usize) -> Option<Config> {
-    let mut from = Deserializer::from_flavor(Padded {
-        bytes: Slice::new(body),
-        zeros: missing,
-    });
-    let config = Config::deserialize(&mut from).ok()?;
-    (from.finalize().ok()? == (&[][..], 0)).then_some(config)
-}
 
 /// A checked config with its version and the text it was made from.
 ///
@@ -171,11 +127,9 @@ impl<'a> Document<'a> {
             return Err(Error::Malformed);
         }
         let schema = u16::from_le_bytes([s0, s1]);
-        let missing = match schema {
-            SCHEMA => 0,
-            _ if schema == PREVIOUS.0 => PREVIOUS.1,
-            _ => return Err(Error::UnknownSchema(schema)),
-        };
+        if schema != SCHEMA && schema != PREVIOUS {
+            return Err(Error::UnknownSchema(schema));
+        }
         let size = |b| usize::try_from(u32::from_le_bytes(b)).map_err(|_| Error::Malformed);
         let (body, text) = rest
             .split_at_checked(size([b0, b1, b2, b3])?)
@@ -185,7 +139,11 @@ impl<'a> Document<'a> {
         if text.len() != size([t0, t1, t2, t3])? || !whole {
             return Err(Error::Malformed);
         }
-        let config = read(body, missing).ok_or(Error::Malformed)?;
+        let (config, extra) =
+            postcard::take_from_bytes::<Config>(body).map_err(|_| Error::Malformed)?;
+        if !extra.is_empty() {
+            return Err(Error::Malformed);
+        }
         config.check()?;
         Ok(Self {
             generation: u32::from_le_bytes([g0, g1, g2, g3]),
@@ -204,21 +162,19 @@ impl<'a> Document<'a> {
         out: &mut [u8],
     ) -> Result<usize, Error> {
         config.check()?;
-        Self::write_as((SCHEMA, 0), generation, config, text, out)
+        Self::write_as(SCHEMA, generation, config, text, out)
     }
 
-    /// Writes the same for a system that knows only the previous schema. That one
-    /// does without what is new. If a future schema has something without which
-    /// more would be allowed than before, this must put something stricter there.
-    pub fn write_previous(mut self, out: &mut [u8]) -> Result<usize, Error> {
-        if !NEXT {
-            self.config.private = Private::default();
-        }
+    /// Writes the same for a system that knows only the previous schema, which does
+    /// without what is new. If that would allow more than this config does, put
+    /// something stricter in its place. Every field that is left out needs a test
+    /// that shows this. While there is no previous schema, this is a plain copy.
+    pub fn write_previous(&self, out: &mut [u8]) -> Result<usize, Error> {
         Self::write_as(PREVIOUS, self.generation, &self.config, self.text, out)
     }
 
     fn write_as(
-        (schema, missing): (u16, usize),
+        schema: u16,
         generation: u32,
         config: &Config,
         text: &str,
@@ -232,7 +188,6 @@ impl<'a> Document<'a> {
         let body = postcard::to_slice(config, rest)
             .map_err(|_| Error::TooLarge)?
             .len();
-        let body = body.checked_sub(missing).ok_or(Error::Malformed)?;
         let used = body.checked_add(text.len()).ok_or(Error::TooLarge)?;
         rest.get_mut(body..used)
             .ok_or(Error::TooLarge)?

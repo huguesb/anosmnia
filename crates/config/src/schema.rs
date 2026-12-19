@@ -49,7 +49,6 @@ pub struct Config {
     #[serde(default)]
     pub shaping: Option<Shaping>,
     pub admin: Admin,
-    /// Not in schema 1. What is added at the end can still be read from there.
     #[serde(default)]
     pub private: Private,
 }

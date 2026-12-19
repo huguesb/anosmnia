@@ -84,44 +84,19 @@ fn a_config_without_exceptions_for_the_wan_gets_a_warning() {
     assert_eq!(count(host, &with("10.77.0.4")), 1);
 }
 
-/// A router that gets new software still has the config of the old one.
+/// The older system runs what `write_previous` leaves.
 #[test]
-fn the_previous_schema_is_read() {
-    let mut config = example();
-    config.private = Private::default();
-    let text = "as it was";
-    let binary = postcard::to_stdvec(&config).unwrap();
-    let old = |binary: &[u8]| {
-        let mut bytes = b"OMCF\x01\0\0\0\x07\0\0\0".to_vec();
-        bytes.extend((binary.len() as u32).to_le_bytes());
-        bytes.extend((text.len() as u32).to_le_bytes());
-        bytes.extend(binary);
-        bytes.extend(text.as_bytes());
-        bytes.extend([0; HASH]);
-        rehash(&mut bytes);
-        bytes
-    };
-    let end = binary.len() - NOT_IN_SCHEMA_1;
-    let bytes = old(&binary[..end]);
-    let read = Document::parse(&bytes).unwrap();
-    assert_eq!((read.generation, read.text), (7, text));
-    assert_eq!(read.config, config);
-    // This is also what an older system gets, without what it does not know.
-    let new = Document {
-        config: example(),
-        ..read
-    };
+fn an_older_system_gets_a_config_that_is_as_strict() {
+    let bytes = document(&example());
+    let new = Document::parse(&bytes).unwrap();
     let mut out = vec![0; MAX_DOCUMENT];
     let len = new.write_previous(&mut out).unwrap();
-    assert_eq!(out[..len], bytes);
-    // Neither more nor less may be missing.
-    for wrong in [&binary[..end - 1], &binary, &[]] {
-        assert_eq!(Document::parse(&old(wrong)), Err(Error::Malformed));
-    }
-    let mut new = old(&binary[..end]);
-    new[4] = 2;
-    rehash(&mut new);
-    assert_eq!(Document::parse(&new), Err(Error::Malformed));
+    let old = Document::parse(&out[..len]).unwrap();
+    assert_eq!((old.generation, old.text), (new.generation, new.text));
+    assert_eq!(old.config, new.config);
+    // A new schema needs its own case here for each field that is not in the one
+    // before: what the older system allows without it must be allowed with it too.
+    assert_eq!(SCHEMA, 1, "add these cases for the new schema");
 }
 
 #[test]
