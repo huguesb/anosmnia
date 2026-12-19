@@ -16,6 +16,9 @@ import time
 PATTERN = b"".join(struct.pack(">I", i * 0x9E3779B9 & 0xFFFFFFFF) for i in range(1 << 18))[:1048573]
 TWICE = PATTERN + PATTERN[:1 << 17]
 UDP_PAUSE_S = 0.0005
+# A router ends connections that a new config does not allow, without a word. Give up
+# after this long without data, as a program would.
+SILENCE_S = 2
 
 
 class Count(dict):
@@ -35,14 +38,17 @@ def tcp_out(s, stop, count):
 
 
 def tcp_in(s, stop, count):
-    at = 0
+    at, last = 0, time.monotonic()
     while not stop.is_set():
         try:
             data = s.recv(1 << 16)
         except TimeoutError:
+            if time.monotonic() - last > SILENCE_S:
+                return
             continue
         if not data:
             return
+        last = time.monotonic()
         count["tcp_bad"] += data != TWICE[at:at + len(data)]
         at = (at + len(data)) % len(PATTERN)
         count["tcp_received"] += len(data)

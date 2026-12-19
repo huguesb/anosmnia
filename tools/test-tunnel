@@ -45,6 +45,7 @@ loader.exec_module(m)
 root, sh, check, until, OUT, FAR = m.root, m.sh, m.test.check, m.test.until, m.OUT, m.FAR
 LAN_PC, ROUTER = "10.1.0.20", "10.1.0.1"
 TUNNEL_MBIT, NAT_MBIT = 880, 930
+LOAD_MBIT = 600  # both ways together, on average; without disturbances it is about 880
 # What leaves the WAN port and the acknowledgements from the LAN port reach this machine
 # through one port of the bench's switch. Together they are more than it can carry when
 # TCP is not held back, and the switch drops some. Real sites do not share that wire.
@@ -263,8 +264,8 @@ def load(bench, router, seconds):
             return ok or "running generation" in out
         until("the config removes the tunnels", 30, change)
         until("and brings them back", 30, lambda: open(f"{OUT}/a.toml").read() in m.omniactl("config", "get")[1])
+        session(n)  # else the other end needs 15 seconds to notice that it has to
 
-    # After a config change, a new handshake may take the 5 seconds of WireGuard.
     steps = (fail, session, config, session, fail, session, session, session)
 
     def part(port, seconds):
@@ -282,7 +283,7 @@ def load(bench, router, seconds):
             check(r["tcp_received"] > 1e6 and r["udp_received"] > 100, "data gets through")
             wrong = [k for k in ("tcp_bad", "udp_bad", "udp_repeated", "checksum_errors") if r.get(k)]
             check(not wrong, f"every byte is right, and nothing comes twice{': NOT ' if wrong else ''}{', '.join(wrong)}")
-        print(f"  that was with {n} disturbances")
+        bench.least(sum(r["tcp_received"] for r in results) * 8e-6 / seconds, LOAD_MBIT, f"with {n} disturbances, both ways together")
 
     part(5301, seconds / 2)
     root("tc", "qdisc", "replace", "dev", "eth0", "root", "netem", "limit", 50000, "delay", "0.3ms",

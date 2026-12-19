@@ -287,6 +287,7 @@ So a longer line costs up to 8%, though NAT also loses 8% there. That was the te
 
 - The packets lost from LAN to site left the router: its counters and those of the test machine differ by the number that TCP sent again. The WAN port and the LAN port, with the acknowledgements, share one gigabit port of the bench's switch, and together they exceed it. A real site has no such port.
 - Even when all services were busy at once, each got at least its budget in every period of 100 ms, in both directions.
+- Ten minutes of traffic both ways, about 810 Mbit/s together, had no wrong, repeated or lost byte in TCP, and no wrong or repeated UDP packet. Meanwhile there were 118 disturbances: new sessions, configs without the tunnel, services that stopped or used all CPU time, and for half of the time a line that damaged, repeated and reordered packets.
 
 **Expected speed.** These were estimates from the costs above, before any losses to caches.
 
