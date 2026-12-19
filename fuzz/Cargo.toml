@@ -20,16 +20,20 @@ admin = { path = "../crates/admin" }
 aead = { package = "omnia-aead", path = "../crates/aead" }
 blake2 = "0.11"
 config = { path = "../crates/config" }
+base64ct = { version = "1", features = ["alloc"] }
+ed25519-dalek = { version = "3", default-features = false }
 dhcp = { path = "../crates/dhcp" }
 dns = { path = "../crates/dns" }
 fdt = { path = "../crates/fdt" }
 fw = { path = "../crates/fw" }
 hal = { path = "../crates/hal" }
+heapless = { version = "0.9", features = ["serde"] }
 image = { path = "../crates/image" }
 layout = { path = "../crates/layout" }
 libfuzzer-sys = { version = "0.4", optional = true }
 route = { path = "../crates/route" }
 router = { path = "../crates/router" }
+sha2 = { version = "0.11", default-features = false }
 storage = { path = "../crates/storage" }
 store = { path = "../crates/store" }
 tcp = { path = "../crates/tcp" }
@@ -90,6 +94,41 @@ doc = false
 [[bin]]
 name = "tcp"
 path = "fuzz_targets/tcp.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "tls"
+path = "fuzz_targets/tls.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "admin"
+path = "fuzz_targets/admin.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "config"
+path = "fuzz_targets/config.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "disk"
+path = "fuzz_targets/disk.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "content"
+path = "fuzz_targets/content.rs"
 required-features = ["fuzz"]
 test = false
 doc = false

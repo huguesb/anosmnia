@@ -10,7 +10,6 @@ use common::*;
 use crate::input::{Input, random};
 
 #[path = "../../crates/wg/tests/common/mod.rs"]
-#[allow(dead_code, unused_imports)]
 mod common;
 
 /// The first of the two codes at the end of a handshake message. Anybody who knows

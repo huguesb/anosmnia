@@ -1,5 +1,5 @@
 //! Runs all targets with their first inputs, with what the fuzzer has found to
-//! reach more code (seeds/, see tools/fuzz), and with what once failed (crashes/).
+//! reach more code (seeds/, see tools/fuzz).
 use std::path::Path;
 
 /// The inputs in a file, each after its length.

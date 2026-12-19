@@ -189,6 +189,11 @@ impl<const FLOWS: usize, const LINES: usize> Model<'_, FLOWS, LINES> {
     }
 
     fn input(&mut self, from: Iface, p: &[u8], room: bool) {
+        // No service of the router has the port of the direct flow.
+        let port = Ipv4::parse(p).as_ref().and_then(Tuple::of).map(|t| t.src.1);
+        if from == SELF && port == Some(DIRECT_PORT) {
+            return;
+        }
         let intact = validate(p).is_ok();
         let mut buf = p.to_vec();
         if room {

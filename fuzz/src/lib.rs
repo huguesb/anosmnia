@@ -1,15 +1,20 @@
 //! What the fuzzer runs, one module for each target. Every target is a function
 //! over bytes that panics when something is wrong, and every module makes inputs
 //! to start from. The tests run what the fuzzer has found so far.
-#![allow(clippy::missing_panics_doc)]
+#![allow(clippy::missing_panics_doc, clippy::needless_range_loop)]
 
+mod admin;
+mod config;
+mod content;
 mod dhcp;
+mod disk;
 mod dns;
 mod firewall;
 mod input;
 mod packets;
 mod router;
 mod tcp;
+mod tls;
 mod wg;
 mod wire;
 
@@ -35,6 +40,11 @@ pub const TARGETS: &[Target] = targets! {
     "dhcp_server" dhcp::server, dhcp::server_seeds;
     "dns" dns::run, dns::seeds;
     "tcp" tcp::run, tcp::seeds;
+    "tls" tls::run, tls::seeds;
+    "admin" admin::run, admin::seeds;
+    "config" config::run, config::seeds;
+    "disk" disk::run, disk::seeds;
+    "content" content::run, content::seeds;
 };
 
 /// Before the fuzzer starts. Writes the first inputs of a target into a folder if

@@ -3,9 +3,9 @@
 
   tools/fuzz start [TARGET...]    in the background, by default all targets
       --hours H                   for so long (default 8), with
-      --jobs N                    N processes for each target (default 1)
-  tools/fuzz list                 what runs, and what it has found
-  tools/fuzz stop [TARGET...]
+      --jobs N                    N processes (default 12), which take turns
+  tools/fuzz list                 what it has done and found, over all runs
+  tools/fuzz stop
   tools/fuzz short [--seconds S]  all targets here and now, from what is known, for
                                   S seconds each (default 60). Fails if one fails.
   tools/fuzz pack [TARGET...]     keep the smallest set of inputs that reaches the
@@ -15,17 +15,17 @@
   tools/fuzz replay TARGET FILE   run one input
 
 A target is a function in fuzz/src. Its inputs and failures are kept in
-~/.local/state/omnia/fuzz/TARGET. In the background each target is a unit of the
-user's systemd, omnia-fuzz-TARGET, with the lowest priority and a limit on its
-memory. All of them stand still while a test uses the lab's network adapter,
-because such tests measure speed. Every failure must become a test of its own.
+~/.local/state/omnia/fuzz/TARGET. In the background it is the unit omnia-fuzz of the
+user's systemd ("journalctl --user -u omnia-fuzz"), with the lowest priority, on whole
+cores of its own, with 16 GB of memory and 1 GB of files. It ends early if the disk gets
+full. It stands still while a test measures the speed of a router. Every failure must become a test of its own.
 
 This needs the compiler that tools/sanitize names, and cargo-fuzz:
 cargo install cargo-fuzz --version 0.13.2 --locked
 """
 import argparse
 import concurrent.futures
-import fcntl
+import contextlib
 import glob
 import json
 import os
@@ -45,11 +45,19 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FUZZ = f"{ROOT}/fuzz"
 STATE = (os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) + "/omnia/fuzz"
 BUILD = f"{ROOT}/target/fuzz"
-UNIT = "omnia-fuzz-"
-ADAPTER_LOCK = "/run/lock/omnia-hw.lock"
+UNIT = "omnia-fuzz"
 CORES = max(1, (os.cpu_count() or 1) * 2 // 3)
 # A failure that comes again and again would fill the disk.
 MOST_FAILURES = 20
+# In the background it stops at more files than this, or less room on the disk.
+ALL_FILES = 1_000_000_000
+FREE = 4_000_000_000
+# Seconds that a process works on one target before another gets its place.
+TURN = 600
+STEP = 2
+# What the internet reaches with state behind it, and what holds secrets, gets more.
+CRITICAL = {"firewall", "router", "wg", "tcp", "tls", "admin"}
+WEIGHT = 3
 # Longest inputs. Longer ones are only slower.
 LENGTHS = {"wire": 1600, "dhcp_client": 3200, "dhcp_server": 3200, "dns": 1600}
 LENGTH = 4096
@@ -106,7 +114,7 @@ def unpack(target):
 
 
 def options(target):
-    return ["-timeout=20", "-rss_limit_mb=3000", f"-max_len={LENGTHS.get(target, LENGTH)}",
+    return ["-timeout=20", "-rss_limit_mb=1250", f"-max_len={LENGTHS.get(target, LENGTH)}",
             f"-artifact_prefix={folder(target, 'failures')}/", "-print_final_stats=1"]
 
 
@@ -114,71 +122,178 @@ def failures(target):
     return [p for p in os.listdir(folder(target, "failures")) if not p.startswith(".")]
 
 
-def adapter_in_use():
-    try:
-        with open(ADAPTER_LOCK) as lock:
-            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-    except BlockingIOError:
-        return True
-    except OSError:
-        pass
+def speed_test():
+    """Whether a test measures the speed of a router now."""
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(path, "rb") as f:
+                args = [os.path.basename(a) for a in f.read().decode(errors="replace").split("\0")][:8]
+        except OSError:
+            continue
+        if "measure-router" in args or "test-tunnel" in args and {"speed", "load"} & set(args):
+            return True
     return False
 
 
-def work(target, seconds, jobs):
-    """The main program of a unit."""
-    # Another build must not change the program while it runs.
-    copy = f"{STATE}/{target}/program"
-    shutil.copy2(program(target), f"{copy}.new")
-    os.replace(f"{copy}.new", copy)
-    corpus = folder(target, "corpus")
-    log = open(f"{STATE}/{target}/log", "w")
-    fuzzer = subprocess.Popen([copy, f"-fork={jobs}", "-ignore_crashes=1", "-ignore_timeouts=1", "-ignore_ooms=1",
-                               f"-max_total_time={seconds}", *options(target), corpus],
-                              stdout=log, stderr=log, start_new_session=True)
-    signal.signal(signal.SIGTERM, lambda *_: os.killpg(fuzzer.pid, signal.SIGKILL))
-    still = False
-    while fuzzer.poll() is None:
-        if adapter_in_use() != still:
+def size(path):
+    total = 0
+    for at, _, names in os.walk(path):
+        for name in names:
+            with contextlib.suppress(OSError):
+                total += os.lstat(f"{at}/{name}").st_blocks * 512
+    return total
+
+
+def known(target):
+    """What came out so far, over all turns."""
+    try:
+        with open(f"{STATE}/{target}/book.json") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {"seconds": 0, "runs": 0, "edges": 0}
+
+
+class Turn:
+    """One process that works on a target for a while."""
+
+    def __init__(self, target, merge):
+        self.target, self.merge, self.left = target, merge, TURN
+        self.log = f"{STATE}/{target}/log-{time.monotonic_ns()}"
+        corpus = folder(target, "corpus")
+        folders, what = [corpus], ["-reload=1"]
+        if merge:
+            self.small = f"{STATE}/{target}/small"
+            shutil.rmtree(self.small, ignore_errors=True)
+            os.mkdir(self.small)
+            folders, what = [self.small, corpus], ["-merge=1"]
+        with open(self.log, "w") as log:
+            self.process = subprocess.Popen([f"{STATE}/{target}/program", *what, *options(target), *folders],
+                                            stdout=log, stderr=log, start_new_session=True)
+
+    def signal(self, number):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(self.process.pid, number)
+
+    def end(self):
+        """Lets it write what it did, if it still runs."""
+        self.signal(signal.SIGCONT)
+        self.signal(signal.SIGTERM)
+        try:
+            self.process.wait(30)
+        except subprocess.TimeoutExpired:
+            self.signal(signal.SIGKILL)
+            self.process.wait()
+        with open(self.log, errors="replace") as f:
+            out = f.read()
+        os.remove(self.log)
+        if self.merge:
+            if self.process.returncode == 0:
+                corpus = folder(self.target, "corpus")
+                shutil.rmtree(corpus)
+                os.rename(self.small, corpus)
+            return
+        book = known(self.target)
+        runs = re.findall(r"number_of_executed_units: (\d+)|^#(\d+)\t", out, re.M)
+        edges = re.findall(r" cov: (\d+) ", out)
+        book["seconds"] += TURN - max(self.left, 0)
+        book["runs"] += max((int(a or b) for a, b in runs), default=0)
+        book["edges"] = max(book["edges"], *map(int, edges[-1:]))
+        with open(f"{STATE}/{self.target}/book.json", "w") as f:
+            json.dump(book, f)
+        if self.process.returncode and "Test unit written" in out:
+            print(f"{self.target}: a failure\n" + "\n".join(out.splitlines()[-25:]), flush=True)
+
+
+def work(targets, seconds, jobs):
+    """The main program of the unit."""
+    turns, still, checked, most = [], False, 0, ALL_FILES // (3 * len(targets))
+
+    def stop(*_):
+        for t in turns:
+            t.end()
+        sys.exit(0)
+
+    signal.signal(signal.SIGTERM, stop)
+    # Time that it stands still does not count.
+    while seconds > 0:
+        if speed_test() != still:
             still = not still
-            os.killpg(fuzzer.pid, signal.SIGSTOP if still else signal.SIGCONT)
-            print("waiting for a test of the routers" if still else "going on", flush=True)
-        if len(failures(target)) >= MOST_FAILURES:
-            print("too many failures", flush=True)
-            os.killpg(fuzzer.pid, signal.SIGKILL)
-        time.sleep(2)
-    sys.exit(bool(failures(target)))
+            for t in turns:
+                t.signal(signal.SIGSTOP if still else signal.SIGCONT)
+            print("waiting for a test of speed" if still else "going on", flush=True)
+        if time.monotonic() - checked > 60:
+            checked = time.monotonic()
+            if size(STATE) > ALL_FILES or shutil.disk_usage(STATE).free < FREE:
+                print("the disk is too full", flush=True)
+                break
+        if not still:
+            seconds -= STEP
+            for t in list(turns):
+                t.left -= STEP
+                if t.process.poll() is not None or t.left <= 0 and not t.merge:
+                    turns.remove(t)
+                    t.end()
+            while len(turns) < jobs:
+                def share(t):
+                    now = sum(TURN for turn in turns if turn.target == t)
+                    return (known(t)["seconds"] + now) / (WEIGHT if t in CRITICAL else 1)
+
+                # A target whose inputs are being merged rests.
+                free = [t for t in targets if len(failures(t)) < MOST_FAILURES
+                        and not any(turn.target == t and turn.merge for turn in turns)]
+                if not free:
+                    break
+                target = min(free, key=share)
+                big = size(folder(target, "corpus")) > most
+                if big and any(turn.target == target for turn in turns):
+                    others = [t for t in free if t != target and not any(turn.target == t for turn in turns)]
+                    if not others:
+                        break
+                    target, big = min(others, key=share), False
+                turns.append(Turn(target, big))
+        time.sleep(STEP)
+    stop()
 
 
 def start(targets, hours, jobs):
+    if subprocess.run(["systemctl", "--user", "is-active", "-q", UNIT]).returncode == 0:
+        sys.exit("it runs already")
     build()
     for t in targets:
         unpack(t)
-        seconds = int(hours * 3600)
-        subprocess.run(["systemctl", "--user", "reset-failed", f"{UNIT}{t}"], stderr=subprocess.DEVNULL)
-        subprocess.run(["systemd-run", "--user", "-q", f"--unit={UNIT}{t}", f"--description=Fuzzing of Omnia, {t}",
-                        "-p", "Nice=19", "-p", "CPUWeight=1", "-p", f"MemoryMax={4 + 2 * jobs}G",
-                        "-p", "MemorySwapMax=0", "-p", f"RuntimeMaxSec={2 * seconds + 600}",
-                        sys.executable, os.path.abspath(__file__), "work", t, "--seconds", str(seconds),
-                        "--jobs", str(jobs)], check=True)
-        print(f"started {UNIT}{t}")
+        # Another build must not change the program while it runs.
+        shutil.copy2(program(t), f"{STATE}/{t}/program")
+    subprocess.run(["systemctl", "--user", "reset-failed", UNIT], stderr=subprocess.DEVNULL)
+    subprocess.run(["systemd-run", "--user", "-q", f"--unit={UNIT}", "--description=Fuzzing of Omnia",
+                    "-p", "Nice=19", "-p", "CPUWeight=1", "-p", f"CPUAffinity={cpus(jobs)}",
+                    "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "-p", "KillMode=mixed",
+                    sys.executable, os.path.abspath(__file__), "work", *targets,
+                    "--seconds", str(int(hours * 3600)), "--jobs", str(jobs)], check=True)
+    print(f"started {UNIT}, on the CPUs {cpus(jobs)}")
+
+
+def cpus(count):
+    """The last ones, as whole cores: both threads of each."""
+    cores = {}
+    for path in glob.glob("/sys/devices/system/cpu/cpu[0-9]*/topology/thread_siblings_list"):
+        with open(path) as f:
+            threads = [int(n) for n in re.split("[,-]", f.read().strip())]
+        cores[min(threads)] = threads
+    chosen = []
+    for core in sorted(cores, reverse=True):
+        if len(chosen) + len(cores[core]) <= count:
+            chosen += cores[core]
+    return " ".join(map(str, sorted(chosen)))
 
 
 def list_all(targets):
-    print(f"{'target':16} {'state':9} {'processes':>9} {'runs':>14} {'seconds':>8} {'edges':>6} {'inputs':>7} {'failures':>8}")
+    state = subprocess.run(["systemctl", "--user", "is-active", UNIT], capture_output=True, text=True).stdout.strip()
+    print(f"{UNIT}: {state}, {size(STATE) / 1e6:.0f} MB")
+    print(f"{'target':16} {'now':>3} {'runs':>16} {'hours':>7} {'edges':>6} {'inputs':>7} {'failures':>8}")
     for t in targets:
-        state = subprocess.run(["systemctl", "--user", "is-active", f"{UNIT}{t}"], capture_output=True, text=True).stdout.strip()
-        runs = seconds = edges = "-"
-        try:
-            with open(f"{STATE}/{t}/log", errors="replace") as f:
-                lines = re.findall(r"^#(\d+): cov: (\d+) .* time: (\d+)s", f.read(), re.M)
-            if lines:
-                runs, edges, seconds = lines[-1]
-                runs = f"{int(runs):,}"
-        except FileNotFoundError:
-            pass
-        jobs = subprocess.run(["pgrep", "-fc", f"^{STATE}/{t}/program"], capture_output=True, text=True).stdout.strip()
-        print(f"{t:16} {state:9} {jobs:>9} {runs:>14} {seconds:>8} {edges:>6} "
+        book = known(t)
+        now = subprocess.run(["pgrep", "-fc", f"^{STATE}/{t}/program"], capture_output=True, text=True).stdout.strip()
+        print(f"{t:16} {now:>3} {book['runs']:>16,} {book['seconds'] / 3600:>7.1f} {book['edges']:>6} "
               f"{len(os.listdir(folder(t, 'corpus'))):>7} {len(failures(t)):>8}")
 
 
@@ -269,7 +384,7 @@ def main():
     parser.add_argument("what", choices=["start", "list", "stop", "short", "pack", "coverage", "replay", "work"])
     parser.add_argument("targets", nargs="*", metavar="TARGET")
     parser.add_argument("--hours", type=float, default=8)
-    parser.add_argument("--jobs", type=int, default=1)
+    parser.add_argument("--jobs", type=int, default=12)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--lines", metavar="CRATE")
     args = parser.parse_args()
@@ -281,13 +396,13 @@ def main():
     if unknown := set(targets) - set(all_targets()):
         parser.error(f"no such target: {', '.join(unknown)}")
     if args.what == "work":
-        work(targets[0], args.seconds, args.jobs)
+        work(targets, args.seconds, args.jobs)
     elif args.what == "start":
         start(targets, args.hours, args.jobs)
     elif args.what == "list":
         list_all(targets)
     elif args.what == "stop":
-        subprocess.run(["systemctl", "--user", "stop", *(f"{UNIT}{t}" for t in targets)], stderr=subprocess.DEVNULL)
+        subprocess.run(["systemctl", "--user", "stop", UNIT], stderr=subprocess.DEVNULL)
     else:
         limit.memory()
         os.nice(10)

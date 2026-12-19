@@ -307,7 +307,7 @@ impl Site {
     }
 
     /// A peer sends this through its tunnel.
-    fn from_peer(&mut self, i: &mut Input, peer: usize, inner: &[u8]) {
+    fn peer_sends(&mut self, i: &mut Input, peer: usize, inner: &[u8]) {
         let p = &self.io.peers[peer];
         let mut buf = vec![0; p.data.sealed_len(inner.len()).max(HEADER_LEN + inner.len())];
         buf[HEADER_LEN..HEADER_LEN + inner.len()].copy_from_slice(inner);
@@ -526,12 +526,18 @@ fn step(s: &mut Site, i: &mut Input, fixed: &Fixed) {
             let src = Ipv4::parse(&p).map_or(Ipv4Addr::UNSPECIFIED, |p| p.src());
             s.input(LAN, to, host_mac(src), &p);
         }
-        5..7 => s.from_peer(i, from - 5, &p),
+        5..7 => s.peer_sends(i, from - 5, &p),
         _ => {
             // Services leave out their address, or use one of the router's.
             let Some(ip) = Ipv4::parse(&p) else { return };
             let own = [OWN[0], [10, 1, 0, 1].into(), [10, 99, 0, 2].into()];
             if !(ip.src().is_unspecified() || own.contains(&ip.src())) || ip.is_fragment() {
+                return;
+            }
+            // One with an address inside only answers someone inside, as requests from
+            // elsewhere never reach it.
+            let inner = inside(&[HUB_NET, SITE_NET, LAN_NET], ip.src());
+            if inner && !inside(&[HUB_NET, SITE_NET, LAN_NET], ip.dst()) {
                 return;
             }
             let Some(mut buf) = s.io.alloc() else { return };

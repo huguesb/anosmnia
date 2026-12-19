@@ -73,7 +73,7 @@ struct Side {
 impl Side {
     fn read(&mut self, stack: &mut End, most: usize, io: &mut Line) {
         let Some(id) = self.id else { return };
-        let part = &stack.received(id)[..];
+        let part = stack.received(id);
         assert!(part.len() <= RX);
         let n = part.len().min(most);
         for (i, b) in part.iter().enumerate() {
