@@ -25,6 +25,9 @@
   lab hw run [--tftp DIR] [--wait SEC] [--timeout SEC] [--root] -- CMD...
                                  move the interface into a namespace, serve DHCP and
                                  TFTP there as 10.77.0.1, run CMD in it, put it back
+  lab hw run --simulate ... -- CMD...
+                                 the same without routers: in a copy of that segment
+                                 with TAP devices "wan" and "lan" for QEMU
   lab hw lock [...] -- CMD...    exclusive use without moving it or serving anything
   lab hw restore                 recover after a run that was killed
 
@@ -184,8 +187,11 @@ def main():
             h.add_argument("--wait", type=float, default=0)
             h.add_argument("--timeout", type=float, default=600)
             h.add_argument("--root", action="store_true")
+            h.add_argument("--simulate", action="store_true")
             h.add_argument("cmd", nargs="+")
             o = h.parse_args(rest[1:])
+            if o.simulate:
+                return hw.simulate(args.name, o.cmd, o.timeout, as_user(o.root), me()[0])
             return hw.session(o.cmd, o.tftp, rest[0] == "lock", o.wait, o.timeout, as_user(o.root))
         case _:
             print(__doc__, file=sys.stderr)

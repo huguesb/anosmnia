@@ -14,6 +14,7 @@ one that locks the administrator out, and a restart. The image has no code to
 write to the eMMC, so the router must run the good one but refuse to keep it.
 """
 import argparse
+import contextlib
 import importlib.machinery
 import importlib.util
 import json
@@ -32,7 +33,8 @@ OUT = f"{ROOT}/target/measure-router"
 DEV = "enp197s0f0u2u2"
 FAR = "203.0.113.80"
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-
+# The namespaces: someone on the internet, the other site, and the LAN.
+HOSTS = HOST, SITE, LAN = "mr-host", "mr-site", "mr-lan"
 
 
 def tool_module(name):
@@ -54,8 +56,11 @@ def key(name):
     return sh("wg", "pubkey", input=private).stdout.strip()
 
 
-def build():
-    keys = {n: key(n) for n in ("hub", "a", "b", "identity")}
+def build(platform="omnia"):
+    keys = {n: key(n) for n in ("hub", "a", "b", "identity", "nas-a", "nas-b")}
+    for name, public in keys.items():
+        with open(f"{OUT}/{name}.pub", "w") as f:
+            f.write(public)
     if sh("cargo", "build", "--release", "-p", "omniactl", cwd=ROOT).returncode:
         sys.exit("omniactl does not build")
     if not os.path.exists(f"{OUT}/laptop"):
@@ -73,9 +78,8 @@ def build():
         f.write(text)
     env = os.environ | {"BUILD_DIR": test.BUILD, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "ADMIN_KEY": f"{OUT}/identity.key"}
     env.pop("DISK_WRITE", None)  # this may run on a router whose eMMC must not change
-    subprocess.run([f"{ROOT}/tools/build", "omnia"], env=env, check=True)
-    os.replace(f"{test.BUILD}/kernel-omnia.bin", f"{OUT}/router.bin")
-    return keys
+    subprocess.run([f"{ROOT}/tools/build", platform], env=env, check=True)
+    os.replace(f"{test.BUILD}/kernel-{platform}.bin", f"{OUT}/router.bin")
 
 
 def root(*args, ns=None):
@@ -89,8 +93,8 @@ def root(*args, ns=None):
 def host(name, *addresses):
     """A namespace with an interface of its own on the shared wire."""
     root("ip", "netns", "add", name)
-    root("ip", "link", "add", "link", DEV, "name", f"mv-{name}", "type", "macvlan", "mode", "private")
-    root("ip", "link", "set", f"mv-{name}", "netns", name, "name", "eth0")
+    root("ip", "link", "add", "link", DEV, "name", "mv", "type", "macvlan", "mode", "private")
+    root("ip", "link", "set", "mv", "netns", name, "name", "eth0")
     root("ip", "link", "set", "eth0", "up", ns=name)
     for a in addresses:
         root("ip", "addr", "add", a, "dev", "eth0", ns=name)
@@ -114,11 +118,11 @@ def show_both(what, ns, to, seconds):
     print(f"{what}, both at once: {speeds[0]:.0f} + {speeds[1]:.0f} Mbit/s", flush=True)
 
 
-def lease(router, since):
+def lease(console, since):
     """The WAN address, from the console: other devices ask our DHCP server too."""
     end = time.monotonic() + 40
     while time.monotonic() < end:
-        with open(f"{STATE}/omnia/console/{router}.log", "rb") as log:
+        with open(console, "rb") as log:
             log.seek(since)
             if found := re.findall(rb"dhcpc: lease: (10\.77\.0\.\d+)/24", log.read()):
                 return found[-1].decode()
@@ -126,18 +130,24 @@ def lease(router, since):
     raise RuntimeError("the router got no address")
 
 
-def administration(name, router):
-    """From the host on the LAN. That it is the right router is proven by its key."""
-    identity = open(f"{OUT}/identity.pub").read()
-    test.OUT = OUT  # where its helpers find and leave configs
+def console_of(router):
+    return f"{STATE}/omnia/console/{router}.log"
 
-    def tool(*args):
-        done = sh("sudo", "ip", "netns", "exec", "mr-lan", "timeout", 60, test.OMNIACTL, "--router", "10.1.0.1",
-                  "--router-key", identity, "--key", f"{OUT}/laptop", *args)
-        return done.returncode == 0, done.stdout + done.stderr
+
+def omniactl(*args):
+    """From the host on the LAN. That it is the right router is proven by its key."""
+    with open(f"{OUT}/identity.pub") as f:
+        identity = f.read()
+    done = sh("sudo", "ip", "netns", "exec", LAN, "timeout", 60, test.OMNIACTL, "--router", "10.1.0.1",
+              "--router-key", identity, "--key", f"{OUT}/laptop", *args)
+    return done.returncode == 0, done.stdout + done.stderr
+
+
+def administration(name, router):
+    test.OUT, tool = OUT, omniactl  # OUT is where its helpers find and leave configs
 
     def printer():
-        return root("dig", "@10.1.0.1", "+short", "+time=1", "+tries=1", "printer.a.home.arpa", ns="mr-lan").strip()
+        return root("dig", "@10.1.0.1", "+short", "+time=1", "+tries=1", "printer.a.home.arpa", ns=LAN).strip()
 
     ok, out = tool("status")
     test.check(ok, f"status:\n{out}")
@@ -147,8 +157,8 @@ def administration(name, router):
     test.check(ok and open(f"{OUT}/a.toml").read() in out, "the config comes back as it was written")
     for to in (router, "10.1.0.1", "10.99.0.2"):
         if to != router:
-            root("ip", "route", "replace", to, "via", router, ns="mr-host")
-        done = sh("sudo", "ip", "netns", "exec", "mr-host", "timeout", 3, "bash", "-c", f"</dev/tcp/{to}/4747")
+            root("ip", "route", "replace", to, "via", router, ns=HOST)
+        done = sh("sudo", "ip", "netns", "exec", HOST, "timeout", 3, "bash", "-c", f"</dev/tcp/{to}/4747")
         test.check(done.returncode == 124, f"no answer to the WAN at {to}")
     record = '[[dns.record]]\nname = "printer"\naddress = "10.1.0.77"\n\n[tunnel]'
     ok, out = tool("config", "apply", test.changed("good", ("[tunnel]", record)))
@@ -165,7 +175,7 @@ def administration(name, router):
     test.check(printer() == "", "with the old config")
     print(tool("logs")[1])
 
-    path = f"{STATE}/omnia/console/{name}.log"
+    path = console_of(name)
     since = os.path.getsize(path)
 
     def console():
@@ -180,63 +190,82 @@ def administration(name, router):
     kernel.stop_at_prompt(name, console)
 
 
-def inside(router, since, seconds, admin):
-    """Runs in the namespace that has the interface."""
-    ROUTER = lease(router, since)
-    names = ("mr-host", "mr-site", "mr-lan")
+@contextlib.contextmanager
+def network(router):
+    """The hosts, and servers for iperf3 at FAR and in LAN. `router` is its address."""
     server = None
     try:
-        for n in names:
+        for n in HOSTS:
             sh("sudo", "ip", "netns", "del", n)
         root("ip", "addr", "add", f"{FAR}/32", "dev", "lo")
-        host("mr-host", "10.77.0.3/24")
-        root("ip", "route", "add", FAR, "via", ROUTER, ns="mr-host")
-        host("mr-site", "10.77.0.2/24")
-        peer = open(f"{OUT}/a.pub").read()
-        root("ip", "link", "add", "wg0", "type", "wireguard", ns="mr-site")
-        root("wg", "set", "wg0", "listen-port", 51900, "private-key", f"{OUT}/b.key", "peer", peer,
-             "allowed-ips", "0.0.0.0/0", "endpoint", f"{ROUTER}:51900", ns="mr-site")
-        root("ip", "addr", "add", "10.2.0.20/32", "dev", "wg0", ns="mr-site")
-        root("ip", "link", "set", "wg0", "mtu", 1420, "up", ns="mr-site")
+        host(HOST, "10.77.0.3/24")
+        root("ip", "route", "add", FAR, "via", router, ns=HOST)
+        host(SITE, "10.77.0.2/24")
+        wireguard(SITE, "wg0", 51900, "b", "a", f"{router}:51900", "0.0.0.0/0", "10.2.0.20/32", 1420)
         for to in ("10.1.0.0/24", f"{FAR}/32"):
-            root("ip", "route", "add", to, "dev", "wg0", ns="mr-site")
+            root("ip", "route", "add", to, "dev", "wg0", ns=SITE)
         server = subprocess.Popen(["iperf3", "-s"], stdout=subprocess.DEVNULL)
         time.sleep(1)
         # The link and random numbers for handshakes take some seconds.
-        for ns, to in (("mr-host", ROUTER), ("mr-site", "10.1.0.1")):
+        for ns, to in ((HOST, router), (SITE, "10.1.0.1")):
             root("ping", "-c1", "-w30", to, ns=ns)
-        print(root("ping", "-c20", "-i0.05", "-q", ROUTER, ns="mr-host").splitlines()[-1])
-        print(root("ping", "-c20", "-i0.05", "-q", "10.1.0.1", ns="mr-site").splitlines()[-1], "in the tunnel")
-        if not admin:
-            show("NAT", "mr-host", FAR, seconds)
-            show("WireGuard and NAT", "mr-site", FAR, seconds)
-            show_both("NAT", "mr-host", FAR, seconds)
-            show_both("WireGuard and NAT", "mr-site", FAR, seconds)
-        host("mr-lan", "10.1.0.20/24")
-        if sh("sudo", "ip", "netns", "exec", "mr-lan", "ping", "-c1", "-W2", "10.1.0.1").returncode:
-            print("no LAN port on this network")
-            return
-        # Both ports hear every broadcast, so each must answer only for itself.
-        root("ping", "-c1", "-W2", ROUTER, ns="mr-host")
-        macs = [json.loads(root("ip", "-j", "neigh", "show", to, ns=ns))[0]["lladdr"]
-                for ns, to in (("mr-host", ROUTER), ("mr-lan", "10.1.0.1"))]
-        if macs[0] == macs[1]:
-            raise RuntimeError("WAN and LAN port answer with the same address")
-        if admin:
-            return administration(router, ROUTER)
-        root("ip", "route", "add", "default", "via", "10.1.0.1", ns="mr-lan")
-        subprocess.run(["sudo", "ip", "netns", "exec", "mr-lan", "iperf3", "-s", "-D"], check=True)
-        show("LAN to WAN", "mr-lan", FAR, seconds)
-        show("other site to LAN", "mr-site", "10.1.0.20", seconds)
-        show_both("LAN and WAN", "mr-lan", FAR, seconds)
-        show_both("other site and LAN", "mr-site", "10.1.0.20", seconds)
+        yield
     finally:
-        for n in names:
+        for n in HOSTS:
             for pid in sh("sudo", "ip", "netns", "pids", n).stdout.split():
                 sh("sudo", "kill", pid)
             sh("sudo", "ip", "netns", "del", n)
         if server:
             server.terminate()
+
+
+def wireguard(ns, name, port, own, peer, endpoint, allowed, address, mtu):
+    """An end of a tunnel, with the keys that `build` has made."""
+    with open(f"{OUT}/{peer}.pub") as f:
+        public = f.read()
+    root("ip", "link", "add", name, "type", "wireguard", ns=ns)
+    root("wg", "set", name, "listen-port", port, "private-key", f"{OUT}/{own}.key", "peer", public,
+         "allowed-ips", allowed, *(["endpoint", endpoint] if endpoint else []), ns=ns)
+    root("ip", "addr", "add", address, "dev", name, ns=ns)
+    root("ip", "link", "set", name, "mtu", mtu, "up", ns=ns)
+
+
+def lan(router):
+    """Add the host on the LAN. Returns whether there is a LAN port on this wire."""
+    host(LAN, "10.1.0.20/24")
+    if sh("sudo", "ip", "netns", "exec", LAN, "ping", "-c1", "-W2", "10.1.0.1").returncode:
+        return False
+    # Both ports hear every broadcast, so each must answer only for itself.
+    root("ping", "-c1", "-W2", router, ns=HOST)
+    macs = [json.loads(root("ip", "-j", "neigh", "show", to, ns=ns))[0]["lladdr"]
+            for ns, to in ((HOST, router), (LAN, "10.1.0.1"))]
+    if macs[0] == macs[1]:
+        raise RuntimeError("WAN and LAN port answer with the same address")
+    root("ip", "route", "add", "default", "via", "10.1.0.1", ns=LAN)
+    subprocess.run(["sudo", "ip", "netns", "exec", LAN, "iperf3", "-s", "-D"], check=True)
+    return True
+
+
+def inside(name, since, seconds, admin):
+    """Runs in the namespace that has the interface."""
+    router = lease(console_of(name), since)
+    with network(router):
+        print(root("ping", "-c20", "-i0.05", "-q", router, ns=HOST).splitlines()[-1])
+        print(root("ping", "-c20", "-i0.05", "-q", "10.1.0.1", ns=SITE).splitlines()[-1], "in the tunnel")
+        if not admin:
+            show("NAT", HOST, FAR, seconds)
+            show("WireGuard and NAT", SITE, FAR, seconds)
+            show_both("NAT", HOST, FAR, seconds)
+            show_both("WireGuard and NAT", SITE, FAR, seconds)
+        if not lan(router):
+            print("no LAN port on this network")
+        elif admin:
+            administration(name, router)
+        else:
+            show("LAN to WAN", LAN, FAR, seconds)
+            show("other site to LAN", SITE, "10.1.0.20", seconds)
+            show_both("LAN and WAN", LAN, FAR, seconds)
+            show_both("other site and LAN", SITE, "10.1.0.20", seconds)
 
 
 def main():
@@ -250,11 +279,8 @@ def main():
     if args.inside is not None:
         return inside(args.router, args.inside, args.seconds, args.admin)
     os.makedirs(OUT, exist_ok=True)
-    keys = build()
-    for name in ("a", "identity"):
-        with open(f"{OUT}/{name}.pub", "w") as f:
-            f.write(keys[name])
-    since = os.path.getsize(f"{STATE}/omnia/console/{args.router}.log")
+    build()
+    since = os.path.getsize(console_of(args.router))
     # The router first: the network interface is shared with others.
     return subprocess.run([
         f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",

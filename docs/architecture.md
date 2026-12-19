@@ -284,7 +284,7 @@ The test bench cannot show the second row fully, since both directions share one
 
 **Alternatives.** One direction per core would not speed up a single backup. Running the whole path on both cores would need locks in the firewall. Making the cipher faster helps in either case, but 10% is needed for one direction and more than half for both.
 
-**Code.** `wg` has `seal` and `open` in three parts each, `hal::Crew` is the ring, with all of its `unsafe` and the rules for who owns a job when, and `router` joins them. Loom tries all orders of its steps in `tools/check`. The case `tunnel_load` of `tools/test-router` compares every byte while sessions, configs and services change and the line damages messages. It is worth keeping if one direction reaches 880 Mbit/s on a router without loss, NAT stays at 933 Mbit/s, and a service that wants the CPU gets its full budget during a transfer.
+**Code.** `wg` has `seal` and `open` in three parts each, `hal::Crew` is the ring, with all of its `unsafe` and the rules for who owns a job when, and `router` joins them. Loom tries all orders of its steps in `tools/check`. The case `tunnel_load` of `tools/test-router` compares every byte while sessions, configs and services change and the line damages messages. `tools/test-tunnel` does what needs a router: speed limits, CPU budgets, a hang of core 0 in a job, ten minutes of load, and the direct backup flow beside plain Linux. It is worth keeping if one direction reaches 880 Mbit/s on a router without loss, NAT stays at 933 Mbit/s, and a service that wants the CPU gets its full budget during a transfer.
 
 ### 6.3 Finding the other site
 

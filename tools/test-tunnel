@@ -1,0 +1,379 @@
+#!/usr/bin/env python3
+"""Tests of the site tunnel whose results only a real router can give.
+
+  tools/test-tunnel a|b|qemu speed|services|hang|load|backup [--seconds N]
+
+  speed     TCP each way through the tunnel and NAT, and UDP at 880 Mbit/s without
+            loss. Packets that this machine lost itself are listed apart
+  services  while data flows, how long DNS and pings take, and whether services that
+            never stop working get their whole CPU budgets, all of them at once
+  hang      core 0 hangs while it encrypts a packet: the watchdog must reset the board
+  load      10 minutes of traffic both ways with every byte compared, while sessions
+            start anew, the config removes the tunnels and brings them back, services
+            stop or use all CPU time, and, in the second half, the line damages,
+            repeats and reorders packets
+  backup    the direct flow between the NAS devices and plain TCP through NAT, with a
+            delay of 0, 10 and 30 ms, each beside the same between two Linux hosts
+
+The image runs from RAM (tools/hwboot), as in tools/measure-router, which also
+describes the network. If the board resets, it is stopped at the prompt of U-Boot.
+With qemu, all runs on a copy of that network. This only shows that the test works:
+speeds mean nothing there, and there is no watchdog.
+"""
+import argparse
+import contextlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+sys.dont_write_bytecode = True
+import limit
+import reserved
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+loader = importlib.machinery.SourceFileLoader("measure", f"{ROOT}/tools/measure-router")
+m = importlib.util.module_from_spec(importlib.util.spec_from_loader("measure", loader))
+loader.exec_module(m)
+root, sh, check, until, OUT, FAR = m.root, m.sh, m.test.check, m.test.until, m.OUT, m.FAR
+LAN_PC, ROUTER = "10.1.0.20", "10.1.0.1"
+TUNNEL_MBIT, NAT_MBIT = 880, 933
+UDP_LEN = 1392  # the most that fits through the tunnel
+
+
+class Bench:
+    """The router's console, and how to stop it when it resets."""
+
+    def __init__(self, router, since):
+        self.router, self.since, self.real = router, since, router != "qemu"
+        self.path = m.console_of(router) if self.real else f"{OUT}/qemu.log"
+        self.machine = None if self.real else self.start_qemu()
+        self.ended = threading.Event()
+        self.resets = False
+        if self.real:
+            threading.Thread(target=self.guard, daemon=True).start()
+
+    def start_qemu(self):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(self.path)
+        devices = [a for side in ("wan", "lan") for a in (
+            "-netdev", f"tap,id={side},ifname={side},script=no,downscript=no", "-device", f"virtio-net-device,netdev={side}")]
+        machine = subprocess.Popen([
+            "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", "2", "-m", "256M",
+            "-display", "none", "-monitor", "none", "-kernel", f"{OUT}/router.bin",
+            "-global", "virtio-mmio.force-legacy=false", *devices, "-serial", "chardev:c",
+            "-chardev", f"socket,id=c,path={OUT}/qemu.sock,server=on,wait=off,logfile={self.path}"])
+        until("QEMU runs", 10, lambda: os.path.exists(self.path))
+        return machine
+
+    def log(self, since=None):
+        with open(self.path, "rb") as f:
+            f.seek(self.since if since is None else since)
+            return f.read().decode(errors="replace").replace("\r", "")
+
+    def type(self, line):
+        """Returns where the console was before."""
+        before = os.path.getsize(self.path)
+        if self.real:
+            subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{self.router}", line, "Enter"], check=True)
+        else:
+            with socket.socket(socket.AF_UNIX) as s:
+                s.connect(f"{OUT}/qemu.sock")
+                s.sendall(f"{line}\n".encode())
+                time.sleep(0.3)
+        return before
+
+    def guard(self):
+        """Do not let the installed system start after a reset."""
+        while not self.ended.wait(0.05):
+            if "U-Boot SPL" in self.log():
+                self.resets = True
+                m.kernel.stop_at_prompt(self.router, self.log)
+                return
+
+    def close(self):
+        if self.real and "U-Boot SPL" in self.log():
+            until("the board waits at the prompt of U-Boot", 20, lambda: "\n=> " in self.log())
+        self.ended.set()
+        if self.machine:
+            self.machine.terminate()
+            self.machine.wait()
+
+    def least(self, value, wanted, what):
+        """A limit, which only a real router has to keep."""
+        text = f"{what}: {value:.0f} Mbit/s, wanted {wanted}"
+        if self.real:
+            check(value >= wanted, text)
+        else:
+            print(f"  {text}, not judged in QEMU")
+
+
+def in_ns(ns, *args, **options):
+    return subprocess.Popen(["sudo", "ip", "netns", "exec", ns, *map(str, args)], text=True, stdout=subprocess.PIPE, **options)
+
+
+def iperf(ns, to, seconds, *options):
+    return json.loads(root("iperf3", "-J", "-t", seconds, "-c", to, *options, ns=ns))["end"]
+
+
+def own_losses():
+    """What this machine lost, by place."""
+    found = {}
+    for ns in (None, *m.HOSTS):
+        for i in json.loads(root("ip", "-s", "-s", "-j", "link", ns=ns)):
+            for way in ("rx", "tx"):
+                for kind, n in i.get("stats64", {}).get(way, {}).items():
+                    if kind not in ("bytes", "packets", "multicast"):
+                        found[f"{ns or 'here'} {i['ifname']} {way} {kind}"] = n
+        for q in json.loads(root("tc", "-s", "-j", "qdisc", "show", ns=ns)):
+            found[f"{ns or 'here'} {q['dev']} queue {q.get('parent', 'root')}"] = q.get("drops", 0)
+        counters = json.loads(root("nstat", "-asz", "-j", ns=ns))["kernel"]
+        found[f"{ns or 'here'} full sockets"] = counters["UdpRcvbufErrors"] + counters["UdpSndbufErrors"]
+    return found
+
+
+def lost_since(before):
+    return {k: n - before.get(k, 0) for k, n in own_losses().items() if n > before.get(k, 0)}
+
+
+def speed(bench, router, seconds):
+    failed = []
+    ways = (("NAT", m.LAN, FAR, NAT_MBIT, ("out", "back")),
+            ("tunnel", m.SITE, LAN_PC, TUNNEL_MBIT, ("site to LAN", "LAN to site")))
+    for what, ns, to, wanted, names in ways:
+        for name, options in zip(names, ((), ("-R",))):
+            end = iperf(ns, to, seconds, *options)
+            sent_again = end["sum_sent"].get("retransmits", 0)
+            try:
+                bench.least(end["sum_received"]["bits_per_second"] / 1e6, wanted, f"{what}, {name}, {sent_again} sent again")
+            except m.test.Failed as e:
+                failed.append(str(e))
+    rate = TUNNEL_MBIT if bench.real else 20
+    for name, options in zip(ways[1][4], ((), ("-R",))):
+        before = own_losses()
+        end = iperf(m.SITE, LAN_PC, seconds, "-u", "-b", f"{rate}M", "-l", UDP_LEN, *options)["sum"]
+        lost, here = end["lost_packets"], lost_since(before)
+        print(f"  UDP at {rate} Mbit/s, {name}: lost {lost} of {end['packets']}; in this machine: {here or 'none'}")
+        if lost > sum(here.values()):
+            failed.append(f"UDP, {name}: the router lost packets")
+        if end["packets"] * UDP_LEN * 8 / seconds < rate * 0.99e6:
+            failed.append(f"UDP, {name}: this machine did not send enough to judge")
+    check(not failed, f"all limits are kept{': NOT ' if failed else ''}{'; '.join(failed)}")
+
+
+def delays(what):
+    """How long the router's own services take, seen from the LAN."""
+    code = ("import socket, struct, sys, time\ns = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(1); t = []; lost = 0\n"
+            "name = b''.join(bytes([len(p)]) + p for p in b'nas.a.home.arpa'.split(b'.')) + bytes([0])\n"
+            "for i in range(500):\n"
+            "    start = time.monotonic(); s.sendto(struct.pack('>6H', i, 256, 1, 0, 0, 0) + name + bytes([0, 1, 0, 1]), ('10.1.0.1', 53))\n"
+            "    try:\n        while s.recv(512)[:2] != struct.pack('>H', i): pass\n        t.append(time.monotonic() - start)\n"
+            "    except TimeoutError: lost += 1\n    time.sleep(0.004)\n"
+            "t.sort(); print(f'median {t[len(t) // 2] * 1e3:.2f} ms, 99 percent within {t[len(t) * 99 // 100] * 1e3:.2f} ms, {lost} unanswered')")
+    pings = in_ns(m.LAN, "ping", "-q", "-c", 500, "-i", "0.005", ROUTER)
+    print(f"  {what}: DNS {root('python3', '-c', code, ns=m.LAN).strip()}; ping {pings.communicate()[0].strip().splitlines()[-1]}")
+
+
+def services(bench, router, seconds):
+    delays("idle")
+    for name, options in (("site to LAN", ()), ("LAN to site", ("-R",))):
+        flow = in_ns(m.SITE, "iperf3", "-J", "-t", max(25, seconds), "-c", LAN_PC, *options)
+        time.sleep(1)
+        delays(name)
+        for which in ("busy", "busy tunnel"):
+            since = bench.type(which)
+            count = len(m.test.SERVICES) if which == "busy" else 1
+            pattern = r"service (\w+) was busy: at least (\d+) of (\d+) us in each of (\d+) periods"
+            until(f"{which}: the kernel stops them", 40, lambda: len(re.findall(pattern, bench.log(since))) >= count)
+            for service, least, budget, periods in re.findall(pattern, bench.log(since)):
+                check(int(periods) > 0 and int(least) >= int(budget),
+                      f"{service} had at least {least} us, and its budget is {budget} us, in each of {periods} periods")
+            time.sleep(2)  # they start again
+        running = flow.poll() is None
+        steps = [i["sum"]["bits_per_second"] / 1e6 for i in json.loads(flow.communicate()[0])["intervals"]]
+        print(f"  {name}, Mbit/s in each second: {' '.join(f'{s:.0f}' for s in steps)}")
+        check(running, "all of this was during the transfer")
+
+
+def hang(bench, router, seconds):
+    flow = in_ns(m.SITE, "iperf3", "-t", 300, "-c", LAN_PC, stderr=subprocess.DEVNULL)
+    time.sleep(2)
+    since = bench.type("hang")
+    until("the kernel accepts the command", 5, lambda: "hanging in the next packet" in bench.log(since))
+    start = time.monotonic()
+    works = lambda ns, to: not sh("sudo", "ip", "netns", "exec", ns, "ping", "-c1", "-W1", to).returncode
+    until("the tunnel stops", 10, lambda: not works(m.SITE, LAN_PC))
+    print(f"  the internet {'still works' if works(m.LAN, FAR) else 'has stopped too'}")
+    if bench.real:
+        until("the watchdog resets the board", 90, lambda: "U-Boot SPL" in bench.log(since))
+        print(f"  {time.monotonic() - start:.0f} s after the hang")
+    else:
+        time.sleep(3)
+        check(not works(m.SITE, LAN_PC), "it stays so, as QEMU has no watchdog")
+    sh("sudo", "kill", flow.pid)
+
+
+def load(bench, router, seconds):
+    with open(f"{OUT}/a.toml") as a, open(f"{OUT}/load.toml", "w") as f:
+        f.write(m.test.without_tunnels(a.read()))
+    flows = ["python3", "-B", f"{ROOT}/tools/lab/flows.py"]
+    peer = open(f"{OUT}/a.pub").read()
+
+    def session(n):
+        root("wg", "set", "wg0", "peer", peer, "remove", ns=m.SITE)
+        root("wg", "set", "wg0", "peer", peer, "allowed-ips", "0.0.0.0/0", "endpoint", f"{router}:51900", ns=m.SITE)
+
+    def fail(n):
+        how, service = ("stop", "busy")[n // 4 % 2], m.test.SERVICES[n // 4 % len(m.test.SERVICES)]
+        since = bench.type(f"{how} {service}")
+        until(f"{how} {service}", 30, lambda: f"service {service} failed" in bench.log(since))
+
+    def config(n):
+        """Without storage, the router goes back to the old one by itself."""
+        def change():
+            ok, out = m.omniactl("config", "apply", f"{OUT}/load.toml", "--allow-loss")
+            return ok or "running generation" in out
+        until("the config removes the tunnels", 30, change)
+        until("and brings them back", 30, lambda: open(f"{OUT}/a.toml").read() in m.omniactl("config", "get")[1])
+
+    # After a config change, a new handshake may take the 5 seconds of WireGuard.
+    steps = (fail, session, config, session, fail, session, session, session)
+
+    def part(port, seconds):
+        there = in_ns(m.LAN, *flows, "serve", port, stdin=subprocess.PIPE)
+        there.stdout.readline()
+        here = in_ns(m.SITE, *flows, "run", LAN_PC, port, seconds)
+        start, n = time.monotonic(), 0
+        while time.monotonic() < start + seconds - 8:
+            time.sleep(max(0, start + 5 * (n + 1) - time.monotonic()))
+            steps[n % len(steps)](n)
+            n += 1
+        results = [json.loads(here.communicate()[0]), json.loads(there.communicate("")[0].splitlines()[-1])]
+        for r in results:
+            print(f"    {r['tcp_received'] * 8e-6 / seconds:.0f} Mbit/s: {r}")
+            check(r["tcp_received"] > 1e6 and r["udp_received"] > 100, "data gets through")
+            wrong = [k for k in ("tcp_bad", "udp_bad", "udp_repeated", "checksum_errors") if r.get(k)]
+            check(not wrong, f"every byte is right, and nothing comes twice{': NOT ' if wrong else ''}{', '.join(wrong)}")
+        print(f"  that was with {n} disturbances")
+
+    part(5301, seconds / 2)
+    root("tc", "qdisc", "replace", "dev", "eth0", "root", "netem", "limit", 50000, "delay", "0.3ms",
+         "corrupt", "0.02%", "duplicate", "1%", "reorder", "5%", ns=m.SITE)
+    part(5302, seconds / 2)
+    check(not bench.resets and not re.search("PANIC|FAULT|stuck", bench.log()), "the router has no complaints")
+
+
+def backup(bench, router, seconds):
+    """The NAS on the LAN sends to the address of the other in its LAN. The router
+    has to turn that into the WAN address of the other site."""
+    pair = [f"{m.LAN}-{n}" for n in "ab"]  # the two Linux hosts without a router
+    port, nets = 51821, ("10.3.0.1/24", "10.3.0.2/24")
+    ends = (m.LAN, m.SITE), pair
+    try:
+        for n in pair:
+            sh("sudo", "ip", "netns", "del", n)
+            root("ip", "netns", "add", n)
+        root("ip", "link", "add", "eth0", "netns", pair[0], "type", "veth", "peer", "name", "eth0", "netns", pair[1])
+        for n, address in zip(pair, ("10.78.0.1/24", "10.78.0.2/24")):
+            root("ip", "addr", "add", address, "dev", "eth0", ns=n)
+            root("ip", "link", "set", "eth0", "up", ns=n)
+        subprocess.run(["sudo", "ip", "netns", "exec", pair[1], "iperf3", "-s", "-D"], check=True)
+        subprocess.run(["sudo", "ip", "netns", "exec", m.SITE, "iperf3", "-s", "-D"], check=True)
+        for ns in (*ends[0], *ends[1]):
+            for way in ("rmem", "wmem"):  # enough for 30 ms at this speed
+                root("sysctl", "-qw", f"net.ipv4.tcp_{way}=4096 131072 33554432", ns=ns)
+        root("ip", "addr", "add", "10.1.0.10/24", "dev", "eth0", ns=m.LAN)
+        root("ip", "route", "add", "10.2.0.10", "via", ROUTER, "src", "10.1.0.10", ns=m.LAN)
+        # The router asks the other one whether the direct path works.
+        answers = in_ns(m.SITE, "python3", "-B", f"{ROOT}/tools/lab/probes.py", port)
+        answers.stdout.readline()
+        time.sleep(0.1)
+        for near, far, there in ((m.LAN, m.SITE, "10.2.0.10"), (*pair, "10.78.0.2")):
+            m.wireguard(far, "nas", port, "nas-b", "nas-a", None, "10.3.0.1/32", nets[1], 1340)
+            m.wireguard(near, "nas", port, "nas-a", "nas-b", f"{there}:{port}", "10.3.0.2/32", nets[0], 1340)
+            root("ping", "-c1", "-w30", "10.3.0.2", ns=near)
+        # It must be the direct way, not that through the tunnel of the routers.
+        source = root("wg", "show", "nas", "endpoints", ns=m.SITE).split()[-1]
+        check(source.startswith(f"{router}:"), "the NAS devices talk directly")
+        for ms in (0, 10, 30):
+            print(f"  {ms} ms:")
+            root("tc", "qdisc", "replace", "dev", "eth0", "root", "netem", "limit", 50000, "delay", f"{ms}ms", ns=m.SITE)
+            for ns, delay in zip(pair, (0, ms)):  # and the speed of the wire
+                root("tc", "qdisc", "replace", "dev", "eth0", "root", "netem", "limit", 50000,
+                     "delay", f"{delay}ms", "rate", "1gbit", ns=ns)
+            for what, ours, plain in (("backup", "10.3.0.2", "10.3.0.2"), ("plain TCP", "10.77.0.2", "10.78.0.2")):
+                for name, options in (("out", ()), ("back", ("-R",))):
+                    results = []
+                    for who, ns, to in (("router", m.LAN, ours), ("Linux only", pair[0], plain)):
+                        before = own_losses()
+                        end = iperf(ns, to, seconds, *options)
+                        here = sum(lost_since(before).values())
+                        results.append(end["sum_received"]["bits_per_second"] / 1e6)
+                        print(f"    {what}, {name}, {who}: {results[-1]:.0f} Mbit/s, "
+                              f"{end['sum_sent'].get('retransmits', 0)} sent again, {here} lost in this machine")
+                    print(f"    {what}, {name}: the router has {100 * results[0] / results[1]:.0f} percent of the speed without it")
+    finally:
+        for n in pair:
+            for pid in sh("sudo", "ip", "netns", "pids", n).stdout.split():
+                sh("sudo", "kill", pid)
+            sh("sudo", "ip", "netns", "del", n)
+
+
+ITEMS = {"speed": (speed, 10), "services": (services, 30), "hang": (hang, 0), "load": (load, 600), "backup": (backup, 8)}
+
+
+def inside(router, item, since, seconds):
+    """Runs in the namespace that has the interface."""
+    sys.stdout.reconfigure(line_buffering=True)
+    bench = Bench(router, since)
+    try:
+        address = m.lease(bench.path, since)
+        with m.network(address):
+            check(m.lan(address), "a LAN port is on this network")
+            print(f"{item}:")
+            ITEMS[item][0](bench, address, seconds)
+        print("passed")
+        return 0
+    except (m.test.Failed, RuntimeError) as e:
+        print(f"FAILED: {e}")
+        return 1
+    finally:
+        bench.close()
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("router", choices=["a", "b", "qemu"])
+    p.add_argument("item", choices=ITEMS)
+    p.add_argument("--seconds", type=int, help="how long the load, or each measurement, lasts")
+    p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
+    args = p.parse_args()
+    reserved.refuse(args.router)
+    seconds = args.seconds or ITEMS[args.item][1]
+    simulated = args.router == "qemu"
+    if simulated:  # may run beside others, and beside a real one
+        m.HOSTS = m.HOST, m.SITE, m.LAN = [f"{m.test.NAME}-{n}" for n in ("host", "site", "lan")]
+    if args.inside is not None:
+        return inside(args.router, args.item, args.inside, seconds)
+    os.makedirs(OUT, exist_ok=True)
+    m.build("virt" if simulated else "omnia")
+    lab = [f"{ROOT}/tools/lab/lab", "--name", m.test.NAME, "hw", "run", "--wait", "300", "--timeout", str(seconds + 400)]
+    test = ["--", sys.executable, "-B", os.path.abspath(__file__), args.router, args.item, "--seconds", str(seconds), "--inside"]
+    if simulated:
+        return subprocess.run([*lab, "--simulate", *test, "0"]).returncode
+    since = os.path.getsize(m.console_of(args.router))
+    # The router first: the network interface is shared with others.
+    return subprocess.run([
+        f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
+        "--quiet", "--wait", "handled by core", "--", *lab, *test, str(since)]).returncode
+
+
+if __name__ == "__main__":
+    limit.memory()
+    sys.exit(main())
