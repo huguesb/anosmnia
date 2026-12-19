@@ -1,0 +1,205 @@
+//! Changes that are confirmed only once the router is seen to work again.
+
+use std::time::{Duration, Instant};
+
+use admin::{Health, MAX_DATA, Refusal, Request, Status};
+use config::{Config, Document, MAX_DOCUMENT};
+use image::{Header, Trust, Version};
+use store::BLOCK;
+
+use crate::Result;
+use crate::client::{Client, Refused, Target};
+
+/// The outcome is certain, so there is no point in trying again.
+#[derive(Debug)]
+struct Final(String);
+
+impl std::fmt::Display for Final {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for Final {}
+
+fn is_final(error: &crate::Error) -> bool {
+    match error.downcast_ref::<Refused>() {
+        Some(Refused(refusal)) => !matches!(refusal, Refusal::Unhealthy(_)),
+        None => error.is::<Final>(),
+    }
+}
+
+const PAUSE: Duration = Duration::from_millis(500);
+
+/// Reads a config as the admin wrote it and checks it.
+pub fn read_config(path: &std::path::Path) -> Result<(Config, String)> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
+    let text = std::fs::read_to_string(path).map_err(|e| at(&e))?;
+    let config: Config = toml::from_str(&text).map_err(|e| at(&e))?;
+    config.check().map_err(|e| at(&e))?;
+    Ok((config, text))
+}
+
+/// Applies a config, then confirms it over new connections to `target.address`
+/// or, if the change moves the router, to `new_address`.
+pub fn apply(
+    target: &mut Target,
+    (config, text): &(Config, String),
+    seconds: Option<u16>,
+    new_address: Option<String>,
+    allow_loss: bool,
+) -> Result<()> {
+    let mut client = Client::connect(target)?;
+    let base = client.status()?.config.generation;
+    let mut document = vec![0; MAX_DOCUMENT];
+    let len = Document::write(base + 1, config, text, &mut document)?;
+    let document = &document[..len];
+    let hash = *document.last_chunk().ok_or("empty document")?;
+    client.send_config(base, document)?;
+
+    let started = Instant::now();
+    let limit = match client.apply(seconds) {
+        Ok(limit) => limit,
+        Err(e) if e.is::<Refused>() => return Err(e),
+        Err(_) => {
+            // The change may have cut this very connection.
+            let default = seconds.unwrap_or(config.admin.confirm_secs);
+            Duration::from_secs(default.into())
+        }
+    };
+    drop(client);
+    println!(
+        "running generation {} for up to {} s",
+        base + 1,
+        limit.as_secs()
+    );
+    if let Some(address) = new_address {
+        target.address = address;
+    }
+
+    let mut last = String::from("never reached");
+    while started.elapsed() < limit {
+        match confirm(target, base, &hash, allow_loss) {
+            Ok(None) => {
+                println!("confirmed: generation {} is stored", base + 1);
+                return Ok(());
+            }
+            Ok(Some(waiting)) => last = waiting,
+            Err(e) if is_final(&e) => return Err(e),
+            Err(e) => last = e.to_string(),
+        }
+        std::thread::sleep(PAUSE);
+    }
+    Err(format!("not confirmed, so the router returns to generation {base}: {last}").into())
+}
+
+/// One attempt. `Ok(Some(_))` says what is still missing.
+fn confirm(
+    target: &Target,
+    base: u32,
+    hash: &config::Hash,
+    allow_loss: bool,
+) -> Result<Option<String>> {
+    let mut client = Client::connect(target)?;
+    let status = client.status()?;
+    let Some(trial) = status.config.trial else {
+        // An earlier attempt may have succeeded without its answer arriving.
+        if status.config.generation == base + 1 {
+            return Ok(None);
+        }
+        return Err(Final("the router has already returned to the old config".into()).into());
+    };
+    if trial.lost != Health::default() && !allow_loss {
+        return Ok(Some(Refusal::Unhealthy(trial.lost).to_string()));
+    }
+    let (hash, force) = (*hash, allow_loss);
+    client.done(&Request::ConfigConfirm { hash, force })?;
+    Ok(None)
+}
+
+/// Installs an image, restarts the router, and confirms the new system once it
+/// is as healthy as the old one was.
+pub fn flash(target: &Target, image: &[u8], allow_older: bool, limit: Duration) -> Result<()> {
+    let (header, payload) = image.split_first_chunk::<BLOCK>().ok_or("not an image")?;
+    let mut client = Client::connect(target)?;
+    let before = client.status()?;
+    client.done(&Request::FlashBegin {
+        header,
+        allow_older,
+    })?;
+    for part in payload.chunks(MAX_DATA) {
+        client.done(&Request::FlashData(part))?;
+    }
+    client.done(&Request::FlashFinish)?;
+    println!("written and checked; restarting");
+    let _ = client.done(&Request::Reboot); // the answer may get lost
+    drop(client);
+
+    let started = Instant::now();
+    let mut last = String::from("the router did not come back");
+    while started.elapsed() < limit {
+        std::thread::sleep(PAUSE);
+        match confirm_system(target, &before, started) {
+            Ok(None) => return Ok(()),
+            Ok(Some(waiting)) => last = waiting,
+            Err(e) if is_final(&e) => return Err(e),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("not confirmed, so the old system will return: {last}").into())
+}
+
+fn confirm_system(target: &Target, before: &Status, since: Instant) -> Result<Option<String>> {
+    let mut client = Client::connect(target)?;
+    let status = client.status()?;
+    if status.slot == before.slot {
+        // Without a restart it would have been up for this long.
+        let without = u64::from(before.uptime_secs) + since.elapsed().as_secs();
+        if u64::from(status.uptime_secs) + 2 >= without {
+            return Ok(Some("the router has not restarted yet".into()));
+        }
+        let why = format!(
+            "the new system failed and the old one is back (last reset: {})",
+            status.last_reset
+        );
+        return Err(Final(why).into());
+    }
+    let lost = before.health.lost(&status.health);
+    if lost != Health::default() {
+        return Ok(Some(Refusal::Unhealthy(lost).to_string()));
+    }
+    if status.system_on_trial {
+        client.done(&Request::FlashConfirm)?;
+    }
+    println!(
+        "confirmed: version {} runs from slot {:?}",
+        status.version, status.slot
+    );
+    Ok(None)
+}
+
+/// Signs a payload and returns the complete image.
+pub fn sign(
+    platform: &str,
+    version: Version,
+    payload: &[u8],
+    key: &ed25519_dalek::SigningKey,
+) -> Result<Vec<u8>> {
+    let platform = image::platform(platform).ok_or("the platform name is too long")?;
+    let header = Header::sign(platform, version, payload, key).ok_or("the payload is too large")?;
+    Ok([&header[..], payload].concat())
+}
+
+/// Checks an image as a router would.
+pub fn check(image: &[u8], platform: &str, key: config::Key) -> Result<Header> {
+    let trust = Trust {
+        platform: image::platform(platform).ok_or("the platform name is too long")?,
+        keys: [key.0; 2],
+    };
+    let (header, payload) = image.split_first_chunk::<BLOCK>().ok_or("not an image")?;
+    let header = Header::check(header, &trust).map_err(|e| Refused(Refusal::Image(e)))?;
+    if !header.matches(payload) {
+        return Err("the payload is damaged".into());
+    }
+    Ok(header)
+}

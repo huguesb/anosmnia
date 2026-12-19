@@ -1,0 +1,424 @@
+//! A router on this machine: the real protocol, storage and slot code, with a
+//! disk in memory and a kernel that only pretends.
+
+use std::io::{ErrorKind, Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+
+use admin::secure::NoiseListener;
+use admin::*;
+use config::{Config, Document, Role};
+use image::{BootState, Check, Loader, Slot, Start, Trust, Update};
+use noise::SecretKey;
+use store::{BLOCK, Block, BlockDev, Record, Region};
+
+const STATE: Region = Region {
+    first: 0,
+    blocks: 8,
+};
+const CONFIG: Region = Region {
+    first: 8,
+    blocks: 260,
+};
+
+fn region(slot: Slot) -> Region {
+    let first = if slot == Slot::A { 300 } else { 400 };
+    Region { first, blocks: 100 }
+}
+
+#[derive(Default)]
+pub struct Disk(Vec<Block>);
+
+impl BlockDev for Disk {
+    type Error = ();
+    fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), ()> {
+        let blocks = self.0.get(first as usize..).ok_or(())?;
+        for (out, block) in data.as_chunks_mut::<BLOCK>().0.iter_mut().zip(blocks) {
+            *out = *block;
+        }
+        Ok(())
+    }
+    fn write(&mut self, first: u32, data: &[u8]) -> Result<(), ()> {
+        let blocks = self.0.get_mut(first as usize..).ok_or(())?;
+        for (block, new) in blocks.iter_mut().zip(data.as_chunks::<BLOCK>().0) {
+            *block = *new;
+        }
+        Ok(())
+    }
+    fn flush(&mut self) -> Result<(), ()> {
+        Ok(())
+    }
+}
+
+/// What survives a restart, and what the tests can change from outside.
+pub struct Shared {
+    disk: Disk,
+    trust: Trust,
+    /// Added to the clock.
+    skip: Duration,
+    power_cut: bool,
+    stop: bool,
+    /// Payloads of the images that were started.
+    pub started: Vec<String>,
+    /// The original LAN address: with any other, the test cannot reach us.
+    home: config::Net,
+}
+
+pub struct Simulator {
+    pub address: SocketAddr,
+    pub shared: Arc<Mutex<Shared>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Simulator {
+    /// `document` is the stored config, `image` is in slot A.
+    pub fn start(secret: [u8; 32], trust: Trust, document: &[u8], image: &[u8]) -> Self {
+        let mut disk = Disk(vec![[0; BLOCK]; 500]);
+        Record::open(&mut disk, CONFIG)
+            .write(&mut disk, document)
+            .unwrap();
+        let (header, payload) = image.split_first_chunk().unwrap();
+        let slot = region(Slot::A);
+        let mut update = Update::begin(&mut disk, slot, header, &trust, None).unwrap();
+        update.write(&mut disk, payload).unwrap();
+        update.finish(&mut disk, &trust).unwrap();
+
+        let shared = Arc::new(Mutex::new(Shared {
+            disk,
+            trust,
+            skip: Duration::ZERO,
+            power_cut: false,
+            stop: false,
+            started: Vec::new(),
+            home: Document::parse(document).unwrap().config.lan.address,
+        }));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let address = listener.local_addr().unwrap();
+        let for_thread = shared.clone();
+        let thread = std::thread::spawn(move || run(listener, secret, for_thread));
+        Self {
+            address,
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn skip(&self, time: Duration) {
+        self.shared.lock().unwrap().skip += time;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    pub fn power_cut(&self) {
+        self.shared.lock().unwrap().power_cut = true;
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    pub fn started(&self) -> Vec<String> {
+        self.shared.lock().unwrap().started.clone()
+    }
+}
+
+impl Drop for Simulator {
+    fn drop(&mut self) {
+        if let Ok(mut shared) = self.shared.lock() {
+            shared.stop = true;
+        }
+        let ended = self.thread.take().map(JoinHandle::join);
+        if !std::thread::panicking() {
+            ended.unwrap().unwrap();
+        }
+    }
+}
+
+impl Loader for Shared {
+    fn save(&mut self, state: &BootState) -> bool {
+        let mut record = Record::open(&mut self.disk, STATE);
+        record.write(&mut self.disk, &state.encode()).is_ok()
+    }
+    fn check(&mut self, slot: Slot) -> Check {
+        match image::verify(&mut self.disk, region(slot), &self.trust) {
+            Ok(_) => Check::Good,
+            Err(_) => Check::Bad,
+        }
+    }
+}
+
+impl Shared {
+    fn state(&mut self) -> Option<BootState> {
+        let mut out = [0; BLOCK];
+        let record = Record::open(&mut self.disk, STATE);
+        BootState::decode(record.read(&mut self.disk, &mut out).ok()??)
+    }
+
+    fn document(&mut self) -> Vec<u8> {
+        let mut out = vec![0; config::MAX_DOCUMENT];
+        let record = Record::open(&mut self.disk, CONFIG);
+        record
+            .read(&mut self.disk, &mut out)
+            .unwrap()
+            .unwrap()
+            .to_vec()
+    }
+}
+
+/// The running system.
+struct Kernel {
+    shared: Arc<Mutex<Shared>>,
+    slot: Slot,
+    version: image::Version,
+    /// This image never brings the hub tunnel up.
+    broken: bool,
+    last_reset: &'static str,
+    born: Instant,
+    config: Config,
+    update: Option<Update>,
+}
+
+impl Kernel {
+    fn shared(&self) -> MutexGuard<'_, Shared> {
+        self.shared.lock().unwrap()
+    }
+
+    fn reachable(&self) -> bool {
+        self.config.lan.address == self.shared().home
+    }
+
+    fn update(
+        &mut self,
+        act: impl FnOnce(&mut Shared, Update) -> Result<Option<Update>, image::Error<()>>,
+    ) -> Result<(), Refusal> {
+        let update = self.update.take().ok_or(Refusal::WrongLength)?;
+        let result = act(&mut self.shared(), update);
+        self.update = result.map_err(refusal)?;
+        Ok(())
+    }
+}
+
+fn refusal(error: image::Error<()>) -> Refusal {
+    match error {
+        image::Error::Device(()) => Refusal::Storage,
+        image::Error::Rejected(reject) => Refusal::Image(reject),
+        image::Error::Older => Refusal::OlderImage,
+    }
+}
+
+impl Router for Kernel {
+    fn status(&mut self) -> Status {
+        Status {
+            version: self.version,
+            slot: self.slot,
+            system_on_trial: false,
+            uptime_secs: self.born.elapsed().as_secs() as u32,
+            last_reset: self.last_reset.try_into().unwrap(),
+            config: ConfigStatus {
+                generation: 0,
+                trial: None,
+            },
+            health: self.health(),
+            wan: Some(WanLease {
+                address: "198.51.100.7/24".parse().unwrap(),
+                router: "198.51.100.1".parse().unwrap(),
+                seconds_left: 1000,
+            }),
+            links: heapless::Vec::new(),
+            lan_leases: 3,
+            hub: None,
+            site: None,
+            dns_uses_hub: true,
+            counters: heapless::Vec::new(),
+        }
+    }
+    fn health(&mut self) -> Health {
+        let hub = self.config.tunnel.is_some() && !self.broken;
+        Health {
+            wan: true,
+            hub,
+            site: false,
+        }
+    }
+    fn logs(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
+        let text = "a line of log\n".repeat(700);
+        let rest = text.as_bytes().get(offset as usize..)?;
+        let n = rest.len().min(out.len());
+        out[..n].copy_from_slice(&rest[..n]);
+        Some((text.len() as u32, n))
+    }
+    fn role(&mut self, key: &[u8; 32]) -> Option<Role> {
+        let keys = &self.config.admin.key;
+        keys.iter().find(|k| k.key.0 == *key).map(|k| k.role)
+    }
+    fn generation(&mut self) -> u32 {
+        let document = self.shared().document();
+        Document::parse(&document).unwrap().generation
+    }
+    fn config(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
+        let document = self.shared().document();
+        let rest = document.get(offset as usize..)?;
+        let n = rest.len().min(out.len());
+        out[..n].copy_from_slice(&rest[..n]);
+        Some((document.len() as u32, n))
+    }
+    fn apply(&mut self, document: &Document<'_>) -> Result<(), Failed> {
+        self.config = document.config.clone();
+        Ok(())
+    }
+    fn store(&mut self, document: &[u8]) -> Result<(), Failed> {
+        let disk = &mut self.shared().disk;
+        Record::open(disk, CONFIG)
+            .write(disk, document)
+            .map_err(|_| Failed)
+    }
+    fn restore(&mut self) {
+        let document = self.shared().document();
+        self.config = Document::parse(&document).unwrap().config;
+    }
+    fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal> {
+        let (slot, oldest) = (self.slot, (!allow_older).then_some(self.version));
+        let mut shared = self.shared();
+        let trust = shared.trust;
+        // Nothing may change unless the header is acceptable.
+        image::Header::check(header, &trust).map_err(Refusal::Image)?;
+        let state = shared.state().unwrap().begin_update(slot);
+        let state = state.map_err(|_| Refusal::SystemOnTrial)?;
+        let target = region(slot.other());
+        let update = Update::begin(&mut shared.disk, target, header, &trust, oldest);
+        let update = update.map_err(refusal)?;
+        if !shared.save(&state) {
+            return Err(Refusal::Storage);
+        }
+        drop(shared);
+        self.update = Some(update);
+        Ok(())
+    }
+    fn flash_data(&mut self, data: &[u8]) -> Result<(), Refusal> {
+        self.update(|shared, mut update| {
+            update.write(&mut shared.disk, data)?;
+            Ok(Some(update))
+        })
+    }
+    fn flash_finish(&mut self) -> Result<(), Refusal> {
+        self.update(|shared, update| {
+            let trust = shared.trust;
+            update.finish(&mut shared.disk, &trust).map(|()| None)
+        })?;
+        let slot = self.slot;
+        let mut shared = self.shared();
+        let state = shared.state().unwrap().finish_update(slot);
+        shared.save(&state).then_some(()).ok_or(Refusal::Storage)
+    }
+    fn flash_confirm(&mut self) -> Result<(), Refusal> {
+        let slot = self.slot;
+        let mut shared = self.shared();
+        let state = shared.state().unwrap().confirm(slot);
+        shared.save(&state).then_some(()).ok_or(Refusal::Storage)
+    }
+}
+
+fn run(listener: TcpListener, secret: [u8; 32], shared: Arc<Mutex<Shared>>) {
+    let mut last_reset = "power";
+    while !shared.lock().unwrap().stop {
+        let mut memory = shared.lock().unwrap();
+        let state = memory.state();
+        let Start::Image { slot, trial } = image::boot(state, &mut *memory) else {
+            panic!("the loader found nothing to start");
+        };
+        let mut payload = vec![0; 60 * BLOCK];
+        let trust = memory.trust;
+        let header = image::load(&mut memory.disk, region(slot), &trust, &mut payload).unwrap();
+        payload.truncate(header.len as usize);
+        let name = String::from_utf8_lossy(&payload[..4]).into_owned();
+        memory.started.push(name.clone());
+        if name == "hang" {
+            drop(memory);
+            std::thread::sleep(Duration::from_millis(300));
+            last_reset = "watchdog";
+            continue;
+        }
+        let state = memory.state().unwrap().healthy(slot);
+        memory.save(&state);
+        let document = memory.document();
+        drop(memory);
+        let kernel = Kernel {
+            shared: shared.clone(),
+            slot,
+            version: header.version,
+            broken: name == "lame",
+            last_reset,
+            born: Instant::now(),
+            config: Document::parse(&document).unwrap().config,
+            update: None,
+        };
+        last_reset = serve(&listener, secret, trial, kernel);
+    }
+}
+
+/// Runs until a restart and returns the reason for it.
+fn serve(
+    listener: &TcpListener,
+    secret: [u8; 32],
+    trial: bool,
+    mut kernel: Kernel,
+) -> &'static str {
+    let born = kernel.born;
+    let shared = kernel.shared.clone();
+    let clock = || (born.elapsed() + shared.lock().unwrap().skip).as_millis() as u64;
+    let random = |out: &mut [u8]| getrandom::fill(out).unwrap();
+    let secure = NoiseListener::new(SecretKey::from_bytes(secret), random);
+    let mut server: Box<Server<_, 4>> = Box::new(Server::new(clock(), secure, trial));
+    let mut clients: Vec<(u32, TcpStream)> = Vec::new();
+    loop {
+        {
+            let mut shared = shared.lock().unwrap();
+            if std::mem::take(&mut shared.power_cut) || shared.stop {
+                return "power";
+            }
+        }
+        std::thread::sleep(Duration::from_millis(1));
+        let now = clock();
+        if server.poll(now, &mut kernel) {
+            return "not confirmed";
+        }
+        while let Ok((stream, _)) = listener.accept() {
+            if let Some(id) = server.connect(now).filter(|_| kernel.reachable()) {
+                stream.set_nonblocking(true).unwrap();
+                clients.push((id, stream));
+            }
+        }
+        let mut reboot = false;
+        clients.retain_mut(|(id, stream)| {
+            let mut input = [0; 3000];
+            let len = match stream.read(&mut input) {
+                Ok(0) => {
+                    server.disconnect(*id);
+                    return false;
+                }
+                Ok(len) => len,
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return server.is_open(*id),
+                Err(_) => return false,
+            };
+            let mut rest = &input[..len];
+            while !rest.is_empty() {
+                let mut out = [0; MAX_FRAME];
+                let step = server.receive(*id, now, rest, &mut kernel, &mut out);
+                rest = &rest[step.used..];
+                if !kernel.reachable() {
+                    return false; // the change also loses this answer
+                }
+                stream.set_nonblocking(false).unwrap();
+                let _ = stream.write_all(&out[..step.reply]);
+                stream.set_nonblocking(true).unwrap();
+                reboot |= step.reboot;
+                if step.close {
+                    return false;
+                }
+            }
+            true
+        });
+        if reboot {
+            return "requested";
+        }
+    }
+}

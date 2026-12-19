@@ -1,0 +1,101 @@
+//! The status as text.
+
+use std::fmt::Write;
+
+use admin::{Health, Status, TunnelStatus};
+
+pub fn status(s: &Status) -> String {
+    let mut out = String::new();
+    let mut line = |name: &str, value: String| {
+        let _ = writeln!(out, "{name:10} {value}");
+    };
+    let trial = if s.system_on_trial { ", ON TRIAL" } else { "" };
+    line(
+        "system",
+        format!("{} in slot {:?}{trial}", s.version, s.slot),
+    );
+    line(
+        "up",
+        format!("{} (last reset: {})", time(s.uptime_secs), s.last_reset),
+    );
+    line("config", format!("generation {}", s.config.generation));
+    if let Some(trial) = &s.config.trial {
+        let next = s.config.generation.saturating_add(1);
+        line(
+            "",
+            format!("generation {next} ON TRIAL, {} s left", trial.seconds_left),
+        );
+        if trial.lost != Health::default() {
+            line("", admin::Refusal::Unhealthy(trial.lost).to_string());
+        }
+    }
+    line(
+        "WAN",
+        match &s.wan {
+            Some(w) => {
+                // Behind a second NAT the other site cannot reach us directly.
+                let ip = w.address.address();
+                let shared = ip.octets()[0] == 100 && ip.octets()[1] & 0xc0 == 64;
+                let note = if ip.is_private() || shared {
+                    ", NOT A PUBLIC ADDRESS"
+                } else {
+                    ""
+                };
+                format!(
+                    "{} via {}, {} left{note}",
+                    w.address,
+                    w.router,
+                    time(w.seconds_left)
+                )
+            }
+            None => "no lease".into(),
+        },
+    );
+    for link in &s.links {
+        let speed = link.speed.map_or("down".into(), |n| format!("{n} Mbit/s"));
+        line("link", format!("{} {speed}", link.name));
+    }
+    line("LAN", format!("{} leases", s.lan_leases));
+    line("hub", tunnel(s.health.hub, s.hub.as_ref()));
+    line("site", tunnel(s.health.site, s.site.as_ref()));
+    line(
+        "DNS",
+        if s.dns_uses_hub {
+            "through the hub"
+        } else {
+            "PUBLIC RESOLVERS"
+        }
+        .into(),
+    );
+    for counter in &s.counters {
+        line("count", format!("{} {}", counter.name, counter.value));
+    }
+    out
+}
+
+fn tunnel(up: bool, status: Option<&TunnelStatus>) -> String {
+    let Some(t) = status else {
+        return "not configured".into();
+    };
+    let state = if up { "up" } else { "DOWN" };
+    let endpoint = t
+        .endpoint
+        .map_or("unknown endpoint".into(), |e| e.to_string());
+    let age = t
+        .handshake_age
+        .map_or("never".into(), |s| format!("{} ago", time(s)));
+    let (received, sent) = (t.received, t.sent);
+    format!("{state}, {endpoint}, handshake {age}, received {received}, sent {sent} bytes")
+}
+
+fn time(seconds: u32) -> String {
+    let (minutes, s) = (seconds / 60, seconds % 60);
+    let (hours, m) = (minutes / 60, minutes % 60);
+    let (d, h) = (hours / 24, hours % 24);
+    match (d, h, m) {
+        (0, 0, 0) => format!("{s}s"),
+        (0, 0, _) => format!("{m}m{s}s"),
+        (0, ..) => format!("{h}h{m}m"),
+        _ => format!("{d}d{h}h"),
+    }
+}

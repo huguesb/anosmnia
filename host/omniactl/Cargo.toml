@@ -1,0 +1,24 @@
+[package]
+name = "omniactl"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+admin = { path = "../../crates/admin" }
+base64ct = { version = "1", features = ["std"] }
+clap = { version = "4", features = ["derive", "env"] }
+config = { path = "../../crates/config" }
+ed25519-dalek = "3"
+getrandom = "0.3"
+image = { path = "../../crates/image" }
+noise = { path = "../../crates/noise" }
+postcard = { version = "1", features = ["use-std"] }
+store = { path = "../../crates/store" }
+toml = "0.9"
+
+[dev-dependencies]
+heapless = "0.9"
+tempfile = "3"
