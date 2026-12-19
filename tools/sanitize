@@ -56,7 +56,7 @@ MIRI = [
     (["-p", "wg", "--test", "tunnel", "frantic"], True),
     (["-p", "router", "helpers"], True),
     (["-p", "omnia-aead"], False),
-    (["-p", "dhcp"], False),
+    (["-p", "dhcp", "--test", "fuzz"], False),
     (["-p", "fdt"], False),
     (["-p", "layout"], False),
 ]
