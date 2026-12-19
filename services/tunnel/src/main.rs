@@ -13,6 +13,7 @@ use config::Config;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use peerlookup::{Client, Name};
 use wg::{Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, SecretKey, Timestamps};
+use zeroize::Zeroizing;
 
 abi::entry!(main);
 
@@ -97,10 +98,11 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
     else {
         return None;
     };
-    let Some(key) = common::key() else {
+    let mut key = Zeroizing::new([0; 32]);
+    if !common::key(&mut key) {
         abi::log!("no key, no tunnels");
         return None;
-    };
+    }
     let built = BUILD_TIME.parse().expect("build time");
     let stored = abi::saved(&mut [0; 8])
         .as_array()
@@ -121,7 +123,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         Some(identity(&config.hub.key, hub)),
         site.map(|s| identity(&s.key, None)),
     ];
-    let secret = SecretKey::from_bytes(key);
+    let secret = SecretKey::from_bytes(*key);
     let handshaker =
         Handshaker::new(secret, timestamps, peers.into_iter().flatten()).expect("peers");
     let mut tunnel = Tunnel {

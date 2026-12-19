@@ -274,13 +274,11 @@ pub fn system() -> System {
     System::decode(&bytes)
 }
 
-/// The private key that belongs to this service. `Pending` means that the router is
-/// making its keys, which happens at its first start, and `Unavailable` that it has
-/// none. Only for services with that permission.
-pub fn key() -> Result<[u8; 32], Error> {
-    let mut key = [0; 32];
-    fetch(sys::KEY, None, &mut key)?;
-    Ok(key)
+/// Fetch the private key that belongs to this service. `Pending` means that the
+/// router is making its keys, which happens at its first start, and `Unavailable`
+/// that it has none. Only for services with that permission.
+pub fn key(out: &mut [u8; 32]) -> Result<(), Error> {
+    fetch(sys::KEY, None, out)
 }
 
 /// Carry out a step of an update. Also returns how many bytes of `data` were

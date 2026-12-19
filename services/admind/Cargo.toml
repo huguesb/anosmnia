@@ -15,6 +15,7 @@ noise = { path = "../../crates/noise" }
 store = { path = "../../crates/store" }
 tcp = { path = "../../crates/tcp" }
 wg = { path = "../../crates/wg" }
+zeroize = { version = "1.9", default-features = false }
 
 [lints]
 workspace = true

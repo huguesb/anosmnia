@@ -18,7 +18,9 @@ dependencies = [
  "postcard",
  "serde",
  "store",
+ "tcp",
  "toml",
+ "wire",
 ]
 
 [[package]]
@@ -35,6 +37,7 @@ dependencies = [
  "store",
  "tcp",
  "wg",
+ "zeroize",
 ]
 
 [[package]]
@@ -998,6 +1001,7 @@ dependencies = [
  "image",
  "layout",
  "store",
+ "zeroize",
 ]
 
 [[package]]
@@ -1005,6 +1009,7 @@ name = "store"
 version = "0.1.0"
 dependencies = [
  "sha2",
+ "zeroize",
 ]
 
 [[package]]
@@ -1130,6 +1135,7 @@ dependencies = [
  "peerlookup",
  "wg",
  "wire",
+ "zeroize",
 ]
 
 [[package]]

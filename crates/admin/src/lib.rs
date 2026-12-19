@@ -10,7 +10,7 @@
 //!
 //! [`Server`] is the router's side. It does no input or output itself: the
 //! caller passes bytes from the network and carries out operations through
-//! [`Router`]. [`Channel`] and [`Listener`] separate it from the encryption,
+//! [`Router`]. [`Connections`] puts it on top of our own TCP. [`Channel`] and [`Listener`] separate it from the encryption,
 //! which [`secure`] provides.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -25,11 +25,15 @@
     )
 )]
 
+mod connections;
+mod limits;
 mod message;
 pub mod secure;
 mod server;
 mod trial;
 
+pub use connections::{Connections, Restart};
+pub use limits::DIRECTIONS;
 pub use message::*;
 pub use secure::{Channel, Listener};
 pub use server::{Failed, Router, Server, Step};
@@ -45,5 +49,7 @@ pub const OVERHEAD: usize = 16;
 /// Largest frame, including its length field.
 pub const MAX_FRAME: usize = 2 + MAX_MESSAGE + OVERHEAD;
 
+#[cfg(test)]
+mod lockout;
 #[cfg(test)]
 mod tests;

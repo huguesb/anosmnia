@@ -1,6 +1,6 @@
 //! One connection.
 
-use crate::{Io, MAX_PACKET};
+use crate::{Io, MAX_PACKET, Rank};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use wire::checksum::transport;
 use wire::ipv4::{self, Header};
@@ -37,6 +37,7 @@ enum State {
 pub struct Socket<const RX: usize, const TX: usize> {
     pub id: u32,
     pub tag: u8,
+    pub rank: Rank,
     pub local: SocketAddrV4,
     pub remote: SocketAddrV4,
     pub last_receive_ms: u64,
@@ -83,6 +84,7 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
         Self {
             id,
             tag: 0,
+            rank: Rank::New,
             local,
             remote,
             last_receive_ms: now,
@@ -140,8 +142,18 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
         self.mss = usize::from(mss).min(MSS);
     }
 
+    pub fn is_between(&self, local: SocketAddrV4, remote: SocketAddrV4) -> bool {
+        self.remote == remote
+            && self.local.port() == local.port()
+            && (self.local.ip() == local.ip() || self.local.ip().is_unspecified())
+    }
+
     pub fn is_open(&self) -> bool {
         self.state == State::Open
+    }
+
+    pub fn is_closing(&self) -> bool {
+        self.closed
     }
 
     pub fn is_half_open(&self) -> bool {
@@ -190,6 +202,7 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
     pub fn close(&mut self, now: u64, io: &mut impl Io) {
         if !self.closed {
             self.closed = true;
+            self.rank = Rank::New;
             self.linger_ms = Some(now.saturating_add(LINGER_MS));
             self.transmit(now, io);
         }
@@ -213,7 +226,7 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
     fn segment(&self, seq: u32, kind: u8, data: &[u8], io: &mut impl Io) {
         let mut packet = [0; MAX_PACKET];
         if let Some(packet) = self.write(&mut packet, seq, kind, data) {
-            io.send(packet);
+            io.send_for(self.tag, packet);
         }
     }
 

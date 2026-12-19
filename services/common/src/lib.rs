@@ -30,13 +30,14 @@ pub fn idle(why: &str) -> ! {
     }
 }
 
-/// The router's private key for this service, or `None` if there is none. At its
-/// first start the router has to make it; this waits for that.
-pub fn key() -> Option<[u8; 32]> {
+/// Puts the router's private key for this service into `out`, so that there is only
+/// one copy to erase. Returns false if there is none. At its first start the router
+/// has to make it; this waits for that.
+pub fn key(out: &mut [u8; 32]) -> bool {
     loop {
-        match abi::key() {
+        match abi::key(out) {
             Err(abi::Error::Pending) => abi::sleep_ms(100),
-            result => return result.ok(),
+            result => return result.is_ok(),
         }
     }
 }

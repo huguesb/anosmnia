@@ -11,6 +11,7 @@ config = { path = "../../crates/config" }
 peerlookup = { path = "../../crates/peerlookup" }
 wg = { path = "../../crates/wg" }
 wire = { path = "../../crates/wire" }
+zeroize = { version = "1.9", default-features = false }
 
 [lints]
 workspace = true

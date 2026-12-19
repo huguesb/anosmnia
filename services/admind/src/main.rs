@@ -5,38 +5,43 @@
 
 mod gate;
 
-use abi::{Env, Interface, PACKET_HEADER, Port};
-use admin::MAX_FRAME;
+use abi::{Env, PACKET_HEADER, Port};
 use admin::secure::NoiseListener;
+use admin::{Connections, DIRECTIONS, Restart};
 use common::lease::Lease;
 use config::MAX_DOCUMENT;
 use gate::Gate;
 use noise::SecretKey;
-use tcp::{Id, Stack};
+use zeroize::Zeroizing;
 
 abi::entry!(main);
 
-const SEGMENTS_IN: Port = Port(0);
+/// Each direction has queues of its own, so that a flood in one does not reach the
+/// others: the LAN, the hub and the other site.
+const SEGMENTS_IN: [Port; DIRECTIONS] = [Port(0), Port(1), Port(2)];
+const SEGMENTS_OUT: [Port; DIRECTIONS] = [Port(3), Port(4), Port(5)];
+const SITE: usize = 2;
 /// From the DHCP service, which sends all of them when asked.
-const LEASES: Port = Port(1);
-const SEGMENTS_OUT: Port = Port(2);
-const LEASES_WANTED: Port = Port(3);
+const LEASES: Port = Port(6);
+const LEASES_WANTED: Port = Port(7);
 
 /// Connections at one time. One address gets half of them at most.
 const CLIENTS: usize = 8;
-/// Segments taken per round.
+/// Segments taken per round, from each direction.
 const BATCH: usize = 16;
 /// Time for the last answer to arrive before a restart.
 const REBOOT_MS: u64 = 500;
 
-type Tcp = Stack<CLIENTS, MAX_FRAME, MAX_FRAME>;
-type Server = admin::Server<NoiseListener<fn(&mut [u8])>, CLIENTS>;
-
-struct Segments;
+/// Sends in this direction, unless a connection has another.
+struct Segments(usize);
 
 impl tcp::Io for Segments {
     fn send(&mut self, packet: &[u8]) {
-        let _ = abi::send(SEGMENTS_OUT, packet);
+        let _ = abi::send(SEGMENTS_OUT[self.0], packet);
+    }
+
+    fn send_for(&mut self, direction: u8, packet: &[u8]) {
+        let _ = abi::send(SEGMENTS_OUT[usize::from(direction)], packet);
     }
 
     fn random(&mut self) -> u32 {
@@ -44,52 +49,49 @@ impl tcp::Io for Segments {
     }
 }
 
+type Listener = NoiseListener<fn(&mut [u8])>;
+
 struct Admin {
-    tcp: Tcp,
-    server: Server,
-    /// The number that the server gave to each connection.
-    clients: [Option<(Id, u32)>; CLIENTS],
+    connections: Connections<Listener, CLIENTS>,
     gate: Gate,
-    reboot_at: Option<u64>,
 }
 
 fn main(env: Env) -> ! {
-    let Some(key) = common::key() else {
-        common::idle("no key");
-    };
     let (document, log) = env.heap.split_at_mut(MAX_DOCUMENT);
     let Some(gate) = Gate::new(document, log) else {
         common::idle("no config");
     };
     common::random(&mut [0]);
-    let listener = NoiseListener::new(SecretKey::from_bytes(key), common::random as fn(&mut [u8]));
+    let mut key = Zeroizing::new([0; 32]);
+    if !common::key(&mut key) {
+        common::idle("no key");
+    }
+    let listener = NoiseListener::new(SecretKey::from_bytes(*key), common::random as fn(&mut [u8]));
+    drop(key);
     let mut admin = Admin {
-        tcp: Stack::new(),
-        server: admin::Server::new(abi::now_ms(), listener, abi::system().on_trial),
-        clients: [None; CLIENTS],
+        connections: Connections::new(abi::now_ms(), listener, abi::system().on_trial),
         gate,
-        reboot_at: None,
     };
+    let mut reboot_at: Option<u64> = None;
+    let ports = SEGMENTS_IN.iter().fold(LEASES.mask(), |m, p| m | p.mask());
     let _ = abi::send(LEASES_WANTED, &[1]);
     loop {
-        let next = [
-            admin.server.next_poll(),
-            admin.tcp.deadline(),
-            admin.reboot_at,
-        ];
-        let next = next.into_iter().flatten().min();
-        abi::wait(SEGMENTS_IN.mask() | LEASES.mask(), next);
+        let next = admin.connections.next_poll().into_iter().chain(reboot_at);
+        abi::wait(ports, next.min());
         let now = abi::now_ms();
-        if admin.reboot_at.is_some_and(|at| at <= now) {
+        if reboot_at.is_some_and(|at| at <= now) {
             abi::reboot();
         }
         admin.receive(now);
-        admin.tcp.poll(now, &mut Segments);
-        if admin.server.poll(now, &mut admin.gate) {
-            abi::reboot(); // nobody has confirmed this system
-        }
-        for place in 0..CLIENTS {
-            admin.serve(place, now);
+        // Everything there belongs to a connection.
+        let mut out = Segments(0);
+        match admin.connections.poll(now, &mut admin.gate, &mut out) {
+            Some(Restart::Unconfirmed) => abi::reboot(),
+            Some(Restart::Requested) => {
+                abi::log!("restart requested");
+                reboot_at = Some(now + REBOOT_MS);
+            }
+            None => {}
         }
     }
 }
@@ -105,69 +107,18 @@ impl Admin {
                 self.gate.set_lease(&lease);
             }
         }
-        for _ in 0..BATCH {
-            let Ok(message) = abi::recv(SEGMENTS_IN, &mut buffer) else {
-                break;
-            };
-            let Some((header, packet)) = message.split_first_chunk::<PACKET_HEADER>() else {
-                continue;
-            };
-            let from_site = self.gate.from_site;
-            let accept = match Interface::from_number(header[0]) {
-                Some(Interface::Lan | Interface::Hub) => Some(0),
-                Some(Interface::Site) if from_site => Some(0),
-                _ => None,
-            };
-            self.tcp.receive(now, packet, accept, &mut Segments);
-        }
-    }
-
-    /// Bring the connection in one place and its session together, and handle
-    /// what has arrived.
-    fn serve(&mut self, place: usize, now: u64) {
-        let id = self.tcp.at(place);
-        if let Some((old, client)) = self.clients[place]
-            && Some(old) != id
-        {
-            self.server.disconnect(client);
-            self.clients[place] = None;
-        }
-        let Some(id) = id else { return };
-        let client = match self.clients[place] {
-            Some((_, client)) => client,
-            None => {
-                let Some(client) = self.server.connect(now) else {
-                    self.tcp.abort(id, &mut Segments);
-                    return;
+        for (direction, port) in SEGMENTS_IN.into_iter().enumerate() {
+            let allowed = direction != SITE || self.gate.from_site;
+            let accept = allowed.then_some(direction as u8);
+            for _ in 0..BATCH {
+                let Ok(message) = abi::recv(port, &mut buffer) else {
+                    break;
                 };
-                self.clients[place] = Some((id, client));
-                client
+                if let Some(packet) = message.get(PACKET_HEADER..) {
+                    let out = &mut Segments(direction);
+                    self.connections.receive(now, packet, accept, out);
+                }
             }
-        };
-        // The answer to a request has to fit before it is handled.
-        while self.tcp.room(id) >= MAX_FRAME && self.server.is_open(client) {
-            let mut out = [0; MAX_FRAME];
-            let input = self.tcp.received(id);
-            if input.is_empty() {
-                break;
-            }
-            let step = self
-                .server
-                .receive(client, now, input, &mut self.gate, &mut out);
-            self.tcp.consume(id, step.used, &mut Segments);
-            self.tcp.send(id, now, &out[..step.reply], &mut Segments);
-            if step.reboot {
-                abi::log!("restart requested");
-                self.reboot_at = Some(now + REBOOT_MS);
-            }
-            if step.used == 0 {
-                break;
-            }
-        }
-        let finished = self.tcp.is_finished(id) && self.tcp.received(id).is_empty();
-        if finished || !self.server.is_open(client) {
-            self.server.disconnect(client);
-            self.tcp.close(id, now, &mut Segments);
         }
     }
 }

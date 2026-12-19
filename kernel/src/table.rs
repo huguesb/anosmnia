@@ -27,10 +27,16 @@ const NAMES: usize = 18;
 const NAMES_WANTED: usize = 19;
 const HUB_WANTED: usize = 20;
 const HUB_ADDRESS: usize = 21;
-const ADMIN_IN: usize = 22;
-const ADMIN_OUT: usize = 23;
-const LEASES: usize = 24;
-const LEASES_WANTED: usize = 25;
+const LEASES: usize = 22;
+const LEASES_WANTED: usize = 23;
+/// For each direction, so that a flood from the LAN does not stop an administrator
+/// who comes through the hub.
+const ADMIN_FROM_LAN: usize = 24;
+const ADMIN_FROM_HUB: usize = 25;
+const ADMIN_FROM_SITE: usize = 26;
+const ADMIN_TO_LAN: usize = 27;
+const ADMIN_TO_HUB: usize = 28;
+const ADMIN_TO_SITE: usize = 29;
 
 const WAN: usize = 0;
 const LAN: usize = 1;
@@ -116,10 +122,14 @@ pub const QUEUES: &[QueueSpec] = &[
     between(1, 1),
     between(1, 1),
     between(1, 4),
-    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_INSIDE),
-    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
     between(32, LEASE),
     between(1, 1),
+    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_LAN),
+    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_HUB),
+    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_SITE),
+    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
+    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
+    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -241,9 +251,13 @@ pub const SERVICES: &[Service] = &[
         saved: 0,
         stored: None,
         ports: &[
-            Port::Recv(ADMIN_IN),
+            Port::Recv(ADMIN_FROM_LAN),
+            Port::Recv(ADMIN_FROM_HUB),
+            Port::Recv(ADMIN_FROM_SITE),
+            Port::Send(ADMIN_TO_LAN),
+            Port::Send(ADMIN_TO_HUB),
+            Port::Send(ADMIN_TO_SITE),
             Port::Recv(LEASES),
-            Port::Send(ADMIN_OUT),
             Port::Send(LEASES_WANTED),
         ],
     },

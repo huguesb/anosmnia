@@ -4,11 +4,12 @@ use noise::SecretKey;
 use store::Block;
 
 use super::*;
+
 use crate::secure::{MESSAGE1, MESSAGE2, NoiseCaller, NoiseChannel, NoiseListener};
 
 const EXAMPLE: &str = include_str!("../../config/example.toml");
 
-fn random(seed: u8) -> impl FnMut(&mut [u8]) {
+pub fn random(seed: u8) -> impl FnMut(&mut [u8]) {
     let mut n = seed;
     move |out: &mut [u8]| {
         for byte in out {
@@ -18,18 +19,18 @@ fn random(seed: u8) -> impl FnMut(&mut [u8]) {
     }
 }
 
-fn secret(n: u8) -> SecretKey {
+pub fn secret(n: u8) -> SecretKey {
     SecretKey::from_bytes([n; 32])
 }
 
-const ROUTER: u8 = 9;
-const ADMIN: u8 = 1;
-const READER: u8 = 2;
+pub const ROUTER: u8 = 9;
+pub const ADMIN: u8 = 1;
+pub const READER: u8 = 2;
 const STRANGER: u8 = 3;
 
 /// Records what the server asks for.
 #[derive(Default)]
-struct Fake {
+pub struct Fake {
     stored: Vec<u8>,
     generation: u32,
     running: Option<u32>,
@@ -227,7 +228,7 @@ impl Client {
     }
 }
 
-fn frame(message: &[u8]) -> Vec<u8> {
+pub fn frame(message: &[u8]) -> Vec<u8> {
     [&(message.len() as u16).to_le_bytes()[..], message].concat()
 }
 
@@ -534,25 +535,12 @@ fn unproven_connections_make_room_and_time_out() {
     others
         .iter_mut()
         .for_each(|c| drop(b.ask(c, Request::Status)));
-    assert!(b.connect(ADMIN).is_none()); // all three are in real use
+    // All three are in real use. Whoever may only read makes room.
+    let mut third = b.connect(ADMIN).unwrap();
+    b.ask(&mut third, Request::Status);
+    assert!(b.connect(ADMIN).is_none());
     b.poll(b.now + 60_000);
     assert!(!b.server.is_open(good.id));
-}
-
-#[test]
-fn handshakes_are_limited() {
-    let mut b = Bench::new();
-    b.now = 100_000;
-    let own = secret(ADMIN);
-    let to = secret(ROUTER).public().0;
-    let (_, message) = NoiseCaller::start(&own, &to, &mut random(4)).unwrap();
-    let answered = |b: &mut Bench| {
-        let id = b.server.connect(b.now).unwrap();
-        !b.send(id, &frame(&message)).1.is_empty()
-    };
-    assert_eq!((0..50).filter(|_| answered(&mut b)).count(), 10);
-    b.now += 1000;
-    assert_eq!((0..50).filter(|_| answered(&mut b)).count(), 2);
 }
 
 #[test]

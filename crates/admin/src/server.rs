@@ -3,9 +3,10 @@ use core::fmt::Write;
 use config::{Document, MAX_DOCUMENT, Role};
 use heapless::String;
 use store::Block;
+use tcp::Rank;
 
 use crate::message::{Health, Refusal, Reply, Request, Status};
-use crate::secure::{Channel, Listener};
+use crate::secure::{Channel, Listener, MESSAGE1};
 use crate::trial::Trial;
 use crate::{MAX_DATA, MAX_FRAME};
 
@@ -14,9 +15,6 @@ const HANDSHAKE_MS: u64 = 5_000;
 const IDLE_MS: u64 = 60_000;
 /// A new system resets itself after this long without `FlashConfirm`.
 const SYSTEM_TRIAL_MS: u64 = 600_000;
-/// Handshakes cost several milliseconds of CPU time each.
-const HANDSHAKE_BURST: u64 = 10;
-const HANDSHAKE_EVERY_MS: u64 = 500;
 /// Limits for the time a config runs without being confirmed, in seconds.
 const TRIAL_SECONDS: core::ops::RangeInclusive<u16> = 10..=600;
 
@@ -78,13 +76,12 @@ pub struct Server<L: Listener, const N: usize> {
     listener: L,
     sessions: [Option<Session<L::Channel>>; N],
     last_id: u32,
-    /// Moves forward with every handshake, and may not get far ahead of now.
-    handshakes_ms: u64,
     core: Core,
 }
 
 struct Session<C> {
     id: u32,
+    rank: Rank,
     peer: Option<Peer<C>>,
     deadline_ms: u64,
     frame: [u8; MAX_FRAME],
@@ -94,8 +91,6 @@ struct Session<C> {
 struct Peer<C> {
     channel: C,
     key: [u8; 32],
-    /// A request arrived, so this is not a replayed handshake.
-    proven: bool,
 }
 
 struct Core {
@@ -138,7 +133,6 @@ impl<L: Listener, const N: usize> Server<L, N> {
             listener,
             sessions: [const { None }; N],
             last_id: 0,
-            handshakes_ms: 0,
             core: Core {
                 upload: Upload::None,
                 document: [0; MAX_DOCUMENT],
@@ -152,29 +146,49 @@ impl<L: Listener, const N: usize> Server<L, N> {
 
     /// A client connected. Returns the number to use for it, or `None` to
     /// close the connection. Clients that have not proven who they are make
-    /// room for new ones.
+    /// room for new ones, and then those who may only read.
     pub fn connect(&mut self, now_ms: u64) -> Option<u32> {
-        let proven = |s: &Session<L::Channel>| s.peer.as_ref().is_some_and(|p| p.proven);
         let place = match self.sessions.iter().position(Option::is_none) {
             Some(free) => free,
             None => {
                 let sessions = self.sessions.iter().enumerate();
-                let unproven = sessions.filter_map(|(i, s)| Some((i, s.as_ref()?)));
-                let oldest = unproven
-                    .filter(|(_, s)| !proven(s))
-                    .min_by_key(|(_, s)| s.id);
-                oldest?.0
+                let sessions = sessions.filter_map(|(i, s)| Some((i, s.as_ref()?)));
+                let weak = sessions.filter(|(_, s)| s.rank < Rank::Essential);
+                weak.min_by_key(|(_, s)| (s.rank, s.deadline_ms))?.0
             }
         };
         self.last_id = self.last_id.checked_add(1)?;
         *self.sessions.get_mut(place)? = Some(Session {
             id: self.last_id,
+            rank: Rank::New,
             peer: None,
             deadline_ms: now_ms.saturating_add(HANDSHAKE_MS),
             frame: [0; MAX_FRAME],
             filled: 0,
         });
         Some(self.last_id)
+    }
+
+    /// What a connection is worth, or `None` if it is to be closed.
+    pub fn rank(&self, id: u32) -> Option<Rank> {
+        let session = self.sessions.iter().flatten().find(|s| s.id == id);
+        session.map(|s| s.rank)
+    }
+
+    /// Readers get half of the places. One more takes that of the reader who has
+    /// been silent for the longest time.
+    fn limit_readers(&mut self, newest: u32) {
+        let readers = || {
+            let sessions = self.sessions.iter().flatten();
+            sessions.filter(|s| s.rank == Rank::Useful)
+        };
+        if readers().count() > (N / 2).max(1)
+            && let Some(silent) = readers()
+                .filter(|s| s.id != newest)
+                .min_by_key(|s| s.deadline_ms)
+        {
+            self.disconnect(silent.id);
+        }
     }
 
     /// Whether to keep a connection open. Check it after `poll` and `connect`.
@@ -238,6 +252,7 @@ impl<L: Listener, const N: usize> Server<L, N> {
         if step.close {
             self.disconnect(id);
         }
+        self.limit_readers(id);
         step
     }
 
@@ -286,7 +301,11 @@ impl<L: Listener, const N: usize> Server<L, N> {
         let reply = if let Some(peer) = &mut session.peer {
             let message = peer.channel.open(frame)?;
             let role = router.role(&peer.key)?;
-            peer.proven = true;
+            // A request has arrived, so the handshake was no recording.
+            session.rank = match role {
+                Role::Read => Rank::Useful,
+                Role::Admin => Rank::Essential,
+            };
             session.deadline_ms = now_ms.saturating_add(IDLE_MS);
             let reply = match postcard::take_from_bytes::<Request>(message) {
                 Ok((request, [])) if request.role() > role => Reply::Refused(Refusal::Denied),
@@ -300,18 +319,14 @@ impl<L: Listener, const N: usize> Server<L, N> {
             let plain = postcard::to_slice(&reply, body).ok()?.len();
             peer.channel.seal(body, plain)?
         } else {
-            let before = self.handshakes_ms.max(now_ms);
-            let limit = now_ms.saturating_add(HANDSHAKE_BURST.saturating_mul(HANDSHAKE_EVERY_MS));
-            (before < limit).then_some(())?;
-            self.handshakes_ms = before.saturating_add(HANDSHAKE_EVERY_MS);
+            // Do not spend time on what cannot be one. There is only one attempt for
+            // each connection.
+            (frame.len() == MESSAGE1).then_some(())?;
             let router = core::cell::RefCell::new(router);
             let known = |key: &[u8; 32]| router.borrow_mut().role(key).is_some();
             let (channel, key, len) = self.listener.accept(frame, known, body)?;
-            session.peer = Some(Peer {
-                channel,
-                key,
-                proven: false,
-            });
+            session.peer = Some(Peer { channel, key });
+            session.rank = Rank::Answered;
             len
         };
         *length_out = u16::try_from(reply).ok()?.to_le_bytes();

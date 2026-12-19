@@ -322,7 +322,7 @@ Because routers report their own address, `hubd` does not read WireGuard's state
 3. Apply to the running system. The new config is held **in RAM only**; eMMC still holds the old one.
 4. A timer starts, 120 seconds by default.
 5. `omniactl` opens a **new** connection, checks that everything healthy in the baseline is healthy again, and sends a confirm. Only then is the config written to eMMC. The answer to the confirm is sent once the card has it; if the card fails, the old config is restored and the answer says so.
-6. If the apply fails, or no confirm arrives in time, the router restores the old config.
+6. If the apply fails, or no confirm arrives in time, the router restores the old config. The kernel makes sure of that: if the old config does not allow the WAN address that the ISP has assigned in the meantime, it gives up that address, and if nothing helps, it restarts.
 
 A crash or power cut during the trial also returns to the old config, because the new one was never stored. An existing connection cannot confirm, since it may survive a change that blocks new ones. An admin who expects a tunnel to stay down can override the health check explicitly.
 
@@ -383,7 +383,8 @@ Readable time for logs comes from SNTP through the hub tunnel. It is kept separa
 - **Authentication.** The config lists admin public keys, each with role `read` or `admin`. The client pins the router's key, recorded at first setup. Unknown keys get no reply.
 - **Listening.** LAN and the hub tunnel. Never WAN. The site tunnel is off by default, so that one compromised site does not expose the other's admin port.
 - **Messages.** Length-prefixed `postcard` with a protocol version and a fixed maximum size.
-- **Limits.** A small fixed number of sessions, idle timeouts and rate-limited handshakes.
+- **Limits.** Eight connections, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
+- **Floods.** New connections are limited for each address and each direction, since a handshake costs milliseconds. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub. A LAN host that sends tens of thousands of packets per second to the admin port does keep out others in the LAN.
 
 | Command | Role | Effect |
 |---|---|---|

@@ -22,6 +22,7 @@
 
 mod socket;
 
+use core::cmp::Reverse;
 use core::net::{Ipv4Addr, SocketAddrV4};
 pub use socket::MSS;
 use socket::Socket;
@@ -37,6 +38,10 @@ pub const MAX_PACKET: usize = HEADER_LEN + wire::tcp::HEADER_LEN + MSS;
 pub trait Io {
     /// Send an IPv4 packet. It may get lost.
     fn send(&mut self, packet: &[u8]);
+    /// Send one for a connection with this tag.
+    fn send_for(&mut self, _tag: u8, packet: &[u8]) {
+        self.send(packet);
+    }
     /// An unpredictable number.
     fn random(&mut self) -> u32;
 }
@@ -45,11 +50,26 @@ pub trait Io {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Id(u32);
 
+/// What a connection is worth to a [`Stack::ranked`]. The worthless ones make room
+/// first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Rank {
+    /// Nobody knows who that is. Also one that is about to end.
+    New,
+    /// It has said something that not everyone could, perhaps a recording.
+    Answered,
+    /// In use, but only kept while there is room.
+    Useful,
+    /// Never makes room.
+    Essential,
+}
+
 /// Up to `N` connections with buffers of `RX` and `TX` bytes each. It is
 /// large. One address can have half of the connections at most.
 pub struct Stack<const N: usize, const RX: usize, const TX: usize> {
     sockets: [Option<Socket<RX, TX>>; N],
     last_id: u32,
+    ranked: bool,
 }
 
 impl<const N: usize, const RX: usize, const TX: usize> Default for Stack<N, RX, TX> {
@@ -63,7 +83,34 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
         Self {
             sockets: [const { None }; N],
             last_id: 0,
+            ranked: false,
         }
+    }
+
+    /// One where a connection keeps its place only if [`Stack::set_rank`] says that
+    /// it is worth it. Those with the same tag come from the same direction. No
+    /// direction gets the last two places, and the one with the most connections
+    /// makes room first, and there the address with the most.
+    pub const fn ranked() -> Self {
+        let mut stack = Self::new();
+        stack.ranked = true;
+        stack
+    }
+
+    pub fn rank(&self, id: Id) -> Option<Rank> {
+        self.get(id).map(|s| s.rank)
+    }
+
+    /// Has no effect on a connection that is about to end.
+    pub fn set_rank(&mut self, id: Id, rank: Rank) {
+        if let Some(s) = self.get_mut(id).filter(|s| !s.is_closing()) {
+            s.rank = rank;
+        }
+    }
+
+    /// Whether [`Stack::close`] was called.
+    pub fn is_closing(&self, id: Id) -> bool {
+        self.get(id).is_some_and(Socket::is_closing)
     }
 
     fn get(&self, id: Id) -> Option<&Socket<RX, TX>> {
@@ -174,27 +221,22 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
         Some(self.last_id)
     }
 
+    /// The sender of a packet that `receive` would take for a new connection.
+    pub fn wants_to_connect(&self, packet: &[u8]) -> Option<SocketAddrV4> {
+        let (local, remote, tcp) = parse(packet)?;
+        let known = self.sockets.iter().flatten();
+        let known = known.into_iter().any(|s| s.is_between(local, remote));
+        (begins(&tcp) && !known).then_some(remote)
+    }
+
     /// Handles an IPv4 packet with a TCP segment. New connections are accepted
     /// if there is a tag for them, else they are refused.
     pub fn receive(&mut self, now_ms: u64, packet: &[u8], accept: Option<u8>, io: &mut impl Io) {
-        let Some(ip) = Ipv4::parse(packet).filter(|ip| !ip.is_fragment()) else {
+        let Some((local, remote, tcp)) = parse(packet) else {
             return;
         };
-        let Some(tcp) = Tcp::parse(ip.payload()) else {
-            return;
-        };
-        if ip.proto() != proto::TCP || transport(ip.src(), ip.dst(), proto::TCP, ip.payload()) != 0
-        {
-            return;
-        }
-        let local = SocketAddrV4::new(ip.dst(), tcp.dst_port());
-        let remote = SocketAddrV4::new(ip.src(), tcp.src_port());
         let ours = |s: &&mut Option<Socket<RX, TX>>| {
-            s.as_ref().is_some_and(|s| {
-                s.remote == remote
-                    && s.local.port() == local.port()
-                    && (s.local.ip() == local.ip() || s.local.ip().is_unspecified())
-            })
+            s.as_ref().is_some_and(|s| s.is_between(local, remote))
         };
         if let Some(slot) = self.sockets.iter_mut().find(ours) {
             if let Some(s) = slot
@@ -204,12 +246,17 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
             }
             return;
         }
-        let new = tcp.flags() & (flags::SYN | flags::ACK | flags::RST) == flags::SYN;
-        if let Some(tag) = accept.filter(|_| new)
-            && let Some(place) = self.place_for(*remote.ip())
+        if let Some(tag) = accept.filter(|_| begins(&tcp))
+            && let Some(place) = match self.ranked {
+                true => self.ranked_place_for(*remote.ip(), tag),
+                false => self.place_for(*remote.ip()),
+            }
             && let Some(id) = self.next_id()
             && let Some(slot) = self.sockets.get_mut(place)
         {
+            if let Some(old) = slot.take().filter(|_| self.ranked) {
+                old.reset(io);
+            }
             let mut socket = Socket::accept(id, now_ms, local, remote, &tcp, io.random());
             socket.tag = tag;
             socket.transmit(now_ms, io);
@@ -236,6 +283,44 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
         })
     }
 
+    /// The same for [`Stack::ranked`].
+    fn ranked_place_for(&self, remote: Ipv4Addr, tag: u8) -> Option<usize> {
+        let all = || self.sockets.iter().enumerate();
+        let sockets = || all().filter_map(|(i, s)| Some((i, s.as_ref()?)));
+        // Both include the new connection.
+        let from = |t: u8| {
+            let others = sockets().filter(|(_, s)| s.tag == t).count();
+            others.saturating_add((t == tag).into())
+        };
+        let same = |s: &Socket<RX, TX>, ip, t| *s.remote.ip() == ip && s.tag == t;
+        let at = |ip: Ipv4Addr, t: u8| {
+            let others = sockets().filter(|(_, s)| same(s, ip, t)).count();
+            others.saturating_add((ip == remote && t == tag).into())
+        };
+        let full = from(tag) > N.saturating_sub(2);
+        let greedy = at(remote, tag) > N.div_ceil(2);
+        if !full
+            && !greedy
+            && let Some((free, _)) = all().find(|(_, s)| s.is_none())
+        {
+            return Some(free);
+        }
+        let weak = sockets().filter(|(_, s)| {
+            s.rank < Rank::Essential && (!full || s.tag == tag) && (!greedy || same(s, remote, tag))
+        });
+        let place = weak.min_by_key(|(_, s)| {
+            (
+                s.rank >= Rank::Useful,
+                Reverse(from(s.tag)),
+                s.rank,
+                Reverse(at(*s.remote.ip(), s.tag)),
+                !s.is_half_open(),
+                s.id,
+            )
+        });
+        place.map(|(i, _)| i)
+    }
+
     /// When `poll` has something to do.
     pub fn deadline(&self) -> Option<u64> {
         self.sockets
@@ -257,6 +342,20 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
             }
         }
     }
+}
+
+/// Our end, the other one, and the segment, if it is undamaged.
+fn parse(packet: &[u8]) -> Option<(SocketAddrV4, SocketAddrV4, Tcp<'_>)> {
+    let ip = Ipv4::parse(packet).filter(|ip| !ip.is_fragment() && ip.proto() == proto::TCP)?;
+    let tcp = Tcp::parse(ip.payload())?;
+    (transport(ip.src(), ip.dst(), proto::TCP, ip.payload()) == 0).then_some(())?;
+    let local = SocketAddrV4::new(ip.dst(), tcp.dst_port());
+    let remote = SocketAddrV4::new(ip.src(), tcp.src_port());
+    Some((local, remote, tcp))
+}
+
+fn begins(tcp: &Tcp) -> bool {
+    tcp.flags() & (flags::SYN | flags::ACK | flags::RST) == flags::SYN
 }
 
 fn refuse(packet: &[u8], io: &mut impl Io) {

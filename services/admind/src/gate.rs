@@ -351,6 +351,7 @@ impl Router for Gate {
     }
 
     fn restore(&mut self) {
+        // The kernel sees to it that this works, if need be with a restart.
         let _ = abi::change_config(ConfigChange::Restore, 0);
         let _ = self.load();
     }
