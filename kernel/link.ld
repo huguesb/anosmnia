@@ -1,23 +1,50 @@
+/* The kernel is linked at 0x80000000 and up, and loaded __phys_offset lower.
+   Parts with different access rights start on page boundaries; mem.rs maps them. */
 ENTRY(_start)
 SECTIONS
 {
-    . = LOAD_ADDR;
-    .text : { KEEP(*(.text.boot)) *(.text .text.*) }
-    .rodata : ALIGN(16) { *(.rodata .rodata.*) }
-    .ARM.exidx : { *(.ARM.exidx .ARM.exidx.*) }
-    .data : ALIGN(16) { *(.data .data.*) . = ALIGN(4); }
-    __image_size = . - LOAD_ADDR;
+    . = LOAD_ADDR + __phys_offset;
+    __text_start = .;
+    .text : AT(ADDR(.text) - __phys_offset) {
+        KEEP(*(.text.boot))
+        *(.text .text.*)
+        . = ALIGN(4096);
+    }
+    __rodata_start = .;
+    .rodata : AT(ADDR(.rodata) - __phys_offset) {
+        *(.rodata .rodata.*)
+        . = ALIGN(4096);
+    }
+    __data_start = .;
+    .data : AT(ADDR(.data) - __phys_offset) { *(.data .data.*) . = ALIGN(16); }
+    __image_size = . - __text_start;
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
         *(.bss .bss.* COMMON)
-        . = ALIGN(4);
-        __bss_end = .;
+        . = ALIGN(4096);
+        __noinit_start = .;
     }
-    .stack (NOLOAD) : ALIGN(16) {
-        . += 0x4000;
-        __exc_stack_top = .;
-        . += 0x10000;
-        __stack_top = .;
+    /* Not zeroed at boot: process memory and packet buffers. */
+    .noinit (NOLOAD) : { *(.noinit .noinit.*) . = ALIGN(4096); }
+    /* Each stack grows down towards an unmapped page. */
+    .stacks (NOLOAD) : {
+        . += 0x1000;
+        __stacks_start = .;
+        . += 0x8000; __stack0_top = .;
+        . += 0x1000;
+        . += 0x8000; __stack1_top = .;
+        . += 0x1000;
+        . += 0x2000; __exc0_top = .;
+        . += 0x1000;
+        . += 0x2000; __exc1_top = .;
     }
-    /DISCARD/ : { *(.ARM.extab .ARM.extab.*) }
+    /* Page tables: written during boot, read-only afterwards. */
+    .tables (NOLOAD) : ALIGN(16384) {
+        __tables_start = .;
+        *(.tables .tables.*)
+        . = ALIGN(4096);
+        __tables_end = .;
+    }
+    __kernel_end = .;
+    /DISCARD/ : { *(.ARM.exidx .ARM.exidx.* .ARM.extab .ARM.extab.*) }
 }

@@ -1,37 +1,129 @@
 //! QEMU `virt` machine with a Cortex-A15.
-use super::{read, write};
+
+use arch_armv7::gic::Gic;
+use arch_armv7::{read, write};
 use core::arch::asm;
+
+pub use super::virtio::NetDevice;
 
 pub const NAME: &str = "virt";
 
+const GIC_DIST: usize = 0x0800_0000;
+const GIC_CPU: usize = 0x0801_0000;
 const UART0: usize = 0x0900_0000; // PL011
-const UART_FR: usize = UART0 + 0x18;
-const FR_TXFF: u32 = 1 << 5;
+const VIRTIO: usize = 0x0a00_0000;
+const VIRTIO_STRIDE: usize = 0x200;
+const VIRTIO_SLOTS: usize = 32;
+const VIRTIO_IRQ: u32 = 32 + 16;
+
+pub const DEVICES: &[(usize, usize)] = &[
+    (GIC_DIST, 0x1000),
+    (GIC_CPU, 0x1000),
+    (UART0, 0x1000),
+    (VIRTIO, VIRTIO_SLOTS * VIRTIO_STRIDE),
+];
+
+// SAFETY: where the machine has its GICv2; mapped as part of DEVICES.
+pub static GIC: Gic = unsafe { Gic::new(GIC_DIST, GIC_CPU) };
+
+/// The virtual timer.
+pub const TIMER_IRQ: u32 = 27;
 
 pub fn init() {}
 
-pub fn putc(c: u8) {
-    // SAFETY: PL011 registers.
-    unsafe {
-        while read(UART_FR) & FR_TXFF != 0 {}
-        write(UART0, u32::from(c));
-    }
+pub fn init_caches() {}
+
+fn timer_khz() -> u32 {
+    let hz: u32;
+    // SAFETY: read of the architected timer frequency.
+    unsafe { asm!("mrc p15, 0, {}, c14, c0, 0", out(reg) hz, options(nomem, nostack)) };
+    (hz / 1000).max(1)
 }
 
-pub fn uptime_ms() -> u64 {
-    let (hz, lo, hi): (u32, u32, u32);
-    // SAFETY: reads of the architected timer frequency and virtual counter.
+pub fn now_us() -> u64 {
+    let (lo, hi): (u32, u32);
+    // SAFETY: read of the virtual counter.
     unsafe {
-        asm!("mrc p15, 0, {}, c14, c0, 0", out(reg) hz, options(nomem, nostack));
         asm!("isb", "mrrc p15, 1, {}, {}, c14", out(reg) lo, out(reg) hi, options(nomem, nostack));
     }
-    (u64::from(hi) << 32 | u64::from(lo)) / u64::from((hz / 1000).max(1))
+    (u64::from(hi) << 32 | u64::from(lo)) * 1000 / u64::from(timer_khz())
 }
 
-/// Power the machine off.
-pub fn finish() -> ! {
-    // SAFETY: PSCI SYSTEM_OFF; does not return.
+/// Interrupt this core once, in `us` microseconds or somewhat earlier.
+pub fn timer_start(us: u64) {
+    let ticks = us.min(1_000_000) as u32 * (timer_khz() / 100) / 10;
+    // SAFETY: virtual timer value and control: enabled, not masked.
     unsafe {
-        asm!(".arch_extension virt", "hvc #0", in("r0") 0x8400_0008u32, options(noreturn));
+        asm!("mcr p15, 0, {}, c14, c3, 0", "mcr p15, 0, {}, c14, c3, 1", "isb",
+             in(reg) ticks.max(1), in(reg) 1, options(nomem, nostack));
     }
+}
+
+pub fn timer_stop() {
+    // SAFETY: virtual timer control.
+    unsafe { asm!("mcr p15, 0, {}, c14, c3, 1", "isb", in(reg) 0, options(nomem, nostack)) }
+}
+
+pub fn uart_write(bytes: &[u8]) -> usize {
+    const FLAGS: usize = UART0 + 0x18;
+    const TX_FULL: u32 = 1 << 5;
+    for (i, &b) in bytes.iter().enumerate() {
+        // SAFETY: PL011 registers.
+        unsafe {
+            if read(FLAGS) & TX_FULL != 0 {
+                return i;
+            }
+            write(UART0, u32::from(b));
+        }
+    }
+    bytes.len()
+}
+
+#[cfg(feature = "dev")]
+pub fn uart_read() -> Option<u8> {
+    const RX_EMPTY: u32 = 1 << 4;
+    // SAFETY: PL011 registers.
+    unsafe { (read(UART0 + 0x18) & RX_EMPTY == 0).then(|| read(UART0) as u8) }
+}
+
+/// This machine has no watchdog.
+pub fn watchdog_service() {}
+
+/// Call the firmware (PSCI).
+fn firmware(function: u32, a: [usize; 3]) {
+    // SAFETY: standard calls that do not touch this kernel's memory.
+    unsafe {
+        asm!(".arch_extension virt", "hvc #0",
+             inout("r0") function => _, inout("r1") a[0] => _,
+             inout("r2") a[1] => _, inout("r3") a[2] => _, options(nostack));
+    }
+}
+
+pub fn reset() -> ! {
+    firmware(0x8400_0009, [0; 3]);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+/// # Safety
+/// Must be called once, when everything the second core uses is ready.
+pub unsafe fn start_second_core() {
+    firmware(0x8400_0003, [1, super::second_core_entry(), 0]);
+}
+
+/// Set up the network device of the `index`th `-device` option of QEMU.
+///
+/// # Safety
+/// Must be called at most once per device.
+pub unsafe fn net_device(index: usize) -> Option<(NetDevice, u32)> {
+    // QEMU fills the slots from the last to the first.
+    let slot = (0..VIRTIO_SLOTS)
+        .rev()
+        // SAFETY: all slots are mapped, and exist even if empty.
+        .filter(|slot| unsafe { NetDevice::is_present(VIRTIO + slot * VIRTIO_STRIDE) })
+        .nth(index)?;
+    // SAFETY: as above, and called once per device.
+    let device = unsafe { NetDevice::new(VIRTIO + slot * VIRTIO_STRIDE, index)? };
+    Some((device, VIRTIO_IRQ + slot as u32))
 }

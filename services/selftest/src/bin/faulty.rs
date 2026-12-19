@@ -1,0 +1,97 @@
+//! Misbehaves in the way selected by its argument.
+#![no_std]
+#![no_main]
+
+use abi::{Env, Port};
+use core::arch::asm;
+use core::hint::black_box;
+
+abi::entry!(main);
+
+static CONSTANT: u32 = 7;
+static mut CODE: u32 = 0xe12f_ff1e; // bx lr
+
+/// Write to an address that Rust would not let us write to.
+fn poke(addr: usize) {
+    // SAFETY: none. The point is that the hardware stops it.
+    unsafe { asm!("str {0}, [{0}]", in(reg) addr) }
+}
+
+fn peek(addr: usize) -> u32 {
+    let v;
+    // SAFETY: none, as above.
+    unsafe { asm!("ldr {}, [{}]", out(reg) v, in(reg) addr) }
+    v
+}
+
+fn jump(addr: usize) {
+    // SAFETY: none, as above.
+    unsafe { asm!("blx {}", in(reg) addr, out("lr") _) }
+}
+
+fn syscall(number: u32, args: [u32; 3]) {
+    // SAFETY: none, as above.
+    unsafe {
+        asm!("svc #0", in("r12") number, inout("r0") args[0] => _,
+             inout("r1") args[1] => _, in("r2") args[2]);
+    }
+}
+
+#[allow(unconditional_recursion)]
+fn recurse(n: u32) -> u32 {
+    let frame = black_box([n; 64]);
+    recurse(n + 1) + frame[0]
+}
+
+fn main(env: Env) -> ! {
+    // Let the first failure happen after everyone has started.
+    abi::sleep_ms(50);
+    match env.arg {
+        0 => panic!("deliberate panic"),
+        1 => loop {
+            core::hint::spin_loop();
+        },
+        2 => drop(black_box(peek(0))),
+        3 => poke(main as *const () as usize),
+        4 => jump(&raw const CODE as usize),
+        5 => drop(black_box(recurse(0))),
+        6 => {
+            // Use up the whole heap, then one byte more.
+            env.heap.fill(0x55);
+            poke(env.heap.as_ptr_range().end as usize);
+        }
+        7 => {
+            // Nobody empties this queue, and nothing here ever waits.
+            let mut refused = 0u32;
+            loop {
+                if abi::send(Port(0), &[0; 64]).is_err() {
+                    refused = refused.wrapping_add(1);
+                }
+                black_box(refused);
+            }
+        }
+        8 => syscall(abi::sys::REBOOT, [0; 3]),
+        9 => syscall(999, [0; 3]),
+        10 => drop(abi::send(Port(1), b"not my port")),
+        11 => syscall(abi::sys::LOG, [0x8000_0000, 16, 0]),
+        // Have the kernel write to our own read-only text.
+        12 => syscall(abi::sys::RECV, [0, main as *const () as u32, 4]),
+        13 => poke(0x8002_0000), // kernel memory
+        // SAFETY: none, as above.
+        14 => unsafe { asm!(".fpu neon", "vmov.i32 q0, #0") },
+        // SAFETY: none, as above.
+        15 => unsafe { asm!("mcr p15, 0, {}, c3, c0, 0", in(reg) !0u32) },
+        16 => abi::exit("finished"),
+        17 => loop {
+            abi::log!("noise noise noise noise noise noise noise noise noise noise");
+            abi::wait(0, 0);
+        },
+        18 => poke(&raw const CONSTANT as usize),
+        // Keep calling the kernel without ever using up a time slice.
+        19 => loop {
+            abi::wait(0, 0);
+        },
+        n => panic!("unknown mode {n}"),
+    }
+    panic!("mode {} was not stopped", env.arg)
+}

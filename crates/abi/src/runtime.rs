@@ -1,0 +1,227 @@
+//! The user-mode side: start-up, panics and system call wrappers.
+
+use crate::{Error, MAX_LOG, sys};
+use core::arch::{asm, global_asm};
+use core::fmt::{self, Write};
+
+// The kernel enters here with the stack pointer set, r0 = heap start,
+// r1 = heap length and r2 = the argument from the service table.
+global_asm!(
+    ".section .text._start, \"ax\"",
+    ".arm",
+    ".global _start",
+    "_start: bl __service_main",
+    "udf #0",
+);
+
+/// What a service is given when it starts.
+pub struct Env {
+    /// The memory budget left over after static data. Zeroed at every start.
+    pub heap: &'static mut [u8],
+    /// The argument from the kernel's service table.
+    pub arg: u32,
+}
+
+impl Env {
+    /// Used by [`entry!`](crate::entry).
+    ///
+    /// # Safety
+    /// Must be called once, with the values the kernel passed at entry.
+    #[doc(hidden)]
+    pub unsafe fn from_kernel(heap: *mut u8, len: usize, arg: u32) -> Self {
+        // SAFETY: the kernel passes the unused part of this process's own,
+        // zeroed memory, and nothing else refers to it.
+        let heap = unsafe { core::slice::from_raw_parts_mut(heap, len) };
+        Self { heap, arg }
+    }
+}
+
+/// Declare the service's main function, of type `fn(Env) -> !`.
+#[macro_export]
+macro_rules! entry {
+    ($main:path) => {
+        #[unsafe(no_mangle)]
+        extern "C" fn __service_main(heap: *mut u8, len: usize, arg: u32) -> ! {
+            let main: fn($crate::Env) -> ! = $main;
+            // SAFETY: called once by `_start` with the kernel's values.
+            main(unsafe { $crate::Env::from_kernel(heap, len, arg) })
+        }
+    };
+}
+
+/// # Safety
+/// Pointers among the arguments must be valid for what the call does with them.
+#[inline(always)]
+unsafe fn call(number: u32, a: [u32; 4]) -> (u32, u32) {
+    let (r0, r1);
+    // SAFETY: the kernel only changes r0, r1 and memory the caller passed.
+    unsafe {
+        asm!(
+            "svc #0",
+            in("r12") number,
+            inlateout("r0") a[0] => r0,
+            inlateout("r1") a[1] => r1,
+            in("r2") a[2],
+            in("r3") a[3],
+            options(nostack, preserves_flags),
+        );
+    }
+    (r0, r1)
+}
+
+fn result(r0: u32) -> Result<usize, Error> {
+    match r0 as i32 {
+        -1 => Err(Error::Full),
+        -2 => Err(Error::Empty),
+        -3 => Err(Error::TooLong),
+        _ => Ok(r0 as usize),
+    }
+}
+
+/// A queue end this service owns. The number is the position in the port list
+/// of its entry in the kernel's service table, which also fixes the direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Port(pub u8);
+
+impl Port {
+    /// The bit for this port in the masks of [`wait`].
+    pub const fn mask(self) -> u32 {
+        1 << self.0
+    }
+}
+
+/// Microseconds since boot. Never goes back.
+pub fn now_us() -> u64 {
+    // SAFETY: no pointers involved.
+    let (lo, hi) = unsafe { call(sys::NOW, [0; 4]) };
+    u64::from(hi) << 32 | u64::from(lo)
+}
+
+/// Milliseconds since boot. Never goes back.
+pub fn now_ms() -> u64 {
+    now_us() / 1000
+}
+
+/// Sleep until one of the ports in `mask` is ready or the time `deadline_ms` is
+/// reached. `None` waits without limit; a deadline in the past only yields the
+/// CPU. Returns the ready ports, or 0 when the deadline passed first.
+///
+/// A receiving port is ready when it holds a message, a sending one when it has
+/// a free slot.
+pub fn wait(mask: u32, deadline_ms: impl Into<Option<u64>>) -> u32 {
+    let us = deadline_ms
+        .into()
+        .map_or(u64::MAX, |ms: u64| ms.saturating_mul(1000));
+    // SAFETY: no pointers involved.
+    unsafe { call(sys::WAIT, [mask, 0, us as u32, (us >> 32) as u32]) }.0
+}
+
+/// Sleep for a time, ignoring all ports.
+pub fn sleep_ms(ms: u64) {
+    wait(0, now_ms().saturating_add(ms));
+}
+
+/// Put a copy of `message` into a queue. Never blocks.
+pub fn send(port: Port, message: &[u8]) -> Result<(), Error> {
+    let args = [
+        u32::from(port.0),
+        message.as_ptr() as u32,
+        message.len() as u32,
+        0,
+    ];
+    // SAFETY: the kernel only reads the message.
+    result(unsafe { call(sys::SEND, args) }.0).map(|_| ())
+}
+
+/// Take the oldest message out of a queue. Never blocks. Returns the part of
+/// `buffer` that was filled.
+pub fn recv(port: Port, buffer: &mut [u8]) -> Result<&mut [u8], Error> {
+    let args = [
+        u32::from(port.0),
+        buffer.as_mut_ptr() as u32,
+        buffer.len() as u32,
+        0,
+    ];
+    // SAFETY: the kernel writes at most `buffer.len()` bytes into `buffer`.
+    let len = result(unsafe { call(sys::RECV, args) }.0)?;
+    Ok(&mut buffer[..len])
+}
+
+/// Stop this service and report `reason`. The kernel starts it again later.
+pub fn exit(reason: &str) -> ! {
+    // SAFETY: the kernel only reads the text, and does not return.
+    unsafe {
+        call(
+            sys::EXIT,
+            [reason.as_ptr() as u32, reason.len() as u32, 0, 0],
+        )
+    };
+    unreachable!()
+}
+
+/// Restart the router. Only for services with that permission.
+pub fn reboot() -> ! {
+    // SAFETY: no pointers involved.
+    unsafe { call(sys::REBOOT, [0; 4]) };
+    unreachable!()
+}
+
+/// Text formatted on the stack; what does not fit is cut off.
+struct Line {
+    buf: [u8; MAX_LOG],
+    len: usize,
+}
+
+impl Line {
+    fn new(args: fmt::Arguments) -> Self {
+        let mut line = Self {
+            buf: [0; MAX_LOG],
+            len: 0,
+        };
+        let _ = line.write_fmt(args);
+        line
+    }
+
+    fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Write for Line {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        let room = &mut self.buf[self.len..];
+        let n = s.len().min(room.len());
+        room[..n].copy_from_slice(&s.as_bytes()[..n]);
+        self.len += n;
+        Ok(())
+    }
+}
+
+/// Used by [`log!`](crate::log).
+#[doc(hidden)]
+pub fn log_args(args: fmt::Arguments) {
+    let line = Line::new(args);
+    // SAFETY: the kernel only reads the text.
+    unsafe { call(sys::LOG, [line.buf.as_ptr() as u32, line.len as u32, 0, 0]) };
+}
+
+/// Write one line to the kernel log, prefixed with the time and the service's
+/// name. Each service may log about 1 KiB per second, with bursts of 4 KiB;
+/// lines beyond that are dropped and counted.
+#[macro_export]
+macro_rules! log {
+    ($($arg:tt)*) => { $crate::log_args(format_args!($($arg)*)) };
+}
+
+#[panic_handler]
+fn panic(info: &core::panic::PanicInfo) -> ! {
+    let line = Line::new(format_args!("{info}"));
+    // SAFETY: the kernel only reads the text, and does not return.
+    unsafe {
+        call(
+            sys::EXIT,
+            [line.as_bytes().as_ptr() as u32, line.len as u32, 0, 0],
+        )
+    };
+    loop {}
+}

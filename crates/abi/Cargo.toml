@@ -1,0 +1,12 @@
+[package]
+name = "abi"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# Everything a service needs at run time: entry point, panic handler, system
+# call wrappers. The kernel uses this crate without it.
+runtime = []
+
+[lints]
+workspace = true

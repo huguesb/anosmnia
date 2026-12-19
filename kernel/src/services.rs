@@ -1,0 +1,179 @@
+//! What each service is and what it may do. All of it is fixed at build time and
+//! checked by the compiler.
+
+use crate::queue;
+
+#[cfg(not(feature = "selftest"))]
+#[path = "table.rs"]
+mod table;
+#[cfg(feature = "selftest")]
+#[path = "table_selftest.rs"]
+mod table;
+
+pub use table::{QUEUES, SERVICES};
+
+pub struct Service {
+    pub name: &'static str,
+    /// The linked program; see `service_image!`.
+    pub image: &'static [u8],
+    /// Handed to the program at start.
+    pub arg: u32,
+    /// Bytes for static data and heap, in whole pages.
+    pub ram: usize,
+    /// Bytes of stack, in whole pages.
+    pub stack: usize,
+    /// CPU time per 100 ms that is always available, in microseconds.
+    pub cpu_us: u32,
+    /// Whether it may restart the router.
+    pub reboot: bool,
+    /// Queue ends it may use. It refers to them by position in this list.
+    pub ports: &'static [Port],
+}
+
+/// One end of a queue, by its index in `QUEUES`.
+#[derive(Clone, Copy)]
+pub enum Port {
+    Send(usize),
+    Recv(usize),
+}
+
+pub struct QueueSpec {
+    pub slots: usize,
+    /// Largest message in bytes.
+    pub size: usize,
+    /// Set if one end is a network device instead of a service.
+    pub net: Option<Net>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Net {
+    /// Receives the frames from device `dev` that match the filter.
+    From { dev: usize, filter: Filter },
+    /// Frames put in here are transmitted by device `dev`.
+    To { dev: usize },
+}
+
+/// Selects the frames a service gets to see.
+#[derive(Clone, Copy)]
+#[allow(dead_code)] // each table uses some of them
+pub enum Filter {
+    /// Frames of this Ethernet type.
+    EtherType(u16),
+    /// Unfragmented IPv4 UDP packets to this port.
+    UdpPort(u16),
+}
+
+impl Filter {
+    pub fn matches(self, frame: &[u8]) -> bool {
+        let be16 = |at: usize| Some(u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]));
+        match self {
+            Filter::EtherType(t) => be16(12) == Some(t),
+            Filter::UdpPort(port) => {
+                const IP: usize = 14;
+                let Some(&version) = frame.get(IP) else {
+                    return false;
+                };
+                be16(12) == Some(0x0800)
+                    && version >> 4 == 4
+                    && frame.get(IP + 9) == Some(&17)
+                    && be16(IP + 6).is_some_and(|f| f & 0x3fff == 0)
+                    && be16(IP + usize::from(version & 0xf) * 4 + 2) == Some(port)
+            }
+        }
+    }
+}
+
+/// The program `$name` as built by tools/build, page aligned and padded.
+macro_rules! service_image {
+    ($name:literal) => {{
+        #[repr(C, align(4096))]
+        struct Aligned<T: ?Sized>(T);
+        static IMAGE: &Aligned<[u8]> = &Aligned(*include_bytes!(concat!(
+            env!("SERVICE_DIR"),
+            "/",
+            $name,
+            ".bin"
+        )));
+        &IMAGE.0
+    }};
+}
+pub(crate) use service_image;
+
+/// Memory of all processes together.
+pub const RAM: usize = {
+    let (mut sum, mut i) = (0, 0);
+    while i < SERVICES.len() {
+        sum += SERVICES[i].ram + SERVICES[i].stack;
+        i += 1;
+    }
+    sum
+};
+
+/// Second-level page tables needed by all processes together: for each, the
+/// memory in whole MiB, plus one for each place that can straddle a boundary.
+pub const TABLES: usize = {
+    let (mut sum, mut i) = (0, 0);
+    while i < SERVICES.len() {
+        sum += (SERVICES[i].ram >> 20) + (SERVICES[i].stack >> 20) + 5;
+        i += 1;
+    }
+    sum
+};
+
+/// Memory of all queues together.
+pub const QUEUE_STORAGE: usize = {
+    let (mut sum, mut i) = (0, 0);
+    while i < QUEUES.len() {
+        sum += queue::storage(QUEUES[i].slots, QUEUES[i].size);
+        i += 1;
+    }
+    sum
+};
+
+const _: () = check();
+
+const fn check() {
+    let mut cpu = 0;
+    let mut i = 0;
+    while i < SERVICES.len() {
+        let s = &SERVICES[i];
+        assert!(s.ram > 0 && s.ram.is_multiple_of(4096), "ram: whole pages");
+        assert!(
+            s.stack > 0 && s.stack.is_multiple_of(4096),
+            "stack: whole pages"
+        );
+        assert!(s.ports.len() <= 32, "too many ports");
+        cpu += s.cpu_us;
+        i += 1;
+    }
+    // Leaves time for the kernel's own work, so every budget can be honoured.
+    assert!(cpu <= 90_000, "CPU budgets exceed 90%");
+
+    let mut q = 0;
+    while q < QUEUES.len() {
+        let (mut senders, mut receivers) = match QUEUES[q].net {
+            Some(Net::From { .. }) => (1, 0),
+            Some(Net::To { .. }) => (0, 1),
+            None => (0, 0),
+        };
+        let mut i = 0;
+        while i < SERVICES.len() {
+            let mut p = 0;
+            while p < SERVICES[i].ports.len() {
+                match SERVICES[i].ports[p] {
+                    Port::Send(n) if n == q => senders += 1,
+                    Port::Recv(n) if n == q => receivers += 1,
+                    Port::Send(n) | Port::Recv(n) => assert!(n < QUEUES.len(), "no such queue"),
+                }
+                p += 1;
+            }
+            i += 1;
+        }
+        assert!(QUEUES[q].slots > 0, "empty queue");
+        assert!(
+            senders == 1 && receivers == 1,
+            "a queue has one sender and one receiver"
+        );
+        q += 1;
+    }
+}

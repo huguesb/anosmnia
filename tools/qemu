@@ -1,7 +1,16 @@
 #!/usr/bin/env bash
-# Build and boot the kernel in QEMU.
+# Build and boot the kernel in QEMU: tools/qemu [selftest] [QEMU options]
+# For network devices, add for example:
+#   -netdev user,id=n0 -device virtio-net-device,netdev=n0
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
-tools/build virt
-exec qemu-system-arm -M virt -cpu cortex-a15 -m 256M -nographic -no-reboot \
-  -kernel target/kernel-virt.bin "$@"
+name=kernel-virt
+if [ "${1:-}" = selftest ]; then
+  name+=-selftest
+  shift
+  tools/build virt selftest
+else
+  tools/build virt
+fi
+exec qemu-system-arm -M virt -cpu cortex-a15 -smp 2 -m 256M -nographic -no-reboot \
+  -global virtio-mmio.force-legacy=false -kernel "target/$name.bin" "$@"

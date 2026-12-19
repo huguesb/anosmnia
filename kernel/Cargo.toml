@@ -7,9 +7,17 @@ edition.workspace = true
 # Exactly one platform must be selected.
 omnia = []
 virt = []
+# Restart the machine when the line "reboot" arrives on the console, as
+# tools/hwboot expects. Not for production.
+dev = []
+# Replace the services with the isolation test set; see tools/test-kernel.
+selftest = []
 
 [dependencies]
+abi = { path = "../crates/abi" }
+arch-armv7 = { path = "../crates/arch-armv7" }
 fdt = { path = "../crates/fdt" }
+hal = { path = "../crates/hal" }
 
 [lints]
 workspace = true

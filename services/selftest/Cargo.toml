@@ -1,0 +1,26 @@
+[package]
+name = "selftest"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ticker"
+test = false
+bench = false
+
+[[bin]]
+name = "echo"
+test = false
+bench = false
+
+[[bin]]
+name = "faulty"
+test = false
+bench = false

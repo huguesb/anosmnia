@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "abi"
+version = "0.1.0"
+
+[[package]]
 name = "admin"
 version = "0.1.0"
 dependencies = [
@@ -76,6 +80,10 @@ dependencies = [
  "once_cell_polyfill",
  "windows-sys",
 ]
+
+[[package]]
+name = "arch-armv7"
+version = "0.1.0"
 
 [[package]]
 name = "atomic-polyfill"
@@ -407,6 +415,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hal"
+version = "0.1.0"
+
+[[package]]
 name = "hash32"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -519,7 +531,10 @@ checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 name = "kernel"
 version = "0.1.0"
 dependencies = [
+ "abi",
+ "arch-armv7",
  "fdt",
+ "hal",
 ]
 
 [[package]]
@@ -693,6 +708,13 @@ name = "scopeguard"
 version = "1.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
+
+[[package]]
+name = "selftest"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
 
 [[package]]
 name = "semver"

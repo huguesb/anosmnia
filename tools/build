@@ -1,11 +1,41 @@
 #!/usr/bin/env bash
-# Build the kernel for one platform: tools/build omnia|virt
-# Produces target/kernel-<platform>.{elf,bin}
+# Build the services and the kernel for one platform:
+#   tools/build omnia|virt [selftest]
+# RELEASE=1 leaves out development aids (restart on console input).
+# Produces target/kernel-<platform>[-selftest].{elf,bin}
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
-p="${1:?usage: tools/build omnia|virt}"
-cargo build --release -p kernel --target armv7a-none-eabi --features "$p"
-cp target/armv7a-none-eabi/release/kernel "target/kernel-$p.elf"
+usage="usage: tools/build omnia|virt [selftest]"
+p="${1:?$usage}"
+target=armv7a-none-eabi
+features="$p"
+[ -n "${RELEASE:-}" ] || features+=",dev"
+name="kernel-$p"
+packages=(selftest) # add the packages of real services here
+case "${2:-}" in
+  "") ;;
+  selftest) features+=",selftest"; name+=-selftest ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
+
 host=$(rustc -vV | sed -n 's/^host: //p')
-"$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy" -O binary "target/kernel-$p.elf" "target/kernel-$p.bin"
-stat -c '%n %s bytes' "target/kernel-$p.bin"
+objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
+
+# Each service becomes a flat file, which the kernel's service table includes.
+export SERVICE_DIR="$PWD/target/services"
+mkdir -p "$SERVICE_DIR"
+for package in "${packages[@]}"; do
+  cargo build --release -p "$package" --target "$target"
+  # A package has one program (src/main.rs) or several (src/bin/NAME.rs).
+  for source in "services/$package"/src/{main,bin/*}.rs; do
+    [ -f "$source" ] || continue
+    bin=$(basename "$source" .rs)
+    [ "$bin" != main ] || bin=$package
+    "$objcopy" -O binary "target/$target/release/$bin" "$SERVICE_DIR/$bin.bin"
+  done
+done
+
+cargo build --release -p kernel --target "$target" --features "$features"
+cp "target/$target/release/kernel" "target/$name.elf"
+"$objcopy" -O binary "target/$name.elf" "target/$name.bin"
+stat -c '%n %s bytes' "target/$name.bin"
