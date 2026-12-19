@@ -117,6 +117,8 @@ impl Client {
 
     /// Runs the config that was sent. Returns how long it may run.
     pub fn apply(&mut self, seconds: Option<u16>) -> Result<Duration> {
+        // The change may cut this connection, and the trial's time is running.
+        self.stream.set_read_timeout(Some(CONNECT))?;
         match self.ask(&Request::ConfigApply { seconds })? {
             Reply::Applied { seconds } => Ok(Duration::from_secs(seconds.into())),
             _ => Err(UNEXPECTED.into()),

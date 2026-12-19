@@ -9,7 +9,7 @@ use core::net::Ipv4Addr;
 
 /// Short, because clients come and go.
 const TTL: u32 = 60;
-pub(crate) const MAX_NAMES: usize = 256;
+pub(crate) const MAX_NAMES: usize = 1024;
 
 /// A name from the config. It wins over the same name claimed through DHCP.
 #[derive(Clone, Copy, Debug)]

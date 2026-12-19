@@ -9,6 +9,7 @@ mod net;
 
 use abi::{Env, Interface, Port};
 use common::Datagram;
+use common::lease::Lease;
 use config::Config;
 use dns::{Client, Host, Network, Origin, Peer, Server};
 use heapless::Vec;
@@ -19,7 +20,7 @@ abi::entry!(main);
 const QUERIES: Port = Port(0);
 const TCP_QUERIES: Port = Port(1);
 const ANSWERS: Port = Port(2);
-/// From the DHCP service: an address and the name of who has it, or no name.
+/// Leases from the DHCP service.
 const NAMES: Port = Port(3);
 /// The tunnel service wants to know the hub's address.
 const HUB_WANTED: Port = Port(4);
@@ -36,8 +37,8 @@ const INPUTS: u32 =
 /// Messages taken per round, so that a flood does not hold up the rest.
 const BATCH: usize = 16;
 
-fn main(env: Env) -> ! {
-    let Some(document) = common::config() else {
+fn main(mut env: Env) -> ! {
+    let Some(document) = common::config(&mut env.heap) else {
         common::idle("no config");
     };
     let c = &document.config;
@@ -67,7 +68,7 @@ fn main(env: Env) -> ! {
         net.poll(now);
         let up = server.hub_is_up();
         if was_up.replace(up) != Some(up) {
-            abi::log!("the hub's DNS is {}", if up { "used" } else { "down" });
+            abi::log!("the hub's DNS is {}", if up { "used" } else { "not used" });
             abi::publish(up.into());
         }
         abi::wait(INPUTS, server.deadline().min(net.deadline()));
@@ -150,10 +151,8 @@ fn receive(server: &mut Server, net: &mut Net) {
         let Ok(message) = abi::recv(NAMES, &mut buffer) else {
             break;
         };
-        if let Some((&address, name)) = message.split_first_chunk::<4>()
-            && let Ok(name) = core::str::from_utf8(name)
-        {
-            server.set_name(address.into(), name);
+        if let Some(lease) = Lease::decode(message) {
+            server.set_name(lease.address, lease.owner.map_or("", |o| o.name));
         }
     }
     if abi::recv(HUB_WANTED, &mut [0]).is_ok() {

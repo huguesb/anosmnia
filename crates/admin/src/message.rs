@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use config::{Hash, Net};
 
-/// What a client may ask. Everything but the first three needs the role admin.
+/// What a client may ask. Everything but the first four needs the role admin.
 #[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum Request<'a> {
     Status,
@@ -17,6 +17,10 @@ pub enum Request<'a> {
     },
     /// The running config document from this byte on.
     ConfigRead {
+        offset: u32,
+    },
+    /// The leases of the LAN from this byte on, as lines of text.
+    Leases {
         offset: u32,
     },
 
@@ -57,7 +61,9 @@ pub enum Request<'a> {
 impl Request<'_> {
     pub fn role(&self) -> config::Role {
         match self {
-            Self::Status | Self::Logs { .. } | Self::ConfigRead { .. } => config::Role::Read,
+            Self::Status | Self::Logs { .. } | Self::ConfigRead { .. } | Self::Leases { .. } => {
+                config::Role::Read
+            }
             _ => config::Role::Admin,
         }
     }
@@ -112,6 +118,8 @@ pub enum Refusal {
     OlderImage,
     /// Reading or writing the storage failed.
     Storage,
+    /// This version of the router cannot do that.
+    Unsupported,
 }
 
 impl fmt::Display for Refusal {
@@ -147,6 +155,7 @@ impl fmt::Display for Refusal {
             Self::Image(Reject::WrongPayload) => "the image is damaged or too large",
             Self::OlderImage => "the image is older than the running system",
             Self::Storage => "the router's storage failed",
+            Self::Unsupported => "the router does not support this yet",
         })
     }
 }
@@ -187,6 +196,7 @@ pub struct Status {
     pub hub: Option<TunnelStatus>,
     pub site: Option<TunnelStatus>,
     pub dns_uses_hub: bool,
+    pub services: Vec<Service, 16>,
     pub counters: Vec<Counter, 48>,
 }
 
@@ -215,7 +225,7 @@ pub struct WanLease {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Link {
     pub name: String<16>,
-    /// Speed in Mbit/s, or `None` if there is no link.
+    /// Speed in Mbit/s, 0 if it is not known, or `None` if there is no link.
     pub speed: Option<u16>,
 }
 
@@ -226,6 +236,18 @@ pub struct TunnelStatus {
     pub handshake_age: Option<u32>,
     pub received: u64,
     pub sent: u64,
+}
+
+/// One of the isolated programs that make up the router.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Service {
+    pub name: String<16>,
+    pub running: bool,
+    /// Seconds since it was last started.
+    pub running_secs: u32,
+    /// Failures since the router started, and what the last one was.
+    pub failures: u32,
+    pub last_failure: String<64>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

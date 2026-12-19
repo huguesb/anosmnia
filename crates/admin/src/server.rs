@@ -35,14 +35,18 @@ pub trait Router {
     /// Copies log text from this byte on into `out`.
     fn logs(&mut self, offset: u32, out: &mut [u8]) -> Part;
 
+    /// Copies the list of leases from this byte on into `out`.
+    fn leases(&mut self, offset: u32, out: &mut [u8]) -> Part;
+
     /// The role of a key in the running config.
     fn role(&mut self, key: &[u8; 32]) -> Option<Role>;
     /// The generation of the stored config; 0 if there is none.
     fn generation(&mut self) -> u32;
     /// Copies the stored config document from this byte on into `out`.
     fn config(&mut self, offset: u32, out: &mut [u8]) -> Part;
-    /// Runs a config without storing it. After an error, `restore` follows.
-    fn apply(&mut self, document: &Document<'_>) -> Result<(), Failed>;
+    /// Runs a config without storing it. `bytes` is the whole document. After
+    /// an error, `restore` follows.
+    fn apply(&mut self, document: &Document<'_>, bytes: &[u8]) -> Result<(), Failed>;
     /// Stores the document that is running now.
     fn store(&mut self, document: &[u8]) -> Result<(), Failed>;
     /// Runs the config that is stored.
@@ -342,6 +346,10 @@ impl Core {
                 let part = router.logs(offset, &mut self.scratch);
                 return self.data(part);
             }
+            Request::Leases { offset } => {
+                let part = router.leases(offset, &mut self.scratch);
+                return self.data(part);
+            }
             Request::ConfigRead { offset } => {
                 let part = match &self.trial {
                     Some((_, len)) => copy_part(&self.document, *len, offset, &mut self.scratch),
@@ -493,7 +501,7 @@ impl Core {
             .unwrap_or(document.config.admin.confirm_secs)
             .clamp(*TRIAL_SECONDS.start(), *TRIAL_SECONDS.end());
         let baseline = router.health();
-        if router.apply(&document).is_err() {
+        if router.apply(&document, bytes).is_err() {
             router.restore();
             return Err(Refusal::NotApplied);
         }

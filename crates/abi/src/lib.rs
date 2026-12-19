@@ -108,6 +108,10 @@
 //! | [`sys::PUBLISH`] | number | 0 |
 //! | [`sys::SAVE`] | state, length | 0 |
 //! | [`sys::SAVED`] | buffer, capacity | length, `Empty` or `TooLong` |
+//! | [`sys::CONFIG`] | buffer, capacity | length, `Empty` or `TooLong` |
+//! | [`sys::STAGE_CONFIG`] | offset, part, length | 0 or `TooLong`; needs permission |
+//! | [`sys::CHANGE_CONFIG`] | [`ConfigChange`], length of the document | 0, `Refused` or `Unavailable`; needs permission |
+//! | [`sys::READ_LOG`] | buffer, capacity | length; needs permission |
 //!
 //! # Randomness
 //!
@@ -138,6 +142,15 @@
 //! The service that is entitled to it, the DHCP client, reports the WAN address
 //! with [`set_lease`]. It stays in use when that service fails, until another
 //! call changes it.
+//!
+//! # Configuration
+//!
+//! The kernel keeps the config document that is running and the one that is
+//! stored; [`config`] reads the former. The admin service hands over a new one in
+//! parts with [`stage_config`] and has it run with [`change_config`], which
+//! changes the packet path and then starts the services that use the config
+//! again. Until it says to keep the new one, the kernel returns to the stored
+//! one if the admin service fails.
 //!
 //! # WireGuard
 //!
@@ -170,6 +183,10 @@ pub mod sys {
     pub const PUBLISH: u32 = 13;
     pub const SAVE: u32 = 14;
     pub const SAVED: u32 = 15;
+    pub const CONFIG: u32 = 16;
+    pub const STAGE_CONFIG: u32 = 17;
+    pub const CHANGE_CONFIG: u32 = 18;
+    pub const READ_LOG: u32 = 19;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -190,9 +207,21 @@ pub enum Error {
     Refused = -5,
 }
 
+/// What to do with a new configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u32)]
+pub enum ConfigChange {
+    /// Run the staged document.
+    Run = 0,
+    /// Store the one that is running.
+    Keep = 1,
+    /// Run the stored one.
+    Restore = 2,
+}
+
 mod network;
 pub use network::{
-    Interface, Lease, NETWORK_LEN, Network, SERVICE_LEN, ServiceState, ServiceStatus,
+    Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, ServiceState, ServiceStatus,
 };
 
 /// Bytes in front of a received packet.

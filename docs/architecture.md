@@ -330,7 +330,8 @@ Readable time for logs comes from SNTP through the hub tunnel. It is kept separa
 
 | Command | Role | Effect |
 |---|---|---|
-| `status` | read | Version, slot, uptime, last reset reason, links, leases, tunnels, DNS state, counters |
+| `status` | read | Version, slot, uptime, last reset reason, links, WAN address, tunnels, DNS state, and for each service whether it runs, how often it restarted and why |
+| `leases` | read | Addresses given to LAN clients, except fixed ones |
 | `logs` | read | Recent entries from the memory log |
 | `config get` | read | Config text, generation and hash; no secrets |
 | `config apply`, `confirm`, `revert` | admin | Section 7 |

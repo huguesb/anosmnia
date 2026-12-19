@@ -25,6 +25,10 @@ const NAMES: usize = 18;
 const NAMES_WANTED: usize = 19;
 const HUB_WANTED: usize = 20;
 const HUB_ADDRESS: usize = 21;
+const ADMIN_IN: usize = 22;
+const ADMIN_OUT: usize = 23;
+const LEASES: usize = 24;
+const LEASES_WANTED: usize = 25;
 
 const WAN: usize = 0;
 const LAN: usize = 1;
@@ -43,6 +47,8 @@ const LOOKUP: Endpoint = Endpoint::Udp(5454);
 const SMALL: usize = 256;
 /// Room for the longest packet, received or sent.
 const PACKET: usize = abi::PACKET_HEADER + 1500;
+/// Room for what the DHCP service says about a lease.
+const LEASE: usize = 14 + 63;
 /// Room for the longest DHCP message we send.
 const DHCP_FRAME: usize = 14 + 20 + 8 + dhcp::MAX_MESSAGE;
 
@@ -104,10 +110,14 @@ pub const QUEUES: &[QueueSpec] = &[
     send(32, PACKET, Endpoint::Udp(53), 10_000),
     send(32, PACKET, Endpoint::Tcp(53), 5_000),
     send(32, PACKET, Endpoint::DnsClient, 2_000),
-    between(32, 4 + 63),
+    between(32, LEASE),
     between(1, 1),
     between(1, 1),
     between(1, 4),
+    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_INSIDE),
+    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
+    between(32, LEASE),
+    between(1, 1),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -121,6 +131,8 @@ pub const SERVICES: &[Service] = &[
         reboot: false,
         lease: true,
         tunnel: false,
+        admin: false,
+        configured: false,
         saved: dhcp::client::SAVED_LEN,
         ports: &[
             Port::Recv(WAN_DHCP_IN),
@@ -133,19 +145,23 @@ pub const SERVICES: &[Service] = &[
         name: "dhcpd",
         image: service_image!("dhcpd"),
         arg: 0,
-        ram: 128 << 10,
-        stack: 256 << 10,
+        ram: 192 << 10,
+        stack: 512 << 10,
         cpu_us: 10_000,
         reboot: false,
         lease: false,
         tunnel: false,
+        admin: false,
+        configured: true,
         saved: SAVED_LEASES,
         ports: &[
             Port::Recv(LAN_DHCP_IN),
             Port::Recv(LAN_PROBE_ANSWERS),
-            Port::Recv(NAMES_WANTED),
             Port::Send(LAN_DHCP_OUT),
+            Port::Recv(NAMES_WANTED),
             Port::Send(NAMES),
+            Port::Recv(LEASES_WANTED),
+            Port::Send(LEASES),
         ],
     },
     Service {
@@ -153,12 +169,14 @@ pub const SERVICES: &[Service] = &[
         image: service_image!("dnsd"),
         arg: 0,
         // The cache gets what is left of this.
-        ram: 512 << 10,
-        stack: 768 << 10,
+        ram: 640 << 10,
+        stack: 1 << 20,
         cpu_us: 25_000,
         reboot: false,
         lease: false,
         tunnel: false,
+        admin: false,
+        configured: true,
         saved: 0,
         ports: &[
             Port::Recv(DNS_IN),
@@ -178,11 +196,13 @@ pub const SERVICES: &[Service] = &[
         image: service_image!("tunnel"),
         arg: 0,
         ram: 128 << 10,
-        stack: 256 << 10,
+        stack: 512 << 10,
         cpu_us: 30_000,
         reboot: false,
         lease: false,
         tunnel: true,
+        admin: false,
+        configured: true,
         saved: 0,
         ports: &[
             Port::Recv(TUNNEL_REPORTS),
@@ -194,9 +214,27 @@ pub const SERVICES: &[Service] = &[
             Port::Send(HUB_WANTED),
         ],
     },
+    Service {
+        name: "admin",
+        image: service_image!("admind"),
+        arg: 0,
+        // A document as it is received, the log, and connections.
+        ram: 128 << 10,
+        stack: 1 << 20,
+        cpu_us: 15_000,
+        reboot: true,
+        lease: false,
+        tunnel: false,
+        admin: true,
+        configured: false,
+        saved: 0,
+        ports: &[
+            Port::Recv(ADMIN_IN),
+            Port::Recv(LEASES),
+            Port::Send(ADMIN_OUT),
+            Port::Send(LEASES_WANTED),
+        ],
+    },
 ];
 
-const SAVED_LEASES: usize = {
-    use dhcp::server::{MAX_LEASES, SAVED_LEASE_MAX};
-    1 + MAX_LEASES * SAVED_LEASE_MAX
-};
+const SAVED_LEASES: usize = 1 + config::MAX_POOL * dhcp::server::SAVED_LEASE_MAX;

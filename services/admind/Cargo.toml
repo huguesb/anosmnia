@@ -1,0 +1,25 @@
+[package]
+name = "admind"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+admin = { path = "../../crates/admin" }
+common = { path = "../common" }
+config = { path = "../../crates/config" }
+heapless = { version = "0.9", default-features = false }
+image = { path = "../../crates/image" }
+noise = { path = "../../crates/noise" }
+store = { path = "../../crates/store" }
+tcp = { path = "../../crates/tcp" }
+wg = { path = "../../crates/wg" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "admind"
+test = false
+bench = false

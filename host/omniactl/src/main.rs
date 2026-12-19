@@ -83,6 +83,8 @@ enum Command {
     Config(ConfigCommand),
     /// Show how the router is doing.
     Status,
+    /// List the addresses given to LAN clients, except fixed ones.
+    Leases,
     /// Show the router's recent log.
     Logs,
     /// Install an image, restart, and confirm it once everything works again.
@@ -224,6 +226,12 @@ fn run(cli: Cli) -> Result<()> {
         }
 
         Command::Status => print!("{}", show::status(&target.connect()?.status()?)),
+        Command::Leases => {
+            let leases = target
+                .connect()?
+                .read(|offset| Request::Leases { offset })?;
+            print!("{}", String::from_utf8_lossy(&leases));
+        }
         Command::Logs => {
             let log = target.connect()?.read(|offset| Request::Logs { offset })?;
             print!("{}", String::from_utf8_lossy(&log).replace('\x1b', "?"));

@@ -3,9 +3,10 @@
 use crate::random;
 use crate::sync::Once;
 use aead::Neon;
+use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use fw::Firewall;
-use router::{PEERS, Router, Settings};
+use router::{PEERS, Router, Settings, Tunnel};
 use wg::PeerRoutes;
 
 /// Connections at a time, 144 bytes each.
@@ -19,39 +20,62 @@ pub type Tunnels = router::Tunnels<Neon>;
 pub type Path = Router<'static, Neon, FLOWS, LINES>;
 
 static TABLE: Once<fw::Table<FLOWS, LINES>> = Once::new(fw::Table::new());
-static TUNNELS: Once<MaybeUninit<Tunnels>> = Once::new(MaybeUninit::uninit());
+/// The tunnels in use, and a place to build others.
+static TUNNELS: [Place; 2] = [const { Place(UnsafeCell::new(MaybeUninit::uninit())) }; 2];
 static PATH: Once<MaybeUninit<Path>> = Once::new(MaybeUninit::uninit());
 
-/// Build the router and, if the settings have any, its tunnels.
+struct Place(UnsafeCell<MaybeUninit<Tunnels>>);
+// SAFETY: `make_tunnels` leaves it to its caller that nobody else uses it.
+unsafe impl Sync for Place {}
+
+/// Build tunnels in one of the two places.
+///
+/// # Safety
+/// No reference to what was there may be used any more.
+pub unsafe fn make_tunnels(tunnel: &Tunnel, place: usize) -> Option<&'static Tunnels> {
+    // The tunnel service supplies the endpoints.
+    let peer = |allowed| PeerRoutes {
+        allowed,
+        endpoint: None,
+        persistent_keepalive: KEEPALIVE_S,
+    };
+    let peers: [_; PEERS] = [peer(&tunnel.hub), peer(&tunnel.site)];
+    // SAFETY: boot.s has switched NEON on for the kernel alone, the MMU is on,
+    // alignment checks are off, and the kernel is never interrupted or
+    // preempted. Its stacks are large.
+    let cipher = unsafe { Neon::new() };
+    let made = Tunnels::new(cipher, tunnel.mtu, &peers)
+        .inspect_err(|e| log!("config: tunnels: {e:?}"))
+        .ok()?;
+    // SAFETY: the caller promises that this is the only reference.
+    Some(unsafe { (*TUNNELS[place].0.get()).write(made) })
+}
+
+/// Erase the keys of tunnels that are no longer in use.
+///
+/// # Safety
+/// There must be tunnels in that place, and no reference to them may be used
+/// any more.
+pub unsafe fn drop_tunnels(place: usize) {
+    // SAFETY: promised by the caller.
+    unsafe { (*TUNNELS[place].0.get()).assume_init_drop() };
+}
+
+/// Build the router.
 ///
 /// # Safety
 /// Must be called at most once.
+#[expect(
+    clippy::mut_from_ref,
+    reason = "it is a place of its own, not from `tunnels`"
+)]
 pub unsafe fn make(
     settings: &Settings,
     macs: [[u8; 6]; 2],
-) -> Option<(&'static mut Path, Option<&'static Tunnels>)> {
+    tunnels: Option<&'static Tunnels>,
+) -> Option<&'static mut Path> {
     // SAFETY: called once.
-    let (table, tunnels, path) = unsafe { (TABLE.take(), TUNNELS.take(), PATH.take()) };
-    let tunnels = match &settings.tunnel {
-        Some(t) => {
-            // The tunnel service supplies the endpoints.
-            let peer = |allowed| PeerRoutes {
-                allowed,
-                endpoint: None,
-                persistent_keepalive: KEEPALIVE_S,
-            };
-            let peers: [_; PEERS] = [peer(&t.hub), peer(&t.site)];
-            // SAFETY: boot.s has switched NEON on for the kernel alone, the
-            // MMU is on, alignment checks are off, and the kernel is never
-            // interrupted or preempted. Its stacks are large.
-            let cipher = unsafe { Neon::new() };
-            let made = Tunnels::new(cipher, t.mtu, &peers)
-                .inspect_err(|e| log!("config: tunnels: {e:?}"))
-                .ok()?;
-            Some(&*tunnels.write(made))
-        }
-        None => None,
-    };
+    let (table, path) = unsafe { (TABLE.take(), PATH.take()) };
     // Without random numbers the router still works, but others could guess
     // ports and slow it down with chosen addresses. It gets a new key when there
     // are some.
@@ -60,7 +84,7 @@ pub unsafe fn make(
         log!("config: the router cannot use it");
         return None;
     };
-    Some((path.write(router), tunnels))
+    Some(path.write(router))
 }
 
 /// A key for the firewall, if there are random numbers.

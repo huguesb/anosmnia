@@ -5,6 +5,7 @@
 //! work, then `Kernel::schedule` picks who runs next. There is no nesting and
 //! no blocking inside the kernel, hence no locks either.
 
+use crate::config::Store;
 use crate::mem::Space;
 use crate::net::Host;
 use crate::platform;
@@ -12,8 +13,12 @@ use crate::queue::Queue;
 use crate::random::{self, Seeder};
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
 use abi::image::STACK_TOP;
-use abi::{Error, Lease, MAX_LOG, MAX_RANDOM, MAX_RUN_MS, ServiceState, ServiceStatus, sys};
+use abi::{
+    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, MAX_RUN_MS, REASON_LEN, ServiceState,
+    ServiceStatus, sys,
+};
 use arch_armv7::{cpu, mmu};
+use core::fmt::Write;
 
 /// Budgets are granted anew at this interval.
 const PERIOD_US: u64 = 100_000;
@@ -88,6 +93,26 @@ enum Failure<'a> {
     Forbidden(&'static str),
 }
 
+/// Text about the last failure; what does not fit is cut off.
+struct Reason([u8; REASON_LEN], usize);
+
+impl Reason {
+    fn as_str(&self) -> &str {
+        str::from_utf8(&self.0[..self.1]).unwrap_or("?")
+    }
+}
+
+impl Write for Reason {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        for b in s.bytes().take(REASON_LEN - self.1) {
+            // It may come from the service.
+            self.0[self.1] = if matches!(b, b' '..=b'~') { b } else { b'?' };
+            self.1 += 1;
+        }
+        Ok(())
+    }
+}
+
 struct Process {
     service: &'static Service,
     /// Address space number, also its tag in the TLB.
@@ -111,6 +136,7 @@ struct Process {
     log_credit: u32,
     log_dropped: u32,
     published: u32,
+    reason: Reason,
     /// What the service wants to find after a restart, and its length.
     saved: (&'static mut [u8], usize),
 }
@@ -143,6 +169,7 @@ impl Process {
             log_credit: LOG_BURST,
             log_dropped: 0,
             published: 0,
+            reason: Reason([0; REASON_LEN], 0),
             saved: (saved, 0),
         }
     }
@@ -169,6 +196,7 @@ impl Process {
             failures: self.failures_ever,
             running_secs: ((now - self.started) / 1_000_000) as u32,
             published: self.published,
+            reason: self.reason.0,
         }
     }
 
@@ -214,23 +242,25 @@ impl Process {
         self.state = State::Failed(now + delay * 1000);
 
         let name = self.service.name;
-        let f = &self.frame;
-        match failure {
+        let pc = self.frame.pc;
+        self.reason = Reason([0; REASON_LEN], 0);
+        let _ = match failure {
             Failure::Exit(reason) => {
                 crate::log::service_line(name, reason);
                 log!("service {name} failed: exit");
+                let text = str::from_utf8(reason).unwrap_or("exit");
+                self.reason.write_str(text)
             }
-            Failure::Hung => {
-                log!("service {name} failed: hung at pc={:#010x}", f.pc);
-            }
-            Failure::Forbidden(what) => {
-                log!("service {name} failed: forbidden {what}, pc={:#010x}", f.pc);
-            }
+            Failure::Hung => write!(self.reason, "hung at pc={pc:#010x}"),
+            Failure::Forbidden(what) => write!(self.reason, "forbidden {what}, pc={pc:#010x}"),
             Failure::Fault(trap) => {
                 // No other registers: they could hold keys.
-                let fault = Fault::current(trap, f.pc);
-                log!("service {name} failed: {fault}, pc={:#010x}", f.pc);
+                let fault = Fault::current(trap, pc);
+                write!(self.reason, "{fault}, pc={pc:#010x}")
             }
+        };
+        if !matches!(failure, Failure::Exit(_)) {
+            log!("service {name} failed: {}", self.reason.as_str());
         }
         log!(
             "service {name} restarts in {delay} ms (failure {})",
@@ -294,6 +324,7 @@ pub struct Kernel {
     processes: [Process; SERVICES.len()],
     queues: [Queue; QUEUES.len()],
     net: Host,
+    store: Store,
     seeder: Seeder,
     /// The process whose registers are in the CPU.
     current: Option<usize>,
@@ -313,6 +344,7 @@ impl Kernel {
         mut saved: &'static mut [u8],
         queues: [Queue; QUEUES.len()],
         net: Host,
+        store: Store,
         seeder: Seeder,
     ) -> Self {
         let mut i = 0;
@@ -325,6 +357,7 @@ impl Kernel {
             }),
             queues,
             net,
+            store,
             seeder,
             current: None,
             called: false,
@@ -490,6 +523,24 @@ impl Kernel {
             }
         }
 
+        let failed = |p: &Process| p.service.admin && matches!(p.state, State::Failed(_));
+        if self.store.is_on_trial() && self.processes.iter().any(failed) {
+            // Nobody is left who would take it back.
+            if self.store.restore(&mut self.net).is_err() {
+                log!("the stored config does not work");
+                crate::platform::reset();
+            }
+        }
+        if self.store.take_changed() {
+            for p in &mut self.processes {
+                if p.service.configured && !matches!(p.state, State::Unusable) {
+                    p.published = 0;
+                    p.state = State::Starting(0);
+                }
+            }
+            event = now;
+        }
+
         if now >= self.next_check {
             self.next_check = now + 1_000_000;
             self.check(now);
@@ -562,7 +613,14 @@ impl Kernel {
         };
         let status = status.map(|p| p.status(now));
         let p = &mut self.processes[current];
-        match system_call(p, &mut self.queues, &mut self.net, status, now) {
+        match system_call(
+            p,
+            &mut self.queues,
+            &mut self.net,
+            &mut self.store,
+            status,
+            now,
+        ) {
             Ok(Outcome::Return(value)) => p.frame.r[0] = value,
             Ok(Outcome::Done) => {}
             Err(what) => p.fail(Failure::Forbidden(what), now),
@@ -576,6 +634,7 @@ fn system_call(
     p: &mut Process,
     queues: &mut [Queue; QUEUES.len()],
     net: &mut Host,
+    store: &mut Store,
     status: Option<ServiceStatus>,
     now: u64,
 ) -> Result<Outcome, &'static str> {
@@ -707,28 +766,50 @@ fn system_call(
         }
         sys::SAVED => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
-            let state = &p.saved.0[..p.saved.1];
-            match out.get_mut(..state.len()) {
-                _ if state.is_empty() => error(Error::Empty),
-                Some(out) => {
-                    out.copy_from_slice(state);
-                    Ok(Outcome::Return(state.len() as u32))
-                }
-                None => error(Error::TooLong),
-            }
+            copy_out(&p.saved.0[..p.saved.1], out)
         }
         sys::TUNNEL_COMMAND if p.service.tunnel => {
             let command = space.readable(a0, a1).ok_or(BAD_POINTER)?;
             done(net.tunnel_command(now, command))
         }
-        sys::TUNNEL_REPORT if p.service.tunnel => {
+        sys::TUNNEL_REPORT if p.service.tunnel || p.service.admin => {
             let out = space.writable(a1, a2).ok_or(BAD_POINTER)?;
             let out: &mut [u8; wg::REPORT_LEN] = out.try_into().map_err(|_| "length")?;
             let report = net.tunnel_report(now, a0).map(|r| *out = r);
             done(report.ok_or(Error::Empty))
         }
+        sys::CONFIG => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            copy_out(store.running(), out)
+        }
+        sys::STAGE_CONFIG if p.service.admin => {
+            let part = space.readable(a1, a2).ok_or(BAD_POINTER)?;
+            done(store.stage(a0 as usize, part))
+        }
+        sys::CHANGE_CONFIG if p.service.admin => done(match a0 {
+            n if n == ConfigChange::Run as u32 => store.run(a1 as usize, net),
+            n if n == ConfigChange::Keep as u32 => store.keep(),
+            _ => store.restore(net),
+        }),
+        sys::READ_LOG if p.service.admin => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            Ok(Outcome::Return(crate::log::copy(out) as u32))
+        }
         _ => Err("system call"),
     }
+}
+
+/// For calls that return bytes: their number, or what is wrong.
+fn copy_out(from: &[u8], out: &mut [u8]) -> Result<Outcome, &'static str> {
+    let value = match out.get_mut(..from.len()) {
+        _ if from.is_empty() => Error::Empty as i32,
+        Some(out) => {
+            out.copy_from_slice(from);
+            from.len() as i32
+        }
+        None => Error::TooLong as i32,
+    };
+    Ok(Outcome::Return(value as u32))
 }
 
 /// The ports in `mask` that can be used without `Full` or `Empty`.

@@ -19,6 +19,8 @@ struct Ring {
     buf: [u8; SIZE],
     head: usize,
     len: usize,
+    /// Whether every byte of `buf` has been used.
+    full: bool,
     lost: u32,
 }
 
@@ -26,6 +28,7 @@ static RING: Lock<Ring> = Lock::new(Ring {
     buf: [0; SIZE],
     head: 0,
     len: 0,
+    full: false,
     lost: 0,
 });
 
@@ -34,6 +37,7 @@ impl Ring {
         if self.len < SIZE {
             self.buf[(self.head + self.len) % SIZE] = b;
             self.len += 1;
+            self.full |= self.head + self.len >= SIZE;
         }
     }
 
@@ -97,6 +101,18 @@ pub fn service_line(name: &str, text: &[u8]) {
         }
         let _ = ring.write_str("\r\n");
     }
+}
+
+/// Copy the end of the log, whether it has been printed or not. Returns the
+/// length.
+pub fn copy(out: &mut [u8]) -> usize {
+    let ring = RING.lock();
+    let end = ring.head + ring.len;
+    let len = if ring.full { SIZE } else { end }.min(out.len());
+    for (i, b) in out[..len].iter_mut().enumerate() {
+        *b = ring.buf[(end + SIZE - len + i) % SIZE];
+    }
+    len
 }
 
 /// Move a small amount to the UART, if it has space. Returns true if something

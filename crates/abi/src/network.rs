@@ -107,7 +107,9 @@ impl Network {
 }
 
 /// Length of an encoded [`ServiceStatus`].
-pub const SERVICE_LEN: usize = 32;
+pub const SERVICE_LEN: usize = 32 + REASON_LEN;
+/// Room for why a service failed.
+pub const REASON_LEN: usize = 64;
 
 /// What a service is doing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,6 +136,8 @@ pub struct ServiceStatus {
     pub running_secs: u32,
     /// The number it last published, or 0. It says what the number means.
     pub published: u32,
+    /// Why it failed last, as text padded with zeros. Long ones are cut off.
+    pub reason: [u8; REASON_LEN],
 }
 
 impl ServiceStatus {
@@ -144,7 +148,8 @@ impl ServiceStatus {
         out[16] = self.state as u8;
         out[20..24].copy_from_slice(&self.failures.to_le_bytes());
         out[24..28].copy_from_slice(&self.running_secs.to_le_bytes());
-        out[28..].copy_from_slice(&self.published.to_le_bytes());
+        out[28..32].copy_from_slice(&self.published.to_le_bytes());
+        out[32..].copy_from_slice(&self.reason);
         out
     }
 
@@ -163,6 +168,7 @@ impl ServiceStatus {
             failures: word(20),
             running_secs: word(24),
             published: word(28),
+            reason: core::array::from_fn(|i| b[32 + i]),
         }
     }
 }

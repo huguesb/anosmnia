@@ -22,8 +22,6 @@ const SAVED_VERSION: u8 = 1;
 /// Upper limit for one lease in the form written by [`Server::save`], which
 /// adds one byte for the whole.
 pub const SAVED_LEASE_MAX: usize = 4 + 6 + 4 + 1 + 63;
-/// The largest pool that the router serves.
-pub const MAX_LEASES: usize = 256;
 
 /// An address, and optionally a name, reserved for one client.
 #[derive(Clone, Copy, Debug)]
@@ -156,6 +154,20 @@ impl<'a, const N: usize> Server<'a, N> {
                 name: e.name.as_str(),
                 expiry_ms: e.until_ms,
             })
+    }
+
+    /// The lease in force for an address from the pool.
+    pub fn lease_at(&self, address: Ipv4Addr) -> Option<Lease<'_>> {
+        let i = address
+            .to_bits()
+            .checked_sub(self.config.pool_first.to_bits())?;
+        let entry = self.entries.get(usize::try_from(i).ok()?)?;
+        (entry.state == State::Bound).then(|| Lease {
+            address,
+            hwaddr: entry.hwaddr,
+            name: entry.name.as_str(),
+            expiry_ms: entry.until_ms,
+        })
     }
 
     /// When `poll` must be called next.

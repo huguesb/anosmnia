@@ -52,7 +52,11 @@ pub fn status(s: &Status) -> String {
         },
     );
     for link in &s.links {
-        let speed = link.speed.map_or("down".into(), |n| format!("{n} Mbit/s"));
+        let speed = match link.speed {
+            None => "down".into(),
+            Some(0) => "up".into(),
+            Some(n) => format!("{n} Mbit/s"),
+        };
         line("link", format!("{} {speed}", link.name));
     }
     line("LAN", format!("{} leases", s.lan_leases));
@@ -67,6 +71,22 @@ pub fn status(s: &Status) -> String {
         }
         .into(),
     );
+    for service in &s.services {
+        let state = if service.running { "running" } else { "FAILED" };
+        let mut text = format!(
+            "{} {state} for {}",
+            service.name,
+            time(service.running_secs)
+        );
+        if !service.running {
+            text = format!("{} {state}", service.name);
+        }
+        if service.failures > 0 {
+            let (n, last) = (service.failures, &service.last_failure);
+            text += &format!(", restarted {n} times, last because: {last}");
+        }
+        line("service", text);
+    }
     for counter in &s.counters {
         line("count", format!("{} {}", counter.name, counter.value));
     }

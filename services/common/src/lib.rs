@@ -2,9 +2,10 @@
 #![no_std]
 
 pub mod ethernet;
+pub mod lease;
 
 use abi::{Interface, PACKET_HEADER, Port};
-use config::Document;
+use config::{Document, MAX_DOCUMENT};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use wire::ipv4::{self, Ipv4};
 use wire::udp::{self, Udp};
@@ -12,11 +13,13 @@ use wire::udp::{self, Udp};
 /// Largest packet the router passes to a service or takes from one.
 pub const MAX_PACKET: usize = 1500;
 
-static CONFIG: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"));
-
-/// The configuration, or `None` if there is none yet.
-pub fn config() -> Option<Document<'static>> {
-    (!CONFIG.is_empty()).then(|| Document::parse(CONFIG).expect("config"))
+/// The configuration, or `None` if there is none yet. It takes the start of
+/// `memory`, which must have room for the largest one.
+pub fn config(memory: &mut &'static mut [u8]) -> Option<Document<'static>> {
+    let len = abi::config(&mut memory[..MAX_DOCUMENT])?;
+    let bytes = memory.split_off_mut(..len)?;
+    // The kernel has checked it too.
+    Some(Document::parse(bytes).expect("config"))
 }
 
 /// For a service that has nothing to do until it is started again.

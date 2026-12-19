@@ -22,6 +22,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "admind"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "admin",
+ "common",
+ "config",
+ "heapless 0.9.4",
+ "image",
+ "noise",
+ "store",
+ "tcp",
+ "wg",
+]
+
+[[package]]
 name = "aead"
 version = "0.6.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -613,6 +629,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "admin",
  "arch-armv7",
  "config",
  "dhcp",

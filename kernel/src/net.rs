@@ -7,7 +7,7 @@
 use crate::path::{self, Path, Tunnels};
 use crate::platform::{self, GIC, NetDevice};
 use crate::queue::Queue;
-use crate::services::{Endpoint, Filter, Net, QUEUES};
+use crate::services::{Endpoint, Filter, Kind, Net, QUEUES};
 use crate::sync::{Lock, Once};
 use abi::{Error, PACKET_HEADER};
 use arch_armv7::cpu;
@@ -97,6 +97,16 @@ static HANDOVER: Lock<Option<Forwarder>> = Lock::new(None);
 static HOST_POLLS: AtomicBool = AtomicBool::new(false);
 /// The WAN address in use.
 static LEASE: Lock<Option<Lease>> = Lock::new(None);
+/// The settings in use, or those that `CHANGE` asks for.
+static SETTINGS: Lock<Settings> = Lock::new(Settings::NONE);
+static NEW_TUNNELS: Lock<Option<&'static Tunnels>> = Lock::new(None);
+/// How far a change of the settings has got.
+static CHANGE: AtomicU32 = AtomicU32::new(CHANGE_DONE);
+const CHANGE_DONE: u32 = 0;
+const CHANGE_WANTED: u32 = 1;
+const CHANGE_FAILED: u32 = 2;
+/// The router takes far less than this to change its settings.
+const CHANGE_US: u64 = 200_000;
 /// A new key for the firewall.
 static FIREWALL_KEY: Lock<Option<[u32; 2]>> = Lock::new(None);
 /// Tells the forwarder that there is a new address, tunnel session or key.
@@ -214,6 +224,13 @@ impl Forwarder {
         {
             if let Some(key) = FIREWALL_KEY.lock().take() {
                 router.set_firewall_key(key);
+            }
+            if CHANGE.load(Ordering::Acquire) == CHANGE_WANTED {
+                let settings = SETTINGS.lock();
+                let good = router.configure(&settings, *NEW_TUNNELS.lock());
+                self.ports.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
+                let result = if good { CHANGE_DONE } else { CHANGE_FAILED };
+                CHANGE.store(result, Ordering::Release);
             }
             router.set_lease(*LEASE.lock());
             self.router_due = 0;
@@ -347,7 +364,12 @@ const RECEIVERS: [&[(Filter, usize)]; DEVICES] = {
 
 /// The queue for a frame from `device`: the first with a matching filter.
 fn receiver(device: usize, frame: &[u8]) -> Option<usize> {
-    let found = RECEIVERS[device].iter().find(|(f, _)| f.matches(frame));
+    // Nearly all frames are neither ARP nor for one of these ports, and that is
+    // cheap to see.
+    let kind = Kind::of(frame);
+    let found = RECEIVERS[device]
+        .iter()
+        .find(|(f, _)| f.matches(kind, frame));
     found.map(|(_, q)| *q)
 }
 
@@ -404,8 +426,11 @@ pub struct Host {
     allowances: [Allowance; QUEUES.len()],
     monitor: Monitor,
     last_rounds: u32,
-    settings: Option<&'static Settings>,
+    /// Whether there is a config, and so a router.
+    routes: bool,
     tunnels: Option<&'static Tunnels>,
+    /// Which of the two places those are in.
+    tunnels_place: usize,
     tunnel_port: u16,
     macs: [[u8; 6]; DEVICES],
     tunnels_polled: u64,
@@ -470,7 +495,7 @@ impl Host {
     ///
     /// # Safety
     /// Must be called once, on the first core, with the final page tables.
-    pub unsafe fn start(settings: Option<&'static Settings>) -> Self {
+    pub unsafe fn start(settings: Option<&Settings>) -> Self {
         // SAFETY: called once.
         let (to_host, from_host) = unsafe {
             POOL.fill();
@@ -499,13 +524,16 @@ impl Host {
         let macs = devices
             .each_ref()
             .map(|d| d.as_ref().map_or([0; 6], NetDev::mac));
+        let tunnel = settings.and_then(|s| s.tunnel.as_ref());
+        // SAFETY: called once, so there are no others yet.
+        let tunnels = tunnel.and_then(|t| unsafe { path::make_tunnels(t, 0) });
         // SAFETY: called once.
-        let made = settings.and_then(|s| unsafe { path::make(s, macs) });
-        let (router, tunnels) = made.unzip();
-        let tunnels = tunnels.flatten();
-        let tunnel_port = settings
-            .and_then(|s| s.tunnel.as_ref())
-            .map_or(0, |t| t.port);
+        let router = settings.and_then(|s| unsafe { path::make(s, macs, tunnels) });
+        let routes = router.is_some();
+        if let Some(settings) = settings {
+            SETTINGS.lock().clone_from(settings);
+        }
+        let tunnel_port = tunnel.map_or(0, |t| t.port);
         *HANDOVER.lock() = Some(Forwarder {
             ports: Ports {
                 devices,
@@ -546,8 +574,9 @@ impl Host {
             allowances: [Allowance { full_at: 0 }; QUEUES.len()],
             monitor: Monitor::new(),
             last_rounds: 0,
-            settings,
+            routes,
             tunnels,
+            tunnels_place: 0,
             tunnel_port,
             macs,
             tunnels_polled: 0,
@@ -655,17 +684,69 @@ impl Host {
 
     /// Change the router's WAN address.
     pub fn set_lease(&mut self, lease: Option<abi::Lease>) -> Result<(), Error> {
-        let settings = self.settings.ok_or(Error::Unavailable)?;
+        if !self.routes {
+            return Err(Error::Unavailable);
+        }
         let lease = lease.map(|l| Lease {
             address: l.address,
             prefix: l.prefix,
             gateway: l.gateway,
         });
-        if lease.is_some_and(|l| !settings.allows(&l)) {
+        if lease.is_some_and(|l| !SETTINGS.lock().allows(&l)) {
             return Err(Error::Refused);
         }
         *LEASE.lock() = lease;
         self.tell_forwarder();
+        Ok(())
+    }
+
+    /// Have the router use other settings, and wait until it does. After an
+    /// error, parts of them may be in place. With `keep_tunnels`, those stay
+    /// with their sessions.
+    pub fn configure(&mut self, settings: &Settings, keep_tunnels: bool) -> Result<(), Error> {
+        if !self.routes {
+            return Err(Error::Unavailable);
+        }
+        if LEASE.lock().is_some_and(|l| !settings.allows(&l)) {
+            crate::log!("config: a network overlaps with that of the WAN");
+            return Err(Error::Refused);
+        }
+        let place = 1 - self.tunnels_place;
+        let tunnels = match &settings.tunnel {
+            Some(_) if keep_tunnels => self.tunnels,
+            // SAFETY: nobody uses the other place. Tunnels that were in use there
+            // have been replaced, and the forwarder takes none when it fails.
+            Some(t) => unsafe { path::make_tunnels(t, place) },
+            None => None,
+        };
+        if settings.tunnel.is_some() && tunnels.is_none() {
+            return Err(Error::Refused);
+        }
+        SETTINGS.lock().clone_from(settings);
+        *NEW_TUNNELS.lock() = tunnels;
+        CHANGE.store(CHANGE_WANTED, Ordering::Release);
+        self.tell_forwarder();
+        let deadline = platform::now_us() + CHANGE_US;
+        while CHANGE.load(Ordering::Acquire) == CHANGE_WANTED {
+            // It may still take the new tunnels, so there is no way back. After
+            // a restart the stored config runs.
+            assert!(platform::now_us() < deadline, "the forwarder is stuck");
+            match &mut self.local {
+                Some(forwarder) => _ = forwarder.poll(),
+                None => core::hint::spin_loop(),
+            }
+        }
+        if CHANGE.load(Ordering::Acquire) != CHANGE_DONE {
+            return Err(Error::Refused);
+        }
+        self.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
+        if !keep_tunnels {
+            if core::mem::replace(&mut self.tunnels, tunnels).is_some() {
+                // SAFETY: neither core refers to them any more.
+                unsafe { path::drop_tunnels(self.tunnels_place) };
+            }
+            self.tunnels_place = place;
+        }
         Ok(())
     }
 

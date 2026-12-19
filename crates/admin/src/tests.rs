@@ -59,6 +59,7 @@ impl Router for Fake {
             hub: None,
             site: None,
             dns_uses_hub: true,
+            services: heapless::Vec::new(),
             counters: heapless::Vec::new(),
         }
     }
@@ -69,6 +70,9 @@ impl Router for Fake {
         let rest = b"log text".get(offset as usize..)?;
         out[..rest.len()].copy_from_slice(rest);
         Some((8, rest.len()))
+    }
+    fn leases(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
+        self.logs(offset, out)
     }
     fn role(&mut self, key: &[u8; 32]) -> Option<Role> {
         if *key == secret(ADMIN).public().0 {
@@ -86,7 +90,7 @@ impl Router for Fake {
         out[..n].copy_from_slice(&rest[..n]);
         Some((self.stored.len() as u32, n))
     }
-    fn apply(&mut self, document: &Document<'_>) -> Result<(), Failed> {
+    fn apply(&mut self, document: &Document<'_>, _bytes: &[u8]) -> Result<(), Failed> {
         if self.refuse_apply {
             return Err(Failed);
         }

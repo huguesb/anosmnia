@@ -30,6 +30,10 @@ pub struct Service {
     pub lease: bool,
     /// Whether it runs the WireGuard handshakes.
     pub tunnel: bool,
+    /// Whether it may change the configuration and look at everything else.
+    pub admin: bool,
+    /// Whether it starts again when the configuration changes.
+    pub configured: bool,
     /// Most bytes it may have the kernel keep across its own restarts.
     pub saved: usize,
     /// Queue ends it may use. It refers to them by position in this list.
@@ -111,26 +115,53 @@ pub enum Filter {
     ProbeAnswers,
 }
 
-impl Filter {
-    pub fn matches(self, frame: &[u8]) -> bool {
-        let be16 = |at: usize| Some(u16::from_be_bytes([*frame.get(at)?, *frame.get(at + 1)?]));
-        match self {
-            Filter::EtherType(t) => be16(12) == Some(t),
-            Filter::ProbeAnswers => {
-                be16(12) == Some(0x0806)
-                    && be16(20) == Some(2)
-                    && frame.get(38..42) == Some(&[0; 4])
+/// What the filters look at, read from a frame once.
+#[derive(Clone, Copy)]
+pub struct Kind {
+    ether_type: u16,
+    /// Destination port of an unfragmented UDP packet, else 0.
+    udp_port: u16,
+}
+
+impl Kind {
+    #[inline]
+    pub fn of(frame: &[u8]) -> Self {
+        let Some(head) = frame.first_chunk::<38>() else {
+            return Self {
+                ether_type: 0,
+                udp_port: 0,
+            };
+        };
+        let be16 = |at: usize| u16::from_be_bytes([head[at], head[at + 1]]);
+        const IP: usize = 14;
+        let plain = be16(12) == 0x0800 && head[IP + 9] == 17 && be16(IP + 6) & 0x3fff == 0;
+        let udp_port = match head[IP] {
+            0x45 if plain => be16(IP + 22),
+            // With options, which nobody uses.
+            v @ 0x46..=0x4f if plain => {
+                let at = IP + usize::from(v & 0xf) * 4 + 2;
+                let port = frame.get(at..at + 2);
+                port.map_or(0, |p| u16::from_be_bytes([p[0], p[1]]))
             }
-            Filter::UdpPort(port) => {
-                const IP: usize = 14;
-                let Some(&version) = frame.get(IP) else {
-                    return false;
-                };
-                be16(12) == Some(0x0800)
-                    && version >> 4 == 4
-                    && frame.get(IP + 9) == Some(&17)
-                    && be16(IP + 6).is_some_and(|f| f & 0x3fff == 0)
-                    && be16(IP + usize::from(version & 0xf) * 4 + 2) == Some(port)
+            _ => 0,
+        };
+        Self {
+            ether_type: be16(12),
+            udp_port,
+        }
+    }
+}
+
+impl Filter {
+    #[inline]
+    pub fn matches(self, kind: Kind, frame: &[u8]) -> bool {
+        match self {
+            Filter::EtherType(t) => kind.ether_type == t,
+            Filter::UdpPort(port) => kind.udp_port == port,
+            Filter::ProbeAnswers => {
+                kind.ether_type == 0x0806
+                    && frame.get(20..22) == Some(&[0, 2])
+                    && frame.get(38..42) == Some(&[0; 4])
             }
         }
     }

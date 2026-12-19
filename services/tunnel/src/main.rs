@@ -1,7 +1,7 @@
 //! WireGuard handshakes, and the search for the other site through the hub. Data
 //! packets go through the kernel; see crate `wg` for the split.
 //!
-//! Until there is storage, the image contains the config and the key, and the
+//! Until there is storage, the image contains the key, and the
 //! time of its build stands in for the stored handshake timestamp. A router that
 //! restarts with the same image therefore starts below timestamps it has used,
 //! and peers that remember them ignore it until they start a handshake
@@ -55,8 +55,8 @@ struct Tunnel {
     lookup: Option<(SocketAddrV4, Client)>,
 }
 
-fn main(_env: Env) -> ! {
-    let Some(mut tunnel) = start() else {
+fn main(mut env: Env) -> ! {
+    let Some(mut tunnel) = start(&mut env.heap) else {
         common::idle("no tunnels");
     };
     for peer in [HUB, SITE] {
@@ -85,8 +85,8 @@ fn report(peer: u8) -> Option<PeerReport> {
 }
 
 /// Set up what the config asks for, if it has a tunnel.
-fn start() -> Option<Tunnel> {
-    let document = common::config()?;
+fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
+    let document = common::config(memory)?;
     let Config {
         tunnel: Some(config),
         ..

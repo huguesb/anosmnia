@@ -30,7 +30,9 @@ OUT = f"{ROOT}/target/test-router/{NAME}"
 LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
 WEB = "192.0.2.80"
 HUB = "10.99.0.1"
-SERVICES = ("dhcpc", "dhcpd", "dns", "tunnel")
+OMNIACTL = f"{ROOT}/target/release/omniactl"
+ROUTER_KEYS = {}
+SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "tunnel")
 SITES = {
     "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
     "b": {"lan": "10.2.0", "wan": "203.0.113", "tunnel": "10.99.0.3"},
@@ -131,12 +133,17 @@ def config(site, info):
 
 def build(site, info):
     file = f"{OUT}/{site}.toml"
+    laptop = sh(OMNIACTL, "pubkey", f"{OUT}/laptop").stdout.strip()
     with open(file, "w") as f:
-        f.write(config(site, info))
+        f.write(config(site, info).replace("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", laptop))
+    identity = sh("wg", "genkey").stdout
+    with open(os.open(f"{OUT}/{site}.identity", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(identity)
+    ROUTER_KEYS[site] = sh("wg", "pubkey", input=identity).stdout.strip()
     key = f"{OUT}/{site}.key"
     with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(sh("sudo", "cat", f"/run/omnia-lab/{NAME}/{site}.key").stdout)
-    env = os.environ | {"CONFIG": file, "TUNNEL_KEY": key}
+    env = os.environ | {"CONFIG": file, "TUNNEL_KEY": key, "ADMIN_KEY": f"{OUT}/{site}.identity"}
     with open(f"{ROOT}/target/test-router/lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)  # they share the build directory
         done = sh(f"{ROOT}/tools/build", "virt", env=env)
@@ -209,6 +216,7 @@ def wan_closed():
                 check(not ping("isp", to), f"{s}: {to} does not answer a ping from the WAN")
             check(not dns("isp", to), f"{s}: no DNS for the WAN at {to}")
             check(tcp("isp", to, 53) == "silent", f"{s}: nor over TCP")
+            check(tcp("isp", to, 4747) == "silent", f"{s}: nor the admin service")
             if to != address:
                 on("isp", "ip", "route", "del", to, root=True)
 
@@ -263,6 +271,118 @@ def services_fail():
           lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
 
 
+def admin(node, router, *args, site="a", key=None, wait=60):
+    """Run omniactl. Returns whether it succeeded, and all of its output."""
+    command = [OMNIACTL, "--router", router, "--router-key", key or ROUTER_KEYS[site], "--key", f"{OUT}/laptop", *args]
+    done = sh(*LAB, "exec", node, "timeout", wait, *command)
+    return done.returncode == 0, done.stdout + done.stderr
+
+
+def changed(name, *changes):
+    """A file with the config of router a, changed."""
+    text = open(f"{OUT}/a.toml").read()
+    for old, new in changes:
+        assert old in text, old
+        text = text.replace(old, new, 1)
+    with open(f"{OUT}/{name}.toml", "w") as f:
+        f.write(text)
+    return f"{OUT}/{name}.toml"
+
+
+def generation():
+    ok, out = admin("hub", "10.99.0.2", "status")
+    found = re.search(r"generation (\d+)", out)
+    return int(found[1]) if ok and found else None
+
+
+def administration():
+    lan, hub = "10.1.0.1", "10.99.0.2"
+    for node, address in (("a-pc", lan), ("hub", hub)):
+        ok, out = admin(node, address, "status")
+        check(ok and "wan" in out.lower(), f"{node}: status")
+    ok, out = admin("a-pc", lan, "logs")
+    check(ok and "packets are handled by core" in out, "a-pc: the log")
+    ok, out = admin("a-pc", lan, "status", key=ROUTER_KEYS["b"])
+    check(not ok, "a router with another key is not trusted")
+    check(tcp("b-pc", lan, 4747) == "refused", "the other site cannot connect")
+    check(admin("a-pc", lan, "flash", f"{OUT}/a.toml")[0] is False, "no updates yet")
+    ok, out = admin("a-pc", lan, "config", "get")
+    check(ok and open(f"{OUT}/a.toml").read() in out, "the config comes back as it was written")
+    ok, out = admin("a-pc", lan, "leases")
+    check(ok and pc("a") in out, "the leases")
+    stop_service("a", "dhcpd")
+    ok, out = admin("a-pc", lan, "status")
+    check(ok and all(re.search(rf"{s} running", out) for s in SERVICES), "all services run")
+    check(re.search(r"dhcpd .*restarted \d+ times, last because: \S", out), "how often one restarted, and why")
+    check("198.51.100.100/24" in out, "the WAN address")
+    until("the leases are known again", 5, lambda: pc("a") in admin("a-pc", lan, "leases")[1])
+    first = generation()
+
+    # One that is good. The transfer between the sites goes on.
+    flow = subprocess.Popen([*LAB, "exec", "a-pc", "iperf3", "-J", "-t", "8", "-c", pc("b")],
+                            stdout=subprocess.PIPE, text=True)
+    record = '[[dns.record]]\nname = "printer"\naddress = "10.1.0.77"\n\n[tunnel]'
+    # It also has a DHCP pool of 923 addresses.
+    good = changed("good", ("[tunnel]", record), ('"10.1.0.1/24"', '"10.1.0.1/22"'), ('last = "10.1.0.199"', 'last = "10.1.3.254"'))
+    ok, out = admin("a-pc", lan, "config", "apply", good)
+    check(ok, f"a config is applied and confirmed{'' if ok else ': ' + out}")
+    names = lambda: (on("a-pc", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "printer.a.home.arpa") or "").strip()
+    until("the new name is known", 5, lambda: names() == "10.1.0.77")
+    check(generation() == first + 1, "it has the next generation")
+    until("the leases have stayed", 5, lambda: pc("a") in admin("a-pc", lan, "leases")[1])
+    steps = [i["sum"]["bits_per_second"] / 1e6 for i in json.loads(flow.communicate()[0])["intervals"]]
+    check(min(steps) > 5, f"meanwhile at least {min(steps):.0f} Mbit/s between the sites in each second")
+
+    # Without tunnels, back again, and then with others, so with new sessions.
+    good_text = open(good).read()
+    parts = re.split(r"\n(?=\[)", good_text)
+    parts = [p for p in parts if not re.match(r"\[(tunnel|nas)", p) and not re.search(r'"(hub|site)"', p)]
+    # Hosts still try to reach the other site, and that must not go to the WAN.
+    stay = ('[[firewall.set]]\nname = "private"\nnetworks = ["10.0.0.0/8"]\n\n[[firewall.rule]]\nname = "stay"\n'
+            'from = "lan"\nto = "wan"\ndestination = "private"\nverdict = "reject"\n')
+    first_rule = next(i for i, p in enumerate(parts) if p.startswith("[[firewall.rule]]"))
+    parts.insert(first_rule, stay)
+    with open(f"{OUT}/alone.toml", "w") as f:
+        f.write("\n".join(parts))
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/alone.toml", "--allow-loss")
+    check(ok, f"a config without tunnels is confirmed if asked for{'' if ok else ': ' + out}")
+    check(not ping("hub", hub) and not ping("a-pc", pc("b")) and ping("a-pc", WEB), "there is only the internet then")
+    out = on("a-pc", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "www.example.net") or ""
+    check(out.strip() == WEB, "and public DNS")
+    ok, out = admin("a-pc", lan, "config", "apply", good)
+    check(ok, f"the tunnels come back{'' if ok else ': ' + out}")
+    until("the other site is there", 60, lambda: ping("a-pc", pc("b")))
+    shutil.copy(good, f"{OUT}/a.toml")
+    ok, out = admin("a-pc", lan, "config", "apply", changed("tunnel", ("port = 51900", "port = 51900\nmtu = 1400")), wait=130)
+    check(ok, f"so is one with other tunnels{'' if ok else ': ' + out}")
+    until("the other site is there", 30, lambda: ping("a-pc", pc("b")))
+    shutil.copy(f"{OUT}/tunnel.toml", f"{OUT}/a.toml")
+
+    # One that locks the administrator out, wherever he is.
+    locked = [f'[[firewall.rule]]\nname = "no-{zone}"\nfrom = "{zone}"\nto = "self"\nprotocol = "tcp"\n'
+              f'ports = ["4747"]\nverdict = "drop"\n\n' for zone in ("lan", "hub")]
+    router_out = '[[firewall.rule]]\nname = "router-out"'
+    bad = changed("locked", (router_out, "".join(locked) + router_out), ("10.1.0.77", "10.1.0.78"))
+    start = time.monotonic()
+    ok, out = admin("a-pc", lan, "config", "apply", bad, "--seconds", 10)
+    took = time.monotonic() - start
+    check(not ok and "not confirmed" in out and took < 20, f"one that locks the administrator out is not confirmed, {took:.0f} s")
+    until("he gets in again", 10, lambda: admin("a-pc", lan, "status")[0])
+    check(names() == "10.1.0.77" and generation() == first + 4, "with the old config")
+
+    # The same, but the admin service fails before the time is over.
+    trial = subprocess.Popen([*LAB, "exec", "a-pc", OMNIACTL, "--router", lan, "--router-key", ROUTER_KEYS["a"], "--key",
+                              f"{OUT}/laptop", "config", "apply", bad, "--seconds", "60"], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+    until("the bad config runs", 10, lambda: names() == "10.1.0.78")
+    stop_service("a", "admin")
+    until("the kernel took it back", 5, lambda: names() == "10.1.0.77" and admin("a-pc", lan, "status")[0])
+    trial.terminate()
+    trial.wait()
+    with open(f"{OUT}/a.toml", "w") as f:
+        f.write(good_text)
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -275,14 +395,14 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 # Together these are all cases. Every group has its own network and routers.
 GROUPS = (
     ("internet", "monitoring", "policy", "throughput", "lossy_tunnel", "baseline", "bad_line", "small_mtu", "wan_closed"),
     ("services_fail", "one_address", "both_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
-    ("hub_moves", "forged_dns"),
+    ("hub_moves", "forged_dns", "administration"),
     ("dhcp_silent", "dhcp_refuse", "wan_link"),
 )
 
@@ -317,10 +437,12 @@ def main():
     args = p.parse_args()
     os.makedirs(OUT, exist_ok=True)
     sys.stdout.reconfigure(line_buffering=True)
-    if sh("cargo", "build", "--release", "-p", "hubd", cwd=ROOT).returncode:
-        sys.exit("hubd does not build")
+    if sh("cargo", "build", "--release", "-p", "hubd", "-p", "omniactl", cwd=ROOT).returncode:
+        sys.exit("hubd or omniactl does not build")
     if not args.case and not args.keep:
         return run_all()
+    if not os.path.exists(f"{OUT}/laptop"):
+        sh(OMNIACTL, "keygen", "admin", f"{OUT}/laptop")
     lab("down")
     lab("up", "--no-standin", "a", "--no-standin", "b")
     routers, failed = [], []

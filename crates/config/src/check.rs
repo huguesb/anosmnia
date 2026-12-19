@@ -139,6 +139,12 @@ impl Config {
             "dhcp.last",
             "comes before dhcp.first",
         )?;
+        let span = dhcp.last.to_bits().saturating_sub(dhcp.first.to_bits());
+        need(
+            usize::try_from(span).is_ok_and(|n| n < crate::MAX_POOL),
+            "dhcp.last",
+            "the range has more than 1024 addresses",
+        )?;
         let clear = !(dhcp.first..=dhcp.last).contains(&own);
         need(
             clear,

@@ -124,14 +124,9 @@ extern "C" fn kmain(dtb: usize) {
         });
         let mut seeder = random::Seeder::new(platform::entropy());
         seeder.poll(platform::now_us());
-        let settings = config::load();
-        Kernel::new(
-            spaces,
-            SAVED.take(),
-            queues,
-            net::Host::start(settings),
-            seeder,
-        )
+        let mut store = config::Store::load();
+        let net = net::Host::start(store.settings());
+        Kernel::new(spaces, SAVED.take(), queues, net, store, seeder)
     };
     // SAFETY: nothing uses the cell before this returns.
     unsafe { *KERNEL.0.get() = Some(kernel) };

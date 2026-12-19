@@ -6,6 +6,7 @@
 # idle; they do not apply to selftest:
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
+#   ADMIN_KEY=FILE      the same for the admin protocol
 # Produces target/kernel-<platform>[-selftest].{elf,bin}
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
@@ -15,12 +16,12 @@ target=armv7a-none-eabi
 features="$p"
 [ -n "${RELEASE:-}" ] || features+=",dev"
 name="kernel-$p"
-packages=(dhcpc dhcpd dnsd tunnel) # add the packages of real services here
+packages=(admind dhcpc dhcpd dnsd tunnel) # add the packages of real services here
 case "${2:-}" in
   "") ;;
   selftest)
     features+=",selftest"; name+=-selftest; packages=(selftest)
-    unset CONFIG TUNNEL_KEY ;;
+    unset CONFIG TUNNEL_KEY ADMIN_KEY ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 
@@ -32,7 +33,9 @@ export SERVICE_DIR="$PWD/target/services"
 mkdir -p "$SERVICE_DIR"
 export BUILD_TIME=$(date +%s)
 : >"$SERVICE_DIR/config.bin"
-(umask 077; if [ -n "${TUNNEL_KEY:-}" ]; then base64 -d "$TUNNEL_KEY"; fi >"$SERVICE_DIR/tunnel.key")
+(umask 077
+ if [ -n "${TUNNEL_KEY:-}" ]; then base64 -d "$TUNNEL_KEY"; fi >"$SERVICE_DIR/tunnel.key"
+ if [ -n "${ADMIN_KEY:-}" ]; then base64 -d "$ADMIN_KEY"; fi >"$SERVICE_DIR/admin.key")
 if [ -n "${CONFIG:-}" ]; then
   cargo run -q --release -p config --example pack -- "$CONFIG" "$SERVICE_DIR/config.bin"
 fi

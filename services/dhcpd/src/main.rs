@@ -1,12 +1,15 @@
-//! Addresses for the LAN, by DHCP. The names that clients give themselves go to
-//! the DNS service, which knows those from the config by itself.
+//! Addresses for the LAN, by DHCP. The leases go to the DNS service, for the
+//! names that clients give themselves, and to the admin service.
 #![no_std]
 #![no_main]
 
 use abi::{Env, Port};
 use common::ethernet;
+use common::lease::{self, Lease, Owner};
+use config::MAX_POOL;
 use core::net::Ipv4Addr;
-use dhcp::server::{Action, Config, Fixed, MAX_LEASES, Server};
+use core::ops::RangeInclusive;
+use dhcp::server::{Action, Config, Fixed, Server};
 use dhcp::{CLIENT_PORT, HwAddr, MAX_MESSAGE, SERVER_PORT};
 use heapless::Vec;
 
@@ -14,20 +17,22 @@ abi::entry!(main);
 
 const FRAMES_IN: Port = Port(0);
 const PROBE_ANSWERS: Port = Port(1);
-/// The DNS service asks for all names, after a restart.
-const NAMES_WANTED: Port = Port(2);
-const FRAMES_OUT: Port = Port(3);
-const NAMES: Port = Port(4);
+const FRAMES_OUT: Port = Port(2);
+/// For those who want to know the leases: where they ask for all of them, after
+/// a restart, and where the leases go.
+const FOLLOWERS: [(Port, Port); 2] = [(Port(3), Port(4)), (Port(5), Port(6))];
 
 /// Messages taken per round, so that a flood does not hold up the rest.
 const BATCH: usize = 8;
 
-type Leases<'a> = Server<'a, MAX_LEASES>;
+type Leases<'a> = Server<'a, MAX_POOL>;
+/// Addresses that somebody has not been told about.
+type Range = RangeInclusive<u32>;
 
-fn main(env: Env) -> ! {
+fn main(mut env: Env) -> ! {
     let network = abi::network();
     let own = network.lan_mac;
-    let Some(document) = common::config() else {
+    let Some(document) = common::config(&mut env.heap) else {
         common::idle("no config");
     };
     let c = &document.config;
@@ -41,20 +46,16 @@ fn main(env: Env) -> ! {
     let reserved: Vec<&str, 65> = core::iter::once(&*c.hostname)
         .chain(c.dns.record.iter().map(|r| &*r.name))
         .collect();
-    let most = c.dhcp.first.to_bits() + (MAX_LEASES as u32 - 1);
     let config = Config {
         address: c.lan.address.address(),
         prefix_len: c.lan.address.prefix(),
         pool_first: c.dhcp.first,
-        pool_last: c.dhcp.last.min(Ipv4Addr::from_bits(most)),
+        pool_last: c.dhcp.last,
         lease_secs: c.dhcp.lease_secs,
         domain: &c.dns.suffix,
         fixed: &fixed,
         reserved_names: &reserved,
     };
-    if config.pool_last != c.dhcp.last {
-        abi::log!("the pool ends at {}", config.pool_last);
-    }
     let Some(mut server) = Leases::new(&config) else {
         common::idle("the pool does not fit the LAN");
     };
@@ -62,7 +63,7 @@ fn main(env: Env) -> ! {
     server.restore(abi::now_ms(), abi::saved(saved));
 
     let pool = config.pool_first.to_bits()..=config.pool_last.to_bits();
-    let mut names = pool.clone();
+    let mut left = [pool.clone(), pool.clone()];
     let mut revision = server.revision();
     let mut out = [0; MAX_MESSAGE];
     loop {
@@ -75,15 +76,20 @@ fn main(env: Env) -> ! {
                 abi::save(&saved[..len]);
             }
             abi::publish(server.leases().count() as u32);
-            names = pool.clone();
+            left.fill(pool.clone());
         }
-        let mut ports = FRAMES_IN.mask() | PROBE_ANSWERS.mask() | NAMES_WANTED.mask();
-        if !send_names(&server, &mut names) {
-            ports |= NAMES.mask();
+        let mut ports = FRAMES_IN.mask() | PROBE_ANSWERS.mask();
+        for ((wanted, to), left) in FOLLOWERS.into_iter().zip(&mut left) {
+            ports |= wanted.mask();
+            if !tell(&server, to, left) {
+                ports |= to.mask();
+            }
         }
         abi::wait(ports, server.deadline());
-        if abi::recv(NAMES_WANTED, &mut [0]).is_ok() {
-            names = pool.clone();
+        for ((wanted, _), left) in FOLLOWERS.into_iter().zip(&mut left) {
+            if abi::recv(wanted, &mut [0]).is_ok() {
+                *left = pool.clone();
+            }
         }
         receive(own, network.wan_mac, &mut server, &mut out);
     }
@@ -125,23 +131,21 @@ fn perform(own: HwAddr, action: Action, message: &[u8]) {
     }
 }
 
-/// Tell the DNS service who has each address, or that nobody has it. Every
-/// message is complete in itself, so repeating them does no harm. Returns false
-/// if there was no room for all.
-fn send_names(server: &Leases, left: &mut core::ops::RangeInclusive<u32>) -> bool {
+/// Pass on who has each address. Returns false if there was no room for all.
+fn tell(server: &Leases, to: Port, left: &mut Range) -> bool {
     while !left.is_empty() {
-        if abi::wait(NAMES.mask(), 0) == 0 {
+        if abi::wait(to.mask(), 0) == 0 {
             return false;
         }
         let address = Ipv4Addr::from_bits(*left.start());
-        let lease = server.leases().find(|l| l.address == address);
-        let name = lease.map_or("", |l| l.name).as_bytes();
-        let mut message = [0; 4 + 63];
-        message[..4].copy_from_slice(&address.octets());
-        message[4..4 + name.len()].copy_from_slice(name);
-        if abi::send(NAMES, &message[..4 + name.len()]).is_err() {
-            return false;
-        }
+        let owner = server.lease_at(address).map(|l| Owner {
+            hwaddr: l.hwaddr,
+            expiry_secs: (l.expiry_ms / 1000) as u32,
+            name: l.name,
+        });
+        let mut message = [0; lease::MAX_LEN];
+        let len = Lease { address, owner }.encode(&mut message);
+        let _ = abi::send(to, &message[..len]);
         left.next();
     }
     true

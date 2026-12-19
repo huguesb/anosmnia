@@ -1,0 +1,301 @@
+//! What the admin protocol may ask of the router.
+
+use abi::{ConfigChange, ServiceState};
+use admin::{
+    ConfigStatus, Failed, Health, Link, Refusal, Router, Service, Status, TunnelStatus, WanLease,
+};
+use common::lease::Lease;
+use config::{AdminKey, Document, MAX_POOL, Net, Role};
+use core::fmt::Write;
+use core::net::Ipv4Addr;
+use heapless::Vec;
+use image::Slot;
+use wg::PeerReport;
+
+const HUB: u8 = 0;
+const SITE: u8 = 1;
+/// Peers send something every 25 seconds.
+const ALIVE_MS: u64 = 60_000;
+
+/// Part of something longer: its total length, and how much was copied.
+type Part = Option<(u32, usize)>;
+
+pub struct Gate {
+    /// Who may do what, from the config that is running.
+    keys: Vec<AdminKey, 8>,
+    pub from_site: bool,
+    /// Of the stored config.
+    generation: u32,
+    /// Room for a document.
+    document: &'static mut [u8],
+    /// The log as it was when a client began to read it.
+    log: &'static mut [u8],
+    log_len: usize,
+    leases: [Option<Entry>; MAX_POOL],
+}
+
+/// A lease of the LAN.
+#[derive(Clone, Copy)]
+struct Entry {
+    address: Ipv4Addr,
+    hwaddr: [u8; 6],
+    expiry_secs: u32,
+    name: [u8; 63],
+    name_len: usize,
+}
+
+/// Formats text but keeps only the part that is asked for.
+struct Window<'a> {
+    skip: usize,
+    out: &'a mut [u8],
+    len: usize,
+    total: usize,
+}
+
+impl Write for Window<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        self.total += s.len();
+        let skipped = self.skip.min(s.len());
+        self.skip -= skipped;
+        for b in s.bytes().skip(skipped) {
+            if let Some(place) = self.out.get_mut(self.len) {
+                *place = b;
+                self.len += 1;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Gate {
+    /// `None` if there is no config.
+    pub fn new(document: &'static mut [u8], log: &'static mut [u8]) -> Option<Self> {
+        let mut gate = Self {
+            keys: Vec::new(),
+            from_site: false,
+            generation: 0,
+            document,
+            log,
+            log_len: 0,
+            leases: [None; MAX_POOL],
+        };
+        // The kernel goes back to the stored config when this service fails.
+        gate.generation = gate.load()?;
+        Some(gate)
+    }
+
+    /// Read the running config. Returns its generation.
+    fn load(&mut self) -> Option<u32> {
+        let len = abi::config(self.document)?;
+        let document = Document::parse(&self.document[..len]).ok()?;
+        self.keys.clone_from(&document.config.admin.key);
+        self.from_site = document.config.admin.from_site;
+        // The DHCP service starts again and reports on its new pool only.
+        let pool = document.config.dhcp.first..=document.config.dhcp.last;
+        for lease in &mut self.leases {
+            lease.take_if(|l| !pool.contains(&l.address));
+        }
+        Some(document.generation)
+    }
+
+    /// The DHCP service says who has an address.
+    pub fn set_lease(&mut self, lease: &Lease) {
+        let same = |e: &Option<Entry>| e.is_some_and(|e| e.address == lease.address);
+        let place = self.leases.iter().position(same);
+        let place = place.or_else(|| self.leases.iter().position(Option::is_none));
+        let Some(place) = place else { return };
+        self.leases[place] = lease.owner.map(|o| {
+            let mut name = [0; 63];
+            let name_len = o.name.len().min(63);
+            name[..name_len].copy_from_slice(&o.name.as_bytes()[..name_len]);
+            Entry {
+                address: lease.address,
+                hwaddr: o.hwaddr,
+                expiry_secs: o.expiry_secs,
+                name,
+                name_len,
+            }
+        });
+    }
+}
+
+/// Text up to the first zero.
+fn text(bytes: &[u8]) -> &str {
+    let len = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    str::from_utf8(&bytes[..len]).unwrap_or("?")
+}
+
+fn report(peer: u8) -> Option<PeerReport> {
+    let mut bytes = [0; wg::REPORT_LEN];
+    abi::tunnel_report(peer, &mut bytes).ok()?;
+    PeerReport::decode(&bytes)
+}
+
+fn tunnel(peer: u8) -> Option<TunnelStatus> {
+    report(peer).map(|r| TunnelStatus {
+        endpoint: r.endpoint,
+        handshake_age: r.session_age.map(|ms| (ms / 1000) as u32),
+        received: r.received_bytes,
+        sent: r.sent_bytes,
+    })
+}
+
+fn is_alive(peer: u8) -> bool {
+    // A new session shows it too: the peer has taken part in that.
+    report(peer).is_some_and(|r| {
+        let ages = [r.last_receive, r.session_age];
+        ages.into_iter().flatten().any(|age| age < ALIVE_MS)
+    })
+}
+
+fn copy(from: &[u8], offset: u32, out: &mut [u8]) -> Part {
+    let rest = from.get(offset as usize..)?;
+    let count = rest.len().min(out.len());
+    out[..count].copy_from_slice(&rest[..count]);
+    Some((from.len() as u32, count))
+}
+
+impl Router for Gate {
+    fn status(&mut self) -> Status {
+        let network = abi::network();
+        let now = (abi::now_ms() / 1000) as u32;
+        let mut published = [0; 2];
+        let mut dns = false;
+        let mut services = Vec::new();
+        for n in 0.. {
+            let Some(s) = abi::service(n) else { break };
+            let name = text(&s.name);
+            match name {
+                "dhcpc" => published[0] = s.published,
+                "dhcpd" => published[1] = s.published,
+                "dns" => dns = s.published == 1,
+                _ => {}
+            }
+            let _ = services.push(Service {
+                name: name.try_into().unwrap_or_default(),
+                running: s.state == ServiceState::Running,
+                running_secs: s.running_secs,
+                failures: s.failures,
+                last_failure: text(&s.reason).try_into().unwrap_or_default(),
+            });
+        }
+        let link = |name: &str, up: bool| Link {
+            name: name.try_into().unwrap_or_default(),
+            speed: up.then_some(0),
+        };
+        Status {
+            version: env!("CARGO_PKG_VERSION").parse().expect("version"),
+            slot: Slot::A,
+            system_on_trial: false,
+            uptime_secs: now,
+            last_reset: "unknown".try_into().unwrap_or_default(),
+            config: ConfigStatus {
+                generation: self.generation,
+                trial: None,
+            },
+            health: self.health(),
+            wan: network.lease.and_then(|l| {
+                Some(WanLease {
+                    address: Net::new(l.address, l.prefix)?,
+                    router: l.gateway,
+                    seconds_left: published[0].saturating_sub(now),
+                })
+            }),
+            links: [link("wan", network.wan_link), link("lan", network.lan_link)]
+                .into_iter()
+                .collect(),
+            lan_leases: published[1] as u16,
+            hub: tunnel(HUB),
+            site: tunnel(SITE),
+            dns_uses_hub: dns,
+            services,
+            counters: Vec::new(),
+        }
+    }
+
+    fn health(&mut self) -> Health {
+        let network = abi::network();
+        Health {
+            wan: network.wan_link && network.lease.is_some(),
+            hub: is_alive(HUB),
+            site: is_alive(SITE),
+        }
+    }
+
+    fn logs(&mut self, offset: u32, out: &mut [u8]) -> Part {
+        if offset == 0 {
+            self.log_len = abi::read_log(self.log).len();
+        }
+        copy(&self.log[..self.log_len], offset, out)
+    }
+
+    fn leases(&mut self, offset: u32, out: &mut [u8]) -> Part {
+        let mut window = Window {
+            skip: offset as usize,
+            out,
+            len: 0,
+            total: 0,
+        };
+        let now = (abi::now_ms() / 1000) as u32;
+        for e in self.leases.iter().flatten().filter(|e| e.expiry_secs > now) {
+            let [a, b, c, d, f, g] = e.hwaddr;
+            let name = text(&e.name[..e.name_len]);
+            let left = e.expiry_secs - now;
+            let _ = writeln!(
+                window,
+                "{:15} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{f:02x}:{g:02x} {left:6} s {name}",
+                e.address,
+            );
+        }
+        Some((window.total as u32, window.len))
+    }
+
+    fn role(&mut self, key: &[u8; 32]) -> Option<Role> {
+        let known = self.keys.iter().find(|k| k.key.0 == *key);
+        known.map(|k| k.role)
+    }
+
+    fn generation(&mut self) -> u32 {
+        self.generation
+    }
+
+    fn config(&mut self, offset: u32, out: &mut [u8]) -> Part {
+        let len = abi::config(self.document)?;
+        copy(&self.document[..len], offset, out)
+    }
+
+    fn apply(&mut self, _document: &Document<'_>, bytes: &[u8]) -> Result<(), Failed> {
+        abi::stage_config(0, bytes).map_err(|_| Failed)?;
+        abi::change_config(ConfigChange::Run, bytes.len()).map_err(|_| Failed)?;
+        self.load().ok_or(Failed)?;
+        Ok(())
+    }
+
+    fn store(&mut self, _document: &[u8]) -> Result<(), Failed> {
+        abi::change_config(ConfigChange::Keep, 0).map_err(|_| Failed)?;
+        self.generation = self.load().ok_or(Failed)?;
+        abi::log!("config: generation {} is confirmed", self.generation);
+        Ok(())
+    }
+
+    fn restore(&mut self) {
+        let _ = abi::change_config(ConfigChange::Restore, 0);
+        let _ = self.load();
+    }
+
+    fn flash_begin(&mut self, _: &store::Block, _: bool) -> Result<(), Refusal> {
+        Err(Refusal::Unsupported)
+    }
+
+    fn flash_data(&mut self, _: &[u8]) -> Result<(), Refusal> {
+        Err(Refusal::Unsupported)
+    }
+
+    fn flash_finish(&mut self) -> Result<(), Refusal> {
+        Err(Refusal::Unsupported)
+    }
+
+    fn flash_confirm(&mut self) -> Result<(), Refusal> {
+        Err(Refusal::Unsupported)
+    }
+}

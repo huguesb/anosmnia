@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::value::{Key, Mac, Net, Ports};
 
+/// Most addresses that the DHCP server can hand out: those of a /22.
+pub const MAX_POOL: usize = 1024;
+
 /// Names things inside the config, and in logs and counters.
 pub type Name = String<32>;
 /// One label of a DNS name.

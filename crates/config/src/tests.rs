@@ -358,3 +358,19 @@ fn sizes_stay_within_their_limits() {
     assert!(binary + 1024 <= 32 * 1024);
     assert!(size_of::<Config>() <= 40 * 1024);
 }
+
+#[test]
+fn pools_have_a_limit() {
+    let mut c = example();
+    c.lan.address = "10.1.0.1/16".parse().unwrap();
+    c.dhcp.first = "10.1.4.0".parse().unwrap();
+    c.dhcp.last = "10.1.7.255".parse().unwrap();
+    c.check().unwrap();
+    c.dhcp.last = "10.1.8.0".parse().unwrap();
+    assert!(
+        c.check()
+            .unwrap_err()
+            .to_string()
+            .contains("more than 1024")
+    );
+}

@@ -1,7 +1,8 @@
 //! The user-mode side: start-up, panics and system call wrappers.
 
 use crate::{
-    Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SERVICE_LEN, ServiceStatus, sys,
+    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SERVICE_LEN,
+    ServiceStatus, sys,
 };
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
@@ -237,6 +238,36 @@ pub fn saved(out: &mut [u8]) -> &[u8] {
     &out[..len]
 }
 
+/// Read the config document that is running. Returns its length, or `None` if
+/// there is none or `out` is too short; `config::MAX_DOCUMENT` suffices.
+pub fn config(out: &mut [u8]) -> Option<usize> {
+    let args = [out.as_mut_ptr() as u32, out.len() as u32, 0, 0];
+    // SAFETY: the kernel writes at most `out.len()` bytes into `out`.
+    result(unsafe { call(sys::CONFIG, args) }.0).ok()
+}
+
+/// Hand over part of a new config document. Only for the admin service.
+pub fn stage_config(offset: usize, part: &[u8]) -> Result<(), Error> {
+    let args = [offset as u32, part.as_ptr() as u32, part.len() as u32, 0];
+    // SAFETY: the kernel only reads the part.
+    result(unsafe { call(sys::STAGE_CONFIG, args) }.0).map(|_| ())
+}
+
+/// Change the configuration; `len` is that of the whole document, for
+/// [`ConfigChange::Run`]. Only for the admin service.
+pub fn change_config(change: ConfigChange, len: usize) -> Result<(), Error> {
+    // SAFETY: no pointers involved.
+    result(unsafe { call(sys::CHANGE_CONFIG, [change as u32, len as u32, 0, 0]) }.0).map(|_| ())
+}
+
+/// Copy the end of the log, as much as fits. Only for the admin service.
+pub fn read_log(out: &mut [u8]) -> &[u8] {
+    let args = [out.as_mut_ptr() as u32, out.len() as u32, 0, 0];
+    // SAFETY: the kernel writes at most `out.len()` bytes into `out`.
+    let len = result(unsafe { call(sys::READ_LOG, args) }.0).unwrap_or(0);
+    &out[..len]
+}
+
 /// Carry out an encoded `wg::Command`. Only for the tunnel service.
 pub fn tunnel_command(command: &[u8]) -> Result<(), Error> {
     let args = [command.as_ptr() as u32, command.len() as u32, 0, 0];
@@ -244,7 +275,8 @@ pub fn tunnel_command(command: &[u8]) -> Result<(), Error> {
     result(unsafe { call(sys::TUNNEL_COMMAND, args) }.0).map(|_| ())
 }
 
-/// Read an encoded `wg::PeerReport` about a peer. Only for the tunnel service.
+/// Read an encoded `wg::PeerReport` about a peer. Only for the tunnel and
+/// admin services.
 pub fn tunnel_report(peer: u8, out: &mut [u8]) -> Result<(), Error> {
     fetch(sys::TUNNEL_REPORT, Some(peer.into()), out)
 }

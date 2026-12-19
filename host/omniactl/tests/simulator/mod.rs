@@ -228,6 +228,7 @@ impl Router for Kernel {
             hub: None,
             site: None,
             dns_uses_hub: true,
+            services: heapless::Vec::new(),
             counters: heapless::Vec::new(),
         }
     }
@@ -238,6 +239,9 @@ impl Router for Kernel {
             hub,
             site: false,
         }
+    }
+    fn leases(&mut self, _: u32, _: &mut [u8]) -> Option<(u32, usize)> {
+        None
     }
     fn logs(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
         let text = "a line of log\n".repeat(700);
@@ -261,7 +265,7 @@ impl Router for Kernel {
         out[..n].copy_from_slice(&rest[..n]);
         Some((document.len() as u32, n))
     }
-    fn apply(&mut self, document: &Document<'_>) -> Result<(), Failed> {
+    fn apply(&mut self, document: &Document<'_>, _bytes: &[u8]) -> Result<(), Failed> {
         self.config = document.config.clone();
         Ok(())
     }

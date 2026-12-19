@@ -36,7 +36,7 @@ SECTIONS
         __stacks_start = .;
         . += 0x100000; __stack0_top = .;
         . += 0x1000;
-        . += 0x10000; __stack1_top = .;
+        . += 0x40000; __stack1_top = .;
         . += 0x1000;
         . += 0x2000; __exc0_top = .;
         . += 0x1000;
