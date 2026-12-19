@@ -12,11 +12,11 @@ Claims about hardware and U-Boot link to source or documentation, or come from t
 | Failure domains | Each service is an isolated user-mode process, restarted on its own. The kernel holds only drivers and the packet path |
 | Hardening | `unsafe` confined to a few crates, W^X, restricted DMA windows, default deny |
 | Cores | Core 1 forwards packets. Core 0 runs control protocols and WireGuard. Fixed-size queues between them |
-| Memory | All pools sized at boot; no heap in the kernel |
+| Memory | All pools sized at boot; no heap, except a fixed one inside the admin service |
 | WireGuard | One identity and one UDP port per router, two peers (hub and other site) |
 | Peer lookup | Each router registers its own WAN endpoint with an unprivileged responder on the hub, inside the hub tunnel |
 | DNS | Hub resolver first, public resolvers only when the hub is down, never the ISP. Private names never go to public resolvers |
-| Admin | Noise_IK over TCP, public-key authentication, on LAN and hub tunnel only |
+| Admin | HTTPS (TLS 1.3 with a post-quantum key exchange) and SSH keys, for curl and `omniactl`, on LAN and hub tunnel only |
 | Config | TOML on the admin host, typed binary on the router, trial apply held in RAM until confirmed |
 | Updates | Signed A/B slots, chosen by a small Rust loader started by U-Boot; trial boot until confirmed |
 
@@ -131,7 +131,7 @@ Starting the second core means writing its entry address to the power management
         |        |                       |          |
         +--------+-----------+-----------+----------+
                              |
-              shared: wire, config, noise, image, store
+              shared: wire, config, image, store, tls
                              |
                        hal (traits only)
                              ^
@@ -151,7 +151,8 @@ The kernel and loader each choose one platform crate at build time, as the curre
 |---|---|---|
 | `wire` | Ethernet, ARP, IPv4, UDP, TCP header and ICMP views | forbidden |
 | `dhcp`, `dns`, `peerlookup`, `admin` | Protocol state machines | forbidden |
-| `noise`, `wg` | Shared handshake code; WireGuard sessions and timers | forbidden |
+| `noise`, `wg` | WireGuard's handshake; its sessions and timers | forbidden |
+| `tcp`, `tls` | TCP for the router itself; rustls with our one set of algorithms | forbidden |
 | `fw`, `route` | Rules, connection tracking, NAT, shaping, route lookup | forbidden |
 | `config`, `image`, `store` | Schema and validation; image format and slot logic; power-safe records | forbidden |
 | `hal` | Traits and the packet buffer handle | small, reviewed |
@@ -355,7 +356,7 @@ Because routers report their own address, `hubd` does not read WireGuard's state
 5. `omniactl` opens a **new** connection, checks that everything healthy in the baseline is healthy again, and sends a confirm. Only then is the config written to eMMC. The answer to the confirm is sent once the card has it; if the card fails, the old config is restored and the answer says so.
 6. If the apply fails, or no confirm arrives in time, the router restores the old config. The kernel makes sure of that: if the old config does not allow the WAN address that the ISP has assigned in the meantime, it gives up that address, and if nothing helps, it restarts.
 
-A crash or power cut during the trial also returns to the old config, because the new one was never stored. An existing connection cannot confirm, since it may survive a change that blocks new ones. An admin who expects a tunnel to stay down can override the health check explicitly.
+A crash of the kernel or a power cut during the trial also returns to the old config, because the new one was never stored. The kernel keeps the deadline, so a crash of the admin service changes nothing about it (section 9.4). An existing connection cannot confirm, since it may survive a change that blocks new ones. An admin who expects a tunnel to stay down can override the health check explicitly.
 
 **Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read.
 
@@ -418,57 +419,32 @@ The hardware clock is not used for this. If it once jumped far ahead, the other 
 
 Readable time for logs comes from SNTP through the hub tunnel. It is kept separate and never affects WireGuard. If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
 
-## 9. Admin protocol
+## 9. Admin interface
 
-- **Transport.** TCP with a Noise_IK handshake, using the same primitives as WireGuard. There are no passwords, no certificates and no algorithm negotiation.
-- **Authentication.** The config lists admin public keys, each with role `read` or `admin`. The client pins the router's key, recorded at first setup. Unknown keys get no reply.
-- **Listening.** LAN and the hub tunnel. Never WAN. The site tunnel is off by default, so that one compromised site does not expose the other's admin port.
-- **Messages.** Length-prefixed `postcard` with a protocol version and a fixed maximum size.
-- **Limits.** Eight connections, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
-- **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is a hash, with a secret that changes every minute, of who asked (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction, since a handshake costs milliseconds. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
+HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a key: administrators use their SSH keys, so curl, openssl and other standard tools work. `omniactl` speaks the same and is the comfortable way. There are no passwords, no CA and no web pages. The serial console prints logs and accepts no commands.
 
-  Measured in QEMU with `omniactl status`, ten times each, which says little about the CPU of the Omnia. The last three rows were measured once, and their rates are what the sender aimed for:
+### 9.1 Requests
 
-  | A LAN host sends | Another LAN host gets in | Through the hub |
-  |---|---|---|
-  | real connections and junk from 20 addresses, as many as it can hold | 10 of 10, 1.6 s at most | |
-  | 300 requests a second from invented addresses | 10 of 10, 0.2 s at most | |
-  | 10,000 a second | 10 of 10, 1.2 s at most | |
-  | 30,000 a second | 8 of 10 | 10 of 10 |
-  | segments as fast as it can, about 50,000 a second | 0 of 10 | 10 of 10 |
-
-| Command | Role | Effect |
+| Request | Role | |
 |---|---|---|
-| `status` | read | Version, slot, state of the disk, uptime, last reset reason, links, WAN address, tunnels, DNS state, and for each service whether it runs, how often it restarted and why |
-| `leases` | read | Addresses given to LAN clients, except fixed ones |
-| `logs` | read | Recent entries from the memory log |
-| `config get` | read | Config text, generation and hash; no secrets |
-| `config apply`, `confirm`, `revert` | admin | Section 7 |
-| `psk add`, `remove`, `discard-damaged` | admin | Section 6.1.2 |
-| `flash`, `flash confirm` | admin | Section 10 |
-| `reboot` | admin | Clean restart |
+| `GET /status`, `/leases`, `/keys` | read | JSON. The status has version, slot, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state and services |
+| `GET /logs`, `/config` | read | Text. The config as it was written, with its generation in a header; it has no secrets |
+| `PUT /config?seconds=N` | admin | Starts a trial (section 7). The body is what `omniactl config pack --generation N FILE` prints |
+| `POST /config/confirm?hash=H`, `&force=1` | admin | Over a new connection. curl makes one each time |
+| `POST /config/revert` | admin | |
+| `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2) |
+| `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). The header block is checked before the rest is taken. The answer comes when the image has been read back |
+| `POST /image/confirm`, `/reboot` | admin | |
 
-The serial console prints logs and accepts no commands.
+A refusal has a fitting status code and `{"error": "..."}`. A client that asks with `Expect: 100-continue`, as curl does for large bodies, is refused before it sends them.
 
-### 9.1 HTTPS in place of Noise (design, not built yet)
+A TOML parser in the router would let curl send a config as it is written, for 500 KB more code. So `omniactl` translates, and the router has no text parser for configs.
 
-The owner wants to debug with curl and other standard tools, and to log in with SSH keys. So the protocol above gives way to HTTP/1.1 over mutually authenticated TLS 1.3, on the same port. Role checks, trials, limits, SYN cookies, ranks and separate queues for each direction stay. `omniactl` speaks the same HTTPS. Noise remains for WireGuard only.
+The HTTP parser is our own, small and without allocation. It takes at most 4 KiB of headers, 32 of them, and one `Content-Length` with digits only. It knows no chunked bodies, no folded headers and no pipelining. Anything unusual ends the connection. Tests give it, and the whole server, thousands of damaged requests.
 
-A prototype on a PC answered curl 8.24 with OpenSSL 4.1. The figures below come from it, unless something else is said.
+**Browsers.** If somebody installs an administrator's certificate in a browser, any web page could make it send requests to the router. So a request is refused if it has `Origin`, `Referer`, `Cookie` or any `Sec-` header, one of which every browser sends, or if `Host` is not an address or name of the router. The latter also stops foreign names that are pointed at the router (DNS rebinding). `OPTIONS` is unknown, and no answer allows other origins or storing. `omniactl` always says `Host: omnia.internal`, so it also works through a forwarded port.
 
-**TLS: rustls 0.23.** It has a server for `no_std` that works on buffers of ours and does no input or output, and it forbids unsafe code in itself. It needs an allocator and a set of algorithms, which we supply from crates that we mostly use already: `x25519-dalek`, `ed25519-dalek`, `chacha20poly1305`, `sha2`, and new `hmac` and `ml-kem`. `embedded-tls` has no server. `rustls-rustcrypto` is an early version of what we need, with much that we do not.
-
-| Choice | Value | Reason |
-|---|---|---|
-| Version | 1.3 only | |
-| Key exchange | X25519MLKEM768 only | A plain X25519 session could be recorded now and read by a future quantum computer. With one group, an old client fails visibly and does not get a weaker session in silence |
-| Cipher | ChaCha20-Poly1305 with SHA-256 only | No AES instructions on this CPU, and table-based AES leaks through the cache |
-| Resumption, tickets, early data | None | Every connection proves the key again. Early data could be replayed |
-| Router's signature | Ed25519 | |
-
-OpenSSL offers this group by default since 3.5 of April 2025 ([NEWS](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md)). curl uses what its TLS library offers. It does not work with OpenSSL 3.0 to 3.4, nor, by reports not checked here, with the curl that comes with macOS (LibreSSL 3.3); curl from Homebrew does. `omniactl` has its own TLS and works everywhere.
-
-Signatures stay classical: SSH keys are. That matters only once an attacker has a quantum computer during the login. It does not expose recorded traffic.
+### 9.2 Keys
 
 **Who the client is.** The config takes the line from an SSH `.pub` file:
 
@@ -482,46 +458,60 @@ The client shows a self-signed certificate. The router looks only at its public 
 
 | SSH key | |
 |---|---|
-| Ed25519 | Yes |
-| ECDSA P-256 | Yes: 66 KB of code, and 7 million instructions more for each login |
-| RSA | Proposed: no. 101 KB of code with numbers of variable length on the heap. Works in the prototype, about as fast as P-256, and can be added |
+| Ed25519, ECDSA P-256 | Yes |
+| RSA | No, for 101 KB of code. It worked in the prototype and can be added in `crates/tls` and `SshKey` |
 | Keys on a security key (`sk-...`) | No. They sign in a format of their own, which TLS does not have |
-| Keys only in an agent, or on a smart card | Not with curl. `omniactl` could ask the agent to sign with Ed25519 and P-256; left for later |
-
-`omniactl curl-key KEY DIR` makes what curl needs from an OpenSSH private key: the certificate and the key in PEM (PKCS#8). New files only, readable by the owner only, in a folder that nobody else can write to. If the SSH key has a passphrase, the copy is encrypted with it too, and curl asks for it. It is still a second copy of the SSH key. Whoever does not want that makes another SSH key for the router.
+| Keys only in an agent, or on a smart card | No. `omniactl` could ask the agent to sign; not done |
 
 A signature for TLS cannot be used for an SSH login, or the other way round: what is signed begins with different fixed text.
 
-**Who the router is.** At its first start the router makes an Ed25519 key in place of its present admin key, with the same care: both copies stored before use, damaged keys never replaced silently, public part on the console. The certificate is made from it at each start and not stored. It carries the router's addresses and names from the config, and is valid until 9999. The console prints the hash of the public key in curl's form. Two ways work:
+**With curl.** `omniactl` reads the OpenSSH key directly. curl cannot. `omniactl --key KEY curl-key FOLDER` makes what it needs, the certificate and the key in PEM: new files only, readable by the owner only. If the SSH key has a passphrase, the copy is encrypted with it too. It is still a second copy of the SSH key, which the command says. Whoever does not want that makes another SSH key for the router. The command also says so if the curl on this computer is too old.
 
 ```
-curl -k --pinnedpubkey sha256//PIN ...      # -k: only the pin counts, whatever the address
-curl --cacert router.pem ...               # from omniactl, which checks the pin first
+curl -k --pinnedpubkey sha256//PIN --cert FOLDER/omnia.crt --key FOLDER/omnia.key https://ROUTER:4747/status
+curl --cacert router.pem ...      # from "omniactl certificate", which checks the pin first
 ```
 
-With a wrong pin curl ends before it sends a request (tried). The pin survives changes of the address, the file does not.
+**Who the router is.** At its first start it makes an Ed25519 key, with the same care as the others (section 2.7). The console prints the hash of the public key at each start, in curl's form. The certificate is made from the key each time and not stored. It carries the router's addresses and names from the config, and is valid until 9999. With a wrong pin, curl and `omniactl` end before they send a request. With `-k` only the pin counts, whatever the address. The pin survives changes of the address; the certificate does not.
 
-**HTTP.** Requests have no chunked bodies, no folded headers and no pipelining. The parser is our own, small, without allocation, and fuzzed: at most 4 KiB of headers and 32 of them; one `Content-Length`, digits only; anything unusual ends the connection. Answers are JSON, except the config and the log, which are text.
+### 9.3 TLS
 
-| Request | Role | |
+rustls 0.23 has a server for `no_std` that works on buffers of ours, does no input or output, and forbids unsafe code in itself. `crates/tls` gives it one set of algorithms, from crates that are established.
+
+| Choice | Value | Reason |
 |---|---|---|
-| `GET /status`, `/leases`, `/keys` | read | JSON |
-| `GET /logs`, `/config` | read | Text; the config as it was written, its generation in a header |
-| `PUT /config?seconds=N` | admin | Starts a trial. The body is what `omniactl config pack FILE` prints |
-| `POST /config/confirm?hash=H`, `&force=1` | admin | As now, over a new connection. curl makes one each time |
-| `POST /config/revert` | admin | |
-| `PUT /image`, `?older=1` | admin | `curl -T IMAGE`. The header block is checked before the rest is taken. The answer comes when the image has been read back |
-| `POST /image/confirm`, `/reboot` | admin | |
+| Version | 1.3 only | |
+| Key exchange | X25519MLKEM768 only | A plain X25519 session could be recorded now and read by a future quantum computer. With one group, an old client fails visibly and does not get a weaker session in silence |
+| Cipher | ChaCha20-Poly1305 with SHA-256 only | No AES instructions on this CPU, and table-based AES leaks through the cache |
+| Resumption, tickets, early data | None | Every connection proves the key again. Early data could be replayed |
+| Router's signature | Ed25519 | |
 
-A refusal has a fitting status code and `{"error": "..."}`. A client that asks with `Expect: 100-continue`, as curl does for large bodies, is refused before it sends them.
+OpenSSL offers this group by default since 3.5 of April 2025 ([NEWS](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md)), and curl offers what its TLS library does. So curl does not work with OpenSSL 3.0 to 3.4, nor, by reports not checked here, as it comes with macOS (LibreSSL 3.3); curl from Homebrew does. `omniactl` has its own TLS and works everywhere.
 
-A TOML parser in the router would let curl send the file itself. It would add 500 KB of code to the admin service, where this section otherwise needs about 600. So `omniactl` keeps translating, and the router still has no text parser for configs.
+Signatures stay classical, because SSH keys are. That matters only once an attacker has a quantum computer during the login. It does not expose recorded traffic.
 
-**Browsers.** If somebody installs such a certificate in a browser, any web page could make it send requests to the router. So a request is refused if it has `Origin`, `Referer`, `Cookie` or any `Sec-` header, one of which every browser sends, or if `Host` is not an address or name of the router. The latter also stops names that are pointed at the router (DNS rebinding). `OPTIONS` is unknown, no answer allows other origins, and all have `Cache-Control: no-store` and `nosniff`.
+### 9.4 Limits
 
-**Memory.** The admin service gets a heap of fixed size in its own memory, which no other service has. A connection took at most 17 KB of it in the handshake and 4 KB after, plus our input buffer: 4 KiB until the client is known, then 17 KiB, the largest TLS record. A stranger can thus make the service hold about 21 KB. Eight connections need less than 320 KB. The heap gets 512 KB, and a new connection is only taken if there is room for its largest need. Should it run out all the same, or rustls panic, only this service restarts, as now: a config on trial is taken back, routing goes on. The allocator is the only new unsafe code in the service, from an established crate.
+- **Listening.** LAN and the hub tunnel. Never WAN. The site tunnel is off by default, so that one compromised site does not expose the other's admin port.
+- **Connections.** Eight, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
+- **Time.** A handshake with a stranger costs milliseconds, and the service does one thing at a time. So it serves all known clients first, and then does one step of one stranger before it looks again. The directions take turns. Whoever is logged in thus waits for one stranger at most, and whoever comes through the hub for one or two.
+- **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is his plus a hash of who he is, with a secret that changes every minute (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
+- **Memory.** The admin service has a heap of 1280 KiB in its own memory; no other service has one. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
+- **Failures.** If the heap is full or anything panics, only this service starts again, which takes 0.1 s. A config on trial goes on: the kernel keeps its deadline and restores the old one when that has passed. The service does not confirm it either; that takes an administrator with a new connection. If the service fails three times in a row, the kernel restores the old config at once, as it may be the reason.
 
-**CPU time.** Counted in emulated ARM instructions, without NEON. The checking of an image signature takes 2.0 ms on router b and 2.9 million instructions, which gives the estimate; it is to be measured there.
+Measured in QEMU, which says little about the CPU of the Omnia. A LAN host with 20 addresses attacks, and an administrator logs in ten times with `omniactl status`, a new connection each time:
+
+| The attacker sends | Administrator | Logs in | One who is logged in waits |
+|---|---|---|---|
+| real first messages of TLS and silent connections, and packets as fast as it can | through the hub | 10 of 10, 0.2 s at most | 5 ms at most |
+| real first messages and silent connections, as many as it can hold | in the LAN | 10 of 10, 1.6 s at most | 13 ms at most |
+| 300 requests a second from invented addresses | in the LAN | 10 of 10, 0.2 s at most | 2 ms at most |
+
+Nothing helps the LAN itself against packets as fast as an attacker there can send them, about 50,000 a second. The hub is not affected.
+
+### 9.5 CPU time
+
+Counted in emulated ARM instructions, with an estimate from the 2.0 ms that checking an image's signature takes on router b:
 
 | | Million instructions | Estimate |
 |---|---|---|
@@ -530,9 +520,7 @@ A TOML parser in the router would let curl send the file itself. It would add 50
 | Complete login, Ed25519 | 12.5 | 9 ms |
 | Complete login, P-256 | 19.5 | 14 ms |
 
-With Noise, a stranger caused about one X25519 operation, 2.6 million. The limits remain: 5 connections a second from one direction and as many again in reserve, so a flood from the LAN costs 65 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share. The load tests are repeated with real TLS clients.
-
-**Tests.** The present cases for limits, ranks and trials, moved to HTTPS. The lab uses the real curl and openssl: wrong key, no certificate, TLS 1.2, plain X25519, wrong pin, browser headers, image upload, slow and cut connections. HTTP parser and certificate reader are fuzzed; the whole server is fed changed recordings.
+**Not yet measured on the hardware.** The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN should cost 65 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share.
 
 ## 10. Storage, boot and rollback
 

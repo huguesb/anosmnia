@@ -1,11 +1,7 @@
 //! The Noise IK handshake, with 25519, ChaCha20-Poly1305 and BLAKE2s.
 //!
-//! One implementation serves two users:
-//!
-//! - WireGuard (`crates/wg`): [`Protocol::ik_psk2`], whose prologue is
-//!   WireGuard's identifier string.
-//! - The admin protocol: [`Protocol::ik`]. Choose a prologue that names the
-//!   protocol and its version; both ends must use the same bytes.
+//! WireGuard (`crates/wg`) uses [`Protocol::ik_psk2`], whose prologue is its identifier
+//! string. [`Protocol::ik`] has no preshared key; most published test vectors are for it.
 //!
 //! # Use
 //!

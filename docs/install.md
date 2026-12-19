@@ -76,17 +76,17 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 
 ## The first start
 
-`FIRST.toml` is the router's config with the public key of the admin, from `omniactl keygen`. Without it nobody can log in. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
+`FIRST.toml` is the router's config with the admin's SSH key: the line from `~/.ssh/id_ed25519.pub`. Ed25519 and ECDSA P-256 work, RSA and keys on security keys do not. Without it nobody can log in. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
 
 At its first start the router makes its own keys and prints the public ones on the serial console:
 
 ```
-public keys: admin ...
 public keys: tunnel ...
+public keys: admin sha256//...
 ```
 
 1. Copy both from the console, not from the network. Whoever could change them there could pose as the router.
-2. Check from the LAN: `omniactl --router-key ADMIN-KEY --router ADDRESS keys` only gets an answer from a router that has the private key. It must show the same tunnel key.
+2. Check from the LAN: `omniactl --router-key sha256//... --router ADDRESS --key ~/.ssh/id_ed25519 keys` only gets an answer from a router that has the private key. It must show the same tunnel key.
 3. Store the preshared keys that the config names, from the LAN: `omniactl psk add hub-1 FILE`, with a file made by `wg genpsk`. Until then those tunnels stay down, and the console says so. The hub and the other site need the same keys.
 4. Give the tunnel key to the hub and put it into the other site's config, with `omniactl config apply`.
 

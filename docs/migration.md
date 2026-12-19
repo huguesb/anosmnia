@@ -114,8 +114,8 @@ wg set INTERFACE peer OLD-KEY preshared-key OLD-PSK-FILE allowed-ips ROUTER-TUNN
 
 ### Keys and image
 
-- [ ] `omniactl keygen signing FILE` twice, on different machines. The router trusts both keys, so that losing one does not matter. **Owner:** where they are kept.
-- [ ] `omniactl keygen admin FILE` for each administrator. The second one should be usable if the first one's computer is lost.
+- [ ] `omniactl keygen FILE` twice, on different machines. The router trusts both keys, so that losing one does not matter. **Owner:** where they are kept.
+- [ ] An SSH key of each administrator, Ed25519 or ECDSA P-256: the line from the `.pub` file goes into the config. There should be a second one that is usable if the first one's computer is lost.
 - [ ] Build from a tagged commit after `tools/check`, `tools/test-router` and `tools/test-loader` have passed. Both routers get the same image:
 
   ```
@@ -242,7 +242,7 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 | A name in the LAN does not resolve | Its lease was not renewed since the change | Reconnect the device, or give it a fixed address |
 | A public name for a device in the LAN gives no address | Protection against DNS rebinding | Add it to `private.names` |
 | The modem's web page is not reachable | Private addresses on the WAN are blocked | Add its network to `private.wan` |
-| `omniactl` gets no answer | Not from the LAN or the hub; wrong router key or admin key | It never answers on the WAN, and not through the site tunnel unless `admin.from_site` is set |
+| `omniactl` gets no answer | Not from the LAN or the hub; wrong router key; an SSH key that is not in the config. curl alone: OpenSSL older than 3.5 | It never answers on the WAN, and not through the site tunnel unless `admin.from_site` is set |
 | A config change cuts you off | | Wait. The router returns to the last config by itself, after 120 s unless set otherwise |
 | The router restarts again and again, or does not start | Damaged image or partition table | Go back. Examine it on the bench with the serial console ([install.md](install.md), "What can go wrong") |
 
@@ -254,6 +254,6 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 - [ ] Time on the bench before the first move, and between the two.
 - [ ] Hub: access without the tunnels, place of `hubd`, change of the keys in the provisioning, list of what the monitoring checks.
 - [ ] Between the moves: how OpenWrt finds the new router, and what happens to the backups.
-- [ ] Where the signing and admin keys are kept, and who else has one.
+- [ ] Where the signing keys are kept, which SSH keys may log in, and who else has one.
 - [ ] `boot_targets=mmc0` in U-Boot.
 - [ ] When the old routers are free.
