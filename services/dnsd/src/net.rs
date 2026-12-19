@@ -1,0 +1,180 @@
+//! Sends messages, over UDP or on TCP connections.
+
+use crate::{HUB_ADDRESS, REPLIES, TCP_REPLIES, UPSTREAM, origin};
+use abi::{Interface, PACKET_HEADER};
+use core::net::{Ipv4Addr, SocketAddrV4};
+use dns::{Client, Destination, MAX_MESSAGE, Origin, Server};
+use tcp::{Id, Stack};
+use wire::ipv4::Ipv4;
+
+const DNS_PORT: u16 = 53;
+/// Connections at one time. One address gets half of them at most.
+const CONNECTIONS: usize = 16;
+/// A message with its length in front.
+const FRAME: usize = 2 + MAX_MESSAGE;
+/// Connections are closed after this long without a message.
+const IDLE_MS: u64 = 10_000;
+
+pub struct Net {
+    tcp: Stack<CONNECTIONS, FRAME, FRAME>,
+}
+
+/// Passes on TCP segments.
+struct Segments;
+
+impl tcp::Io for Segments {
+    fn send(&mut self, packet: &[u8]) {
+        let from = packet.get(20..22);
+        let reply = from == Some(&DNS_PORT.to_be_bytes());
+        let _ = abi::send(if reply { TCP_REPLIES } else { UPSTREAM }, packet);
+    }
+
+    fn random(&mut self) -> u32 {
+        common::random_u32()
+    }
+}
+
+impl Net {
+    pub fn new() -> Self {
+        Self { tcp: Stack::new() }
+    }
+
+    pub fn deadline(&self) -> u64 {
+        let idle = self.connections().map(|id| self.idle_at(id)).min();
+        let timers = self.tcp.deadline();
+        idle.into_iter().chain(timers).min().unwrap_or(u64::MAX)
+    }
+
+    pub fn poll(&mut self, now: u64) {
+        self.tcp.poll(now, &mut Segments);
+        for place in 0..CONNECTIONS {
+            if let Some(id) = self.tcp.at(place)
+                && self.idle_at(id) <= now
+            {
+                self.tcp.abort(id, &mut Segments);
+            }
+        }
+    }
+
+    fn connections(&self) -> impl Iterator<Item = Id> {
+        (0..CONNECTIONS).filter_map(|place| self.tcp.at(place))
+    }
+
+    fn idle_at(&self, id: Id) -> u64 {
+        self.tcp.last_receive_ms(id).unwrap_or(0) + IDLE_MS
+    }
+
+    /// Take a message from the router that has a TCP segment.
+    pub fn receive(&mut self, now: u64, message: &[u8]) {
+        let Some((header, packet)) = message.split_first_chunk::<PACKET_HEADER>() else {
+            return;
+        };
+        let to_us = Ipv4::parse(packet)
+            .is_some_and(|ip| ip.payload().get(2..4) == Some(&DNS_PORT.to_be_bytes()));
+        let accept = Interface::from_number(header[0]).filter(|_| to_us);
+        let tag = accept.map(|from| from as u8);
+        self.tcp.receive(now, packet, tag, &mut Segments);
+    }
+
+    /// Pass on the messages that have arrived on connections.
+    pub fn handle(&mut self, now: u64, server: &mut Server) {
+        for place in 0..CONNECTIONS {
+            let Some(id) = self.tcp.at(place) else {
+                continue;
+            };
+            let mut message = [0; MAX_MESSAGE];
+            while let Some(len) = self.next(id, &mut message) {
+                let message = &message[..len];
+                let ends = self.tcp.local(id).zip(self.tcp.remote(id));
+                let Some((local, remote)) = ends else { break };
+                if local.port() == DNS_PORT {
+                    let tag = self.tcp.tag(id).and_then(Interface::from_number);
+                    let client = Client {
+                        address: *remote.ip(),
+                        port: remote.port(),
+                        asked: *local.ip(),
+                        tcp: true,
+                        origin: tag.map_or(Origin::Peer, origin),
+                    };
+                    server.receive_query(now, client, message, self);
+                } else {
+                    server.receive_answer(now, *remote.ip(), local.port(), true, message, self);
+                    self.tcp.close(id, now, &mut Segments);
+                }
+            }
+            if self.tcp.is_finished(id) {
+                self.tcp.close(id, now, &mut Segments);
+            }
+        }
+    }
+
+    /// Take the next whole message from a connection.
+    fn next(&mut self, id: Id, out: &mut [u8; MAX_MESSAGE]) -> Option<usize> {
+        let (len, rest) = self.tcp.received(id).split_first_chunk::<2>()?;
+        let len = usize::from(u16::from_be_bytes(*len));
+        if len == 0 || len > MAX_MESSAGE {
+            self.tcp.abort(id, &mut Segments);
+            return None;
+        }
+        out[..len].copy_from_slice(rest.get(..len)?);
+        self.tcp.consume(id, 2 + len, &mut Segments);
+        Some(len)
+    }
+
+    /// Send a message on a connection. Without room for it, the client has to
+    /// ask again.
+    fn send_on(&mut self, id: Id, message: &[u8]) {
+        let mut frame = [0; FRAME];
+        let len = message.len().min(MAX_MESSAGE);
+        frame[..2].copy_from_slice(&(len as u16).to_be_bytes());
+        frame[2..2 + len].copy_from_slice(&message[..len]);
+        let now = abi::now_ms();
+        self.tcp.send(id, now, &frame[..2 + len], &mut Segments);
+    }
+}
+
+impl dns::Io for Net {
+    fn send(&mut self, to: Destination, message: &[u8]) {
+        match to {
+            Destination::Client(c) => {
+                let from = SocketAddrV4::new(c.asked, DNS_PORT);
+                let to = SocketAddrV4::new(c.address, c.port);
+                if !c.tcp {
+                    common::send(REPLIES, from, to, message);
+                    return;
+                }
+                let ends = (Some(from), Some(to));
+                let same = |&id: &Id| (self.tcp.local(id), self.tcp.remote(id)) == ends;
+                let connection = self.connections().find(same);
+                if let Some(id) = connection {
+                    self.send_on(id, message);
+                }
+            }
+            Destination::Upstream {
+                server,
+                local_port,
+                tcp,
+            } => {
+                let to = SocketAddrV4::new(server, DNS_PORT);
+                if !tcp {
+                    common::send(UPSTREAM, common::any(local_port), to, message);
+                    return;
+                }
+                let now = abi::now_ms();
+                if let Some(id) = self.tcp.connect(now, local_port, to, &mut Segments) {
+                    self.send_on(id, message);
+                }
+            }
+        }
+    }
+
+    fn random(&mut self) -> u32 {
+        common::random_u32()
+    }
+
+    fn hub_address(&mut self, address: Option<Ipv4Addr>) {
+        let address = address.map(|a| a.octets());
+        let message = address.as_ref().map_or(&[][..], |a| &a[..]);
+        let _ = abi::send(HUB_ADDRESS, message);
+    }
+}

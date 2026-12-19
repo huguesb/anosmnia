@@ -14,6 +14,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -21,7 +22,8 @@ import time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = f"{ROOT}/target/measure-router"
 DEV = "enp197s0f0u2u2"
-ROUTER, SERVER, FAR = "10.77.0.10", "10.77.0.1", "10.88.0.1"
+FAR = "10.88.0.1"
+STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 
 loader = importlib.machinery.SourceFileLoader("test_router", f"{ROOT}/tools/test-router")
 test = importlib.util.module_from_spec(importlib.util.spec_from_loader("test_router", loader))
@@ -48,7 +50,7 @@ def build():
                         'verdict = "accept"\n\n[[firewall.rule]]\nname = "wan-drop"')
     with open(f"{OUT}/a.toml", "w") as f:
         f.write(text)
-    env = os.environ | {"CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "WAN": f"{ROUTER}/24,{SERVER}"}
+    env = os.environ | {"CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key"}
     subprocess.run([f"{ROOT}/tools/build", "omnia"], env=env, check=True)
     os.replace(f"{ROOT}/target/kernel-omnia.bin", f"{OUT}/router.bin")
     return keys
@@ -90,8 +92,21 @@ def show_both(what, ns, to, seconds):
     print(f"{what}, both at once: {speeds[0]:.0f} + {speeds[1]:.0f} Mbit/s", flush=True)
 
 
-def inside(seconds):
+def lease(router, since):
+    """The WAN address, from the console: other devices ask our DHCP server too."""
+    end = time.monotonic() + 40
+    while time.monotonic() < end:
+        with open(f"{STATE}/omnia/console/{router}.log", "rb") as log:
+            log.seek(since)
+            if found := re.findall(rb"dhcpc: lease: (10\.77\.0\.\d+)/24", log.read()):
+                return found[-1].decode()
+        time.sleep(0.2)
+    raise RuntimeError("the router got no address")
+
+
+def inside(router, since, seconds):
     """Runs in the namespace that has the interface."""
+    ROUTER = lease(router, since)
     names = ("mr-host", "mr-site", "mr-lan")
     server = None
     try:
@@ -149,21 +164,22 @@ def main():
     p = argparse.ArgumentParser(usage=__doc__)
     p.add_argument("router", choices=["a", "b"])
     p.add_argument("--seconds", type=int, default=8)
-    p.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
-    if args.inside:
-        return inside(args.seconds)
+    if args.inside is not None:
+        return inside(args.router, args.inside, args.seconds)
     os.makedirs(OUT, exist_ok=True)
     keys = build()
     with open(f"{OUT}/a.pub", "w") as f:
         f.write(keys["a"])
+    since = os.path.getsize(f"{STATE}/omnia/console/{args.router}.log")
     # The router first: the network interface is shared with others.
     return subprocess.run([
         f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
-        "--wait", "WAN address: Ok", "--",
+        "--wait", "handled by core", "--",
         f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "400", "--",
         sys.executable, "-B", os.path.abspath(__file__), args.router,
-        "--seconds", str(args.seconds), "--inside"]).returncode
+        "--seconds", str(args.seconds), "--inside", str(since)]).returncode
 
 
 if __name__ == "__main__":

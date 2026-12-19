@@ -94,13 +94,15 @@ def main():
     os.makedirs(OUT, exist_ok=True)
     commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     host = host_packages()
-    services = {"SERVICE_DIR": f"{ROOT}/target/services"}
+    services = {"SERVICE_DIR": f"{ROOT}/target/services", "BUILD_TIME": "0"}
     groups = [
         [("format", ["cargo", "fmt", "--all", "--", "--check"])],
         [("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT])],
         [("host tests", ["cargo", "test", *host, "--no-fail-fast"])],
         [("build omnia", ["tools/build", "omnia"])],
         [("lint kernel omnia", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "omnia", *STRICT], services)],
+        [("lint services", ["cargo", "clippy", *(f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")),
+                            *ARM, *STRICT], services)],
         [("build virt", ["tools/build", "virt"])],
         [("lint kernel virt", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "virt", *STRICT], services)],
         [("kernel tests, short", ["tools/test-kernel", "--short"])],

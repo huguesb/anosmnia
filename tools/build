@@ -15,7 +15,7 @@ target=armv7a-none-eabi
 features="$p"
 [ -n "${RELEASE:-}" ] || features+=",dev"
 name="kernel-$p"
-packages=(dhcpc standin tunnel) # add the packages of real services here
+packages=(dhcpc dhcpd dnsd tunnel) # add the packages of real services here
 case "${2:-}" in
   "") ;;
   selftest)

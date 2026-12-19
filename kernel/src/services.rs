@@ -59,9 +59,10 @@ pub enum Net {
     /// Frames put in here are transmitted by device `dev`, at most
     /// `per_second` of them. More have to wait, but short bursts pass at once.
     To { dev: usize, per_second: u32 },
-    /// Receives packets for the router, behind a header of
-    /// `abi::PACKET_HEADER` bytes.
-    Receive(Endpoint),
+    /// Receives packets for the router that come from one of the interfaces in
+    /// the mask `from`, behind a header of `abi::PACKET_HEADER` bytes. For the
+    /// others, nobody is there.
+    Receive { at: Endpoint, from: u8 },
     /// Packets put in here are sent by the router, if they come from the given
     /// endpoint. The rate is limited as for frames.
     Send { from: Endpoint, per_second: u32 },
@@ -77,11 +78,19 @@ pub enum Endpoint {
     Tcp(u16),
     /// The UDP port that the configuration gives to WireGuard.
     Tunnel,
+    /// Where this router asks DNS servers from, over UDP and TCP.
+    DnsClient,
 }
 
 impl Endpoint {
-    pub fn is(self, proto: u8, port: u16, tunnel_port: u16) -> bool {
+    /// Whether a packet between our `port` and the other side's belongs here.
+    pub fn is(self, proto: u8, port: u16, other: u16, tunnel_port: u16) -> bool {
         match self {
+            Endpoint::DnsClient => {
+                matches!(proto, wire::proto::UDP | wire::proto::TCP)
+                    && other == 53
+                    && dns::UPSTREAM_PORTS.contains(&port)
+            }
             Endpoint::Udp(p) => proto == wire::proto::UDP && port == p,
             Endpoint::Tcp(p) => proto == wire::proto::TCP && port == p,
             Endpoint::Tunnel => proto == wire::proto::UDP && port == tunnel_port,
@@ -215,7 +224,7 @@ const fn check() {
     let mut q = 0;
     while q < QUEUES.len() {
         let (mut senders, mut receivers) = match QUEUES[q].net {
-            Some(Net::From { .. } | Net::Receive(_) | Net::Reports) => (1, 0),
+            Some(Net::From { .. } | Net::Receive { .. } | Net::Reports) => (1, 0),
             Some(Net::To { .. } | Net::Send { .. }) => (0, 1),
             None => (0, 0),
         };

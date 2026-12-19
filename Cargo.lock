@@ -347,6 +347,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "dhcpd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "common",
+ "config",
+ "dhcp",
+ "heapless 0.9.4",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -361,6 +372,19 @@ dependencies = [
 [[package]]
 name = "dns"
 version = "0.1.0"
+
+[[package]]
+name = "dnsd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "common",
+ "config",
+ "dns",
+ "heapless 0.9.4",
+ "tcp",
+ "wire",
+]
 
 [[package]]
 name = "ed25519"
@@ -592,6 +616,7 @@ dependencies = [
  "arch-armv7",
  "config",
  "dhcp",
+ "dns",
  "fdt",
  "fw",
  "hal",
@@ -942,14 +967,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
-name = "standin"
-version = "0.1.0"
-dependencies = [
- "abi",
- "wire",
-]
-
-[[package]]
 name = "store"
 version = "0.1.0"
 dependencies = [
@@ -988,6 +1005,13 @@ dependencies = [
  "proc-macro2",
  "quote",
  "unicode-ident",
+]
+
+[[package]]
+name = "tcp"
+version = "0.1.0"
+dependencies = [
+ "wire",
 ]
 
 [[package]]
@@ -1067,6 +1091,7 @@ name = "tunnel"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "common",
  "config",
  "peerlookup",
  "wg",

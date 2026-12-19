@@ -6,6 +6,7 @@ build = "../link.rs"
 
 [dependencies]
 abi = { path = "../../crates/abi", features = ["runtime"] }
+common = { path = "../common" }
 config = { path = "../../crates/config" }
 peerlookup = { path = "../../crates/peerlookup" }
 wg = { path = "../../crates/wg" }

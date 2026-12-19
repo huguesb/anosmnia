@@ -1,0 +1,22 @@
+[package]
+name = "dnsd"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+common = { path = "../common" }
+config = { path = "../../crates/config" }
+dns = { path = "../../crates/dns" }
+wire = { path = "../../crates/wire" }
+heapless = { version = "0.9", default-features = false }
+tcp = { path = "../../crates/tcp" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "dnsd"
+test = false
+bench = false

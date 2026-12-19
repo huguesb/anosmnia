@@ -1,44 +1,79 @@
 //! The services of the router.
 
 use super::{Endpoint, Filter, Net, Port, QueueSpec, Service, service_image};
+use abi::Interface;
 
 const TUNNEL_REPORTS: usize = 0;
 const HANDSHAKES_IN: usize = 1;
 const HANDSHAKES_OUT: usize = 2;
 const LOOKUP_IN: usize = 3;
 const LOOKUP_OUT: usize = 4;
-const DNS_IN: usize = 5;
-const DNS_OUT: usize = 6;
-const WAN_DHCP_IN: usize = 7;
-const WAN_PROBE_ANSWERS: usize = 8;
-const WAN_DHCP_OUT: usize = 9;
-const WAN_RENEW_OUT: usize = 10;
+const WAN_DHCP_IN: usize = 5;
+const WAN_PROBE_ANSWERS: usize = 6;
+const WAN_DHCP_OUT: usize = 7;
+const WAN_RENEW_OUT: usize = 8;
+const LAN_DHCP_IN: usize = 9;
+const LAN_PROBE_ANSWERS: usize = 10;
+const LAN_DHCP_OUT: usize = 11;
+const DNS_IN: usize = 12;
+const DNS_TCP_IN: usize = 13;
+const DNS_ANSWERS: usize = 14;
+const DNS_OUT: usize = 15;
+const DNS_TCP_OUT: usize = 16;
+const DNS_QUERIES: usize = 17;
+const NAMES: usize = 18;
+const NAMES_WANTED: usize = 19;
+const HUB_WANTED: usize = 20;
+const HUB_ADDRESS: usize = 21;
 
 const WAN: usize = 0;
+const LAN: usize = 1;
+
+const FROM_WAN: u8 = 1 << Interface::Wan as u8;
+const FROM_LAN: u8 = 1 << Interface::Lan as u8;
+const FROM_HUB: u8 = 1 << Interface::Hub as u8;
+const FROM_SITE: u8 = 1 << Interface::Site as u8;
+/// What is meant for the router's users is never reachable from the WAN,
+/// whatever the firewall rules say.
+const FROM_INSIDE: u8 = FROM_LAN | FROM_HUB | FROM_SITE;
 
 /// Where answers to peer lookups arrive.
 const LOOKUP: Endpoint = Endpoint::Udp(5454);
 /// Room for handshake and lookup messages, with their headers.
 const SMALL: usize = 256;
-
-const fn queue(slots: usize, size: usize, net: Net) -> QueueSpec {
-    QueueSpec {
-        slots,
-        size,
-        net: Some(net),
-    }
-}
-
-const fn from(dev: usize, filter: Filter) -> Net {
-    Net::From { dev, filter }
-}
-
-const fn frames_from(dev: usize, filter: Filter) -> QueueSpec {
-    queue(8, 1514, from(dev, filter))
-}
-
+/// Room for the longest packet, received or sent.
+const PACKET: usize = abi::PACKET_HEADER + 1500;
 /// Room for the longest DHCP message we send.
 const DHCP_FRAME: usize = 14 + 20 + 8 + dhcp::MAX_MESSAGE;
+
+const fn queue(slots: usize, size: usize, net: Net) -> QueueSpec {
+    let net = Some(net);
+    QueueSpec { slots, size, net }
+}
+
+/// From one service to another.
+const fn between(slots: usize, size: usize) -> QueueSpec {
+    let net = None;
+    QueueSpec { slots, size, net }
+}
+
+const fn receive(slots: usize, size: usize, at: Endpoint, from: u8) -> QueueSpec {
+    queue(slots, size, Net::Receive { at, from })
+}
+
+const fn send(slots: usize, size: usize, from: Endpoint, per_second: u32) -> QueueSpec {
+    queue(slots, size, Net::Send { from, per_second })
+}
+
+const fn frames_from(dev: usize, port: u16) -> QueueSpec {
+    let filter = Filter::UdpPort(port);
+    queue(16, 1514, Net::From { dev, filter })
+}
+
+const fn probe_answers(dev: usize) -> QueueSpec {
+    let filter = Filter::ProbeAnswers;
+    queue(4, 64, Net::From { dev, filter })
+}
 
 const fn frames_to(dev: usize) -> QueueSpec {
     let per_second = 100;
@@ -47,44 +82,32 @@ const fn frames_to(dev: usize) -> QueueSpec {
 
 pub const QUEUES: &[QueueSpec] = &[
     queue(8, wg::REPORT_LEN, Net::Reports),
-    queue(64, SMALL, Net::Receive(Endpoint::Tunnel)),
-    queue(
-        16,
-        SMALL,
-        Net::Send {
-            from: Endpoint::Tunnel,
-            per_second: 1_000,
-        },
-    ),
-    queue(4, SMALL, Net::Receive(LOOKUP)),
-    queue(
-        4,
-        SMALL,
-        Net::Send {
-            from: LOOKUP,
-            per_second: 10,
-        },
-    ),
-    queue(16, 600, Net::Receive(Endpoint::Udp(53))),
-    queue(
-        16,
-        600,
-        Net::Send {
-            from: Endpoint::Udp(53),
-            per_second: 1_000,
-        },
-    ),
-    frames_from(WAN, Filter::UdpPort(68)),
-    queue(4, 64, from(WAN, Filter::ProbeAnswers)),
+    receive(64, SMALL, Endpoint::Tunnel, FROM_WAN),
+    send(16, SMALL, Endpoint::Tunnel, 1_000),
+    receive(4, SMALL, LOOKUP, FROM_HUB),
+    send(4, SMALL, LOOKUP, 10),
+    frames_from(WAN, dhcp::CLIENT_PORT),
+    probe_answers(WAN),
     frames_to(WAN),
-    queue(
-        2,
-        DHCP_FRAME,
-        Net::Send {
-            from: Endpoint::Udp(68),
-            per_second: 10,
-        },
+    send(2, DHCP_FRAME, Endpoint::Udp(dhcp::CLIENT_PORT), 10),
+    frames_from(LAN, dhcp::SERVER_PORT),
+    probe_answers(LAN),
+    frames_to(LAN),
+    receive(32, 600, Endpoint::Udp(53), FROM_INSIDE),
+    receive(32, PACKET, Endpoint::Tcp(53), FROM_INSIDE),
+    receive(
+        32,
+        PACKET,
+        Endpoint::DnsClient,
+        FROM_WAN | FROM_HUB | FROM_SITE,
     ),
+    send(32, PACKET, Endpoint::Udp(53), 10_000),
+    send(32, PACKET, Endpoint::Tcp(53), 5_000),
+    send(32, PACKET, Endpoint::DnsClient, 2_000),
+    between(32, 4 + 63),
+    between(1, 1),
+    between(1, 1),
+    between(1, 4),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -106,19 +129,49 @@ pub const SERVICES: &[Service] = &[
             Port::Send(WAN_RENEW_OUT),
         ],
     },
-    // Stands in for the DNS server.
     Service {
-        name: "standin",
-        image: service_image!("standin"),
+        name: "dhcpd",
+        image: service_image!("dhcpd"),
         arg: 0,
-        ram: 16 << 10,
-        stack: 16 << 10,
-        cpu_us: 5_000,
+        ram: 128 << 10,
+        stack: 256 << 10,
+        cpu_us: 10_000,
+        reboot: false,
+        lease: false,
+        tunnel: false,
+        saved: SAVED_LEASES,
+        ports: &[
+            Port::Recv(LAN_DHCP_IN),
+            Port::Recv(LAN_PROBE_ANSWERS),
+            Port::Recv(NAMES_WANTED),
+            Port::Send(LAN_DHCP_OUT),
+            Port::Send(NAMES),
+        ],
+    },
+    Service {
+        name: "dns",
+        image: service_image!("dnsd"),
+        arg: 0,
+        // The cache gets what is left of this.
+        ram: 512 << 10,
+        stack: 768 << 10,
+        cpu_us: 25_000,
         reboot: false,
         lease: false,
         tunnel: false,
         saved: 0,
-        ports: &[Port::Recv(DNS_IN), Port::Send(DNS_OUT)],
+        ports: &[
+            Port::Recv(DNS_IN),
+            Port::Recv(DNS_TCP_IN),
+            Port::Recv(DNS_ANSWERS),
+            Port::Recv(NAMES),
+            Port::Recv(HUB_WANTED),
+            Port::Send(DNS_OUT),
+            Port::Send(DNS_TCP_OUT),
+            Port::Send(DNS_QUERIES),
+            Port::Send(NAMES_WANTED),
+            Port::Send(HUB_ADDRESS),
+        ],
     },
     Service {
         name: "tunnel",
@@ -134,9 +187,16 @@ pub const SERVICES: &[Service] = &[
         ports: &[
             Port::Recv(TUNNEL_REPORTS),
             Port::Recv(HANDSHAKES_IN),
-            Port::Send(HANDSHAKES_OUT),
             Port::Recv(LOOKUP_IN),
+            Port::Recv(HUB_ADDRESS),
+            Port::Send(HANDSHAKES_OUT),
             Port::Send(LOOKUP_OUT),
+            Port::Send(HUB_WANTED),
         ],
     },
 ];
+
+const SAVED_LEASES: usize = {
+    use dhcp::server::{MAX_LEASES, SAVED_LEASE_MAX};
+    1 + MAX_LEASES * SAVED_LEASE_MAX
+};

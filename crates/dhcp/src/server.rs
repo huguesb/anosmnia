@@ -22,6 +22,8 @@ const SAVED_VERSION: u8 = 1;
 /// Upper limit for one lease in the form written by [`Server::save`], which
 /// adds one byte for the whole.
 pub const SAVED_LEASE_MAX: usize = 4 + 6 + 4 + 1 + 63;
+/// The largest pool that the router serves.
+pub const MAX_LEASES: usize = 256;
 
 /// An address, and optionally a name, reserved for one client.
 #[derive(Clone, Copy, Debug)]

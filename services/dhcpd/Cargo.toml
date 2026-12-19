@@ -1,17 +1,20 @@
 [package]
-name = "standin"
+name = "dhcpd"
 version.workspace = true
 edition.workspace = true
 build = "../link.rs"
 
 [dependencies]
 abi = { path = "../../crates/abi", features = ["runtime"] }
-wire = { path = "../../crates/wire" }
+common = { path = "../common" }
+config = { path = "../../crates/config" }
+dhcp = { path = "../../crates/dhcp" }
+heapless = { version = "0.9", default-features = false }
 
 [lints]
 workspace = true
 
 [[bin]]
-name = "standin"
+name = "dhcpd"
 test = false
 bench = false

@@ -60,7 +60,7 @@ enum Outgoing {
 const SHARE: usize = {
     let (mut n, mut i) = (0, 0);
     while i < QUEUES.len() {
-        n += matches!(QUEUES[i].net, Some(Net::From { .. } | Net::Receive(_))) as usize;
+        n += matches!(QUEUES[i].net, Some(Net::From { .. } | Net::Receive { .. })) as usize;
         i += 1;
     }
     match RING.checked_div(n) {
@@ -175,12 +175,12 @@ impl Io for Ports {
     }
 
     fn deliver(&mut self, from: Iface, mut packet: Buf) -> Option<Buf> {
-        // The destination port follows the source port, for UDP and TCP.
         let found = Ipv4::parse(&packet).and_then(|ip| {
-            let &[_, _, a, b] = ip.payload().first_chunk()?;
-            let (proto, port) = (ip.proto(), u16::from_be_bytes([a, b]));
+            let (src, dst) = ports(ip.payload())?;
             QUEUES.iter().position(|q| match q.net {
-                Some(Net::Receive(at)) => at.is(proto, port, self.tunnel_port),
+                Some(Net::Receive { at, from: mask }) => {
+                    mask >> from.0 & 1 != 0 && at.is(ip.proto(), dst, src, self.tunnel_port)
+                }
                 _ => false,
             })
         });
@@ -331,11 +331,15 @@ fn is_from(packet: &[u8], endpoint: Endpoint, tunnel_port: u16) -> bool {
     Ipv4::parse(packet).is_some_and(|ip| {
         ip.total_len() == packet.len()
             && !ip.is_fragment()
-            && ip
-                .payload()
-                .first_chunk()
-                .is_some_and(|port| endpoint.is(ip.proto(), u16::from_be_bytes(*port), tunnel_port))
+            && ports(ip.payload())
+                .is_some_and(|(src, dst)| endpoint.is(ip.proto(), src, dst, tunnel_port))
     })
+}
+
+/// Source and destination port, which UDP and TCP have in the same place.
+fn ports(segment: &[u8]) -> Option<(u16, u16)> {
+    let &[a, b, c, d] = segment.first_chunk()?;
+    Some((u16::from_be_bytes([a, b]), u16::from_be_bytes([c, d])))
 }
 
 /// The second core's work. Does not return.

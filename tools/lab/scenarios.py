@@ -258,12 +258,17 @@ def main(lab, options):
         for f in [*SCENARIOS, alarms]:
             print(f"{f.__name__:28} {f.__doc__.splitlines()[0]}")
         return 0
-    wanted = set(options.scenario) or {f.__name__ for f in [*SCENARIOS, alarms]}
+    # Its leaks come from a stand-in.
+    everything = SCENARIOS if options.running else [*SCENARIOS, alarms]
+    wanted = set(options.scenario) or {f.__name__ for f in everything}
     if unknown := wanted - {f.__name__ for f in [*SCENARIOS, alarms]}:
         raise RuntimeError(f"no such scenario: {' '.join(unknown)}")
     failures = 0
     net = Net(lab)
-    lab.up(hubd=options.hubd)
+    if options.running:
+        lab.need()
+    else:
+        lab.up(hubd=options.hubd)
     try:
         for f in [*SCENARIOS, alarms]:
             if f.__name__ not in wanted:
@@ -287,6 +292,7 @@ def main(lab, options):
             finally:
                 lab.clear()
     finally:
-        lab.down()
+        if not options.running:
+            lab.down()
     print("all passed" if not failures else f"{failures} failed")
     return 1 if failures else 0

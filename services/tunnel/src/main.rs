@@ -9,22 +9,24 @@
 #![no_std]
 #![no_main]
 
-use abi::{Env, Interface, PACKET_HEADER, Port};
-use config::{Config, Document};
+use abi::{Env, Port};
+use common::{Datagram, any, random, send};
+use config::Config;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use peerlookup::{Client, Name};
 use wg::{Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, SecretKey, Timestamps};
-use wire::ipv4::{self, Ipv4};
-use wire::udp::{self, Udp};
 
 abi::entry!(main);
 
 const REPORTS: Port = Port(0);
 const HANDSHAKES_IN: Port = Port(1);
-const HANDSHAKES_OUT: Port = Port(2);
-const LOOKUP_IN: Port = Port(3);
-const LOOKUP_OUT: Port = Port(4);
-const INPUTS: u32 = REPORTS.mask() | HANDSHAKES_IN.mask() | LOOKUP_IN.mask();
+const LOOKUP_IN: Port = Port(2);
+/// The hub's address from the DNS service, or nothing if nobody knows it.
+const HUB_ADDRESS: Port = Port(3);
+const HANDSHAKES_OUT: Port = Port(4);
+const LOOKUP_OUT: Port = Port(5);
+const HUB_WANTED: Port = Port(6);
+const INPUTS: u32 = REPORTS.mask() | HANDSHAKES_IN.mask() | LOOKUP_IN.mask() | HUB_ADDRESS.mask();
 
 const HUB: u8 = 0;
 const SITE: u8 = 1;
@@ -36,8 +38,9 @@ const CHECK_MS: u64 = 1_000;
 /// With nothing heard for this long, another endpoint is worth a try. Peers
 /// send something every 25 seconds.
 const SILENT_MS: u64 = 40_000;
+/// While the hub is silent, its name is looked up this often.
+const HUB_LOOKUP_MS: u64 = 30_000;
 
-static CONFIG: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"));
 static KEY: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/tunnel.key"));
 const BUILD_TIME: &str = env!("BUILD_TIME");
 const TEN_YEARS_S: u64 = 10 * 365 * 86_400;
@@ -45,20 +48,17 @@ const TEN_YEARS_S: u64 = 10 * 365 * 86_400;
 struct Tunnel {
     handshaker: Handshaker<2>,
     port: u16,
+    hub_port: u16,
+    hub_fallback: Option<Ipv4Addr>,
+    next_hub_lookup: u64,
     /// Where to ask for the other site, and the state of that.
     lookup: Option<(SocketAddrV4, Client)>,
 }
 
 fn main(_env: Env) -> ! {
     let Some(mut tunnel) = start() else {
-        loop {
-            abi::wait(0, None);
-        }
+        common::idle("no tunnels");
     };
-    // There are none in the first seconds after boot.
-    while abi::random(&mut [0]).is_err() {
-        abi::sleep_ms(200);
-    }
     for peer in [HUB, SITE] {
         if let Some(report) = report(peer) {
             tunnel.handshaker.report(abi::now_ms(), &report);
@@ -77,11 +77,6 @@ fn main(_env: Env) -> ! {
     }
 }
 
-fn random(out: &mut [u8]) {
-    // Checked at the start, and it does not run out.
-    abi::random(out).expect("random numbers");
-}
-
 /// What the kernel knows about a peer.
 fn report(peer: u8) -> Option<PeerReport> {
     let mut bytes = [0; wg::REPORT_LEN];
@@ -91,10 +86,7 @@ fn report(peer: u8) -> Option<PeerReport> {
 
 /// Set up what the config asks for, if it has a tunnel.
 fn start() -> Option<Tunnel> {
-    if CONFIG.is_empty() {
-        return None;
-    }
-    let document = Document::parse(CONFIG).expect("config");
+    let document = common::config()?;
     let Config {
         tunnel: Some(config),
         ..
@@ -130,6 +122,9 @@ fn start() -> Option<Tunnel> {
     let mut tunnel = Tunnel {
         handshaker,
         port: config.port,
+        hub_port: config.hub.port,
+        hub_fallback: config.hub.fallback,
+        next_hub_lookup: 0,
         lookup: config
             .hub
             .lookup
@@ -165,26 +160,30 @@ impl Tunnel {
             let Ok(message) = abi::recv(HANDSHAKES_IN, &mut buffer) else {
                 break;
             };
-            if let Some((Interface::Wan, from, payload)) = datagram(message) {
-                self.handshake(from, payload);
+            if let Some(d) = Datagram::parse(message) {
+                self.handshake(d.from, d.payload);
             }
         }
         for _ in 0..BATCH {
             let Ok(message) = abi::recv(LOOKUP_IN, &mut buffer) else {
                 break;
             };
-            if let Some((Interface::Hub, from, payload)) = datagram(message) {
-                self.found(from, payload);
+            if let Some(d) = Datagram::parse(message) {
+                self.found(d.from, d.payload);
             }
+        }
+        if let Ok(address) = abi::recv(HUB_ADDRESS, &mut buffer) {
+            let address = address.as_array().map(|&a: &[u8; 4]| a.into());
+            self.hub_found(address);
         }
     }
 
     fn handshake(&mut self, from: SocketAddrV4, payload: &[u8]) {
         let mut out = [0; HANDSHAKE_MAX];
         let now = abi::now_ms();
-        let Ok(reply) = self
-            .handshaker
-            .receive(now, from, payload, &mut random, &mut out)
+        let Ok(reply) =
+            self.handshaker
+                .receive(now, from, payload, &mut |b: &mut [u8]| random(b), &mut out)
         else {
             return;
         };
@@ -199,7 +198,7 @@ impl Tunnel {
             );
         }
         if let Some((to, len)) = reply.send {
-            send(HANDSHAKES_OUT, self.port, to, &out[..len]);
+            send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);
         }
     }
 
@@ -224,11 +223,37 @@ impl Tunnel {
         }
     }
 
+    /// Whether nothing has come from the hub for some time.
+    fn hub_is_silent() -> bool {
+        let age = report(HUB).and_then(|r| r.last_receive);
+        age.is_none_or(|age| age > SILENT_MS)
+    }
+
+    /// What the hub's name stands for, if somebody knew.
+    fn hub_found(&mut self, address: Option<Ipv4Addr>) {
+        let Some(address) = address.or(self.hub_fallback) else {
+            return;
+        };
+        let endpoint = SocketAddrV4::new(address, self.hub_port);
+        let new = report(HUB).is_none_or(|r| r.endpoint != Some(endpoint));
+        if new && Self::hub_is_silent() {
+            abi::log!("trying the hub at {address}");
+            self.set_endpoint(HUB, endpoint);
+        }
+    }
+
     fn poll(&mut self) {
         let now = abi::now_ms();
+        if self.next_hub_lookup <= now && abi::network().lease.is_some() && Self::hub_is_silent() {
+            self.next_hub_lookup = now + HUB_LOOKUP_MS;
+            let _ = abi::send(HUB_WANTED, &[1]);
+        }
         let mut out = [0; HANDSHAKE_MAX];
-        while let Some((to, len)) = self.handshaker.poll(now, &mut random, &mut out) {
-            send(HANDSHAKES_OUT, self.port, to, &out[..len]);
+        while let Some((to, len)) =
+            self.handshaker
+                .poll(now, &mut |b: &mut [u8]| random(b), &mut out)
+        {
+            send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);
         }
         if let Some((server, client)) = &mut self.lookup {
             let mut nonce = [0; 8];
@@ -236,7 +261,7 @@ impl Tunnel {
             let lease = abi::network().lease;
             let wan = lease.map(|l| SocketAddrV4::new(l.address, self.port));
             if let Some(request) = client.poll(now, wan, nonce) {
-                send(LOOKUP_OUT, LOOKUP_PORT, *server, &request);
+                send(LOOKUP_OUT, any(LOOKUP_PORT), *server, &request);
             }
         }
     }
@@ -249,23 +274,4 @@ fn command(command: &Command) -> bool {
         abi::log!("command refused: {e:?}");
     }
     result.is_ok()
-}
-
-/// Take a message from the router apart.
-fn datagram(message: &[u8]) -> Option<(Interface, SocketAddrV4, &[u8])> {
-    let (header, packet) = message.split_first_chunk::<PACKET_HEADER>()?;
-    let ip = Ipv4::parse(packet)?;
-    let udp = Udp::parse(ip.payload())?;
-    let from = SocketAddrV4::new(ip.src(), udp.src_port());
-    udp.checksum_ok(ip.src(), ip.dst()).then_some(())?;
-    Some((Interface::from_number(header[0])?, from, udp.payload()))
-}
-
-/// Send a datagram. If there is no room it is lost, as on the way.
-fn send(queue: Port, port: u16, to: SocketAddrV4, payload: &[u8]) {
-    let mut packet = [0; ipv4::HEADER_LEN + udp::HEADER_LEN + HANDSHAKE_MAX];
-    let from = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
-    if let Some(len) = udp::write(&mut packet, from, to, payload) {
-        let _ = abi::send(queue, &packet[..len]);
-    }
 }
