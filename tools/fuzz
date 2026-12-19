@@ -56,7 +56,7 @@ FREE = 4_000_000_000
 TURN = 600
 STEP = 2
 # What the internet reaches with state behind it, and what holds secrets, gets more.
-CRITICAL = {"firewall", "router", "wg", "tcp", "tls", "admin"}
+CRITICAL = {"firewall", "rules", "router", "wg", "tcp", "tls", "admin"}
 WEIGHT = 3
 # Longest inputs. Longer ones are only slower.
 LENGTHS = {"wire": 1600, "dhcp_client": 3200, "dhcp_server": 3200, "dns": 1600}
@@ -320,18 +320,20 @@ def pack(targets):
     os.makedirs(f"{FUZZ}/seeds", exist_ok=True)
 
     def one(t):
-        corpus = unpack(t)
-        small = f"{STATE}/{t}/small"
-        shutil.rmtree(small, ignore_errors=True)
-        os.mkdir(small)
-        subprocess.run([program(t), "-merge=1", *options(t), small, corpus], check=True, stderr=subprocess.DEVNULL)
+        # From a copy, because the unit may be at work. Without counting how often code
+        # is reached, a hundredth of the inputs is left.
         inputs = []
-        for name in os.listdir(small):
-            with open(f"{small}/{name}", "rb") as f:
-                inputs.append(f.read())
-        # What is left is the best start for the next time, too.
-        shutil.rmtree(corpus)
-        os.rename(small, corpus)
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(f"{d}/all")
+            for f in list(os.scandir(unpack(t))):
+                with contextlib.suppress(FileNotFoundError):
+                    shutil.copy(f, f"{d}/all")
+            os.mkdir(f"{d}/small")
+            subprocess.run([program(t), "-set_cover_merge=1", "-use_counters=0", *options(t), f"{d}/small", f"{d}/all"],
+                           check=True, stderr=subprocess.DEVNULL)
+            for name in os.listdir(f"{d}/small"):
+                with open(f"{d}/small/{name}", "rb") as f:
+                    inputs.append(f.read())
         inputs.sort(key=lambda i: (len(i), i))
         with open(f"{FUZZ}/seeds/{t}", "wb") as f:
             f.writelines(struct.pack("<I", len(i)) + i for i in inputs)
