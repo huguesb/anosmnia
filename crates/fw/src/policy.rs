@@ -14,6 +14,7 @@ pub const MAX_SETS: usize = 32;
 pub const MAX_ADDRS_PER_SET: usize = 32;
 pub const MAX_PORTS_PER_SET: usize = 16;
 pub const MAX_NAT_RULES: usize = 32;
+pub const MAX_EXCEPTIONS: usize = 8;
 
 /// A group of interfaces with the same trust, or the router itself. Numbers up
 /// to 15 are free for more zones, such as a guest network.
@@ -225,10 +226,13 @@ pub struct Policy {
     pub masquerades: Vec<Masquerade, MAX_NAT_RULES>,
     pub port_forwards: Vec<PortForward, MAX_NAT_RULES>,
     pub direct: Option<DirectFlow>,
-    /// Zones that must not see private addresses, except those of the network
-    /// that the router is connected to there. Nothing goes to others, not even
+    /// Zones that must not see private addresses. Nothing goes there, not even
     /// from the router itself: it could be meant for a tunnel that is missing.
+    /// The network that the router is connected to there is no exception,
+    /// because others choose it.
     pub public: Zones,
+    /// Private networks that may be used in those zones all the same.
+    pub public_except: Vec<Prefix, MAX_EXCEPTIONS>,
     /// Local ports that masquerading must leave alone, such as that of
     /// WireGuard.
     pub reserved_ports: Vec<u16, 8>,
@@ -261,6 +265,7 @@ impl Policy {
             port_forwards: Vec::new(),
             direct: None,
             public: Zones::of(&[]),
+            public_except: Vec::new(),
             reserved_ports: Vec::new(),
             source_limit: 4096,
             zone_limits: [16384; MAX_ZONES],
@@ -321,6 +326,7 @@ impl Policy {
         copy(&mut self.masquerades, &from.masquerades);
         copy(&mut self.port_forwards, &from.port_forwards);
         copy(&mut self.reserved_ports, &from.reserved_ports);
+        copy(&mut self.public_except, &from.public_except);
         self.direct = from.direct;
         self.public = from.public;
         self.source_limit = from.source_limit;

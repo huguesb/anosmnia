@@ -88,6 +88,12 @@ fn is_public(address: Ipv4Addr) -> bool {
         || address.is_broadcast())
 }
 
+/// The same addresses as the firewall keeps off the WAN.
+fn is_private(address: Ipv4Addr) -> bool {
+    let [a, b, ..] = address.octets();
+    address.is_private() || address.is_link_local() || (a == 100 && b & 0xc0 == 64)
+}
+
 const LABEL: &str = "use only lower-case letters, digits and inner hyphens";
 const DOMAIN: &str = "not a valid lower-case DNS name";
 const NOT_IN_LAN: &str = "the address is not a usable address in the LAN";
@@ -104,6 +110,7 @@ impl Config {
             self.check_tunnel(tunnel)?;
         }
         self.check_nas()?;
+        self.check_private()?;
         self.check_firewall()?;
         self.check_forwards()?;
         self.check_masquerades()?;
@@ -111,6 +118,22 @@ impl Config {
             check_shaping(shaping)?;
         }
         self.check_admin()
+    }
+
+    /// What is allowed but may surprise the admin.
+    pub fn warnings(&self) -> impl Iterator<Item = &'static str> {
+        let wan = &self.private.wan;
+        let fallback = self.tunnel.as_ref().and_then(|t| t.hub.fallback);
+        let lost = fallback.filter(|&a| is_private(a)).is_some_and(|a| {
+            let mut known = wan.iter().flatten();
+            !known.any(|n| n.contains(a))
+        });
+        let missing = "private.wan is missing: nothing with a private address can be reached on \
+             the WAN, such as the provider's modem. List such networks there, or set it to []";
+        let hub = "tunnel.hub.fallback is a private address that is not in private.wan, \
+             so it cannot be reached";
+        let all = [(wan.is_none(), missing), (lost, hub)];
+        all.into_iter().filter_map(|(on, text)| on.then_some(text))
     }
 
     /// A LAN address that a device other than the router can have.
@@ -310,6 +333,28 @@ impl Config {
             .as_ref()
             .is_some_and(|t| t.port == nas.local.port());
         need(!used, "nas.local", "the port is the same as tunnel.port")
+    }
+
+    /// The exceptions must not include what belongs to the LAN or a tunnel.
+    fn check_private(&self) -> Check {
+        let field = "private.wan";
+        let networks = self.private.wan.as_deref().unwrap_or_default();
+        if networks.is_empty() {
+            return Ok(());
+        }
+        check_networks(networks, field)?;
+        let tunnel = self.tunnel.as_ref();
+        let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+        let site = tunnel.and_then(|t| t.site.as_ref());
+        let site = site.map_or(&[][..], |s| &s.networks);
+        for (i, network) in networks.iter().enumerate() {
+            let private = is_private(network.network()) && is_private(network.broadcast());
+            need_at(private, field, i, "is not a private network")?;
+            let mut own = hub.iter().chain(site).chain([&self.lan.address]);
+            let clear = !own.any(|o| o.overlaps(network));
+            need_at(clear, field, i, "overlaps the LAN or a network of a tunnel")?;
+        }
+        Ok(())
     }
 
     fn has_set(&self, name: &Option<Name>) -> bool {

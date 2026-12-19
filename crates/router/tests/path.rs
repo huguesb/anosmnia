@@ -45,6 +45,10 @@ fn config(site: u8) -> Config {
     toml::from_str(&swapped).unwrap()
 }
 
+fn net(text: &str) -> config::Net {
+    text.parse().unwrap()
+}
+
 /// Every host answers ARP at once. Its MAC address contains its IP address.
 fn host_mac(a: Ipv4Addr) -> Mac {
     let [a, b, c, d] = a.octets();
@@ -430,21 +434,36 @@ fn nothing_private_leaves_through_the_wan() {
     a.output(WAN);
 }
 
-/// What the ISP itself uses there can be reached: its router on the network of
-/// the WAN, and its DHCP server.
+/// A router behind the private network of an ISP works through its gateway, but
+/// what is there can only be reached if the config says so.
 #[test]
 fn private_addresses_of_the_isp() {
-    let mut a = site(1);
+    let mut config = config(1);
+    let mut a = site_with(1, &config);
     let own = "192.168.7.5";
     a.router.set_lease(Some(Lease {
         address: ip(own),
         prefix: 24,
         gateway: ip("192.168.7.1"),
     }));
-    a.input(LAN, &syn(HOST, "192.168.7.1", 80));
+    a.input(LAN, &syn(HOST, INTERNET, 80));
     a.answer_arp();
     let out = a.output(WAN);
-    assert_eq!(describe(&out), format!("{own}:4000 > 192.168.7.1:80"));
+    assert_eq!(describe(&out), format!("{own}:4000 > {INTERNET}:80"));
+    a.input(LAN, &syn(HOST, "192.168.7.1", 80));
+    a.output(LAN); // an error
+    a.input(WAN, &syn("192.168.7.1", own, 8443));
+    a.silent();
+    config.private.wan = Some([net("192.168.7.0/24")].into_iter().collect());
+    config.check().unwrap();
+    let mut settings = Settings::NONE;
+    settings.translate(&config).unwrap();
+    let tunnels = a.tunnels;
+    assert!(a.router.configure(&settings, Some(tunnels)));
+    a.input(LAN, &syn(HOST, "192.168.7.1", 81));
+    a.answer_arp();
+    let out = a.output(WAN);
+    assert_eq!(describe(&out), format!("{own}:4000 > 192.168.7.1:81"));
     a.input(LAN, &syn(HOST, "192.168.8.1", 80));
     a.output(LAN); // an error
     a.send(&udp(&format!("{own}:68"), "192.168.8.1:67", b"x"));
@@ -1007,4 +1026,38 @@ fn the_hub_interface_has_the_tunnel_address() {
     let inside = describe(&message[opened.packet]);
     assert_eq!(inside, format!("10.99.0.2:5454 > {HUB_SERVER}:5454"));
     assert_ne!(HUB, WAN);
+}
+
+/// The ISP hands out an address from the other site's network, while the config
+/// has no tunnel.
+#[test]
+fn a_lease_does_not_open_the_wan_for_the_other_site() {
+    let mut a = site(1);
+    let mut config = config(1);
+    config.tunnel = None;
+    config.nas = None;
+    config.firewall.rule.truncate(1);
+    let rule = &mut config.firewall.rule[0];
+    (rule.from, rule.to, rule.verdict) = (None, None, config::Verdict::Accept);
+    let mut settings = Settings::NONE;
+    settings.translate(&config).unwrap();
+    assert!(a.router.configure(&settings, None));
+    for (prefix, gateway) in [(24, "10.2.0.1"), (10, "10.127.0.1")] {
+        let lease = Lease {
+            address: ip("10.2.0.77"),
+            prefix,
+            gateway: ip(gateway),
+        };
+        if !settings.allows(&lease) {
+            continue; // as the kernel does
+        }
+        a.router.set_lease(Some(lease));
+        a.input(
+            LAN,
+            &udp(&format!("{HOST}:4000"), &format!("{REMOTE}:9"), b"secret"),
+        );
+        a.answer_arp();
+        a.io.sent.retain(|(to, _)| *to == WAN);
+        assert!(a.io.sent.is_empty(), "sent with a lease of /{prefix}");
+    }
 }

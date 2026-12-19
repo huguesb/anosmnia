@@ -21,15 +21,20 @@ mod check;
 mod schema;
 mod value;
 
+use postcard::Deserializer;
+use postcard::de_flavors::{Flavor, Slice};
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub use check::Invalid;
 pub use schema::*;
 pub use value::{Key, Mac, Net, Ports};
 
-/// The schema this code reads and writes. Schema 1 is the first one; from the
-/// second on, the previous one must be readable too.
-pub const SCHEMA: u16 = 1;
+/// The schema this code writes. It also reads the previous one.
+pub const SCHEMA: u16 = 2;
+/// Bytes at the end of the binary part that schema 1 does not have yet. Zeros
+/// stand for the defaults: an absent value or an empty list.
+const NOT_IN_SCHEMA_1: usize = 1;
 /// Upper limit for a whole document. The binary part alone cannot exceed
 /// 32 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
@@ -68,6 +73,43 @@ impl core::fmt::Display for Error {
 }
 
 impl core::error::Error for Error {}
+
+/// A binary part that is followed by some zeros.
+struct Padded<'a> {
+    bytes: Slice<'a>,
+    zeros: usize,
+}
+
+impl<'a> Flavor<'a> for Padded<'a> {
+    type Remainder = (&'a [u8], usize);
+    type Source = &'a [u8];
+
+    fn pop(&mut self) -> postcard::Result<u8> {
+        self.bytes.pop().or_else(|end| {
+            self.zeros = self.zeros.checked_sub(1).ok_or(end)?;
+            Ok(0)
+        })
+    }
+
+    fn try_take_n(&mut self, n: usize) -> postcard::Result<&'a [u8]> {
+        self.bytes.try_take_n(n)
+    }
+
+    fn finalize(self) -> postcard::Result<Self::Remainder> {
+        Ok((self.bytes.finalize()?, self.zeros))
+    }
+}
+
+/// Reads the binary part, which must be used up together with the zeros that
+/// are missing at its end.
+fn read(body: &[u8], missing: usize) -> Option<Config> {
+    let mut from = Deserializer::from_flavor(Padded {
+        bytes: Slice::new(body),
+        zeros: missing,
+    });
+    let config = Config::deserialize(&mut from).ok()?;
+    (from.finalize().ok()? == (&[][..], 0)).then_some(config)
+}
 
 /// A checked config with its version and the text it was made from.
 ///
@@ -124,9 +166,11 @@ impl<'a> Document<'a> {
             return Err(Error::Malformed);
         }
         let schema = u16::from_le_bytes([s0, s1]);
-        if schema != SCHEMA {
-            return Err(Error::UnknownSchema(schema));
-        }
+        let missing = match schema {
+            1 => NOT_IN_SCHEMA_1,
+            SCHEMA => 0,
+            _ => return Err(Error::UnknownSchema(schema)),
+        };
         let size = |b| usize::try_from(u32::from_le_bytes(b)).map_err(|_| Error::Malformed);
         let (body, text) = rest
             .split_at_checked(size([b0, b1, b2, b3])?)
@@ -136,11 +180,7 @@ impl<'a> Document<'a> {
         if text.len() != size([t0, t1, t2, t3])? || !whole {
             return Err(Error::Malformed);
         }
-        let (config, extra) =
-            postcard::take_from_bytes::<Config>(body).map_err(|_| Error::Malformed)?;
-        if !extra.is_empty() {
-            return Err(Error::Malformed);
-        }
+        let config = read(body, missing).ok_or(Error::Malformed)?;
         config.check()?;
         Ok(Self {
             generation: u32::from_le_bytes([g0, g1, g2, g3]),

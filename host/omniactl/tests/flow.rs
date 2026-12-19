@@ -222,6 +222,12 @@ fn mistakes_are_found_before_anything_is_sent() {
     let bad = b.config("lease_secs", "lease_sec");
     b.fails(&["config", "check", &bad], "unknown field");
 
+    let good = b.good(&["config", "check", &b.config("43200", "3600")]);
+    assert!(!good.contains("warning"), "{good}");
+    let missing = b.config("wan = [\"192.168.100.0/24\"]", "");
+    let text = b.good(&["config", "check", &missing]);
+    assert!(text.contains("warning: private.wan is missing"), "{text}");
+
     let path = b.dir.path().join("admin");
     let mode = std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);

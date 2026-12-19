@@ -103,3 +103,8 @@ guaranteed_kbit = 100000
 name = "laptop"
 key = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
 role = "admin"
+
+# Nothing else with a private address can be reached on the WAN, so that traffic
+# for the other site never leaves there. This one is the provider's modem.
+[private]
+wan = ["192.168.100.0/24"]

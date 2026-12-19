@@ -49,6 +49,21 @@ pub struct Config {
     #[serde(default)]
     pub shaping: Option<Shaping>,
     pub admin: Admin,
+    /// Not in schema 1. What is added at the end can still be read from there.
+    #[serde(default)]
+    pub private: Private,
+}
+
+/// Exceptions to the rules about private addresses.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Private {
+    /// Networks with private addresses that may be used on the WAN, such as
+    /// that of the provider's modem. No others are, not even the network that
+    /// the ISP puts the router in. Without this there are none, and `omniactl`
+    /// says so.
+    #[serde(default)]
+    pub wan: Option<Vec<Net, 8>>,
 }
 
 /// The address always comes from the ISP's DHCP server.

@@ -726,14 +726,14 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     }
 
     /// Whether this is an address that hosts out there have no business with: a
-    /// private one that is not on the interface's own network.
+    /// private one that the policy does not make an exception for.
     fn is_foreign(&self, iface: Iface, a: Ipv4Addr) -> bool {
         const SHARED: Ipv4Addr = Ipv4Addr::new(100, 64, 0, 0);
-        let within = |net, len| Prefix::new(net, len).is_some_and(|p| p.contains(a));
+        let shared = Prefix::new(SHARED, 10).is_some_and(|p| p.contains(a));
         self.port(iface).is_some_and(|p| {
             self.policy.public.contains(p.config.zone)
-                && (a.is_private() || a.is_link_local() || within(SHARED, 10))
-                && !p.addr.is_some_and(|(own, len)| within(own, len))
+                && (a.is_private() || a.is_link_local() || shared)
+                && !self.policy.public_except.iter().any(|p| p.contains(a))
         })
     }
 

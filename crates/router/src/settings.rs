@@ -94,6 +94,11 @@ impl Settings {
         // What is for the other site must not leave in the clear, whatever is
         // wrong with its tunnel or missing in the config.
         self.policy.public = Zones::of(&[Zone::WAN]);
+        for n in config.private.wan.iter().flatten() {
+            let network = prefix(n.address(), n.prefix()).ok_or(Error::TooLarge)?;
+            let all = &mut self.policy.public_except;
+            all.push(network).map_err(|_| Error::TooLarge)?;
+        }
         self.sets(config)?;
         self.implied(config)?;
         for r in &config.firewall.rule {

@@ -66,6 +66,57 @@ fn another_schema_is_named() {
 }
 
 #[test]
+fn a_config_without_exceptions_for_the_wan_gets_a_warning() {
+    let count = |from: &str, to: &str| {
+        assert!(EXAMPLE.contains(from), "{from}");
+        let config: Config = toml::from_str(&EXAMPLE.replacen(from, to, 1)).unwrap();
+        config.check().unwrap();
+        config.warnings().count()
+    };
+    let wan = "wan = [\"192.168.100.0/24\"]";
+    let host = "host = \"hub.example.net\"";
+    let with = |address: &str| format!("{host}\nfallback = \"{address}\"");
+    assert_eq!(count(wan, wan), 0);
+    assert_eq!(count(wan, "wan = []"), 0);
+    assert_eq!(count(wan, ""), 1);
+    assert_eq!(count(host, &with("192.0.2.10")), 0);
+    assert_eq!(count(host, &with("192.168.100.4")), 0);
+    assert_eq!(count(host, &with("10.77.0.4")), 1);
+}
+
+/// A router that gets new software still has the config of the old one.
+#[test]
+fn the_previous_schema_is_read() {
+    let mut config = example();
+    config.private = Private::default();
+    let text = "as it was";
+    let binary = postcard::to_stdvec(&config).unwrap();
+    let old = |binary: &[u8]| {
+        let mut bytes = b"OMCF\x01\0\0\0\x07\0\0\0".to_vec();
+        bytes.extend((binary.len() as u32).to_le_bytes());
+        bytes.extend((text.len() as u32).to_le_bytes());
+        bytes.extend(binary);
+        bytes.extend(text.as_bytes());
+        bytes.extend([0; HASH]);
+        rehash(&mut bytes);
+        bytes
+    };
+    let end = binary.len() - NOT_IN_SCHEMA_1;
+    let bytes = old(&binary[..end]);
+    let read = Document::parse(&bytes).unwrap();
+    assert_eq!((read.generation, read.text), (7, text));
+    assert_eq!(read.config, config);
+    // Neither more nor less may be missing.
+    for wrong in [&binary[..end - 1], &binary, &[]] {
+        assert_eq!(Document::parse(&old(wrong)), Err(Error::Malformed));
+    }
+    let mut new = old(&binary[..end]);
+    new[4] = 2;
+    rehash(&mut new);
+    assert_eq!(Document::parse(&new), Err(Error::Malformed));
+}
+
+#[test]
 fn the_ingress_policy_is_valid() {
     let config: Config = toml::from_str(include_str!("../ingress.toml")).unwrap();
     config.check().unwrap();
@@ -98,6 +149,31 @@ fn each_rule_is_enforced() {
     };
     let cases = [
         ("\"router\"", "\"Router\"", "hostname: use only"),
+        (
+            "192.168.100.0/24",
+            "198.51.100.0/24",
+            "private.wan number 1: is not a private",
+        ),
+        (
+            "192.168.100.0/24",
+            "10.2.0.0/16",
+            "private.wan number 1: overlaps",
+        ),
+        (
+            "192.168.100.0/24",
+            "10.1.0.8/30",
+            "private.wan number 1: overlaps",
+        ),
+        (
+            "192.168.100.0/24",
+            "10.99.0.0/24",
+            "private.wan number 1: overlaps",
+        ),
+        (
+            "192.168.100.0/24",
+            "192.168.100.1/24",
+            "private.wan number 1: the address",
+        ),
         ("[lan]", "[wan]\nmtu = 9000\n[lan]", "wan.mtu"),
         ("10.1.0.1/24", "10.1.0.0/24", "lan.address: not a usable"),
         (
@@ -350,6 +426,8 @@ fn sizes_stay_within_their_limits() {
             role: Role::Admin,
         },
     );
+
+    fill(c.private.wan.insert(heapless::Vec::new()), net);
 
     let binary = postcard::to_stdvec(&c).unwrap().len();
     // The tunnel and shaping parts of the example are not at their limit; they

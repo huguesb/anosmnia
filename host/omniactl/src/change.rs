@@ -38,6 +38,9 @@ pub fn read_config(path: &std::path::Path) -> Result<(Config, String)> {
     let text = crate::files::read_text(path, "a config", MAX_DOCUMENT)?;
     let config: Config = toml::from_str(&text).map_err(|e| at(&e))?;
     config.check().map_err(|e| at(&e))?;
+    for warning in config.warnings() {
+        eprintln!("{}: warning: {warning}", path.display());
+    }
     Ok((config, text))
 }
 
