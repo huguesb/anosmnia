@@ -20,6 +20,8 @@ const VERSION: u8 = 1;
 pub enum Refused {
     /// The name is empty, too long, or contains a zero.
     BadName,
+    /// It is all zeros, which WireGuard takes for having no preshared key.
+    NoKey,
     /// Another key has this name.
     Exists,
     Full,
@@ -27,7 +29,8 @@ pub enum Refused {
 }
 
 /// A copy that can be changed. As bytes, it is a version, then for each key its name,
-/// filled up with zeros, and the key itself. A free place is all zeros.
+/// filled up with zeros, and the key itself. A place whose key is all zeros is free,
+/// whatever its name.
 pub struct Keyring(Zeroizing<[u8; SIZE]>);
 
 type Entry = [u8; ENTRY];
@@ -37,6 +40,10 @@ fn entries(bytes: &[u8]) -> Option<&[Entry]> {
         return None;
     };
     (bytes.len() == SIZE).then_some(entries.as_chunks().0)
+}
+
+fn is_free(entry: &Entry) -> bool {
+    entry.ends_with(&[0; KEY])
 }
 
 fn padded(name: &[u8]) -> Option<[u8; NAME]> {
@@ -49,15 +56,15 @@ fn padded(name: &[u8]) -> Option<[u8; NAME]> {
 
 /// The names in use, or `None` if this is not a keyring that we can read.
 pub fn names(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8; NAME]>> {
-    let names = entries(bytes)?.iter().filter_map(|e| e.first_chunk());
-    Some(names.filter(|name| **name != [0; NAME]))
+    let used = entries(bytes)?.iter().filter(|e| !is_free(e));
+    Some(used.filter_map(|e| e.first_chunk()))
 }
 
 /// The key with this name.
 pub fn find<'a>(bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8; KEY]> {
     let name = padded(name)?;
-    let entry = entries(bytes)?.iter().find(|e| e.starts_with(&name))?;
-    entry.last_chunk()
+    let mut used = entries(bytes)?.iter().filter(|e| !is_free(e));
+    used.find(|e| e.starts_with(&name))?.last_chunk()
 }
 
 impl Default for Keyring {
@@ -81,20 +88,21 @@ impl Keyring {
         &self.0
     }
 
-    /// The place with this name, or a free one for a name of zeros.
-    fn place(&mut self, name: &[u8; NAME]) -> Option<&mut Entry> {
+    fn places(&mut self) -> impl Iterator<Item = &mut Entry> {
         let [_, entries @ ..] = &mut *self.0;
-        let mut all = entries.as_chunks_mut().0.iter_mut();
-        all.find(|e| e.starts_with(name))
+        entries.as_chunks_mut().0.iter_mut()
     }
 
     /// Adds a key. The same one again changes nothing.
     pub fn add(&mut self, name: &[u8], key: &[u8; KEY]) -> Result<(), Refused> {
         let padded = padded(name).ok_or(Refused::BadName)?;
+        if *key == [0; KEY] {
+            return Err(Refused::NoKey);
+        }
         if let Some(old) = find(&*self.0, name) {
             return (old == key).then_some(()).ok_or(Refused::Exists);
         }
-        let place = self.place(&[0; NAME]).ok_or(Refused::Full)?;
+        let place = self.places().find(|e| is_free(e)).ok_or(Refused::Full)?;
         let bytes = padded.iter().chain(key);
         place.iter_mut().zip(bytes).for_each(|(o, b)| *o = *b);
         Ok(())
@@ -102,7 +110,9 @@ impl Keyring {
 
     pub fn remove(&mut self, name: &[u8]) -> Result<(), Refused> {
         let padded = padded(name).ok_or(Refused::BadName)?;
-        *self.place(&padded).ok_or(Refused::Unknown)? = [0; ENTRY];
+        let mut used = self.places().filter(|e| !is_free(e));
+        let place = used.find(|e| e.starts_with(&padded));
+        *place.ok_or(Refused::Unknown)? = [0; ENTRY];
         Ok(())
     }
 }
@@ -129,6 +139,24 @@ mod tests {
         assert_eq!(find(ring.bytes(), b"hub-1"), None);
         assert!(!ring.bytes().contains(&1) || ring.bytes()[1..].iter().all(|b| *b != 1));
         assert_eq!(find(ring.bytes(), b"hub-10"), Some(&[3; 32]));
+    }
+
+    #[test]
+    fn a_key_of_zeros_is_none() {
+        let mut ring = Keyring::default();
+        assert_eq!(ring.add(b"hub", &[0; 32]), Err(Refused::NoKey));
+        // Four that got onto the disk all the same.
+        let mut bytes = *ring.bytes();
+        for entry in bytes[1..].as_chunks_mut::<ENTRY>().0 {
+            entry[..3].copy_from_slice(b"hub");
+        }
+        assert_eq!(find(&bytes, b"hub"), None);
+        assert_eq!(names(&bytes).unwrap().count(), 0);
+        let mut ring = Keyring::parse(&bytes).unwrap();
+        assert_eq!(ring.remove(b"hub"), Err(Refused::Unknown));
+        ring.add(b"hub", &[1; 32]).unwrap();
+        assert_eq!(find(ring.bytes(), b"hub"), Some(&[1; 32]));
+        assert_eq!(names(ring.bytes()).unwrap().count(), 1);
     }
 
     #[test]

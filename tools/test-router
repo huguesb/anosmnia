@@ -1028,6 +1028,10 @@ def preshared_keys():
     first = with_keys("first", hub="hub-1")
     ok, out = ask("config", "apply", first)
     check(not ok and "hub-1, which the router does not have" in out, "a config that needs a missing one is refused")
+    with open(f"{OUT}/zero.psk", "w") as f:
+        f.write("A" * 43 + "=\n")
+    ok, out = ask("psk", "add", "hub-1", f"{OUT}/zero.psk")
+    check(not ok and "all zeros" in out, "so is a key of zeros, which protects nothing")
     check(ask("psk", "add", "hub-1", genpsk("hub-1"), node="hub")[0], "one is stored through the hub")
     check("hub-1 is not used" in ask("status")[1], "status shows it")
     ok, out = ask("config", "apply", first, "--seconds", 12, node="hub")

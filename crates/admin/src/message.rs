@@ -165,6 +165,8 @@ pub enum PresharedRefusal {
     Unknown,
     Full,
     BadName,
+    /// The key is all zeros.
+    NoKey,
     Damaged,
     NotDamaged,
 }
@@ -180,6 +182,9 @@ impl PresharedRefusal {
             Self::Full => "there is no room for another preshared key: remove one that is not used",
             Self::BadName => {
                 "a preshared key is 32 bytes, and its name has up to 32 lower-case letters, digits and inner hyphens"
+            }
+            Self::NoKey => {
+                "this key is all zeros, which for WireGuard is the same as no preshared key: make one with \"wg genpsk\""
             }
             Self::Damaged => {
                 "the router cannot read its preshared keys, and keeps them as they are: restart it, and if that does not help, use discard-damaged"

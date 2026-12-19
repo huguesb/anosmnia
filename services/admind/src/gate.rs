@@ -416,6 +416,7 @@ impl Router for Gate {
             PresharedAnswer::Damaged => PresharedRefusal::Damaged,
             PresharedAnswer::NotDamaged => PresharedRefusal::NotDamaged,
             PresharedAnswer::BadName => PresharedRefusal::BadName,
+            PresharedAnswer::NoKey => PresharedRefusal::NoKey,
         }))
     }
 

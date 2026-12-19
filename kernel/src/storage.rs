@@ -218,6 +218,7 @@ impl Keeper {
         match changed {
             Ok(()) => {}
             Err(Refused::BadName) => return PresharedAnswer::BadName,
+            Err(Refused::NoKey) => return PresharedAnswer::NoKey,
             Err(Refused::Exists) => return PresharedAnswer::Exists,
             Err(Refused::Full) => return PresharedAnswer::Full,
             Err(Refused::Unknown) => return PresharedAnswer::Unknown,

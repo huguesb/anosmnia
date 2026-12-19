@@ -78,6 +78,8 @@ pub enum PresharedAnswer {
     /// The disk failed, or has not finished an earlier change. A change that has begun
     /// may still be made later.
     Disk = 10,
+    /// The key is all zeros, which is the same as none.
+    NoKey = 11,
 }
 
 impl PresharedAnswer {
@@ -94,6 +96,7 @@ impl PresharedAnswer {
             7 => Self::Damaged,
             8 => Self::NotDamaged,
             9 => Self::BadName,
+            11 => Self::NoKey,
             _ => Self::Disk,
         }
     }
@@ -110,7 +113,7 @@ mod tests {
             names: core::array::from_fn(|i| [i as u8; PRESHARED_NAME]),
         };
         assert_eq!(Preshared::decode(&some.encode()), some);
-        for n in 0..=10 {
+        for n in 0..=11 {
             assert_eq!(PresharedAnswer::from_number(n) as u32, n);
         }
     }
