@@ -7,7 +7,8 @@
   tools/check --times    show how long each step usually takes
 
 Host tests, the builds for the router and the tests in QEMU run at the same time.
-After a failure no new step is started. Output of a step is in target/check/. Every
+After a failure no new step is started. Output of a step is in target/check/, and after
+a failure also in target/check/failed-N, with the logs of its test, for the last ten. Every
 time is added to ~/.local/state/omnia/devloop.tsv, and a step that takes much
 longer than usual is pointed out: the edit and test cycle must stay fast.
 """
@@ -16,6 +17,7 @@ import concurrent.futures
 import glob
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -58,10 +60,29 @@ def history():
 
 def step(name, command, env=None):
     log = f"{OUT}/{name.replace(' ', '-')}.log"
-    start = time.monotonic()
+    start, since = time.monotonic(), time.time()
     with open(log, "w") as f:
         done = subprocess.run(command, cwd=ROOT, stdout=f, stderr=f, env={**os.environ, **(env or {})})
-    return name, time.monotonic() - start, done.returncode == 0, log
+    seconds = time.monotonic() - start
+    if done.returncode:
+        log = f"{keep(command, log, since)}/{os.path.basename(log)}"
+    return name, seconds, done.returncode == 0, log
+
+
+def keep(command, log, since):
+    """Save what a failed step has written, before the next run does so again."""
+    old = sorted(glob.glob(f"{OUT}/failed-*"), key=os.path.getmtime)
+    for folder in old[:-9]:
+        shutil.rmtree(folder)
+    folder = f"{OUT}/failed-{time.time_ns() // 1_000_000}"
+    os.makedirs(folder)
+    shutil.copy(log, folder)
+    # tools/test-kernel leaves its logs in target/test-kernel, and so on.
+    logs = f"{ROOT}/target/{os.path.basename(command[0])}"
+    for path in glob.glob(f"{logs}/**/*.log", recursive=True):
+        if os.path.getmtime(path) >= since and os.path.getsize(path) < 10 << 20:
+            shutil.copy(path, f"{folder}/{os.path.relpath(path, logs).replace('/', '-')}")
+    return folder
 
 
 def host_tests(packages):

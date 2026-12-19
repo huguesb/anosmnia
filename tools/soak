@@ -29,8 +29,8 @@ their own router and the other site's, and addresses on LAN and WAN are renewed 
 time. In turn come: a config that is kept, one that locks the administrator out, new WAN
 addresses, an outage of the hub, an update to the other version, a restart, and power cuts.
 
-It gets a hundred times the CPU weight of other programs, and records how busy the machine
-is. If its hosts still could not run for a second, a silence then is not blamed on a router.
+It gets a hundred times the CPU weight of other programs, stays off the CPUs that a unit
+omnia-fuzz* is pinned to when it starts, and records how busy the machine is. If its hosts still could not run for a second, a silence then is not blamed on a router.
 
 It is a fault if, apart from a disturbance and the time to recover from it, something
 gets no answer for more than 10 seconds or a connection breaks; and at any time if a byte
@@ -929,6 +929,16 @@ def clean(name):
 # --- Commands ---
 
 
+def free_cpus():
+    """Those that no fuzzing is pinned to, as a list for systemd."""
+    shown = test.sh("systemctl", "--user", "show", "omnia-fuzz*", "-P", "CPUAffinity").stdout
+    taken = set()
+    for part in shown.split():
+        first, _, last = part.partition("-")
+        taken |= set(range(int(first), int(last or first) + 1))
+    return ",".join(str(c) for c in sorted(os.sched_getaffinity(0) - taken or os.sched_getaffinity(0)))
+
+
 def is_running(name):
     return test.sh("systemctl", "--user", "is-active", "--quiet", unit(name)).returncode == 0
 
@@ -959,7 +969,7 @@ def start(args):
         os.unlink(f"{out}/output.txt")
     sh("systemd-run", "--user", f"--unit={name}", f"--description=Omnia routers, long run in {out}",
        # Beside the other groups, not among them: so the weight counts against all that you run.
-       "-p", "Slice=-.slice", "-p", "CPUWeight=10000",
+       "-p", "Slice=-.slice", "-p", "CPUWeight=10000", "-p", f"CPUAffinity={free_cpus()}",
        "-p", "KillMode=mixed", "-p", "TimeoutStopSec=120", "-p", "MemoryMax=8G", "-p", "MemorySwapMax=0",
        "-p", f"StandardOutput=append:{out}/output.txt", "-p", f"StandardError=append:{out}/output.txt",
        "-p", f"ExecStopPost={program} clean --name {args.name}",

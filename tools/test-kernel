@@ -60,6 +60,9 @@ HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival", "short-fram
 # Frames per second that net-flood may send to each device.
 FLOOD_RATE = 1000
 
+# Time passes with each instruction, and at once when nothing is to be done.
+SIMULATED = "-icount", "shift=2,sleep=off"
+
 # Fault provoked in the kernel: what it must report.
 KERNEL_FAULTS = {
     "write-text": "KERNEL FAULT on core 0: permission denied, writing 0x8",
@@ -135,8 +138,10 @@ class Machine:
         shutil.rmtree(self.dir)
 
     def log(self):
+        """All complete lines. QEMU may be writing another one."""
         with open(self.log_path, errors="replace") as f:
-            return f.read()
+            text = f.read()
+        return text[:text.rfind("\n") + 1]
 
     def wait_log(self, text, timeout):
         end = time.monotonic() + timeout
@@ -323,7 +328,11 @@ def short_frames(name, cores):
 
 def stuck_line(name, cores):
     """An interrupt that a device never takes back must not stop the rest."""
-    with Machine(name, "-append", "fault=stuck-line", cores=cores, net=True) as m:
+    # The one core is busy with the line until it notices, so a busy host makes it late
+    # too. Its time is simulated, as in `timing`. With two cores that does not work:
+    # QEMU lets them take turns, and each delays the other.
+    simulated = SIMULATED if cores == 1 else ()
+    with Machine(name, "-append", "fault=stuck-line", *simulated, cores=cores, net=True) as m:
         m.other.settimeout(0.1)
         while "breaking net1" not in m.log():
             with contextlib.suppress(TimeoutError):
@@ -332,7 +341,7 @@ def stuck_line(name, cores):
         rtt = m.check_echo("while a line is stuck")
         m.wait_failures(3, 30)
         m.wait_uptime(3.1, 30)
-        return f"{check_isolation(m.log(), 50_000, 3)}; echo in {rtt:.0f} us"
+        return f"{check_isolation(m.log(), 5_000 if simulated else 50_000, 3)}; echo in {rtt:.0f} us"
 
 
 def link_down(name, cores):
@@ -354,7 +363,7 @@ def link_down(name, cores):
 
 def timing(name, cores):
     """Simulated time, in which only the guest's own work causes delays."""
-    with Machine(name, "-icount", "shift=2,sleep=off", cores=cores) as m:
+    with Machine(name, *SIMULATED, cores=cores) as m:
         m.wait_uptime(40, 400)
         return check_isolation(m.log(), 5_000, 8)
 
@@ -471,8 +480,8 @@ CASES = {
 }
 
 
-# These take about a minute. Started first, so that none runs alone.
-LONG = ["timing", "timing-one-core"]
+# These take up to a minute. Started first, so that none runs alone.
+LONG = ["timing", "timing-one-core", "stuck-line-one-core"]
 CASES = {c: CASES[c] for c in [*LONG, *(c for c in CASES if c not in LONG)]}
 
 
