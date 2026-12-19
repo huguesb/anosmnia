@@ -5,12 +5,13 @@ use sha2::{Digest, Sha256};
 
 use super::*;
 
-const AREAS: [Area; 6] = [
+const AREAS: [Area; 7] = [
     Area::Boot,
     Area::TimeMark,
     Area::Config,
     Area::OlderConfig,
     Area::Leases,
+    Area::Addresses,
     Area::Secrets,
 ];
 /// More than any start should need, in blocks.
@@ -42,6 +43,7 @@ fn region(layout: &Layout, area: Area) -> store::Region {
         Area::Config => layout.config,
         Area::OlderConfig => layout.older_config,
         Area::Leases => layout.leases,
+        Area::Addresses => layout.addresses,
         Area::Preshared => layout.preshared,
         Area::Secrets => layout.secrets,
     }
@@ -52,6 +54,7 @@ fn contents(area: Area, n: u8) -> Vec<u8> {
     match area {
         Area::Secrets => vec![9; SECRETS_SIZE],
         Area::TimeMark => vec![n; 8],
+        Area::Addresses => vec![n; 77],
         _ => vec![n; 900],
     }
 }
@@ -64,7 +67,7 @@ fn filled() -> Disk {
     let (mut storage, now) = (open(&disk, Some(started)), &mut 0);
     storage.create_secrets(&[9; SECRETS_SIZE]).unwrap();
     for n in 1..3 {
-        for area in &AREAS[1..5] {
+        for area in &AREAS[1..6] {
             storage.write(*area, &contents(*area, n)).unwrap();
         }
         storage.finish();
@@ -83,7 +86,7 @@ fn filled() -> Disk {
 struct Left {
     /// Whether each copy is as it was. `None` if somebody has replaced a copy with
     /// one that is as good as ours.
-    copies: [Option<[bool; 2]>; 6],
+    copies: [Option<[bool; 2]>; 7],
     slots: [bool; 2],
 }
 
@@ -239,7 +242,7 @@ fn nothing_on_the_disk_can_stop_the_start() {
                 rng,
                 model,
                 left: Left {
-                    copies: [Some([true; 2]); 6],
+                    copies: [Some([true; 2]); 7],
                     slots: [true; 2],
                 },
             };
@@ -320,7 +323,7 @@ fn start(disk: &Disk, memory: &mut [u8], in_place: bool, left: &Left, round: u64
             result = if lost && best.is_none() { 4 } else { result };
         }
         storage.healthy();
-        for area in &AREAS[1..5] {
+        for area in &AREAS[1..6] {
             storage.write(*area, b"after").unwrap();
         }
         storage.finish();
@@ -332,7 +335,7 @@ fn start(disk: &Disk, memory: &mut [u8], in_place: bool, left: &Left, round: u64
             };
             now = next.max(now + 1);
         }
-        written = !storage.status().failing;
+        written = AREAS[1..6].iter().all(|a| storage.is_stored(*a, b"after"));
         assert!(written || !in_place, "round {round}");
     });
     if opened.is_err() {
@@ -343,7 +346,7 @@ fn start(disk: &Disk, memory: &mut [u8], in_place: bool, left: &Left, round: u64
         if !written {
             return;
         }
-        for area in &AREAS[1..5] {
+        for area in &AREAS[1..6] {
             assert_eq!(
                 storage.read(*area),
                 Some(&b"after"[..]),

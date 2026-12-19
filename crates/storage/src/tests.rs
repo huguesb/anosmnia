@@ -330,7 +330,13 @@ fn contents_survive_a_restart() {
 }
 
 #[test]
-fn leases_are_written_rarely() {
+fn leases_and_addresses_are_written_rarely() {
+    for (area, expected) in [(Area::Leases, 22..=26), (Area::Addresses, 10..=14)] {
+        written_rarely(area, expected);
+    }
+}
+
+fn written_rarely(area: Area, expected: std::ops::RangeInclusive<u32>) {
     let disk = installed();
     let (mut storage, mut now) = (open(&disk, Some(A)), 0);
     run(&mut storage, &disk, &mut now);
@@ -342,19 +348,19 @@ fn leases_are_written_rarely() {
             now += 10;
         }
         now = now.max(end);
-        while storage.write(Area::Leases, &second.to_le_bytes()) == Err(Refusal::Busy) {
+        while storage.write(area, &second.to_le_bytes()) == Err(Refusal::Busy) {
             storage.poll(now);
             now += 10;
         }
     }
     let writes = disk.0.borrow().writes - before;
-    assert!((22..=26).contains(&writes), "{writes}");
+    assert!(expected.contains(&writes), "{area:?}: {writes}");
     // Unless the router is about to restart.
     storage.finish();
     while storage.poll(now).is_some() {
         now += 10;
     }
-    assert!(storage.is_stored(Area::Leases, &3599u32.to_le_bytes()));
+    assert!(storage.is_stored(area, &3599u32.to_le_bytes()));
 }
 
 #[test]
@@ -437,8 +443,8 @@ fn bad_updates_leave_the_other_slot_empty() {
     assert_eq!(update(&mut storage, &disk, now, &good), Ok(Update::Ready));
 }
 
-/// Cuts the power after every request of an update that also stores a config and
-/// leases. Whatever is left must boot, with old or new contents.
+/// Cuts the power after every request of an update that also stores a config, leases and
+/// addresses. Whatever is left must boot, with old or new contents.
 #[test]
 fn power_may_fail_at_any_time() {
     let new = sample(2, 3000);
@@ -450,9 +456,12 @@ fn power_may_fail_at_any_time() {
             let now = &mut 0;
             let mut storage = open(&disk, Some(A));
             storage.write(Area::Config, &[1; 700]).unwrap();
+            storage.write(Area::Addresses, &[4; 77]).unwrap();
             run(&mut storage, &disk, now);
             storage.write(Area::Config, &[2; 900]).unwrap();
             storage.write(Area::Leases, &[3; 100]).unwrap();
+            storage.write(Area::Addresses, &[5; 77]).unwrap();
+            storage.finish();
             disk.set_power(requests);
             update(&mut storage, &disk, now, &new).unwrap();
             let complete = !disk.is_off();
@@ -467,6 +476,8 @@ fn power_may_fail_at_any_time() {
             assert!(is_new || config == [1; 700]);
             let leases = storage.read(Area::Leases);
             assert!(leases.is_none() || leases == Some(&[3; 100]));
+            let addresses = storage.read(Area::Addresses).unwrap();
+            assert!([[4; 77], [5; 77]].iter().any(|a| a == addresses));
             assert_eq!(
                 storage.status().version,
                 Some(version(1 + u16::from(updated)))
