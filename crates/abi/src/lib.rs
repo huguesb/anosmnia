@@ -109,6 +109,8 @@
 //! | [`sys::PUBLISH`] | number | 0 |
 //! | [`sys::SAVE`] | state, length | 1 if it would survive losing power as far as possible, else 0 |
 //! | [`sys::SAVED`] | buffer, capacity | length, `Empty` or `TooLong` |
+//! | [`sys::REMEMBER`] | addresses, length | 1 if the kernel has them now, 0 to try again later; needs permission |
+//! | [`sys::REMEMBERED`] | buffer, capacity | length, `Empty` or `TooLong`; needs permission |
 //! | [`sys::CONFIG`] | buffer, capacity | length, `Empty` or `TooLong` |
 //! | [`sys::STAGE_CONFIG`] | offset, part, length | 0 or `TooLong`; needs permission |
 //! | [`sys::CHANGE_CONFIG`] | [`ConfigChange`], length of the document | 0, `Refused`, `Unavailable` or `Pending`; needs permission |
@@ -198,6 +200,8 @@ pub mod sys {
     pub const PRESHARED_KEY: u32 = 23;
     pub const PRESHARED_NAMES: u32 = 24;
     pub const CHANGE_PRESHARED: u32 = 25;
+    pub const REMEMBER: u32 = 26;
+    pub const REMEMBERED: u32 = 27;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.

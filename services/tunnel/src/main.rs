@@ -4,6 +4,9 @@
 //! The kernel keeps the router's key. It also stores the mark above which no
 //! handshake timestamp has been used. Before there is one, the timestamps start at
 //! the time of the build.
+//!
+//! The kernel also stores where the hub and the other site have last proven their keys.
+//! After a restart of the router that is a first guess, in case that the hub is down.
 #![no_std]
 #![no_main]
 
@@ -11,7 +14,7 @@ use abi::{Env, Port};
 use common::{Datagram, any, random, send};
 use config::{Config, Name as KeyName};
 use core::net::{Ipv4Addr, SocketAddrV4};
-use peerlookup::{Client, Name};
+use peerlookup::{Addresses, Client, Name, next_guess};
 use wg::{
     Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, PublicKey, Secret, SecretKey,
     Timestamps,
@@ -44,6 +47,10 @@ const SILENT_MS: u64 = 40_000;
 /// While the hub is silent, its name is looked up this often.
 const HUB_LOOKUP_MS: u64 = 30_000;
 
+/// The disk gets new addresses only now and then. This long after the first one, the
+/// other tunnel should be up too, so that both are written at once.
+const GATHER_MS: u64 = 30_000;
+
 const BUILD_TIME: &str = env!("BUILD_TIME");
 /// While a new mark is on its way to the disk, look this often.
 const MARK_MS: u64 = 5;
@@ -65,6 +72,14 @@ struct Tunnel {
     port: u16,
     hub_port: u16,
     hub_fallback: Option<Ipv4Addr>,
+    /// The public keys of the peers.
+    keys: [Option<[u8; 32]>; 2],
+    /// Where they were last, and since when the kernel has yet to hear of a change.
+    addresses: Addresses,
+    addresses_changed: Option<u64>,
+    /// Where the latest handshake with each peer came from.
+    met_at: [Option<SocketAddrV4>; 2],
+    next_look: u64,
     next_hub_lookup: u64,
     /// Where to ask for the other site, and the state of that.
     lookup: Option<(SocketAddrV4, Client)>,
@@ -91,6 +106,7 @@ fn main(mut env: Env) -> ! {
         abi::wait(INPUTS, next);
         tunnel.store_mark();
         tunnel.look_for_keys(abi::now_ms());
+        tunnel.remember(abi::now_ms());
         tunnel.receive();
         tunnel.poll();
     }
@@ -125,11 +141,16 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         .filter(|mark| *mark < wg::MARK_LIMIT_S);
     let timestamps = Timestamps::new(abi::now_ms(), stored.unwrap_or(0).max(built));
 
-    let hub = config
-        .hub
-        .fallback
-        .map(|a| SocketAddrV4::new(a, config.hub.port));
     let site = config.site.as_ref();
+    let keys = [Some(config.hub.key.0), site.map(|s| s.key.0)];
+    let addresses = Addresses::decode(abi::remembered(&mut [0; Addresses::SIZE]));
+    let last = |peer: u8| {
+        let peer = usize::from(peer);
+        addresses.get(peer, &keys[peer]?)
+    };
+    let hub = last(HUB).map(|e| *e.ip()).or(config.hub.fallback);
+    let hub = hub.map(|a| SocketAddrV4::new(a, config.hub.port));
+    let last_site = last(SITE);
     let secret = SecretKey::from_bytes(*key);
     let mut handshaker = Handshaker::new(secret, timestamps, []).expect("peers");
     let [hub_key, site_key] = config.preshared_keys();
@@ -173,6 +194,11 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         port: config.port,
         hub_port: config.hub.port,
         hub_fallback: config.hub.fallback,
+        keys,
+        addresses,
+        addresses_changed: None,
+        met_at: [None; 2],
+        next_look: 0,
         next_hub_lookup: 0,
         lookup: config
             .hub
@@ -181,10 +207,13 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
             .map(|(server, name)| (server, Client::new(name))),
     };
     // After a restart, the kernel may know better.
-    if report(HUB).is_some_and(|r| r.endpoint.is_none())
-        && let Some(hub) = hub
-    {
-        tunnel.set_endpoint(HUB, hub);
+    for (peer, guess) in [(HUB, hub), (SITE, last_site)] {
+        if report(peer).is_some_and(|r| r.endpoint.is_none())
+            && let Some(guess) = guess
+        {
+            abi::log!("trying {} at {guess}", PEERS[usize::from(peer)]);
+            tunnel.set_endpoint(peer, guess);
+        }
     }
     Some(tunnel)
 }
@@ -233,6 +262,29 @@ impl Tunnel {
         {
             timestamps.mark_stored(mark);
             self.new_mark = None;
+        }
+    }
+
+    /// Has the kernel store an address once the peer has proven its key there twice: with
+    /// a handshake, and with a data packet in a session. Somebody who has caught a single
+    /// packet and sends it on from elsewhere can do neither for long.
+    fn remember(&mut self, now: u64) {
+        if self.next_look > now {
+            return;
+        }
+        self.next_look = now + CHECK_MS;
+        for (peer, (key, met_at)) in (0..).zip(self.keys.iter().zip(self.met_at)) {
+            if let Some((key, met_at)) = key.zip(met_at)
+                && report(peer).is_some_and(|r| r.proven && r.endpoint == Some(met_at))
+                && self.addresses.set(peer.into(), key, met_at)
+            {
+                self.addresses_changed.get_or_insert(now);
+            }
+        }
+        if self.addresses_changed.is_some_and(|t| now - t >= GATHER_MS)
+            && abi::remember(&self.addresses.encode())
+        {
+            self.addresses_changed = None;
         }
     }
 
@@ -290,7 +342,9 @@ impl Tunnel {
             if !command(c) {
                 return;
             }
-            abi::log!("session with {}", PEERS[usize::from(c.peer() & 1)]);
+            let peer = usize::from(c.peer() & 1);
+            abi::log!("session with {}", PEERS[peer]);
+            self.met_at[peer] = Some(from);
         }
         if let Some((to, len)) = reply.send {
             send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);
@@ -324,13 +378,19 @@ impl Tunnel {
         age.is_none_or(|age| age > SILENT_MS)
     }
 
-    /// What the hub's name stands for, if somebody knew.
+    /// What the hub's name stands for, if somebody knew. If not, there may be guesses.
     fn hub_found(&mut self, address: Option<Ipv4Addr>) {
-        let Some(address) = address.or(self.hub_fallback) else {
+        let now = report(HUB).and_then(|r| r.endpoint);
+        let address = address.or_else(|| {
+            let last = self.keys[0].and_then(|key| self.addresses.get(0, &key));
+            let last = last.map(|e| *e.ip());
+            next_guess(now.map(|e| *e.ip()), [last, self.hub_fallback])
+        });
+        let Some(address) = address else {
             return;
         };
         let endpoint = SocketAddrV4::new(address, self.hub_port);
-        let new = report(HUB).is_none_or(|r| r.endpoint != Some(endpoint));
+        let new = now != Some(endpoint);
         if new && Self::hub_is_silent() {
             abi::log!("trying the hub at {address}");
             self.set_endpoint(HUB, endpoint);

@@ -119,6 +119,7 @@ impl Keeper {
                 Area::Config,
                 Area::OlderConfig,
                 Area::Leases,
+                Area::Addresses,
                 Area::Preshared,
                 Area::Secrets,
             ] {

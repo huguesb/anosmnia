@@ -32,7 +32,11 @@
     )
 )]
 
+mod memory;
+
 use core::net::{Ipv4Addr, SocketAddrV4};
+
+pub use memory::{Addresses, next_guess};
 
 pub const MESSAGE_LEN: usize = 44;
 pub const NAME_LEN: usize = 16;

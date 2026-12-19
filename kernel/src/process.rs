@@ -891,6 +891,24 @@ fn system_call(
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             copy_out(&p.saved.0[..p.saved.1], out)
         }
+        sys::REMEMBER if p.service.tunnel => {
+            let addresses = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            let taken = keeper.save(Area::Addresses, addresses);
+            Ok(Outcome::Return(taken.into()))
+        }
+        sys::REMEMBERED if p.service.tunnel => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            // They may be the reason why the service fails.
+            let trusted = p.failures < DISCARD_AFTER;
+            copy_out(
+                if trusted {
+                    keeper.saved(Area::Addresses)
+                } else {
+                    &[]
+                },
+                out,
+            )
+        }
         sys::TUNNEL_COMMAND if p.service.tunnel => {
             let command = space.readable(a0, a1).ok_or(BAD_POINTER)?;
             done(net.tunnel_command(now, command))

@@ -247,6 +247,24 @@ pub fn saved(out: &mut [u8]) -> &[u8] {
     &out[..len]
 }
 
+/// Have the kernel store where the other ends of the tunnels are. It does so now and
+/// then, or before a planned restart. Returns false if it is busy with that: then try
+/// again later. Only for the tunnel service.
+pub fn remember(addresses: &[u8]) -> bool {
+    let args = [addresses.as_ptr() as u32, addresses.len() as u32, 0, 0];
+    // SAFETY: the kernel only reads the bytes.
+    unsafe { call(sys::REMEMBER, args) }.0 != 0
+}
+
+/// Read that back, possibly after a restart of the router. Empty if there is nothing,
+/// if it exceeds `out`, or if this service has failed again and again since.
+pub fn remembered(out: &mut [u8]) -> &[u8] {
+    let args = [out.as_mut_ptr() as u32, out.len() as u32, 0, 0];
+    // SAFETY: the kernel writes at most `out.len()` bytes into `out`.
+    let len = result(unsafe { call(sys::REMEMBERED, args) }.0).unwrap_or(0);
+    &out[..len]
+}
+
 /// Read the config document that is running. Returns its length, or `None` if
 /// there is none or `out` is too short; `config::MAX_DOCUMENT` suffices.
 pub fn config(out: &mut [u8]) -> Option<usize> {
