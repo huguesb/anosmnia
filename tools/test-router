@@ -1105,9 +1105,10 @@ def first_start():
         os.unlink(f"{OUT}/{site}.log")
         ROUTERS[site] = start(site, info, installed="")
         console = lambda: open(f"{OUT}/{site}.log", errors="replace").read() if os.path.exists(f"{OUT}/{site}.log") else ""
-        until(f"{site} says who it is", 30, lambda: "public keys: admin" in console())
+        keys = lambda: dict(re.findall(r"public keys: (\w+) (\S+)\s*\n", console()))
+        until(f"{site} says who it is", 30, lambda: len(keys()) == 2)
         said[site] += console()
-        return dict(re.findall(r"public keys: (\w+) (\S+)", console()))
+        return keys()
 
     def secrets(site):
         with open(f"{OUT}/{site}.disk", "rb") as f:
