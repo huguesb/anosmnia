@@ -113,7 +113,7 @@ def main():
         con = hwboot.Console(args.router)
         con.keys("C-c")
         if not con.expect(hwboot.PROMPT + rb"\s*$", 2):
-            hwboot.reboot(con, installed_system=True)
+            hwboot.reboot(con)
             hwboot.stop_autoboot(con)
         hwboot.check_unit(con, args.unit_file)
         install(con, disk)

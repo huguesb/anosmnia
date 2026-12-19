@@ -36,7 +36,6 @@ import time
 
 sys.dont_write_bytecode = True
 import limit
-import reserved
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 loader = importlib.machinery.SourceFileLoader("measure", f"{ROOT}/tools/measure-router")
@@ -380,7 +379,6 @@ def main():
     p.add_argument("--seconds", type=int, help="how long the load, or each measurement, lasts")
     p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
-    reserved.refuse(args.router)
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that the board is stopped
     seconds = args.seconds or ITEMS[args.item][1]
     simulated = args.router == "qemu"
