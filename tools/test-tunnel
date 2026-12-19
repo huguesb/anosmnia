@@ -137,7 +137,7 @@ def iperf(ns, to, seconds, *options):
 def own_losses():
     """What this machine lost, by place."""
     found = {}
-    for ns in (None, *m.HOSTS):
+    for ns in (None, *(n for n in m.HOSTS if os.path.exists(f"/run/netns/{n}"))):
         for i in json.loads(root("ip", "-s", "-s", "-j", "link", ns=ns)):
             for way in ("rx", "tx"):
                 for kind, n in i.get("stats64", {}).get(way, {}).items():
