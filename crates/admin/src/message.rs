@@ -1,0 +1,235 @@
+use core::fmt;
+use core::net::{Ipv4Addr, SocketAddrV4};
+
+use heapless::{String, Vec};
+use image::{Reject, Slot, Version};
+use serde::{Deserialize, Serialize};
+
+use config::{Hash, Net};
+
+/// What a client may ask. Everything but the first three needs the role admin.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Request<'a> {
+    Status,
+    /// The memory log from this byte on.
+    Logs {
+        offset: u32,
+    },
+    /// The running config document from this byte on.
+    ConfigRead {
+        offset: u32,
+    },
+
+    /// Announces a config document of this length, made to replace the config
+    /// with generation `base`.
+    ConfigBegin {
+        base: u32,
+        len: u32,
+    },
+    ConfigData(&'a [u8]),
+    /// Checks what was sent and runs it until it is confirmed, or until this
+    /// many seconds have passed (by default, as the new config says).
+    ConfigApply {
+        seconds: Option<u16>,
+    },
+    /// Keeps the running config. Must come over a connection made after it was
+    /// applied. `force` accepts that something stopped working.
+    ConfigConfirm {
+        hash: Hash,
+        force: bool,
+    },
+    /// Returns to the stored config at once.
+    ConfigRevert,
+
+    /// Begins an update with the header block of the new image.
+    FlashBegin {
+        header: &'a [u8],
+        allow_older: bool,
+    },
+    FlashData(&'a [u8]),
+    /// Checks the written image and marks it for one trial start.
+    FlashFinish,
+    /// Keeps the running system.
+    FlashConfirm,
+    Reboot,
+}
+
+impl Request<'_> {
+    pub fn role(&self) -> config::Role {
+        match self {
+            Self::Status | Self::Logs { .. } | Self::ConfigRead { .. } => config::Role::Read,
+            _ => config::Role::Admin,
+        }
+    }
+}
+
+#[allow(clippy::large_enum_variant)] // there is only ever one, on the stack
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Reply<'a> {
+    Done,
+    Status(Status),
+    /// Part of a text or document that is `total` bytes long.
+    Data {
+        total: u32,
+        bytes: &'a [u8],
+    },
+    /// The new config runs, and will be taken back after this many seconds.
+    Applied {
+        seconds: u16,
+    },
+    Refused(Refusal),
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub enum Refusal {
+    /// The message could not be read.
+    Malformed,
+    /// The key does not have the role this needs.
+    Denied,
+    /// Another client is sending something, or a config is on trial.
+    Busy,
+    /// The system itself is on trial: confirm it first.
+    SystemOnTrial,
+    /// The config changed since; this is its generation now.
+    Outdated { generation: u32 },
+    /// Data without a beginning, or more or less than announced.
+    WrongLength,
+    /// The config breaks a rule.
+    Invalid(String<96>),
+    /// The config could not be applied, and the old one was restored.
+    NotApplied,
+    /// There is nothing to confirm.
+    NoTrial,
+    /// A different config is on trial.
+    OtherConfig,
+    /// Confirming needs a new connection.
+    OldConnection,
+    /// These worked before the change and do not work now.
+    Unhealthy(Health),
+    /// The image was not accepted.
+    Image(Reject),
+    /// The image is older than the running system.
+    OlderImage,
+    /// Reading or writing the storage failed.
+    Storage,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "the router could not read the request (different version?)",
+            Self::Denied => "this key may only read",
+            Self::Busy => "the router is busy with another change",
+            Self::SystemOnTrial => "the running system is on trial: confirm it first",
+            Self::Outdated { generation } => {
+                return write!(
+                    f,
+                    "the config has changed since: it is at generation {generation}"
+                );
+            }
+            Self::WrongLength => "the length is not what was announced",
+            Self::Invalid(problem) => return write!(f, "invalid config: {problem}"),
+            Self::NotApplied => "the config could not be applied; the old one is back",
+            Self::NoTrial => "nothing is on trial",
+            Self::OtherConfig => "a different config is on trial",
+            Self::OldConnection => "confirming needs a new connection",
+            Self::Unhealthy(lost) => {
+                let names = [(lost.wan, " WAN"), (lost.hub, " hub"), (lost.site, " site")];
+                f.write_str("worked before the change but not now:")?;
+                return names
+                    .iter()
+                    .filter(|(lost, _)| *lost)
+                    .try_for_each(|(_, name)| f.write_str(name));
+            }
+            Self::Image(Reject::NotAnImage) => "not an image",
+            Self::Image(Reject::WrongSignature) => "the image is not signed with a trusted key",
+            Self::Image(Reject::WrongPlatform) => "the image is for another platform",
+            Self::Image(Reject::WrongPayload) => "the image is damaged or too large",
+            Self::OlderImage => "the image is older than the running system",
+            Self::Storage => "the router's storage failed",
+        })
+    }
+}
+
+/// Whether each outside connection works. After a change, whatever worked
+/// before should work again.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub struct Health {
+    pub wan: bool,
+    pub hub: bool,
+    pub site: bool,
+}
+
+impl Health {
+    /// What works here but not in `now`.
+    pub fn lost(&self, now: &Self) -> Self {
+        Self {
+            wan: self.wan && !now.wan,
+            hub: self.hub && !now.hub,
+            site: self.site && !now.site,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Status {
+    pub version: Version,
+    pub slot: Slot,
+    /// The running system waits to be confirmed.
+    pub system_on_trial: bool,
+    pub uptime_secs: u32,
+    pub last_reset: String<64>,
+    pub config: ConfigStatus,
+    pub health: Health,
+    pub wan: Option<WanLease>,
+    pub links: Vec<Link, 8>,
+    pub lan_leases: u16,
+    pub hub: Option<TunnelStatus>,
+    pub site: Option<TunnelStatus>,
+    pub dns_uses_hub: bool,
+    pub counters: Vec<Counter, 48>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct ConfigStatus {
+    /// Of the stored config. The one on trial has the next number.
+    pub generation: u32,
+    pub trial: Option<TrialStatus>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TrialStatus {
+    pub hash: Hash,
+    pub seconds_left: u16,
+    /// What worked before and does not now.
+    pub lost: Health,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct WanLease {
+    pub address: Net,
+    pub router: Ipv4Addr,
+    pub seconds_left: u32,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Link {
+    pub name: String<16>,
+    /// Speed in Mbit/s, or `None` if there is no link.
+    pub speed: Option<u16>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TunnelStatus {
+    pub endpoint: Option<SocketAddrV4>,
+    /// Seconds since the last handshake.
+    pub handshake_age: Option<u32>,
+    pub received: u64,
+    pub sent: u64,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Counter {
+    pub name: String<32>,
+    pub value: u64,
+}

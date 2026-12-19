@@ -1,0 +1,20 @@
+[package]
+name = "admin"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aead = { package = "omnia-aead", path = "../aead" }
+config = { path = "../config" }
+heapless = { version = "0.9", features = ["serde"] }
+image = { path = "../image" }
+noise = { path = "../noise" }
+postcard = { version = "1", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive"] }
+store = { path = "../store" }
+
+[dev-dependencies]
+toml = "0.9"
