@@ -1,7 +1,7 @@
 //! The user-mode side: start-up, panics and system call wrappers.
 
 use crate::{
-    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, PRESHARED_LEN,
+    COUNTERS, ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, PRESHARED_LEN,
     Preshared, PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN, ServiceStatus, System,
     UpdateAnswer, UpdateStep, sys,
 };
@@ -210,6 +210,13 @@ pub fn network() -> Network {
     // Cannot fail: everyone may ask.
     let _ = fetch(sys::NETWORK, None, &mut bytes);
     Network::decode(&bytes)
+}
+
+/// The values that belong to [`COUNTERS`]. Only for the admin service.
+pub fn counters() -> [u64; COUNTERS.len()] {
+    let mut bytes = [[0; 8]; COUNTERS.len()];
+    let _ = fetch(sys::COUNTERS, None, bytes.as_flattened_mut());
+    bytes.map(u64::from_le_bytes)
 }
 
 /// State of the service with this number, counting from zero.

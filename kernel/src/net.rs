@@ -12,7 +12,10 @@ use crate::sync::{Lock, Once};
 use abi::{Error, PACKET_HEADER};
 use arch_armv7::cpu;
 use core::net::SocketAddrV4;
-use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicUsize, Ordering, fence};
+use core::sync::atomic::{
+    AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
+};
+use fw::Reason;
 use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc};
 use heapless::Vec;
 use route::Iface;
@@ -122,6 +125,11 @@ static LINKS: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES
 /// For [`abi::Network`].
 static SPEEDS: [AtomicU16; abi::SOCKETS] =
     [const { AtomicU16::new(abi::Network::NO_SOCKET) }; abi::SOCKETS];
+/// Copies for [`abi::COUNTERS`] of what only the forwarder can read, without the free
+/// buffers.
+static FLOWS: AtomicU32 = AtomicU32::new(0);
+static DROPS: [AtomicU64; Reason::COUNT] = [const { AtomicU64::new(0) }; Reason::COUNT];
+const _: () = assert!(abi::COUNTERS.len() == 2 + Reason::COUNT);
 /// Counts rounds of the second core.
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
@@ -351,6 +359,13 @@ impl Forwarder {
             let speeds = device.iter().flat_map(NetDev::speeds);
             for (to, speed) in SPEEDS[i..].iter().zip(speeds) {
                 to.store(speed, Ordering::Relaxed);
+            }
+        }
+        if let Some(router) = &self.router {
+            let firewall = router.firewall();
+            FLOWS.store(firewall.flows() as u32, Ordering::Relaxed);
+            for (to, reason) in DROPS.iter().zip(Reason::ALL) {
+                to.store(firewall.drops(reason), Ordering::Relaxed);
             }
         }
     }
@@ -850,6 +865,15 @@ impl Host {
             lan_mac,
             speeds: SPEEDS.each_ref().map(|s| s.load(Ordering::Relaxed)),
         }
+    }
+
+    /// The values for [`abi::COUNTERS`].
+    pub fn counters(&self) -> [u64; abi::COUNTERS.len()] {
+        core::array::from_fn(|i| match i {
+            0 => FLOWS.load(Ordering::Relaxed).into(),
+            1 => POOL.available() as u64,
+            _ => DROPS[i - 2].load(Ordering::Relaxed),
+        })
     }
 
     /// Pass frames from services on to the devices, one from each queue in

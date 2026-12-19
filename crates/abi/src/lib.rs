@@ -118,6 +118,7 @@
 //! | [`sys::SYSTEM`] | buffer of [`SYSTEM_LEN`] bytes, length | 0 |
 //! | [`sys::UPDATE`] | [`UpdateStep`], data, length | [`UpdateAnswer`] and the number of bytes taken; needs permission |
 //! | [`sys::KEY`] | buffer of 32 bytes, length | 0, `Pending` or `Unavailable`; needs permission |
+//! | [`sys::COUNTERS`] | buffer for a `u64` for each of [`COUNTERS`], length | 0; needs permission |
 //!
 //! # Randomness
 //!
@@ -202,6 +203,7 @@ pub mod sys {
     pub const CHANGE_PRESHARED: u32 = 25;
     pub const REMEMBER: u32 = 26;
     pub const REMEMBERED: u32 = 27;
+    pub const COUNTERS: u32 = 28;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -257,6 +259,25 @@ pub use network::{
 };
 pub use preshared::{PRESHARED_LEN, PRESHARED_NAME, Preshared, PresharedAnswer, PresharedChange};
 pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
+
+/// The names of what the packet path counts: how much of its two tables is in use now,
+/// then the packets it has dropped, in the order of `fw::Reason`.
+pub const COUNTERS: [&str; 14] = [
+    "flows",
+    "free buffers",
+    "dropped: malformed",
+    "dropped: spoofed",
+    "dropped: policy",
+    "dropped: invalid",
+    "dropped: no route",
+    "dropped: no address",
+    "dropped: source limit",
+    "dropped: zone limit",
+    "dropped: table full",
+    "dropped: fragment",
+    "dropped: expired",
+    "dropped: too big",
+];
 
 /// Bytes in front of a received packet.
 pub const PACKET_HEADER: usize = 4;

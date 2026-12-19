@@ -96,7 +96,11 @@ enum Command {
     #[command(subcommand)]
     Psk(PskCommand),
     /// Show how the router is doing.
-    Status,
+    Status {
+        /// For programs.
+        #[arg(long)]
+        json: bool,
+    },
     /// Show the router's public keys, which the hub and the other site need.
     Keys,
     /// List the addresses given to LAN clients, except fixed ones.
@@ -330,7 +334,13 @@ fn run(cli: Cli) -> Result<()> {
             println!("the router has no preshared keys now");
         }
 
-        Command::Status => print!("{}", show::status(&target.connect()?.status()?)),
+        Command::Status { json } => {
+            let status = target.connect()?.status()?;
+            match json {
+                true => println!("{}", serde_json::to_string(&status)?),
+                false => print!("{}", show::status(&status)),
+            }
+        }
         Command::Keys => {
             let keys = target.connect()?.status()?.keys;
             // The connection is the proof that the router has this one.

@@ -2,7 +2,7 @@
 
 use abi::{ConfigChange, Error, Network, PresharedAnswer, ServiceState, UpdateAnswer, UpdateStep};
 use admin::{
-    Access, ConfigStatus, Disk, Failed, Health, Keys, Link, Preshared, PresharedChange,
+    Access, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Preshared, PresharedChange,
     PresharedRefusal, Refusal, Router, SAVED, Service, Status, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
@@ -248,7 +248,14 @@ impl Router for Gate {
             preshared: self.preshared(),
             dns_uses_hub: dns,
             services,
-            counters: Vec::new(),
+            counters: abi::COUNTERS
+                .into_iter()
+                .zip(abi::counters())
+                .map(|(name, value)| Counter {
+                    name: name.try_into().unwrap_or_default(),
+                    value,
+                })
+                .collect(),
         }
     }
 

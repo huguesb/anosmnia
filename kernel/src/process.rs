@@ -978,6 +978,14 @@ fn system_call(
             let answer = keeper.change_preshared(a0, name, key, store.uses(name));
             Ok(Outcome::Return(answer as u32))
         }
+        sys::COUNTERS if p.service.admin => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let bytes = net.counters().map(u64::to_le_bytes);
+            let bytes = bytes.as_flattened();
+            (out.len() == bytes.len()).then_some(()).ok_or("length")?;
+            out.copy_from_slice(bytes);
+            Ok(Outcome::Return(0))
+        }
         sys::READ_LOG if p.service.admin => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))

@@ -60,6 +60,20 @@ pub enum Reason {
 
 impl Reason {
     pub const COUNT: usize = Self::TooBig as usize + 1;
+    pub const ALL: [Self; Self::COUNT] = [
+        Self::Malformed,
+        Self::Spoofed,
+        Self::Policy,
+        Self::Invalid,
+        Self::NoRoute,
+        Self::NoAddress,
+        Self::SourceLimit,
+        Self::ZoneLimit,
+        Self::TableFull,
+        Self::Fragment,
+        Self::Expired,
+        Self::TooBig,
+    ];
 }
 
 /// A packet to send.
