@@ -226,6 +226,37 @@ fn refuses_and_limits() {
 }
 
 #[test]
+fn two_ends_that_disagree_do_not_answer_for_ever() {
+    let (mut a, mut b) = (Box::new(End::new()), Box::new(End::new()));
+    let mut io = wire(1);
+    let id = a.connect(0, CLIENT_PORT, server(), &mut io).unwrap();
+    let mut old = None;
+    for _ in 0..3 {
+        for p in std::mem::take(&mut io.out) {
+            b.receive(0, &with_source(p), Some(1), &mut io);
+        }
+        for p in std::mem::take(&mut io.out) {
+            a.receive(0, &with_source(p), None, &mut io);
+        }
+        if old.is_none() {
+            // The end of the handshake.
+            old = io.out.first().cloned().map(with_source);
+            a.send(id, 0, b"x", &mut io);
+        }
+    }
+    let old = old.unwrap();
+    io.out.clear();
+    // From before the "x". The peer's answer to our answer would be the same again.
+    for _ in 0..100 {
+        b.receive(10, &old, Some(1), &mut io);
+    }
+    assert_eq!(io.out.len(), 1);
+    // But a peer that asks from time to time whether we are there hears from us.
+    b.receive(1000, &old, Some(1), &mut io);
+    assert_eq!(io.out.len(), 2);
+}
+
+#[test]
 fn silence_ends_a_connection() {
     let mut io = wire(4);
     let mut b = Box::new(End::new());

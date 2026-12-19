@@ -22,6 +22,9 @@ const TRIES: u8 = 7;
 const HANDSHAKE_TRIES: u8 = 4;
 /// How long the other side may take to end the connection after us.
 const LINGER_MS: u64 = 10_000;
+/// Segments that do not fit get no more than one answer in this time. Otherwise
+/// two ends that disagree would answer each other's answers for ever (RFC 5961, 7).
+const COMPLAINT_MS: u64 = 500;
 /// Acknowledgements without news that show that a segment is missing.
 const DUPLICATES: u8 = 3;
 
@@ -68,6 +71,8 @@ pub struct Socket<const RX: usize, const TX: usize> {
     tries: u8,
     duplicates: u8,
     linger_ms: Option<u64>,
+    /// When we last answered a segment that does not fit.
+    complained_ms: Option<u64>,
 }
 
 /// One to be sent.
@@ -150,6 +155,7 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
             tries: 0,
             duplicates: 0,
             linger_ms: None,
+            complained_ms: None,
         }
     }
 
@@ -281,6 +287,15 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
     fn acknowledge(&mut self, io: &mut impl Io) {
         self.announced = self.free();
         self.segment(self.next, flags::ACK, &[], io);
+    }
+
+    /// Tells the other side where we are, after a segment that does not fit.
+    fn complain(&mut self, now: u64, io: &mut impl Io) {
+        let last = self.complained_ms;
+        if last.is_none_or(|at| now.saturating_sub(at) >= COMPLAINT_MS) {
+            self.complained_ms = Some(now);
+            self.acknowledge(io);
+        }
     }
 
     fn segment(&self, seq: u32, kind: u8, data: &[u8], io: &mut impl Io) {
@@ -430,7 +445,7 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
             if reset && tcp.seq() == self.expected {
                 return true;
             }
-            self.acknowledge(io);
+            self.complain(now, io);
             return false;
         }
         if !ack {
@@ -445,12 +460,13 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
         // Not from this connection, or older than anything of interest.
         let distance = tcp.seq().wrapping_sub(self.expected).cast_signed();
         if after(tcp.ack(), self.sent) || distance.unsigned_abs() > 1 << 17 {
-            self.acknowledge(io);
+            self.complain(now, io);
             return false;
         }
         self.last_receive_ms = now;
         self.take_ack(now, tcp, io);
         let more = self.take_data(tcp);
+        let end = kind & flags::FIN != 0;
         if self.end_acked && self.peer_closed {
             self.acknowledge(io);
             return true;
@@ -459,7 +475,10 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
         self.transmit(now, io);
         // What was just sent has acknowledged it already.
         if more && self.next == before {
-            self.acknowledge(io);
+            match tcp.payload().is_empty() && !end {
+                true => self.complain(now, io),
+                false => self.acknowledge(io),
+            }
         }
         false
     }
