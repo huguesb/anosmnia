@@ -17,6 +17,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import time
@@ -31,10 +32,12 @@ NAME = os.environ.get("TEST_ROUTER") or f"t{zlib.crc32(ROOT.encode()) % 10000}"
 OUT = f"{ROOT}/target/test-router/{NAME}"
 LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
 BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
+KIND = 0xDA  # of our partition, as in crates/layout
 WEB = "192.0.2.80"
 HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
 ROUTER_KEYS = {}
+ROUTERS = {}
 SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "tunnel")
 SITES = {
     "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
@@ -157,12 +160,20 @@ def build(site, info):
 
 def start(site, info, cores=2):
     log = f"{OUT}/{site}.log"
+    disk = f"{OUT}/{site}.disk"
+    if not os.path.exists(disk):
+        # Only our partition, which begins at 128 MiB. The rest is empty.
+        entry = struct.pack("<B3xB3xII", 0, KIND, 262144, 176128)
+        with open(disk, "wb") as f:
+            f.write(bytes(446 + 2 * 16) + entry + bytes(16) + b"\x55\xaa")
+            f.truncate(256 << 20)
     command = [
         *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-smp", cores,
         "-m", "256M", "-display", "none", "-monitor", "none",
         "-chardev", f"socket,id=c,path={OUT}/{site}.sock,server=on,wait=off,logfile={log}", "-serial", "chardev:c",
         "-global", "virtio-mmio.force-legacy=false", "-kernel", f"{OUT}/{site}.bin",
         *info["sites"][site]["qemu"].split(),
+        "-drive", f"file={disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk",
     ]
     return subprocess.Popen([str(c) for c in command], start_new_session=True)
 
@@ -389,15 +400,19 @@ def administration():
 
 
 def reboot():
+    """Router a restarts. The other end of a tunnel remembers the last timestamp."""
     lan, log = "10.1.0.1", f"{OUT}/a.log"
     boots = lambda: open(log, errors="replace").read().count("packets are handled by core")
-    before = boots()
+    client = lambda: (on("a-nas", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "pc.a.home.arpa") or "").strip()
+    until("DNS knows the DHCP client", 10, lambda: client() == pc("a"))
+    before, address = boots(), pc("a")
     ok, out = admin("a-pc", lan, "reboot")
     check(ok, f"the request is answered{'' if ok else ': ' + out}")
     until("it starts again", 10, lambda: boots() > before)
-    check("restart requested by admin" in open(log, errors="replace").read(), "because of the request")
+    check("restarting: requested by admin" in open(log, errors="replace").read(), "because of the request")
+    until("it still knows the client", 10, lambda: client() == address)
     until("the administrator gets in again", 10, lambda: admin("a-pc", lan, "status")[0])
-    tunnels_up()
+    tunnels_up(10)
     until("the LAN has the internet", 10, lambda: ping("a-pc", WEB))
 
 
@@ -463,14 +478,16 @@ def main():
         sh(OMNIACTL, "keygen", "admin", f"{OUT}/laptop")
     lab("down")
     lab("up", "--no-standin", "a", "--no-standin", "b")
-    routers, failed = [], []
+    failed = []
     try:
         info = json.loads(lab("info"))
         for s in SITES:
             build(s, info)
         for s in SITES:
             hub_peer(s, info)
-            routers.append(start(s, info, args.cores))
+            if os.path.exists(f"{OUT}/{s}.disk"):
+                os.unlink(f"{OUT}/{s}.disk")
+            ROUTERS[s] = start(s, info, args.cores)
         on("b-pc", "iperf3", "-s", "-D")
         for s in SITES:
             until(f"{s}: a LAN host has an address", 10, lambda: pc(s))
@@ -497,7 +514,7 @@ def main():
     finally:
         if not args.keep:
             lab("down")
-            for r in routers:
+            for r in ROUTERS.values():
                 r.wait()
     print(f"FAILED: {', '.join(failed)}" if failed else "all passed")
     return bool(failed)

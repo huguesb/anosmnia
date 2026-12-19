@@ -11,7 +11,6 @@ use crate::net::Host;
 use crate::platform;
 use crate::queue::Queue;
 use crate::random::{self, Seeder};
-use crate::restart;
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
 use crate::storage::Keeper;
 use abi::image::STACK_TOP;
@@ -590,6 +589,10 @@ impl Kernel {
 
         #[cfg(feature = "dev")]
         if crate::log::watch_console(|line| {
+            if line == "reboot" {
+                self.keeper
+                    .restart(format_args!("requested on the console"));
+            }
             let name = line.strip_prefix("stop ");
             let found = |p: &&mut Process| Some(p.service.name) == name;
             if let Some(p) = self.processes.iter_mut().find(found) {
@@ -665,7 +668,7 @@ impl Kernel {
             &mut self.queues,
             &mut self.net,
             &mut self.store,
-            &self.keeper,
+            &mut self.keeper,
             status,
             now,
         ) {
@@ -683,7 +686,7 @@ fn system_call(
     queues: &mut [Queue; QUEUES.len()],
     net: &mut Host,
     store: &mut Store,
-    keeper: &Keeper,
+    keeper: &mut Keeper,
     status: Option<ServiceStatus>,
     now: u64,
 ) -> Result<Outcome, &'static str> {
@@ -768,7 +771,7 @@ fn system_call(
             Ok(Outcome::Done)
         }
         sys::REBOOT if p.service.reboot => {
-            restart::restart(format_args!("requested by {}", p.service.name))
+            keeper.restart(format_args!("requested by {}", p.service.name))
         }
         sys::RANDOM => {
             if a1 > MAX_RANDOM as u32 {

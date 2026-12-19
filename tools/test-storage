@@ -14,7 +14,11 @@ They do not write to SPI flash.
   damage      a damaged slot, and one with a wrong signature, do not start
   rescue      with two bad slots the rescue shell starts, once for each request
   big         an image that fills a slot: how long the loader takes
-  kernel      the real kernel starts from a slot
+  kernel      the real kernel, in a build that cannot write, starts from a slot
+  k-update    the kernel stores its config, installs an update and keeps it
+  k-trial     the kernel ends the trial of an update that nobody confirms
+  k-big       the kernel installs an image that fills a slot, while pings show
+              whether that delays packets; borrows the lab's interface
   resets      resets at random times, most of them during writes, for N minutes
               (default 3; at most a few hundred ms after the system starts)
 
@@ -30,6 +34,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -45,6 +50,8 @@ AREA = 262144
 SLOTS = {"A": AREA + 45056, "B": AREA + 110592}
 SLOT_BLOCKS = 65536
 END = AREA + 176128
+CONFIG = AREA + 4096
+TIME_MARK = AREA + 12288
 SPARE = (4_400_000, 4_500_000)
 UPDATE = SPARE[0]  # as in loader/src/platform/omnia.rs
 LIBRARY = UPDATE + 2048  # copies of all images, to fill slots from
@@ -84,6 +91,16 @@ class Images:
         run(f"{ROOT}/tools/build-loader", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}")
         run(f"{ROOT}/tools/build", "omnia")
         self.kernel = self.read(f"{ROOT}/target/kernel-omnia.bin")
+        # A LAN that no other router on the test network has.
+        with open(f"{ROOT}/crates/config/ingress.toml") as f:
+            config = f.read().replace("10.1.0.", "10.87.0.")
+        with open(f"{self.dir}/config.toml", "w") as f:
+            f.write(config)
+        with open(f"{self.dir}/tunnel.key", "w") as f:
+            f.write(run("wg", "genkey"))
+        run(f"{ROOT}/tools/build", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}",
+            CONFIG=f"{self.dir}/config.toml", TUNNEL_KEY=f"{self.dir}/tunnel.key")
+        self.writer = self.read(f"{ROOT}/target/kernel-omnia-write.bin")
         self.loader = self.read(f"{ROOT}/target/loader-omnia.bin")
         self.system = self.read(f"{ROOT}/target/testsystem-omnia.bin")
         # A boot state that starts slot A, as a new disk has it.
@@ -212,6 +229,9 @@ class Router:
 
     def prepare(self, a, b=None, update=None):
         """Slot A is confirmed, and slot B not known to the loader."""
+        # Also what the kernel stores: both copies of its config and its time mark.
+        for block in (CONFIG, CONFIG + 4096, TIME_MARK, TIME_MARK + 512):
+            self.clear(block, 1)
         self.clear(AREA, 1024)
         self.fill(AREA, "state")
         for block, name in ((SLOTS["A"], a), (SLOTS["B"], b), (UPDATE, update)):
@@ -220,15 +240,30 @@ class Router:
             else:
                 self.clear(block, 1)
 
-    def start(self, until="system .* idle", timeout=60):
-        """Reset the board, and return the log once it matches."""
+    def start(self, until="system .* idle", timeout=60, options=None):
+        """Reset the board, and return the log once it matches. `options` are for
+        the kernel, until the next reset."""
         self.con.mark()
-        self.con.line("reset")
+        if options:
+            self(f"setenv bootargs earlyprintk console=ttyS0,115200 {options}")
+            self.con.line("run bootcmd")
+        else:
+            self.con.line("reset")
+        return self.wait(until, timeout)
+
+    def wait(self, until, timeout=60):
+        """The log since the last command, once it matches."""
         ok = self.con.expect(until.encode() + rb"[^\n]*\n", timeout)
         log = self.con.seen.decode(errors="replace").replace("\r", "")
         check(ok, f"no {until!r} within {timeout} s:\n{log[-1500:]}")
-        check("EXCEPTION" not in log, log[-1500:])
+        check(not re.search("EXCEPTION|KERNEL (PANIC|FAULT)", log), log[-1500:])
         return log
+
+    def type(self, line, until, timeout=60):
+        """Give a command to the kernel, and return the log once it matches."""
+        self.con.mark()
+        self.con.line(line)
+        return self.wait(until, timeout)
 
     def prompt(self, *typed):
         """Restart what is running and stop at the prompt."""
@@ -303,6 +338,92 @@ def kernel(r, _):
     return re.search(r"kernel 0.*", log)[0]
 
 
+def installs(r, name, options="healthy=2"):
+    """The kernel runs, and has installed another image."""
+    r.prepare("k-one")
+    log = r.start("all is well", 60, options)
+    check("version 1.0.0 in slot A\n" in log, log[-1500:])
+    log = r.type(f"update {r.library[name][0]}", "update: (Ready|Failed|[A-Z][a-z]*[^ ]*\n)", 120)
+    check("update: Ready" in log, log[-1500:])
+    return re.search(r"update: Ready.*", log)[0]
+
+
+def k_update(r, _):
+    took = installs(r, "k-two")
+    r.type("keep", r"keep: Ok")
+    time.sleep(1)
+    log = r.type("reboot", "packets are handled by")
+    check("version 2.0.0 in slot B, on trial" in log, log[-1500:])
+    check(re.search(r"last start: a restart after \d+ s: requested on the console", log), "no reason for the start")
+    check("config stored: router" in log, "the config is not the stored one")
+    r.type("confirm", r"confirm: Ok")
+    time.sleep(1)
+    log = r.type("reboot", "packets are handled by")
+    check("version 2.0.0 in slot B\n" in log and starts(log) == "B", "not kept")
+    # The tunnel service has stored a mark for its timestamps.
+    time.sleep(2)
+    r.prompt()
+    r.mmc("read", RAM, TIME_MARK, 1)
+    check("4f 52 45 43" in r(f"md.b {RAM:#x} 4"), "no time mark")
+    return took
+
+
+def k_trial(r, _):
+    installs(r, "k-two")
+    r.prompt("reboot")
+    log = r.start("slot B, on trial", 60, "trial=8")
+    log = r.wait(r"version 1.0.0 in slot A\s", 60)
+    check(starts(log) == "BA", f"started {starts(log)}")
+    check("nobody has confirmed this system" in log.split("starting slot A")[-1], "no reason for the start")
+    r.prompt()
+    return "back to the old version"
+
+
+def k_big(r, _):
+    r.prepare("k-one")
+    log = r.start("all is well", 60, "healthy=2")
+    lab = subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "120", "--",
+                            sys.executable, "-B", os.path.abspath(__file__), "--pings"],
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    check("idle" in (idle := lab.stdout.readline()), f"no answer to pings: {idle}")
+    log = r.type(f"update {r.library['big'][0]}", "update: (Ready|Failed)", 120)
+    busy = lab.communicate("\n")[0]
+    check(lab.returncode == 0, "pings failed")
+    check("update: Ready" in log, log[-1500:])
+    r.prompt()
+    return f"{re.search(r'update: Ready.*', log)[0]}\n    {idle.strip()}\n    {busy.strip()}"
+
+
+def pings():
+    """Runs in the namespace that has the lab's interface."""
+    interface = "enp197s0f0u2u2"
+    address = ["10.87.0.2/24", "dev", interface]
+    subprocess.run(["sudo", "ip", "addr", "add", *address], check=True)
+    try:
+        subprocess.run(["ping", "-c1", "-w20", "10.87.0.1"], check=True, stdout=subprocess.DEVNULL)
+
+        def measure(name, end):
+            ping = subprocess.Popen(["sudo", "ping", "-n", "-i", "0.001", "10.87.0.1"], stdout=subprocess.PIPE, text=True)
+            times = []
+            def read():
+                times.extend(float(m[1]) for line in ping.stdout if (m := re.search(r"time=([\d.]+)", line)))
+            reader = threading.Thread(target=read)
+            reader.start()
+            end()
+            subprocess.run(["sudo", "pkill", "-INT", "-P", str(ping.pid)])
+            reader.join()
+            ping.wait()
+            times.sort()
+            at = lambda part: times[int(part * (len(times) - 1))]
+            print(f"{name}: {len(times)} pings, ms: median {at(0.5)}, 99% {at(0.99)}, "
+                  f"99.9% {at(0.999)}, longest {at(1)}", flush=True)
+
+        measure("idle", lambda: time.sleep(8))
+        measure("during the update", sys.stdin.readline)
+    finally:
+        subprocess.run(["sudo", "ip", "addr", "del", *address])
+
+
 def resets(r, minutes):
     # Everything next to what the test system writes.
     around = [(0, AREA), (AREA + 1024, 45056 - 1024), (END, 8192), (UPDATE - 2048, 2048)]
@@ -349,6 +470,9 @@ CASES = {
     "rescue": rescue,
     "big": big,
     "kernel": kernel,
+    "k-update": k_update,
+    "k-trial": k_trial,
+    "k-big": k_big,
     "resets": resets,
 }
 
@@ -377,8 +501,11 @@ def main():
     files |= {a: images.test_system("5.0.0", a) for a in ("panic", "hang", "wait") if a in names}
     if "kernel" in names:
         files["kernel"] = images.sign(images.kernel, "0.1.0")
-    if "big" in names:
+    if "big" in names or "k-big" in names:
         files["big"] = images.test_system("6.0.0", size=BIG)
+    if any(n.startswith("k-") for n in names):
+        files["k-one"] = images.sign(images.writer, "1.0.0")
+        files["k-two"] = images.sign(images.writer, "2.0.0")
     print(f"building took {time.monotonic() - began:.1f} s", flush=True)
     router = Router(args.router, args.unit_file)
     start = time.monotonic()
@@ -392,18 +519,20 @@ def main():
             print(f"FAILED {name}: {e}")
             sys.exit(1)
         print(f"ok     {time.monotonic() - start:6.1f} s  {name}: {text}", flush=True)
-        if name not in ("rescue", "resets", "kernel"):
+        if name not in ("rescue", "resets", "kernel", "k-update", "k-trial", "k-big"):
             router.prompt()
     router.prepare("good")
     print(f"all good after {time.monotonic() - began:.1f} s; at U-Boot's prompt, with version 1.0.0 in slot A")
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--pings"]:
+        sys.exit(pings())
     if "OMNIA_SCOPE" not in os.environ and shutil.which("systemd-run"):
         # A mistake must not use up the memory of the machine.
         os.environ["OMNIA_SCOPE"] = "1"
-        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-q", "-p", "MemoryMax=16G",
-                                  "-p", "MemorySwapMax=0", sys.executable, *sys.argv])
+        os.execvp("systemd-run", ["systemd-run", "--user", "--scope", "-q", f"--unit=test-storage-{os.getpid()}",
+                                  "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", sys.executable, *sys.argv])
     try:
         main()
     except (Failed, hwboot.Failure) as e:

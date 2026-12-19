@@ -19,6 +19,9 @@ const _: () = assert!(config::MAX_DOCUMENT <= storage::CONFIG_SIZE);
 #[unsafe(link_section = ".noinit")]
 static BUFFERS: Once<[u8; MEMORY]> = Once::new([0; MEMORY]);
 
+/// A broken disk must not hold up a restart for longer.
+const FINISH_LIMIT_US: u64 = 1_000_000;
+
 /// In microseconds.
 #[derive(Clone, Copy)]
 struct Limits {
@@ -153,8 +156,18 @@ impl Keeper {
             storage.healthy();
         }
         if storage.on_trial() && now >= self.limits.trial {
-            restart::restart(format_args!("nobody has confirmed this system"));
+            self.restart(format_args!("nobody has confirmed this system"));
         }
+    }
+
+    /// Restart the router, after writing what has not been stored yet.
+    pub fn restart(&mut self, why: core::fmt::Arguments) -> ! {
+        if let Some(storage) = &mut self.storage {
+            storage.finish();
+            let end = platform::now_us() + FINISH_LIMIT_US;
+            while storage.poll(platform::now_us()).is_some() && platform::now_us() < end {}
+        }
+        restart::restart(why)
     }
 }
 

@@ -405,6 +405,12 @@ impl<'m, D: StepDev> Storage<'m, D> {
         }
     }
 
+    /// Before a restart: from now on, `poll` until it returns `None`, which writes
+    /// what would have waited for its turn.
+    pub fn finish(&mut self) {
+        self.areas.iter_mut().for_each(Stored::hurry);
+    }
+
     /// Does what is possible without waiting. Returns when to call again, unless
     /// there is nothing to do.
     pub fn poll(&mut self, now_us: u64) -> Option<u64> {

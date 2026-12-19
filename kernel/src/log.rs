@@ -125,8 +125,8 @@ pub fn flush() -> bool {
     ring.len > 0
 }
 
-/// Act on lines typed on the console: "reboot", in selftest builds "fault=NAME",
-/// and whatever `act` knows. Returns whether something was typed.
+/// Give lines typed on the console to `act`, and in selftest builds act on
+/// "fault=NAME". Returns whether something was typed.
 #[cfg(feature = "dev")]
 pub fn watch_console(mut act: impl FnMut(&str)) -> bool {
     static LINE: Lock<([u8; 32], usize)> = Lock::new(([0; 32], 0));
@@ -143,9 +143,6 @@ pub fn watch_console(mut act: impl FnMut(&str)) -> bool {
         }
         let text = &line[..core::mem::take(len)];
         let text = str::from_utf8(text).unwrap_or("");
-        if text == "reboot" {
-            crate::restart::restart(format_args!("requested on the console"));
-        }
         act(text);
         #[cfg(feature = "selftest")]
         crate::selftest::configure(text);

@@ -100,12 +100,13 @@ With no valid config, the router offers only LAN addressing and the admin port. 
 |---|---|---|
 | Runs | DHCP, DNS, admin, WireGuard handshakes and encryption, storage, supervisor | Receive, filter, NAT, route, transmit |
 | Style | One loop over fixed tasks, each with a work limit | Run to completion on batches of packets |
-| Interrupts | Timer, eMMC, I2C, console | Ethernet: interrupt when idle, polling under load |
+| Interrupts | Timer, services' calls | Ethernet: interrupt when idle, polling under load |
 
 - **No async runtime and no dynamic tasks.** Each protocol is a state machine with the shape `(state, now, input) -> outputs`. It never reads a clock or touches a device itself, which is what makes it testable on the host.
 - **No shared locks on the packet path.** The cores exchange packet handles over fixed-size single-producer, single-consumer queues. When a queue is full the packet is dropped and counted.
 - **Config changes** reach core 1 as a new immutable table set. Core 1 switches between batches and acknowledges, after which core 0 may reuse the old one.
 - **WireGuard data encryption is in the kernel** and may use both cores, because site-to-site speed is a priority. Handshakes run in the `tunnel` process. The split across cores is set by the measurements in section 6.
+- **The disk is never waited for.** Core 0 gives the eMMC one block at a time and looks every 50 µs whether it has finished, without interrupts. Installing a 32 MiB image took 49 s on router b, of which core 0 worked for 7.3 s, and pings through core 1 were not measurably slower: at most 0.51 ms, against 0.50 ms before. The longest single step is 2.0 ms: checking the signature.
 - **Supervisor.** Core 0 services the watchdog only if the scheduler and core 1 have made progress. A failing service is restarted and never withholds the watchdog.
 
 Starting the second core means writing its entry address to the power management unit and releasing its reset ([platsmp-a9.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mach-mvebu/platsmp-a9.c)). Until that works, both loops can alternate on core 0.
@@ -279,7 +280,7 @@ A crash or power cut during the trial also returns to the old config, because th
 
 ### 8.1 DHCP
 
-The WAN client requests address, mask, router and lease time. It does not request DNS servers, and ignores any it is sent. The LAN server is authoritative: it refuses requests for wrong addresses, supports fixed leases, and stores leases on eMMC with batched writes. Client names are reduced to valid DNS labels; fixed names in the config always win over names claimed by clients.
+The WAN client requests address, mask, router and lease time. It does not request DNS servers, and ignores any it is sent. The LAN server is authoritative: it refuses requests for wrong addresses, supports fixed leases, and stores leases on eMMC. To spare the card there is at most one write in five minutes, except before a planned restart, so a loss of power may forget the newest ones. Client names are reduced to valid DNS labels; fixed names in the config always win over names claimed by clients.
 
 ### 8.2 DNS
 
@@ -302,7 +303,7 @@ The peer answers forwarded queries only for its own names, which prevents forwar
 2. Try the last working hub address from eMMC, if there is one.
 3. At the same time, ask 1.1.1.1, 8.8.8.8 and 9.9.9.9 directly for the hub's name. This internal lookup is the only query that goes to them regardless of hub state.
 4. If both fail, use the optional static address from the config.
-5. After the handshake succeeds, store the address that worked.
+5. After the handshake succeeds, store the address that worked. (Not done yet, like step 2.)
 
 A forged answer cannot impersonate the hub, because the tunnel checks its key. It can only delay the connection. The name is resolved again whenever handshakes keep failing.
 
@@ -313,7 +314,7 @@ A forged answer cannot impersonate the hub, because the tunnel checks its key. I
 WireGuard rejects a handshake whose timestamp is not greater than the last one from that peer ([noise.c](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireguard/noise.c)). If our clock goes backwards across a reboot, the hub ignores us until it passes the old value. The timestamp needs to increase, not to be correct.
 
 - Store a high-water mark on eMMC, always ahead of any timestamp already used.
-- At boot, start from the high-water mark, then store a new mark one hour ahead. Move it forward before it is reached. The first mark is set from the admin host at first setup.
+- At boot, start from the high-water mark, then store a new mark one hour ahead. Move it forward before it is reached. No handshake is sent before the mark is on the card, which takes some milliseconds. If the card has failed, the router goes on without it. The first mark is the time of the build.
 - Within a boot, advance from the monotonic timer only. No time source may move it back.
 
 The hardware clock is not used for this. If it once jumped far ahead, the other end would remember that timestamp and reject every later, correct one. The two routers' clocks appeared to differ by about two hours in the inventory, and the chip has a documented fault where register writes can fail ([rtc-armada38x.c](https://github.com/torvalds/linux/blob/v6.12/drivers/rtc/rtc-armada38x.c)). Whether it keeps time without power is unverified **[assumption]**.
@@ -353,7 +354,9 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Boot state | 1 MB | Two alternating records of slot status and attempts left |
 | Secrets | 1 MB | Two alternating records |
 | Config | 4 MB | Two alternating records |
-| Runtime state | 16 MB | Leases, endpoints, time mark, random seed, last panic |
+| Time mark | 0.5 MB | Two alternating records, section 8.3 |
+| Leases | 0.5 MB | Two alternating records |
+| Free | 15 MB | Endpoints, random seed |
 | Slot A, slot B | 32 MB each | Signed images |
 
 Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).
@@ -368,7 +371,7 @@ It moves itself out of the way, then loads the image to the address where U-Boot
 
 ### 10.3 Images
 
-An image is a header (platform, version, length, hash) with an Ed25519 signature, then the kernel. The signing key stays on the admin's machine. The loader and kernel contain two public keys, so one can be replaced. The signature is checked twice: before a slot is marked bootable, and by the loader on every boot. Installing an older version needs an explicit flag.
+An image is a header (platform, version, length, hash) with an Ed25519 signature, then the kernel. The signing key stays on the admin's machine. The loader and kernel contain two public keys, so one can be replaced. The signature is checked twice: before anything is written, and by the loader on every boot. The hash of the payload is checked after reading the slot back, before it is marked bootable. Installing an older version needs an explicit flag.
 
 ### 10.4 Boot sequence
 
@@ -383,9 +386,15 @@ An image is a header (platform, version, length, hash) with an Ed25519 signature
 | Confirmed | 3, restored once the system is healthy | Attempts run out: the other slot is tried if valid. If neither becomes healthy, the loader keeps alternating between them |
 | Bad | 0 | The signature check failed. A new image is written |
 
-*Healthy*, for the purpose of attempt counts, means that all tasks run, the LAN link works and config is loaded. It does not require WAN, so an ISP outage never causes a rollback. Repeated power cuts within seconds of start-up do count as failures; the loader cannot tell them from crashes. For that reason, running out of attempts never leads to rescue by itself: a router at a remote site must come back after unstable power.
+*Healthy*, for the purpose of attempt counts, means that all services have run for 30 seconds without a failure, and that the kernel could use the stored config, if there is one. It does not require WAN or LAN, so an ISP outage never causes a rollback. Repeated power cuts within seconds of start-up do count as failures; the loader cannot tell them from crashes. For that reason, running out of attempts never leads to rescue by itself: a router at a remote site must come back after unstable power.
 
-**Updating.** `flash` writes the unused slot, verifies it by reading it back, marks it trial and reboots. `omniactl` reconnects, compares health with the state before the update and confirms. Without a confirm in 10 minutes, the kernel resets and the old slot returns. A kernel that hangs is reset by the watchdog, which was demonstrated on this hardware.
+**Updating.** `flash` writes the unused slot, verifies it by reading it back, marks it trial and reboots. `omniactl` reconnects, compares health with the state before the update and confirms. Without a confirm in 10 minutes, the kernel resets and the old slot returns. The running slot, and any slot while the system is on trial, cannot be overwritten. A kernel that hangs is reset by the watchdog, which was demonstrated on this hardware.
+
+**Reason of the last restart.** The kernel keeps a note in a page of RAM that nothing else uses, and renews it every second. After a reset it tells whether the restart was planned or a failure, with the text, or came without a word, as from the watchdog. Without a note, the power was off.
+
+**Without a disk.** A missing or failing card stops neither routing nor any service. The kernel then uses the config in its image, if any, and the status shows the failure.
+
+**Which builds can write.** The code that writes to the eMMC is only in builds made with `DISK_WRITE=1`. `tools/check` looks for it in the default build. Such a kernel reads what is stored, but keeps nothing, and cannot tell the loader that it is healthy.
 
 ### 10.5 When both slots fail
 

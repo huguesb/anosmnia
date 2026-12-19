@@ -309,6 +309,12 @@ fn leases_are_written_rarely() {
     }
     let writes = disk.0.borrow().writes - before;
     assert!((22..=26).contains(&writes), "{writes}");
+    // Unless the router is about to restart.
+    storage.finish();
+    while storage.poll(now).is_some() {
+        now += 10;
+    }
+    assert!(storage.is_stored(Area::Leases, &3599u32.to_le_bytes()));
 }
 
 #[test]

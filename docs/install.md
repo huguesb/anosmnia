@@ -77,7 +77,8 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 | Who | When | Where |
 |---|---|---|
 | Loader | Every boot | Boot state: 2 blocks in blocks 262144 to 263167 |
-| System | Update | The slot that is not running, and the boot state |
+| System | Update, first 30 s in good health | The slot that is not running, and the boot state |
+| System | Config confirmed; time mark once an hour; leases at most every 5 minutes | One of the two copies in that area, in blocks 266240 to 276479 |
 
 The loader never writes outside partition 3. The boot script writes nothing. A request for rescue is passed in memory.
 

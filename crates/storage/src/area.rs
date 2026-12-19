@@ -84,6 +84,11 @@ impl<'m> Stored<'m> {
         (self.state == State::Due).then_some(self.earliest)
     }
 
+    /// Write changes now, even if the last write was not long ago.
+    pub fn hurry(&mut self) {
+        self.earliest = 0;
+    }
+
     /// The next request for a write, if one is due.
     pub fn next(&mut self, block: &mut Block, now_us: u64, interval: u64) -> Option<Request> {
         let data = self.memory.get(..self.len?)?;
