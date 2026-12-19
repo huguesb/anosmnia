@@ -21,6 +21,9 @@ import sys
 import threading
 import time
 
+sys.dont_write_bytecode = True
+import limit
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = f"{ROOT}/target/check"
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
@@ -185,4 +188,5 @@ def main():
 
 
 if __name__ == "__main__":
+    limit.memory()
     main()

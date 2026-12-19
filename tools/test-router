@@ -21,6 +21,9 @@ import subprocess
 import sys
 import time
 
+sys.dont_write_bytecode = True
+import limit
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = os.environ.get("TEST_ROUTER", "tr")
 OUT = f"{ROOT}/target/test-router/{NAME}"
@@ -361,4 +364,5 @@ def main():
 
 
 if __name__ == "__main__":
+    limit.memory()
     sys.exit(main())
