@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
-"""Check the whole tree, fastest checks first, and keep track of the time taken.
+"""Check the whole tree and keep track of the time taken.
 
   tools/check            formatting, lints, host tests, builds, short QEMU tests
   tools/check --full     also the long QEMU tests: timing, updates, two routers
   tools/check --router a|b   also the kernel tests on a real router
   tools/check --times    show how long each step usually takes
 
-Stops at the first group that fails. Output of a step is in target/check/. Every
+Host tests and builds for the router run at the same time. After a failure no new
+step is started. Output of a step is in target/check/. Every
 time is added to ~/.local/state/omnia/devloop.tsv, and a step that takes much
 longer than usual is pointed out: the edit and test cycle must stay fast.
 """
@@ -17,6 +18,7 @@ import os
 import statistics
 import subprocess
 import sys
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -58,26 +60,74 @@ def step(name, command, env=None):
     return name, time.monotonic() - start, done.returncode == 0, log
 
 
-def group(steps, usual, commit):
-    """Run steps at the same time; true if all succeed."""
-    good = True
-    with concurrent.futures.ThreadPoolExecutor(len(steps)) as pool:
-        for job in concurrent.futures.as_completed([pool.submit(step, *s) for s in steps]):
-            name, seconds, ok, log = job.result()
-            good &= ok
+def host_tests(packages):
+    """All host test programs at once. "cargo test" would run one after the other."""
+    listing = subprocess.run(["cargo", "test", *packages, "--no-run", "--message-format=json"],
+                             cwd=ROOT, stdout=subprocess.PIPE, text=True)
+    if listing.returncode:
+        return False
+    jobs = [(["cargo", "test", *packages, "--doc"], ROOT)]
+    for line in listing.stdout.splitlines():
+        m = json.loads(line)
+        if m.get("executable") and m.get("profile", {}).get("test"):
+            jobs.append(([m["executable"]], os.path.dirname(m["manifest_path"])))
+
+    def run(job):
+        command, place = job
+        return command, subprocess.run(command, cwd=place, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                       text=True, errors="replace", env={**os.environ, "CARGO_MANIFEST_DIR": place})
+
+    failed = []
+    with concurrent.futures.ThreadPoolExecutor(len(jobs)) as pool:
+        for command, done in pool.map(run, jobs):
+            text = f"--- {' '.join(command)}\n{done.stdout}"
+            if done.returncode:
+                failed.append(text)
+            else:
+                print(text)
+    print(f"{len(jobs) - 1} test programs, {len(failed)} failed", *failed, sep="\n", flush=True)  # these last
+    return not failed
+
+
+class Run:
+    """Runs steps, some at the same time, and records how long they take."""
+
+    def __init__(self, usual, commit):
+        self.usual, self.commit = usual, commit
+        self.good = True
+        self.lock = threading.Lock()
+
+    def one(self, *what):
+        if not self.good:
+            return
+        name, seconds, ok, log = step(*what)
+        with self.lock:
+            self.good &= ok
             note = ""
-            if len(usual.get(name, [])) >= 3:
-                normal = statistics.median(usual[name][-20:])
+            if len(self.usual.get(name, [])) >= 3:
+                normal = statistics.median(self.usual[name][-20:])
                 if ok and seconds > 1.5 * normal + 1:
                     note = f"  SLOW: usually {normal:.1f} s"
             print(f"{'ok    ' if ok else 'FAILED'} {seconds:6.1f} s  {name}{note}", flush=True)
             if not ok:
                 with open(log) as f:
-                    print("".join(f.readlines()[-25:]), f"\n(all of it: {log})", sep="")
+                    print("".join(f.readlines()[-25:]), f"\n(all of it: {log})", sep="", flush=True)
             os.makedirs(os.path.dirname(TIMES), exist_ok=True)
             with open(TIMES, "a") as f:
-                f.write(f"{int(time.time())}\t{commit}\t{name}\t{seconds:.1f}\t{'ok' if ok else 'failed'}\n")
-    return good
+                f.write(f"{int(time.time())}\t{self.commit}\t{name}\t{seconds:.1f}\t{'ok' if ok else 'failed'}\n")
+
+    def lane(self, steps):
+        """One after the other. A list in place of a step holds lanes to run at the same time."""
+        for s in steps:
+            if isinstance(s, list):
+                self.together(s)
+            else:
+                self.one(*s)
+
+    def together(self, lanes):
+        with concurrent.futures.ThreadPoolExecutor(len(lanes)) as pool:
+            for job in [pool.submit(self.lane, lane) for lane in lanes]:
+                job.result()
 
 
 def main():
@@ -85,7 +135,10 @@ def main():
     parser.add_argument("--full", action="store_true")
     parser.add_argument("--router", choices=["a", "b"])
     parser.add_argument("--times", action="store_true")
+    parser.add_argument("--host-tests", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if args.host_tests:
+        sys.exit(not host_tests(host_packages()))
     usual = history()
     if args.times:
         for name, t in sorted(usual.items(), key=lambda i: -statistics.median(i[1][-20:])):
@@ -95,31 +148,38 @@ def main():
     commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     host = host_packages()
     services = {"SERVICE_DIR": f"{ROOT}/target/services", "BUILD_TIME": "0"}
-    groups = [
-        [("format", ["cargo", "fmt", "--all", "--", "--check"])],
-        [("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT])],
-        [("host tests", ["cargo", "test", *host, "--no-fail-fast"])],
-        [("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
-        [("lint loader omnia", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia", *STRICT])],
-        [("lint loader omnia, writing", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia,write", *STRICT])],
-        [("lint loader virt", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "virt,write", *STRICT])],
-        [("build omnia", ["tools/build", "omnia"])],
-        [("lint kernel omnia", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "omnia", *STRICT], services)],
-        [("lint services", ["cargo", "clippy", *(f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")),
-                            *ARM, *STRICT], services)],
-        [("build virt", ["tools/build", "virt"])],
-        [("lint kernel virt", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "virt", *STRICT], services)],
-        [("kernel tests, short", ["tools/test-kernel", "--short"])],
-        [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])],
+    on_host = [
+        ("format", ["cargo", "fmt", "--all", "--", "--check"]),
+        ("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT]),
+        ("host tests", ["tools/check", "--host-tests"]),
+        ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"]),
     ]
+    # In this order: every build replaces the services in target/services.
+    for_router = [
+        ("lint loader omnia", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia", *STRICT]),
+        ("lint loader omnia, writing", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "omnia,write", *STRICT]),
+        ("lint loader virt", ["cargo", "clippy", "-p", "loader", *ARM, "--features", "virt,write", *STRICT]),
+        ("build omnia", ["tools/build", "omnia"]),
+        ("lint kernel omnia", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "omnia", *STRICT], services),
+        ("lint services", ["cargo", "clippy", *(f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")),
+                           *ARM, *STRICT], services),
+        ("build virt", ["tools/build", "virt"]),
+        ("lint kernel virt", ["cargo", "clippy", "-p", "kernel", *ARM, "--features", "virt", *STRICT], services),
+        [[("kernel tests, short", ["tools/test-kernel", "--short"])],
+         [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]],
+    ]
+    # Alone, because they measure time and speed.
+    alone = []
     if args.full:
-        groups += [[("kernel tests, long", ["tools/test-kernel", "--long"])],
-                   [("two routers", ["tools/test-router"])],
-                   [("loader and updates", ["tools/test-loader", "--no-build"])]]
+        alone += [("kernel tests, long", ["tools/test-kernel", "--long"]),
+                  ("two routers", ["tools/test-router"]),
+                  ("loader and updates", ["tools/test-loader", "--no-build"])]
     if args.router:
-        groups.append([(f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router])])
+        alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))
     start = time.monotonic()
-    good = all(group(g, usual, commit) for g in groups)
+    run = Run(usual, commit)
+    run.lane([[on_host, for_router], *alone])
+    good = run.good
     print(f"{'all good' if good else 'FAILED'} after {time.monotonic() - start:.1f} s")
     sys.exit(not good)
 
