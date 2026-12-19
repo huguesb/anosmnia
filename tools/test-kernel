@@ -1,0 +1,377 @@
+#!/usr/bin/env python3
+"""Test the kernel in QEMU: services that misbehave must not disturb others, and
+the kernel's own memory protection must work.
+
+  tools/test-kernel [--repeat N] [--no-build] [--hardware a|b] [CASE ...]
+
+Without CASE, all are run, in parallel. Logs are kept in target/test-kernel/.
+
+With --hardware, the same checks run on a real router, one after the other. The
+image is loaded into RAM with tools/hwboot. The cases are then "isolation" (no
+network traffic yet), "kernel-FAULT", and "watchdog", which hangs the kernel and
+expects a reset.
+"""
+import argparse
+import concurrent.futures
+import contextlib
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+IMAGE = f"{ROOT}/target/kernel-virt-selftest.bin"
+LOGS = f"{ROOT}/target/test-kernel"
+
+# Faulty service: what the kernel must say about it. See table_selftest.rs.
+FAILURES = {
+    "panic": "exit",
+    "spin": "hung at pc=",
+    "null": "unmapped address, reading 0x00000000",
+    "write-text": "permission denied, writing 0x0001",
+    "exec-data": "permission denied, executing 0x0001",
+    "stack": "unmapped address, writing 0x01fed",
+    "heap": "unmapped address, writing 0x0002",
+    "flood": "hung at pc=",
+    "reboot": "forbidden system call",
+    "bad-call": "forbidden system call",
+    "bad-port": "forbidden port",
+    "bad-pointer": "forbidden pointer",
+    "bad-buffer": "forbidden pointer",
+    "write-kernel": "permission denied, writing 0x80020000",
+    "neon": "undefined instruction",
+    "privileged": "undefined instruction",
+    "exit": "exit",
+    "write-const": "permission denied, writing 0x0001",
+}
+# These misbehave within their rights and must simply keep running.
+HEALTHY = ["ticker", "echo", "noise", "call-spam"]
+
+# Fault provoked in the kernel: what it must report.
+KERNEL_FAULTS = {
+    "write-text": "KERNEL FAULT on core 0: permission denied, writing 0x8",
+    "write-rodata": "KERNEL FAULT on core 0: permission denied, writing 0x8",
+    "write-tables": "KERNEL FAULT on core 0: permission denied, writing 0x8",
+    "exec-data": "KERNEL FAULT on core 0: permission denied, executing 0x8",
+    # QEMU calls it a domain fault, the hardware an unmapped address.
+    "null": "writing 0x00000000",
+    "read-user": "KERNEL FAULT on core 0: domain fault",
+    "exec-user": "KERNEL FAULT on core 0: domain fault",
+    "stack": "KERNEL FAULT on core 0: stack overflow",
+    "undefined": "KERNEL FAULT on core 0: undefined instruction",
+    "panic": "KERNEL PANIC on core 0",
+    "panic-second": "KERNEL PANIC on core 1",
+    "hang-second": "second core is stuck, watchdog not serviced",
+}
+
+
+class Failed(Exception):
+    pass
+
+
+def check(condition, message):
+    if not condition:
+        raise Failed(message)
+
+
+class Machine:
+    """A running QEMU with its serial log, and optionally a network link."""
+
+    def __init__(self, name, *options, cores=2, net=False):
+        self.dir = tempfile.mkdtemp(prefix="test-kernel-")
+        self.log_path = f"{LOGS}/{name}.log"
+        open(self.log_path, "w").close()
+        command = [
+            "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-m", "256M",
+            "-smp", str(cores), "-display", "none", "-monitor", "none",
+            "-serial", f"file:{self.log_path}", "-no-reboot",
+            "-global", "virtio-mmio.force-legacy=false", "-kernel", IMAGE, *options,
+        ]
+        if net:
+            guest, host = f"{self.dir}/guest", f"{self.dir}/host"
+            self.link = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+            self.link.bind(host)
+            self.guest = guest
+            command += [
+                "-netdev", f"dgram,id=n0,local.type=unix,local.path={guest},"
+                           f"remote.type=unix,remote.path={host}",
+                "-device", "virtio-net-device,netdev=n0,mac=52:54:00:00:00:01",
+            ]
+        self.process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        self.process.kill()
+        self.process.wait()
+        shutil.rmtree(self.dir)
+
+    def log(self):
+        with open(self.log_path, errors="replace") as f:
+            return f.read()
+
+    def wait_log(self, text, timeout):
+        end = time.monotonic() + timeout
+        while text not in self.log():
+            check(time.monotonic() < end, f"no {text!r} within {timeout} s")
+            check(self.process.poll() is None, f"QEMU ended before {text!r}")
+            time.sleep(0.05)
+
+    def wait_uptime(self, seconds, timeout):
+        """Wait until the kernel's clock has passed a time."""
+        end = time.monotonic() + timeout
+        while uptime(self.log()) < seconds:
+            check(time.monotonic() < end, f"uptime {seconds} s not reached")
+            check(self.process.poll() is None, "QEMU ended early")
+            time.sleep(0.1)
+
+    def send(self, frame):
+        self.link.sendto(frame, self.guest)
+
+    def ping(self, number):
+        """One frame to the echo service and back. Returns seconds, or None."""
+        body = b"\x88\xb5" + number.to_bytes(4, "big") + bytes(range(100))
+        me, it = b"\x52\x54\0\0\0\x02", b"\x52\x54\0\0\0\x01"
+        start = time.monotonic()
+        self.send(it + me + body)
+        self.link.settimeout(1)
+        try:
+            while True:
+                frame = self.link.recv(2048)
+                if frame[12:18] == body[:6]:
+                    check(frame == me + it + body, "echoed frame is damaged")
+                    return time.monotonic() - start
+        except TimeoutError:
+            return None
+
+    def drain(self):
+        self.link.setblocking(False)
+        count = 0
+        try:
+            while self.link.recv(2048):
+                count += 1
+        except BlockingIOError:
+            return count
+
+
+def uptime(log):
+    times = re.findall(r"^\[ *(\d+\.\d+)\]", log, re.M)
+    return float(times[-1]) if times else 0.0
+
+
+def check_isolation(log, late_limit_us, min_failures):
+    check("KERNEL" not in log, "the kernel failed")
+    check("watchdog not serviced" not in log, "the watchdog was withheld")
+    for name in HEALTHY:
+        check(f"service {name} failed" not in log, f"{name} failed")
+
+    # Each failure is reported as expected, with doubling delays.
+    for name, reason in FAILURES.items():
+        found = re.findall(rf"service {name} failed: (.*)", log)
+        # Hanging takes a second of CPU time to be noticed.
+        enough = min_failures // 2 if "hung" in reason else min_failures
+        check(len(found) >= enough, f"{name}: only {len(found)} failures")
+        wrong = [f for f in found if not f.startswith(reason)]
+        check(not wrong, f"{name}: unexpected {wrong[:1]}")
+        delays = [int(d) for d in re.findall(rf"service {name} restarts in (\d+) ms", log)]
+        expected = [min(100 << i, 30000) for i in range(len(delays))]
+        check(delays == expected, f"{name}: delays {delays}")
+
+    # The ticker woke up 100 times a second, on time, from start to end.
+    reports = re.findall(r"^\[ *(\d+\.\d+)\] ticker: wakes=(\d+) worst_late_us=(\d+)", log, re.M)
+    check(len(reports) >= int(uptime(log)) - 1, f"ticker: {len(reports)} reports")
+    for i, (_, wakes, _) in enumerate(reports):
+        check(int(wakes) == 100 * (i + 1), f"ticker: missed wakes at {wakes}")
+    worst = max(int(late) for _, _, late in reports)
+    check(worst <= late_limit_us, f"ticker: {worst} us late")
+    return f"{uptime(log):.0f} s, ticker at most {worst} us late"
+
+
+def isolation(name, cores):
+    """Real time, with traffic, including a flood."""
+    with Machine(name, cores=cores, net=True) as m:
+        handler = "core 1" if cores == 2 else "core 0"
+        m.wait_log(f"packets are handled by {handler}", 10)
+        m.wait_uptime(1, 10)
+        before = [m.ping(i) for i in range(200)]
+        check(None not in before, f"{before.count(None)} of 200 frames lost")
+
+        m.link.setblocking(False)
+        sent = 0
+        end = time.monotonic() + 4
+        while time.monotonic() < end:
+            # Every other frame is one that no service wants.
+            kind = b"\x88\xb5" if sent % 2 else b"\x08\x06"
+            try:
+                m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" + kind + bytes(1400))
+                sent += 1
+            except BlockingIOError:
+                time.sleep(0.0005)
+            if sent % 64 == 0:
+                m.drain()
+        time.sleep(0.5)
+        m.drain()
+        after = [m.ping(1000 + i) for i in range(200)]
+        check(None not in after, f"{after.count(None)} of 200 frames lost after flood")
+        m.wait_uptime(12, 30)
+        # Generous, because the host may delay QEMU itself.
+        result = check_isolation(m.log(), 50_000, 4)
+        rtt = sorted(after)[100] * 1e6
+        return f"{result}; flood of {sent}, then echo in {rtt:.0f} us"
+
+
+def timing(name, cores):
+    """Simulated time, in which only the guest's own work causes delays."""
+    with Machine(name, "-icount", "shift=2,sleep=off", cores=cores) as m:
+        m.wait_uptime(40, 400)
+        return check_isolation(m.log(), 5_000, 8)
+
+
+def kernel_fault(name, fault):
+    with Machine(name, "-append", f"fault={fault}") as m:
+        m.wait_log(KERNEL_FAULTS[fault], 20)
+        if fault != "hang-second":
+            m.process.wait(10)  # The kernel resets, which ends QEMU.
+        log = m.log()
+        check("NOT STOPPED" not in log, "the access was not stopped")
+        return next(l for l in log.splitlines() if KERNEL_FAULTS[fault] in l).strip()
+
+
+class Router:
+    """A test image running on real hardware, driven through its console."""
+
+    def __init__(self, router, name):
+        image = f"{ROOT}/target/kernel-omnia-selftest.bin"
+        self.router = router
+        state = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
+        self.console = f"{state}/omnia/console/{router}.log"
+        # hwboot holds the router until its COMMAND ends, which is when we
+        # close its input.
+        self.hwboot = subprocess.Popen(
+            [f"{ROOT}/tools/hwboot", router, image, "--lock-wait", "900", "--quiet",
+             "--wait", "packets are handled by core", "--", "sh", "-c", "echo up; read _"],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.copy = f"{LOGS}/{name}.log"
+
+    def wait_started(self):
+        if self.hwboot.stdout.readline() != "up\n":
+            raise Failed(f"hwboot: {self.hwboot.stderr.read().strip().splitlines()[-1]}")
+        self.start = os.path.getsize(self.console)
+        self.start = max(0, self.start - 4096)
+        return self
+
+    def close(self):
+        if "U-Boot SPL" in self.log():
+            # The next hwboot cannot take over in the middle of a boot.
+            try:
+                self.wait_log("Please press Enter", 60)
+            except Failed:
+                pass
+        self.hwboot.stdin.close()
+        self.hwboot.wait()
+
+    def log(self):
+        with open(self.console, "rb") as f:
+            f.seek(self.start)
+            text = f.read().decode(errors="replace").replace("\r", "")
+        text = text[max(0, text.rfind("] kernel 0.") - 20):]
+        with open(self.copy, "w") as f:
+            f.write(text)
+        return text
+
+    def type(self, line):
+        subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{self.router}", line, "Enter"], check=True)
+
+    def wait_log(self, text, timeout):
+        end = time.monotonic() + timeout
+        while text not in self.log():
+            check(time.monotonic() < end, f"no {text!r} within {timeout} s")
+            time.sleep(0.2)
+
+
+def start_router(router, name):
+    try:
+        return Router(router, name).wait_started()
+    except Failed:  # hwboot sometimes misses the moment when the board boots
+        return Router(router, name).wait_started()
+
+
+def hardware(router, case, name):
+    with contextlib.closing(start_router(router, name)) as r:
+        if case == "isolation":
+            r.wait_log("ticker: wakes=2000 ", 30)
+            return check_isolation(r.log(), 5_000, 5)
+        time.sleep(2)
+        if case == "watchdog":
+            start = time.monotonic()
+            r.type("fault=hang")
+            r.wait_log("hanging the kernel", 5)
+            r.wait_log("U-Boot SPL", 90)
+            return f"reset {time.monotonic() - start:.0f} s after the kernel hung"
+        fault = case.removeprefix("kernel-")
+        r.type(f"fault={fault}")
+        r.wait_log(KERNEL_FAULTS[fault], 10)
+        r.wait_log("U-Boot SPL", 90)
+        log = r.log()
+        check("NOT STOPPED" not in log, "the access was not stopped")
+        return next(l for l in log.splitlines() if KERNEL_FAULTS[fault] in l).strip()
+
+
+CASES = {
+    "isolation": lambda n: isolation(n, 2),
+    "isolation-one-core": lambda n: isolation(n, 1),
+    "timing": lambda n: timing(n, 2),
+    "timing-one-core": lambda n: timing(n, 1),
+    **{f"kernel-{f}": lambda n, f=f: kernel_fault(n, f) for f in KERNEL_FAULTS},
+}
+
+
+HARDWARE_CASES = ["isolation", *(f"kernel-{f}" for f in KERNEL_FAULTS), "watchdog"]
+
+
+def run(case, round_, router):
+    name = case if round_ == 0 else f"{case}.{round_}"
+    if router:
+        name = f"hw-{router}-{name}"
+    try:
+        return True, hardware(router, case, name) if router else CASES[case](name)
+    except (Failed, subprocess.TimeoutExpired) as e:
+        return False, f"{e} (see target/test-kernel/{name}.log)"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
+    parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(CASES))
+    parser.add_argument("--repeat", type=int, default=1, metavar="N")
+    parser.add_argument("--no-build", action="store_true")
+    parser.add_argument("--hardware", choices=["a", "b"])
+    args = parser.parse_args()
+    router = args.hardware
+    cases = HARDWARE_CASES if router else list(CASES)
+    unknown = set(args.cases) - set(cases)
+    if unknown:
+        parser.error(f"unknown case: {', '.join(unknown)}")
+    if not args.no_build:
+        subprocess.run([f"{ROOT}/tools/build", "omnia" if router else "virt", "selftest"], check=True)
+    os.makedirs(LOGS, exist_ok=True)
+
+    failed = 0
+    jobs = [(c, r) for r in range(args.repeat) for c in args.cases or cases]
+    parallel = 1 if router else max(1, os.cpu_count() // 4)
+    with concurrent.futures.ThreadPoolExecutor(parallel) as pool:
+        futures = {pool.submit(run, *job, router): job[0] for job in jobs}
+        for future in concurrent.futures.as_completed(futures):
+            ok, text = future.result()
+            failed += not ok
+            print(f"{'ok    ' if ok else 'FAILED'} {futures[future]}: {text}", flush=True)
+    print(f"{len(jobs) - failed} of {len(jobs)} passed")
+    sys.exit(failed > 0)
+
+
+if __name__ == "__main__":
+    main()
