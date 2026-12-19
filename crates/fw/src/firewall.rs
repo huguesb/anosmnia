@@ -10,6 +10,7 @@ use crate::policy::{
     Action, Destination, Invalid, MAX_IFACES, MAX_RULES, Policy, PortForward, States, Zone,
 };
 use core::net::{Ipv4Addr, SocketAddrV4};
+use heapless::Vec;
 use route::{Full, Hop, Iface, Prefix, Routes, Target};
 use wire::icmp::{self, Error, Icmp};
 use wire::ipv4::{Ipv4, Ipv4Mut};
@@ -87,6 +88,8 @@ pub struct Egress {
     pub class: u8,
     /// Tells flows apart, for fair queueing.
     pub flow: u32,
+    /// It belongs to the flow that goes past the site tunnel.
+    pub direct: bool,
 }
 
 /// What to do with the packet, which is at the start of the buffer.
@@ -121,6 +124,7 @@ struct Done {
     fragment: Option<u16>,
     class: u8,
     flow: u32,
+    direct: bool,
 }
 
 /// The decision about a new flow.
@@ -189,6 +193,10 @@ pub struct Firewall<'a, const FLOWS: usize, const LINES: usize> {
     answers: Bucket,
     drops: [u64; Reason::COUNT],
     epoch: u32,
+    /// Hosts whose flows have to end, with their interfaces, and the first flow that has
+    /// not been compared with them.
+    ending: Vec<(u8, u32), 64>,
+    ending_next: usize,
 }
 
 impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
@@ -207,6 +215,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             answers: Bucket::NEW,
             drops: [0; Reason::COUNT],
             epoch: 0,
+            ending: Vec::new(),
+            ending_next: 0,
         }
     }
 
@@ -318,6 +328,34 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         self.run(SELF, buf, len, now)
     }
 
+    /// Ends all flows of a host behind this interface, within some calls of
+    /// [`Firewall::poll`]. If there are too many such hosts at once, those of the others
+    /// last until they expire.
+    pub fn end_flows(&mut self, behind: Iface, host: Ipv4Addr) {
+        let _ = self.ending.push((behind.0, host.to_bits()));
+        self.ending_next = 0;
+    }
+
+    fn end_some(&mut self) {
+        if self.ending.is_empty() {
+            return;
+        }
+        let first = self.ending_next;
+        self.ending_next = first.saturating_add(1024);
+        for i in first..self.ending_next {
+            let Some(f) = self.table.get(i) else { continue };
+            if f.dirs
+                .iter()
+                .any(|d| self.ending.contains(&(d.from, d.src)))
+            {
+                self.table.remove(i);
+            }
+        }
+        if self.ending_next >= FLOWS {
+            self.ending.clear();
+        }
+    }
+
     /// Does work that is due: removes expired flows and probes the direct path.
     /// Call every 100 ms or so. If it returns something, `buf` holds a packet to
     /// send. It needs 40 bytes.
@@ -331,6 +369,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                 self.table.remove(i);
             }
         }
+        self.end_some();
         let probe = self.direct.poll(self.table.hasher(), now)?;
         self.probe(buf, probe)
     }
@@ -358,6 +397,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                 fragment: done.fragment,
                 class: done.class,
                 flow: done.flow,
+                direct: done.direct,
             }),
             Err(Stop::Drop(reason)) => self.drop(reason),
             Err(Stop::Answer(_, Answer::Probe(message))) => self
@@ -391,6 +431,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             fragment: None,
             class: 0,
             flow: 0,
+            direct: false,
         })
     }
 
@@ -414,6 +455,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             fragment: None,
             class: 0,
             flow: 0,
+            direct: false,
         })
     }
 
@@ -530,7 +572,10 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                 None => {}
             }
         }
-        let done = forward(&flow, dir, from, ip, &Kind::Udp);
+        let done = forward(&flow, dir, from, ip, &Kind::Udp).map(|done| Done {
+            direct: true,
+            ..done
+        });
         if done.is_ok()
             && let Some(t) = self.direct.traffic.get_mut(dir)
         {
@@ -610,6 +655,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             fragment: None,
             class: flow.class,
             flow: flow.hash,
+            direct: false,
         })
     }
 
@@ -684,6 +730,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                 fragment: self.fragment(&ip.view(), plan.to)?,
                 class: plan.class,
                 flow: 0,
+                direct: false,
             }));
         }
 
@@ -1115,5 +1162,6 @@ fn forward(
         fragment: split,
         class: flow.class,
         flow: flow.hash,
+        direct: false,
     })
 }

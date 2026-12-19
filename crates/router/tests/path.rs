@@ -109,6 +109,7 @@ struct Site {
     tunnels: &'static Tunnel,
     io: World,
     now: u64,
+    hosts: &'static hosts::Table,
 }
 
 fn mac(site: u8, iface: Iface) -> Mac {
@@ -143,7 +144,10 @@ fn build(n: u8, config: &Config) -> Site {
     let fw = Firewall::new(table, [1, n.into()]);
     let macs = [mac(n, WAN).0, mac(n, LAN).0];
     let jobs = Box::leak(Box::<Jobs<aead::Portable>>::default());
-    let mut router = Box::new(Router::new(fw, macs, &settings, Some(tunnels), jobs).unwrap());
+    let hosts: &'static hosts::Table = Box::leak(Box::default());
+    let watch = hosts::Watch::new(hosts, [1, n.into()]);
+    let mut router =
+        Box::new(Router::new(fw, macs, &settings, Some(tunnels), jobs, watch).unwrap());
     let address = ip([WAN_A, WAN_B][usize::from(n) - 1]);
     let [a, b, c, _] = address.octets();
     router.set_lease(Some(Lease {
@@ -174,6 +178,7 @@ fn build(n: u8, config: &Config) -> Site {
         tunnels,
         io,
         now,
+        hosts,
     }
 }
 
@@ -273,6 +278,13 @@ fn two_sites() -> [Site; 2] {
     sites[0].install(SITE_PEER, Role::Initiator, [1, 2], &endpoint(WAN_B));
     sites[1].install(SITE_PEER, Role::Responder, [2, 1], &endpoint(WAN_A));
     sites
+}
+
+impl Site {
+    /// What is known about a host, by its address.
+    fn host(&self, a: &str) -> hosts::Reading {
+        self.hosts.position(host_mac(ip(a)).0).unwrap().1
+    }
 }
 
 fn syn(from: &str, to: &str, port: u16) -> Vec<u8> {
@@ -1108,6 +1120,107 @@ fn nas_traffic_takes_the_direct_path() {
     assert_eq!(describe(&direct), format!("{WAN_A}:51821 > {WAN_B}:51821"));
     b.input(WAN, &direct);
     assert_eq!(b.output(LAN)[12..], backup[12..]);
+    // It counts as traffic with the other site.
+    let len = backup.len() as u32;
+    let before = a.host(HOST).up[3];
+    assert_eq!(
+        before,
+        44 + len,
+        "every host in this test sends from one MAC address"
+    );
+    assert_eq!(b.host("10.2.0.40").down, [0, 0, 0, len]);
+}
+
+#[test]
+fn counts_the_traffic_of_hosts() {
+    let [mut a, mut b] = two_sites();
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.output(WAN);
+    let from = format!("{INTERNET}:80");
+    let answer = tcp(&from, &format!("{WAN_A}:4000"), flags::SYN | flags::ACK);
+    for _ in 0..3 {
+        a.input(WAN, &answer);
+        a.output(LAN);
+    }
+    a.input(LAN, &echo(HOST, "10.1.0.1", icmp::kind::ECHO_REQUEST, 1));
+    let ping = a.output(LAN).len() as u32;
+    let len = answer.len() as u32;
+    let r = a.host(HOST);
+    assert_eq!((r.up, r.down), ([44, ping, 0, 0], [3 * len, ping, 0, 0]));
+    assert_eq!(r.address, ip(HOST));
+    // What the firewall refuses is not counted.
+    a.input(LAN, &syn("10.9.9.9", INTERNET, 80));
+    a.silent();
+    assert_eq!(a.host(HOST), r);
+    // The other site.
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    b.input(WAN, &a.output(WAN));
+    b.output(LAN);
+    assert_eq!(a.host(HOST).up, [44, ping, 0, 44]);
+    assert_eq!(b.host(REMOTE).down, [0, 0, 0, 44]);
+}
+
+#[test]
+fn a_blocked_host_is_cut_off() {
+    let mut a = site(1);
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.output(WAN);
+    let from = format!("{INTERNET}:80");
+    let answer = tcp(&from, &format!("{WAN_A}:4000"), flags::SYN | flags::ACK);
+    a.input(WAN, &answer);
+    a.output(LAN);
+    let other = Mac([2, 0, 0, 0, 0, 9]);
+    a.frame(
+        LAN,
+        a.own_mac(LAN),
+        other,
+        ethertype::IPV4,
+        &syn("10.1.0.21", INTERNET, 80),
+    );
+    a.output(WAN);
+    assert_eq!(a.router.firewall().flows(), 2);
+
+    let blocked = host_mac(ip(HOST));
+    a.router.set_blocked(&[blocked.0]);
+    let before = a.host(HOST);
+    // Not even an open connection goes on, in no direction, and nobody answers.
+    a.input(WAN, &answer);
+    a.silent();
+    a.input(LAN, &tcp(&format!("{HOST}:4000"), &from, flags::ACK));
+    a.input(LAN, &echo(HOST, "10.1.0.1", icmp::kind::ECHO_REQUEST, 1));
+    // Another address does not help.
+    a.input(LAN, &udp("10.1.0.77:5000", "10.1.0.1:53", b"question"));
+    let arp = Arp {
+        op: Op::Request,
+        sender_mac: blocked,
+        sender: ip(HOST),
+        target_mac: Mac([0; 6]),
+        target: ip("10.1.0.1"),
+    };
+    let mut frame = [0; 60];
+    arp.write_frame(&mut frame, Mac::BROADCAST).unwrap();
+    a.frame(LAN, Mac::BROADCAST, blocked, ethertype::ARP, &frame[14..]);
+    a.silent();
+    assert!(a.io.requests.is_empty());
+    assert!(!a.router.admits(LAN, &frame, a.now));
+    let r = a.host(HOST);
+    assert_eq!((r.up, r.down, r.dropped), (before.up, before.down, 5));
+    // An ARP question for the router.
+    assert_eq!(r.tried, [0x0a01_0001, 1 << 31]);
+    a.input(LAN, &udp("10.1.0.77:5000", "10.1.0.1:53", b"question"));
+    assert_eq!(a.host(HOST).tried, [0x0a01_0001, 1 << 31 | 17 << 16 | 53]);
+
+    // Its connections are gone, those of others are not.
+    a.poll();
+    assert_eq!(a.router.firewall().flows(), 1);
+
+    a.router.set_blocked(&[]);
+    a.input(WAN, &answer);
+    a.silent();
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.output(WAN);
+    a.input(WAN, &answer);
+    a.output(LAN);
 }
 
 #[test]

@@ -59,6 +59,8 @@ pub struct Settings {
     pub tunnel: Option<Tunnel>,
     /// Shaping of the WAN.
     pub shape: Option<Shape>,
+    /// MAC addresses of the hosts on the LAN that the configuration names.
+    pub fixed_hosts: Vec<[u8; 6], { hosts::FIXED }>,
 }
 
 impl Settings {
@@ -69,6 +71,7 @@ impl Settings {
         lan: (Ipv4Addr::UNSPECIFIED, 32),
         tunnel: None,
         shape: None,
+        fixed_hosts: Vec::new(),
     };
 
     /// Whether the WAN may have this address. Networks that are ours already
@@ -91,6 +94,7 @@ impl Settings {
         self.lan = (config.lan.address.address(), config.lan.address.prefix());
         self.tunnel = config.tunnel.as_ref().map(tunnel).transpose()?;
         self.shape = config.shaping.as_ref().map(shape);
+        self.fixed_hosts = config.dhcp.fixed.iter().map(|f| f.mac.0).collect();
         // What is for the other site must not leave in the clear, whatever is
         // wrong with its tunnel or missing in the config.
         self.policy.public = Zones::of(&[Zone::WAN]);

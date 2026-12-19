@@ -9,6 +9,7 @@ aead = { package = "omnia-aead", path = "../aead" }
 config = { path = "../config" }
 fw = { path = "../fw" }
 hal = { path = "../hal" }
+hosts = { path = "../hosts" }
 heapless = { version = "0.9", default-features = false }
 route = { path = "../route" }
 wg = { path = "../wg" }

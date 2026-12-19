@@ -7,6 +7,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use fw::{Egress, Firewall, Shaper, Verdict};
 use hal::{Buf, Crew, Owner, Worker};
 use heapless::Deque;
+use hosts::{Heard, Side, Tried, Watch};
 use route::{Hop, Iface, Neighbours, Outcome, Prefix, Target, Timer};
 use wg::{Cidr, DataPath, OpenError, Opened, Opening, SealError, Sealed, Sealing};
 use wire::Mac;
@@ -146,6 +147,8 @@ impl Lease {
 struct Held {
     packet: Buf,
     class: u8,
+    /// Where it came from.
+    from: Side,
     flow: u32,
 }
 
@@ -162,11 +165,14 @@ pub struct Router<'a, A, const FLOWS: usize, const LINES: usize> {
     links: [Ethernet; 2],
     /// Our address on each interface.
     addrs: [Option<Ipv4Addr>; 4],
+    lan: Option<Prefix>,
     shaper: Option<Shaper<Buf, 1024, 256>>,
     tunnels: Option<&'a Tunnels<A>>,
     /// In the order in which their packets came.
     jobs: Owner<'a, Job<'a, A>, JOBS>,
     helper: Helper<'a, A>,
+    /// Who is on the LAN.
+    hosts: Watch<'a>,
     tunnel_port: u16,
     pending: [Deque<(u64, Buf), PENDING>; PEERS],
     lease: Option<Lease>,
@@ -185,6 +191,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         settings: &Settings,
         tunnels: Option<&'a Tunnels<A>>,
         jobs: &'a mut Jobs<'a, A>,
+        hosts: Watch<'a>,
     ) -> Option<Self> {
         let (jobs, worker) = jobs.split();
         let [wan, lan] = macs.map(Mac);
@@ -197,10 +204,12 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             fw,
             links: [link(WAN, wan), link(LAN, lan)],
             addrs: [None; 4],
+            lan: None,
             shaper: None,
             tunnels: None,
             jobs,
             helper: Helper(worker),
+            hosts,
             tunnel_port: 0,
             pending: [const { Deque::new() }; PEERS],
             lease: None,
@@ -333,13 +342,15 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                     .ok()?;
             }
         }
+        self.lan = Prefix::new(address, len);
         self.links[1]
             .neighbours
-            .set_addr(Prefix::new(address, len).map(|p| (address, p)));
+            .set_addr(self.lan.map(|p| (address, p)));
         match (&mut self.shaper, settings.shape) {
             (Some(shaper), Some(shape)) => shaper.configure(shape),
             (shaper, shape) => *shaper = shape.map(Shaper::new),
         }
+        self.hosts.set_fixed(&settings.fixed_hosts);
         self.tunnels = tunnels;
         self.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
         self.pending.iter_mut().for_each(Deque::clear);
@@ -373,9 +384,36 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         self.links[0].neighbours.set_addr(subnet);
     }
 
-    /// Gives the firewall another secret key. Forgets all connections.
-    pub fn set_firewall_key(&mut self, key: [u32; 2]) {
+    /// Gives the firewall and the table of hosts another secret key. Forgets all
+    /// connections.
+    pub fn set_key(&mut self, key: [u32; 2]) {
         self.fw.set_key(key);
+        self.hosts.set_key(key);
+    }
+
+    /// Drops everything from and to these hosts on the LAN, and nobody else. Connections
+    /// of those that were not blocked before end.
+    pub fn set_blocked(&mut self, blocked: &[hosts::Mac]) {
+        let fw = &mut self.fw;
+        self.hosts
+            .set_blocked(blocked, |(_, address)| fw.end_flows(LAN, address));
+    }
+
+    /// Whether a service may have this frame from the WAN or the LAN, which it gets past
+    /// the router. Counts it as a sign of life.
+    pub fn admits(&mut self, from: Iface, frame: &[u8], now: u64) -> bool {
+        from != LAN || Frame::parse(frame).is_some_and(|f| self.hear(&f, now).is_some())
+    }
+
+    /// Notes who has sent a frame on the LAN. `None` if that host is blocked.
+    #[inline]
+    fn hear(&mut self, f: &Frame, now: u64) -> Option<Heard> {
+        let who = self.hosts.heard(f.src.0, now);
+        if who.blocked {
+            self.hosts.refused(who, tried(f).map(Tried::encode));
+            return None;
+        }
+        Some(who)
     }
 
     /// The firewall, for its counters.
@@ -386,28 +424,46 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     /// Handles a frame that arrived on the WAN or the LAN.
     #[inline]
     pub fn receive(&mut self, io: &mut impl Io, from: Iface, mut frame: Buf, now: u64) {
-        let Some(link) = self.links.get_mut(usize::from(from.0)) else {
+        let Some(f) = Frame::parse(&frame) else {
             return;
         };
-        let Some(f) = Frame::parse(&frame).filter(|f| f.tag.is_none()) else {
+        let who = match from {
+            LAN => match self.hear(&f, now) {
+                Some(who) => who,
+                None => return,
+            },
+            _ => Heard::NOBODY,
+        };
+        let Some(link) = self.links.get(usize::from(from.0)) else {
             return;
         };
+        if f.tag.is_some() {
+            return;
+        }
         match f.ethertype {
             ethertype::IPV4 if f.dst == link.mac => {
                 if frame.trim_front(eth::HEADER_LEN).is_some() {
-                    self.packet(io, from, frame, now);
+                    self.packet(io, from, who, frame, now);
                 }
             }
             ethertype::ARP => {
                 if let Some(arp) = Arp::parse(f.payload) {
                     let to_us = f.dst == link.mac || f.dst == Mac::BROADCAST;
                     if to_us && f.src == arp.sender_mac {
+                        if from == LAN && self.on_lan(arp.sender) {
+                            self.hosts.has_address(who, arp.sender);
+                        }
                         self.arp(io, from, &arp, now);
                     }
                 }
             }
             _ => {}
         }
+    }
+
+    /// Whether a host on the LAN can have this address.
+    fn on_lan(&self, address: Ipv4Addr) -> bool {
+        self.lan.is_some_and(|l| l.contains(address))
     }
 
     fn arp(&mut self, io: &mut impl Io, from: Iface, arp: &Arp, now: u64) {
@@ -423,17 +479,32 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         }
     }
 
-    /// Handles a packet from an interface, tunnels included.
+    /// Handles a packet from an interface, tunnels included. `who` has sent it, if it is
+    /// from the LAN.
     #[inline]
-    fn packet(&mut self, io: &mut impl Io, from: Iface, mut packet: Buf, now: u64) {
+    fn packet(&mut self, io: &mut impl Io, from: Iface, who: Heard, mut packet: Buf, now: u64) {
         let len = packet.len();
+        // The firewall may change it. Only accepted packets matter, and they have one.
+        let sender = packet
+            .get(12..16)
+            .and_then(|b| b.first_chunk::<4>().copied());
+        let sender = sender.map_or(Ipv4Addr::UNSPECIFIED, Ipv4Addr::from);
         // The firewall may need the space behind the packet for an answer.
         if packet.set_len(packet.capacity()).is_none() {
             return;
         }
         match self.fw.receive(from, &mut packet, len, now) {
-            Verdict::Send(e) => self.forward(io, packet, e, now),
+            Verdict::Send(e) => {
+                let side = |iface| if e.direct { Side::Site } else { side(iface) };
+                if from == LAN {
+                    self.hosts.sent(who, side(e.hop.iface), sender, e.len);
+                }
+                self.forward(io, packet, e, side(from), now);
+            }
             Verdict::Local { len } => {
+                if from == LAN {
+                    self.hosts.sent(who, Side::Router, sender, len);
+                }
                 if packet.set_len(len).is_some() {
                     self.local(io, from, packet, now);
                 }
@@ -484,13 +555,13 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             return;
         }
         if let Verdict::Send(e) = self.fw.send(&mut packet, len, now) {
-            self.forward(io, packet, e, now);
+            self.forward(io, packet, e, Side::Router, now);
         }
     }
 
     /// Takes an accepted packet to its next hop, in pieces if necessary.
     #[inline]
-    fn forward(&mut self, io: &mut impl Io, mut packet: Buf, e: Egress, now: u64) {
+    fn forward(&mut self, io: &mut impl Io, mut packet: Buf, e: Egress, from: Side, now: u64) {
         if packet.set_len(e.len).is_none() {
             return;
         }
@@ -502,6 +573,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                 Held {
                     packet,
                     class,
+                    from,
                     flow,
                 },
                 now,
@@ -522,6 +594,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             let held = Held {
                 packet: part,
                 class: e.class,
+                from,
                 flow: e.flow,
             };
             self.output(io, e.hop, held, now);
@@ -558,8 +631,12 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         let Held {
             mut packet,
             class,
+            from,
             flow,
         } = held;
+        if to == LAN && !self.hosts.receives(mac.0, from, packet.len()) {
+            return;
+        }
         let len = u16::try_from(packet.len()).unwrap_or(u16::MAX);
         if packet.grow_front(eth::HEADER_LEN).is_none()
             || eth::write(&mut packet, mac, link.mac, ethertype::IPV4).is_none()
@@ -678,7 +755,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             && message.trim_front(opened.packet.start).is_some()
             && message.set_len(len).is_some()
         {
-            self.packet(io, from, message, now);
+            self.packet(io, from, Heard::NOBODY, message, now);
         }
     }
 
@@ -840,9 +917,39 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if packet.set_len(packet.capacity()).is_some()
             && let Some(e) = self.fw.poll(&mut packet, now)
         {
-            self.forward(io, packet, e, now);
+            self.forward(io, packet, e, Side::Router, now);
         }
     }
+}
+
+fn side(iface: Iface) -> Side {
+    match iface {
+        WAN => Side::Internet,
+        HUB => Side::Hub,
+        SITE => Side::Site,
+        _ => Side::Router,
+    }
+}
+
+/// Where a frame was to go.
+fn tried(f: &Frame) -> Option<Tried> {
+    if f.ethertype == ethertype::ARP {
+        return Arp::parse(f.payload).map(|arp| Tried {
+            address: arp.target,
+            protocol: 0,
+            port: 0,
+        });
+    }
+    let ip = Ipv4::parse(f.payload).filter(|_| f.ethertype == ethertype::IPV4)?;
+    let has_ports = matches!(ip.proto(), proto::TCP | proto::UDP) && !ip.is_fragment();
+    let port = ip.payload().get(2..4).filter(|_| has_ports);
+    Some(Tried {
+        address: ip.dst(),
+        protocol: ip.proto(),
+        port: port
+            .and_then(|p| p.try_into().ok())
+            .map_or(0, u16::from_be_bytes),
+    })
 }
 
 fn send_arp(io: &mut impl Io, to: Iface, arp: &Arp, mac: Mac) {
