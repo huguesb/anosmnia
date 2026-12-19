@@ -113,6 +113,8 @@ static FIREWALL_KEY: Lock<Option<[u32; 2]>> = Lock::new(None);
 static NEWS: AtomicBool = AtomicBool::new(false);
 /// Tells the first core that traffic waits for a tunnel.
 static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
+/// Set while the first core sleeps and could encrypt instead.
+static HELPER_SLEEPS: AtomicBool = AtomicBool::new(false);
 static LINKS: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES];
 /// For [`abi::Network`].
 static SPEEDS: [AtomicU16; abi::SOCKETS] =
@@ -230,7 +232,7 @@ impl Forwarder {
             }
             if CHANGE.load(Ordering::Acquire) == CHANGE_WANTED {
                 let settings = SETTINGS.lock();
-                let good = router.configure(&settings, *NEW_TUNNELS.lock());
+                let good = router.configure(&mut self.ports, &settings, *NEW_TUNNELS.lock(), now);
                 self.ports.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
                 let result = if good { CHANGE_DONE } else { CHANGE_FAILED };
                 CHANGE.store(result, Ordering::Release);
@@ -238,7 +240,8 @@ impl Forwarder {
             router.set_lease(*LEASE.lock());
             self.router_due = 0;
         }
-        for i in 0..DEVICES {
+        let room = self.router.as_ref().is_none_or(|r| r.has_room());
+        for i in 0..if room { DEVICES } else { 0 } {
             let mut frames = Vec::<Buf, BATCH>::new();
             if let Some(device) = &mut self.ports.devices[i] {
                 device.ack_interrupt();
@@ -256,7 +259,7 @@ impl Forwarder {
                 }
             }
         }
-        for _ in 0..BATCH {
+        for _ in 0..if room { BATCH } else { 0 } {
             let Some(outgoing) = self.from_host.pop() else {
                 break;
             };
@@ -272,10 +275,18 @@ impl Forwarder {
                 _ => {}
             }
         }
-        if let Some(router) = &mut self.router
-            && (busy || self.router_due <= now)
-        {
-            self.router_due = router.poll(&mut self.ports, now);
+        if let Some(router) = &mut self.router {
+            if busy || self.router_due <= now {
+                self.router_due = router.poll(&mut self.ports, now);
+            }
+            // A single packet is not worth the trouble.
+            if router.helper().waiting() > 1 {
+                fence(Ordering::SeqCst);
+                if HELPER_SLEEPS.load(Ordering::Relaxed) {
+                    GIC.wake(0);
+                }
+            }
+            busy |= router.work(&mut self.ports, now);
         }
         self.ports
             .devices
@@ -427,6 +438,8 @@ pub struct Host {
     from_forwarder: Consumer<'static, Incoming, RING>,
     /// The devices, if this core has to run them itself.
     local: Option<Forwarder>,
+    /// Else this core can help the other one.
+    helper: Option<path::Helper>,
     polled: bool,
     irqs: [Option<u32>; DEVICES],
     /// When to poll next. `None`: when interrupted.
@@ -538,6 +551,7 @@ impl Host {
         // SAFETY: called once.
         let router = settings.and_then(|s| unsafe { path::make(s, macs, tunnels) });
         let routes = router.is_some();
+        let helper = router.as_ref().map(|r| r.helper());
         if let Some(settings) = settings {
             SETTINGS.lock().clone_from(settings);
         }
@@ -576,6 +590,7 @@ impl Host {
             to_forwarder,
             from_forwarder,
             polled: polled && local.is_some(),
+            helper: helper.filter(|_| local.is_none()),
             local,
             irqs,
             next_poll: Some(0),
@@ -588,6 +603,28 @@ impl Host {
             tunnel_port,
             macs,
             tunnels_polled: 0,
+        }
+    }
+
+    /// Nothing is left to do before the next interrupt. Until then, encrypt and
+    /// decrypt for the other core, or sleep. One packet takes about 11 us, and
+    /// an interrupt has to wait that long at most.
+    pub fn idle(&self) {
+        let Some(helper) = &self.helper else {
+            return cpu::wait_for_interrupt();
+        };
+        while !cpu::interrupt_pending() {
+            if helper.help() {
+                continue;
+            }
+            // Either we see the new packets, or the other core sees that we sleep
+            // and wakes us.
+            HELPER_SLEEPS.store(true, Ordering::Relaxed);
+            fence(Ordering::SeqCst);
+            if helper.waiting() == 0 {
+                cpu::wait_for_interrupt();
+            }
+            HELPER_SLEEPS.store(false, Ordering::Relaxed);
         }
     }
 

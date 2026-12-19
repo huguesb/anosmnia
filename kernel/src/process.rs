@@ -473,7 +473,7 @@ impl Kernel {
             self.current = None;
             if event > now {
                 platform::timer_start(event - now);
-                cpu::wait_for_interrupt();
+                self.net.idle();
             }
             self.interrupts();
         }

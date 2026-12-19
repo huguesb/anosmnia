@@ -5,10 +5,10 @@ use crate::{HUB, HUB_PEER, LAN, PEERS, SITE, SITE_PEER, WAN};
 use aead::Aead;
 use core::net::{Ipv4Addr, SocketAddrV4};
 use fw::{Egress, Firewall, Shaper, Verdict};
-use hal::Buf;
+use hal::{Buf, Crew, Owner, Worker};
 use heapless::Deque;
 use route::{Hop, Iface, Neighbours, Outcome, Prefix, Target, Timer};
-use wg::{Cidr, DataPath, SealError};
+use wg::{Cidr, DataPath, OpenError, Opened, Opening, SealError, Sealed, Sealing};
 use wire::Mac;
 use wire::arp::Arp;
 use wire::checksum::Delta;
@@ -31,6 +31,67 @@ const WG_DATA: u8 = 4;
 
 /// The WireGuard data path of the router.
 pub type Tunnels<A> = DataPath<A, PEERS, 20>;
+
+/// Places for packets on their way through the cipher.
+pub const JOBS: usize = 256;
+/// Beyond this many the router should not be given more frames. What is left is
+/// enough for a batch of 32 frames from each device that all become two packets,
+/// 32 packets from services, and all that waited for a session.
+const JOBS_BUSY: usize = 64;
+const _: () = assert!(JOBS_BUSY + 2 * 32 * 2 + 32 + PEERS * PENDING <= JOBS);
+
+/// A packet on its way through the cipher, which any core can run. The rest of
+/// the router belongs to one core.
+pub struct Job<'a, A> {
+    tunnels: &'a Tunnels<A>,
+    packet: Buf,
+    work: Work,
+}
+
+enum Work {
+    Seal {
+        peer: u8,
+        /// Length of the packet inside.
+        len: usize,
+        sealing: Sealing,
+        done: bool,
+    },
+    Open {
+        source: SocketAddrV4,
+        opening: Opening,
+        result: Result<(), OpenError>,
+    },
+}
+
+/// Storage for the jobs of a router.
+pub type Jobs<'a, A> = Crew<Job<'a, A>, JOBS>;
+
+/// Does cipher work for a router, on another core than the router's.
+pub struct Helper<'a, A>(Worker<'a, Job<'a, A>, JOBS>);
+
+impl<A: Aead> Helper<'_, A> {
+    /// Runs the cipher on one packet. Returns false if none waits.
+    #[inline]
+    pub fn help(&self) -> bool {
+        let Some(mut claimed) = self.0.claim() else {
+            return false;
+        };
+        claimed.work(|job| match &mut job.work {
+            Work::Seal { sealing, done, .. } => {
+                *done = job.tunnels.encrypt(sealing, &mut job.packet);
+            }
+            Work::Open {
+                opening, result, ..
+            } => *result = job.tunnels.decrypt(opening, &mut job.packet),
+        });
+        true
+    }
+
+    /// Packets that no core has started on.
+    pub fn waiting(&self) -> u32 {
+        self.0.waiting()
+    }
+}
 
 /// What the path needs from its surroundings.
 pub trait Io {
@@ -97,6 +158,9 @@ pub struct Router<'a, A, const FLOWS: usize, const LINES: usize> {
     addrs: [Option<Ipv4Addr>; 4],
     shaper: Option<Shaper<Buf, 1024, 256>>,
     tunnels: Option<&'a Tunnels<A>>,
+    /// In the order in which their packets came.
+    jobs: Owner<'a, Job<'a, A>, JOBS>,
+    helper: Helper<'a, A>,
     tunnel_port: u16,
     pending: [Deque<(u64, Buf), PENDING>; PEERS],
     lease: Option<Lease>,
@@ -114,7 +178,9 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         macs: [[u8; 6]; 2],
         settings: &Settings,
         tunnels: Option<&'a Tunnels<A>>,
+        jobs: &'a mut Jobs<'a, A>,
     ) -> Option<Self> {
+        let (jobs, worker) = jobs.split();
         let [wan, lan] = macs.map(Mac);
         let link = |iface, mac| Ethernet {
             iface,
@@ -127,20 +193,98 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             addrs: [None; 4],
             shaper: None,
             tunnels: None,
+            jobs,
+            helper: Helper(worker),
             tunnel_port: 0,
             pending: [const { Deque::new() }; PEERS],
             lease: None,
             id: 0,
             next_housekeeping: 0,
         };
-        new.configure(settings, tunnels).then_some(new)
+        new.change(settings, tunnels).map(|()| new)
     }
 
     /// Change to other settings, with their tunnels. The WAN address stays, and
     /// so do connections, as long as they are in use: the rules apply to new
     /// ones. If it returns false, only parts of the settings are in place.
-    pub fn configure(&mut self, settings: &Settings, tunnels: Option<&'a Tunnels<A>>) -> bool {
+    ///
+    /// Afterwards no core uses the former tunnels any more.
+    pub fn configure(
+        &mut self,
+        io: &mut impl Io,
+        settings: &Settings,
+        tunnels: Option<&'a Tunnels<A>>,
+        now: u64,
+    ) -> bool {
+        // Another core needs only microseconds for what it has started.
+        while self.work(io, now) {
+            core::hint::spin_loop();
+        }
         self.change(settings, tunnels).is_some()
+    }
+
+    /// For another core.
+    pub fn helper(&self) -> Helper<'a, A> {
+        Helper(self.helper.0)
+    }
+
+    /// Whether it can take 32 more frames from each device and 32 packets from
+    /// services. If not, call `work` first.
+    pub fn has_room(&self) -> bool {
+        self.jobs.len() <= JOBS_BUSY
+    }
+
+    /// Runs the cipher on the packets that wait for it, together with any
+    /// helpers, and sends those that are done on their way, in order. Returns
+    /// whether helpers still work on some; then call it again soon.
+    pub fn work(&mut self, io: &mut impl Io, now: u64) -> bool {
+        loop {
+            while let Some(job) = self.jobs.finish() {
+                self.finish(io, job, now);
+            }
+            if !self.helper.help() {
+                return !self.jobs.is_empty();
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(&mut self, io: &mut impl Io, job: Job<'a, A>, now: u64) {
+        let Job {
+            tunnels,
+            mut packet,
+            work,
+        } = job;
+        match work {
+            Work::Seal {
+                peer,
+                len,
+                sealing,
+                done,
+            } => {
+                let result = match done {
+                    true => Ok(tunnels.finish_seal(now, &sealing)),
+                    // The session is gone. Use the new one here and now, so that
+                    // the packet keeps its place in the order.
+                    false => tunnels.seal(now, peer, &mut packet, len),
+                };
+                match result {
+                    Ok(sealed) => self.send_message(io, packet, sealed, now),
+                    Err(e) => self.not_sealed(io, peer, packet, len, e, now),
+                }
+            }
+            Work::Open {
+                source,
+                opening,
+                result,
+            } => {
+                if result.is_ok()
+                    && let Ok(opened) = tunnels.finish_open(now, source, &opening, &packet)
+                {
+                    self.opened(io, opened, packet, now);
+                }
+            }
+        }
     }
 
     fn change(&mut self, settings: &Settings, tunnels: Option<&'a Tunnels<A>>) -> Option<()> {
@@ -472,7 +616,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             let start = ip.header_len().saturating_add(udp::HEADER_LEN);
             let len = datagram.payload().len();
             if packet.trim_front(start).is_some() && packet.set_len(len).is_some() {
-                self.open(io, source, packet, now);
+                self.open(source, packet, now);
             }
             return;
         }
@@ -496,13 +640,27 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         }
     }
 
-    /// Opens a WireGuard data message and handles the packet in it.
+    /// Has a WireGuard data message opened. `opened` takes it from there.
     #[inline]
-    fn open(&mut self, io: &mut impl Io, source: SocketAddrV4, mut message: Buf, now: u64) {
+    fn open(&mut self, source: SocketAddrV4, message: Buf, now: u64) {
         let Some(tunnels) = self.tunnels else { return };
-        let Ok(opened) = tunnels.open(now, source, &mut message) else {
+        let Ok(opening) = tunnels.begin_open(now, &message) else {
             return;
         };
+        self.add(
+            tunnels,
+            message,
+            Work::Open {
+                source,
+                opening,
+                result: Err(OpenError::Forged),
+            },
+        );
+    }
+
+    /// Handles the packet in an authentic message.
+    #[inline]
+    fn opened(&mut self, io: &mut impl Io, opened: Opened, mut message: Buf, now: u64) {
         // The first message on a new session shows that we may send too.
         self.send_pending(io, opened.peer, now);
         let len = opened.packet.len();
@@ -527,25 +685,60 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if packet.grow_front(wg::HEADER_LEN).is_none() || packet.set_len(room).is_none() {
             return;
         }
-        match tunnels.seal(now, peer, &mut packet, len) {
-            Ok(sealed) => {
-                if packet.set_len(sealed.len).is_some() {
-                    self.send_sealed(io, packet, sealed.to, now);
-                }
-            }
-            Err(SealError::NoSession | SealError::NoEndpoint) => {
-                let waiting = self.pending.get_mut(usize::from(peer));
-                let unchanged = packet.trim_front(wg::HEADER_LEN);
-                if let (Some(queue), Some(())) = (waiting, unchanged.and(packet.set_len(len))) {
-                    if queue.is_full() {
-                        queue.pop_front();
-                    }
-                    let _ = queue.push_back((now, packet));
-                }
-                io.tunnel_wanted();
-            }
-            Err(_) => {}
+        match tunnels.begin_seal(now, peer, &mut packet, len) {
+            Ok(sealing) => self.add(
+                tunnels,
+                packet,
+                Work::Seal {
+                    peer,
+                    len,
+                    sealing,
+                    done: false,
+                },
+            ),
+            Err(e) => self.not_sealed(io, peer, packet, len, e, now),
         }
+    }
+
+    #[inline]
+    fn add(&mut self, tunnels: &'a Tunnels<A>, packet: Buf, work: Work) {
+        // There is always a place if frames only come while `has_room`.
+        let _ = self.jobs.add(Job {
+            tunnels,
+            packet,
+            work,
+        });
+    }
+
+    fn send_message(&mut self, io: &mut impl Io, mut packet: Buf, sealed: Sealed, now: u64) {
+        if packet.set_len(sealed.len).is_some() {
+            self.send_sealed(io, packet, sealed.to, now);
+        }
+    }
+
+    /// Keeps a packet of `len` bytes, behind room for a header, until there is
+    /// a session.
+    fn not_sealed(
+        &mut self,
+        io: &mut impl Io,
+        peer: u8,
+        mut packet: Buf,
+        len: usize,
+        reason: SealError,
+        now: u64,
+    ) {
+        if !matches!(reason, SealError::NoSession | SealError::NoEndpoint) {
+            return;
+        }
+        let waiting = self.pending.get_mut(usize::from(peer));
+        let unchanged = packet.trim_front(wg::HEADER_LEN);
+        if let (Some(queue), Some(())) = (waiting, unchanged.and(packet.set_len(len))) {
+            if queue.is_full() {
+                queue.pop_front();
+            }
+            let _ = queue.push_back((now, packet));
+        }
+        io.tunnel_wanted();
     }
 
     /// Sends a WireGuard message to a peer: `message` is the payload of a UDP

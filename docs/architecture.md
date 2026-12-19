@@ -170,8 +170,8 @@ The traits stay small: `NetDev` (receive batch, transmit batch, link state), `Bl
  rx ring -> parse -> conntrack lookup -> hit:  apply stored verdict and NAT -> tx
                                       -> miss: rules -> route -> create entry -> tx
  to router itself      -> queue to core 0
- to a tunnel           -> queue to core 0 -> encrypt -> queue to core 1 -> tx
- from a tunnel         -> decrypt on core 0 -> queue to core 1 -> parse as above
+ to a tunnel           -> queue of jobs -> encrypt on either core -> tx, in order
+ from a tunnel         -> queue of jobs -> decrypt on either core -> parse as above, in order
 ```
 
 Decrypted packets go through the same rules as any others, with the tunnel peer as their incoming zone. A gigabit link carries about 81,000 full-size (1500-byte) packets per second in each direction, so one 1.6 GHz core has roughly 9,800 cycles per packet with both directions full. Small packets are far tighter: 1.49 million per second per direction is the theoretical maximum. The design goal is full-size gigabit; the small-packet rate will be measured and reported.
@@ -234,7 +234,7 @@ No throughput figure is assumed here. What we know is that the RustCrypto ChaCha
 3. **Decision.** The owner wants the site tunnel as fast as this CPU allows, so add a NEON implementation behind the same trait, checked against the portable one.
 4. **End to end.** Repeat over real Ethernet once both the driver and the tunnel exist.
 
-### 6.2.1 Sharing the work between the cores (proposed, not built)
+### 6.2.1 Sharing the work between the cores (built, not yet measured on a router)
 
 **Measurements (2026-12-19, router a, one TCP stream, 1420-byte tunnel packets).** Today core 1 does everything and core 0 sleeps more than 99% of the time, even under this load.
 
@@ -262,7 +262,7 @@ So a longer line costs up to 8%, though NAT also loses 8% there. A larger ring w
 
 **Scheme.** Core 1 stays the only one to touch the devices, firewall, NAT and routes. Only the cipher is shared.
 
-1. Core 1 takes a packet as far as the cipher, then puts it into a ring of 64 jobs. The ring is first in, first out for both directions and both peers.
+1. Core 1 takes a packet as far as the cipher, then puts it into a ring of 256 jobs. The ring is first in, first out for both directions and both peers.
 2. Either core claims the next job with one atomic operation and encrypts or decrypts it in place. Core 1 does so whenever it has nothing else to do for the packets it holds, so it never depends on core 0.
 3. Core 1 takes finished jobs from the front of the ring only, and does the rest: second firewall pass, headers, transmit.
 
@@ -271,7 +271,7 @@ So a longer line costs up to 8%, though NAT also loses 8% there. A larger ring w
 - **Sessions.** A job names its session, and the worker checks that the slot still holds it when copying the key, as now. If the session was replaced meanwhile, core 1 encrypts that packet again with the new one. Before new settings are acknowledged, core 1 empties the ring, which takes less than 1 ms.
 - **Services on core 0.** They come first. Core 0 takes a job only where it would otherwise sleep, when no service can run and no housekeeping is due, and looks for interrupts after each packet. A service thus starts at most one packet, 11 us, later. The time is not charged to any budget. If services use all of their budgets, 90% of core 0, the tunnel falls back towards today's speed, not below it.
 - **Failure domains.** Core 0 runs no new code on network data except the cipher, which has no branches on contents. If the second core does not start, core 0 forwards alone as now, without the ring.
-- **Other traffic.** NAT never enters the ring. A single packet is done by core 1 at once, so small traffic pays no extra delay and does not wake core 0. A full ring adds no new place for loss: core 1 encrypts instead of receiving.
+- **Other traffic.** NAT never enters the ring. A single packet is done by core 1 at once, so small traffic pays no extra delay and does not wake core 0. The ring adds no new place for loss: beyond 64 jobs core 1 encrypts instead of receiving, and the rest of the ring has room for all that one batch can become.
 
 **Expected speed.** These are estimates from the costs above, before any losses to caches.
 
@@ -284,7 +284,7 @@ The test bench cannot show the second row fully, since both directions share one
 
 **Alternatives.** One direction per core would not speed up a single backup. Running the whole path on both cores would need locks in the firewall. Making the cipher faster helps in either case, but 10% is needed for one direction and more than half for both.
 
-**Steps.** First split `seal` and `open` in `wg` into their three parts, with the present functions built from them, so that all present tests apply. Then the ring as a host-tested type, with threads that check order, single delivery and changes of session. Then the kernel. It is worth keeping if one direction reaches 880 Mbit/s without loss, NAT stays at 933 Mbit/s, and a service that wants the CPU gets its full budget during a transfer.
+**Code.** `wg` has `seal` and `open` in three parts each, `hal::Crew` is the ring, with all of its `unsafe` and the rules for who owns a job when, and `router` joins them. Loom tries all orders of its steps in `tools/check`. The case `tunnel_load` of `tools/test-router` compares every byte while sessions, configs and services change and the line damages messages. It is worth keeping if one direction reaches 880 Mbit/s on a router without loss, NAT stays at 933 Mbit/s, and a service that wants the CPU gets its full budget during a transfer.
 
 ### 6.3 Finding the other site
 

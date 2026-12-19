@@ -15,6 +15,9 @@
 //!                                    otherwise: a service, or a refusal
 //! ```
 //!
+//! The cipher in `seal` and `open` may run on any core, see [`Helper`]. All else
+//! runs on the core that owns the router, and packets keep their order.
+//!
 //! Nothing here panics, allocates from a heap or reads a clock.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
@@ -32,7 +35,7 @@
 mod path;
 mod settings;
 
-pub use path::{Io, Lease, Router, Tunnels};
+pub use path::{Helper, Io, JOBS, Job, Jobs, Lease, Router, Tunnels};
 pub use settings::{Error, Settings, Tunnel};
 
 use route::Iface;

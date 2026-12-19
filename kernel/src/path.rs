@@ -6,22 +6,24 @@ use aead::Neon;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use fw::Firewall;
-use router::{PEERS, Router, Settings, Tunnel};
+use router::{JOBS, Jobs, PEERS, Router, Settings, Tunnel};
 use wg::PeerRoutes;
 
 /// Connections at a time, 144 bytes each.
 const FLOWS: usize = 16 << 10;
 const LINES: usize = FLOWS / 2;
 /// Most packet buffers that the router keeps: in the shaper, for tunnels, and
-/// one for each neighbour.
-pub const MAX_HELD: usize = 1024 + 2 * 16 + 2 * 256;
+/// one for each neighbour, and on their way through the cipher.
+pub const MAX_HELD: usize = 1024 + 2 * 16 + 2 * 256 + JOBS;
 
 pub type Tunnels = router::Tunnels<Neon>;
 pub type Path = Router<'static, Neon, FLOWS, LINES>;
+pub type Helper = router::Helper<'static, Neon>;
 
 static TABLE: Once<fw::Table<FLOWS, LINES>> = Once::new(fw::Table::new());
 /// The tunnels in use, and a place to build others.
 static TUNNELS: [Place; 2] = [const { Place(UnsafeCell::new(MaybeUninit::uninit())) }; 2];
+static CREW: Once<Jobs<Neon>> = Once::new(Jobs::new());
 static PATH: Once<MaybeUninit<Path>> = Once::new(MaybeUninit::uninit());
 
 struct Place(UnsafeCell<MaybeUninit<Tunnels>>);
@@ -75,12 +77,12 @@ pub unsafe fn make(
     tunnels: Option<&'static Tunnels>,
 ) -> Option<&'static mut Path> {
     // SAFETY: called once.
-    let (table, path) = unsafe { (TABLE.take(), PATH.take()) };
+    let (table, crew, path) = unsafe { (TABLE.take(), CREW.take(), PATH.take()) };
     // Without random numbers the router still works, but others could guess
     // ports and slow it down with chosen addresses. It gets a new key when there
     // are some.
     let key = firewall_key().unwrap_or([crate::platform::now_us() as u32, 0]);
-    let Some(router) = Router::new(Firewall::new(table, key), macs, settings, tunnels) else {
+    let Some(router) = Router::new(Firewall::new(table, key), macs, settings, tunnels, crew) else {
         log!("config: the router cannot use it");
         return None;
     };

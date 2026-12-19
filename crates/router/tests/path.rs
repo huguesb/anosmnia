@@ -10,7 +10,7 @@ use config::Config;
 use fw::{Firewall, Table};
 use hal::{Buf, Pool, PoolMemory};
 use route::Iface;
-use router::{HUB, HUB_PEER, Io, LAN, Lease, Router, SITE_PEER, Settings, Tunnels, WAN};
+use router::{HUB, HUB_PEER, Io, Jobs, LAN, Lease, Router, SITE_PEER, Settings, Tunnels, WAN};
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use wg::{Cidr, Command, NewSession, PeerRoutes, Role, Secret};
@@ -142,7 +142,8 @@ fn build(n: u8, config: &Config) -> Site {
     let table = Box::leak(Box::<Table<1024, 512>>::default());
     let fw = Firewall::new(table, [1, n.into()]);
     let macs = [mac(n, WAN).0, mac(n, LAN).0];
-    let mut router = Box::new(Router::new(fw, macs, &settings, Some(tunnels)).unwrap());
+    let jobs = Box::leak(Box::<Jobs<aead::Portable>>::default());
+    let mut router = Box::new(Router::new(fw, macs, &settings, Some(tunnels), jobs).unwrap());
     let address = ip([WAN_A, WAN_B][usize::from(n) - 1]);
     let [a, b, c, _] = address.octets();
     router.set_lease(Some(Lease {
@@ -190,7 +191,9 @@ impl Site {
         mac(self.number, iface)
     }
 
+    /// Lets the router finish its work, for which it may need addresses.
     fn answer_arp(&mut self) {
+        assert!(!self.router.work(&mut self.io, self.now));
         while let Some((iface, q)) = self.io.requests.pop() {
             if q.op == Op::Reply {
                 continue;
@@ -207,6 +210,7 @@ impl Site {
             let len = answer.write_frame(&mut buf, q.sender_mac).unwrap();
             buf.set_len(len).unwrap();
             self.router.receive(&mut self.io, iface, buf, self.now);
+            assert!(!self.router.work(&mut self.io, self.now));
         }
     }
 
@@ -309,7 +313,10 @@ fn settings_change_in_place() {
     config.check().unwrap();
     let mut settings = Settings::NONE;
     settings.translate(&config).unwrap();
-    assert!(a.router.configure(&settings, Some(a.tunnels)));
+    assert!(
+        a.router
+            .configure(&mut a.io, &settings, Some(a.tunnels), a.now)
+    );
 
     let answer = tcp(
         &format!("{INTERNET}:80"),
@@ -338,7 +345,7 @@ fn settings_change_in_place() {
     // And without tunnels.
     config.tunnel = None;
     settings.translate(&config).unwrap();
-    assert!(a.router.configure(&settings, None));
+    assert!(a.router.configure(&mut a.io, &settings, None, a.now));
     assert_eq!(
         a.router
             .firewall()
@@ -384,7 +391,7 @@ fn nothing_private_leaves_through_the_wan() {
     config.firewall.rule.push(invalid).unwrap();
     let mut settings = Settings::NONE;
     settings.translate(&config).unwrap();
-    assert!(a.router.configure(&settings, None));
+    assert!(a.router.configure(&mut a.io, &settings, None, a.now));
 
     let check = |a: &mut Site| {
         a.input(
@@ -459,7 +466,10 @@ fn private_addresses_of_the_isp() {
     let mut settings = Settings::NONE;
     settings.translate(&config).unwrap();
     let tunnels = a.tunnels;
-    assert!(a.router.configure(&settings, Some(tunnels)));
+    assert!(
+        a.router
+            .configure(&mut a.io, &settings, Some(tunnels), a.now)
+    );
     a.input(LAN, &syn(HOST, "192.168.7.1", 81));
     a.answer_arp();
     let out = a.output(WAN);
@@ -631,6 +641,177 @@ fn sites_reach_each_other() {
     // A message counts once.
     a.input(WAN, &sealed);
     a.silent();
+}
+
+fn sent_ids(site: &mut Site, to: Iface) -> Vec<u32> {
+    let sent = core::mem::take(&mut site.io.sent);
+    let ids = sent.iter().map(|(iface, frame)| {
+        assert_eq!(*iface, to);
+        let payload = &frame[14 + 28..];
+        let id = u32::from_le_bytes(*payload.first_chunk().unwrap());
+        assert_eq!(payload, content(id), "packet {id}");
+        id
+    });
+    ids.collect()
+}
+
+/// What packet `id` carries, of any length that fits.
+fn content(id: u32) -> Vec<u8> {
+    let len = 4 + id.wrapping_mul(0x9e37_79b9) as usize % 1380;
+    let bytes = (4..len).map(|i| (id as usize * 31 + i * 7) as u8);
+    id.to_le_bytes().into_iter().chain(bytes).collect()
+}
+
+/// Threads run the cipher for both routers, while sessions and settings change
+/// and the messages between the routers get damaged, repeated and swapped.
+#[test]
+fn helpers_change_neither_order_nor_content() {
+    const ROUNDS: u32 = 3000;
+    const BATCH: u32 = 24;
+    let [mut a, mut b] = two_sites();
+    let renew = |a: &Site, b: &Site, n: u32| {
+        let session = |peer: &str, role, keys: [u8; 2]| {
+            let key = |k: u8| Secret::from_bytes([k ^ n as u8; 32]);
+            Command::Install(NewSession {
+                peer: SITE_PEER,
+                role,
+                local_index: 16 * (n + 2) + 1,
+                remote_index: 16 * (n + 2) + 1,
+                send: key(keys[0]),
+                receive: key(keys[1]),
+                endpoint: addr(&format!("{peer}:51900")),
+                timestamp: [1; 12],
+            })
+        };
+        let to_a = session(WAN_A, Role::Responder, [1, 2]);
+        b.tunnels.apply(b.now, &to_a).unwrap();
+        // Take the old key away from packets that wait for the cipher.
+        let forget = Command::Forget { peer: SITE_PEER };
+        a.tunnels.apply(a.now, &forget).unwrap();
+        let to_b = session(WAN_B, Role::Initiator, [2, 1]);
+        a.tunnels.apply(a.now, &to_b).unwrap();
+    };
+    let mut settings = Settings::NONE;
+    settings.translate(&config(1)).unwrap();
+    // Addresses are known from here on.
+    a.input(LAN, &udp("10.1.0.20:4000", "10.2.0.20:5000", &content(0)));
+    let first = a.output(WAN);
+    b.input(WAN, &first);
+    assert_eq!(sent_ids(&mut b, LAN), [0]);
+
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    /// Stops the threads, also if a check fails.
+    struct Stop<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Stop<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let helpers = [a.router.helper(), b.router.helper()];
+    let helped = std::thread::scope(|s| {
+        let threads = helpers.each_ref().map(|h| {
+            let stop = &stop;
+            s.spawn(move || {
+                let mut count = 0u32;
+                while !stop.load(ordering) {
+                    match h.help() {
+                        true => count += 1,
+                        false => std::hint::spin_loop(),
+                    }
+                }
+                count
+            })
+        });
+        let done = Stop(&stop);
+        let mut random = 1u32;
+        let mut chance = |percent: u32| {
+            random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (random >> 16) % 100 < percent
+        };
+        for round in 0..ROUNDS {
+            let ids = round * BATCH + 1..(round + 1) * BATCH + 1;
+            let renewed = round % 64 == 63;
+            for id in ids.clone() {
+                if renewed && id % BATCH == 15 {
+                    renew(&a, &b, round / 64);
+                }
+                let packet = udp("10.1.0.20:4000", "10.2.0.20:5000", &content(id));
+                let mut buf = a.io.alloc().unwrap();
+                buf.set_len(14 + packet.len()).unwrap();
+                eth::write(&mut buf, mac(1, LAN), host_mac(ip(HOST)), ethertype::IPV4).unwrap();
+                buf[14..].copy_from_slice(&packet);
+                a.router.receive(&mut a.io, LAN, buf, a.now);
+                if chance(5) {
+                    a.router.work(&mut a.io, a.now);
+                }
+            }
+            if round % 100 == 99 {
+                // Packets under way get through before the tunnels go.
+                assert!(a.router.configure(&mut a.io, &settings, None, a.now));
+                assert_eq!(a.io.sent.len(), BATCH as usize);
+                assert!(
+                    a.router
+                        .configure(&mut a.io, &settings, Some(a.tunnels), a.now)
+                );
+            }
+            while a.router.work(&mut a.io, a.now) {}
+            let messages = core::mem::take(&mut a.io.sent);
+            let counters = messages
+                .iter()
+                .map(|(_, m)| u64::from_le_bytes(m[50..58].try_into().unwrap()));
+            assert!(renewed || counters.is_sorted_by(|a, b| a + 1 == *b));
+
+            let mut line: Vec<_> = messages
+                .iter()
+                .zip(ids)
+                .map(|((_, m), id)| (id, m.to_vec()))
+                .collect();
+            for i in 1..line.len() {
+                if chance(20) {
+                    line.swap(i - 1, i);
+                }
+            }
+            let mut wanted = Vec::new();
+            for (id, mut message) in line {
+                eth::write(
+                    &mut message,
+                    mac(2, WAN),
+                    host_mac(ip(WAN_A)),
+                    ethertype::IPV4,
+                )
+                .unwrap();
+                // Without a checksum, so that the cipher has to notice damage.
+                message[40..42].fill(0);
+                let mut receive = |message: &[u8]| {
+                    let mut buf = b.io.alloc().unwrap();
+                    buf.set_len(message.len()).unwrap();
+                    buf.copy_from_slice(message);
+                    b.router.receive(&mut b.io, WAN, buf, b.now);
+                };
+                if chance(10) {
+                    let mut damaged = message.clone();
+                    let last = message.len() - 1;
+                    damaged[last - id as usize % (last - 58)] ^= 1 << (id % 8);
+                    receive(&damaged);
+                    // It must not use up the counter of the good one.
+                    if chance(50) {
+                        continue;
+                    }
+                }
+                wanted.push(id);
+                for _ in 0..1 + u32::from(chance(15)) {
+                    receive(&message);
+                }
+            }
+            while b.router.work(&mut b.io, b.now) {}
+            assert_eq!(sent_ids(&mut b, LAN), wanted);
+        }
+        drop(done);
+        threads.map(|t| t.join().unwrap())
+    });
+    let least = ROUNDS * BATCH / 100;
+    assert!(helped.iter().all(|n| *n > least), "{helped:?}");
 }
 
 /// Passes a packet from the far end of a tunnel to the router, and returns
@@ -1041,7 +1222,7 @@ fn a_lease_does_not_open_the_wan_for_the_other_site() {
     (rule.from, rule.to, rule.verdict) = (None, None, config::Verdict::Accept);
     let mut settings = Settings::NONE;
     settings.translate(&config).unwrap();
-    assert!(a.router.configure(&settings, None));
+    assert!(a.router.configure(&mut a.io, &settings, None, a.now));
     for (prefix, gateway) in [(24, "10.2.0.1"), (10, "10.127.0.1")] {
         let lease = Lease {
             address: ip("10.2.0.77"),

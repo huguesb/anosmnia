@@ -63,6 +63,17 @@ pub fn wait_for_interrupt() {
     unsafe { asm!("dsb", "wfi", options(nostack, preserves_flags)) }
 }
 
+/// Whether an interrupt is pending. It takes only a few cycles to ask.
+#[inline(always)]
+pub fn interrupt_pending() -> bool {
+    let status: u32;
+    // SAFETY: only reads the Interrupt Status Register.
+    unsafe {
+        asm!("mrc p15, 0, {}, c12, c1, 0", out(reg) status, options(nomem, nostack, preserves_flags));
+    }
+    status & 1 << 7 != 0
+}
+
 /// Close the registers that user mode could otherwise reach on this core. They
 /// are not saved with a process, so they would carry data from one to another
 /// and across restarts. Boot loaders may have opened them. Call it on each core.

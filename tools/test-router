@@ -306,6 +306,60 @@ def services_fail():
           lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
 
 
+def without_tunnels(text):
+    parts = re.split(r"\n(?=\[)", text)
+    return "\n".join(p for p in parts if not re.match(r"\[(tunnel|nas)", p) and not re.search(r'"(hub|site)"', p))
+
+
+def tunnel_load():
+    """Every byte between the sites is compared, while the tunnel of router a goes
+    and comes back, services of both fail, and the line damages, repeats and
+    reorders messages. LOAD_S makes it longer than the usual 10 seconds for each
+    of its two parts."""
+    seconds = max(10, float(os.environ.get("LOAD_S", 0)))
+    flows = [*LAB, "exec", "{}-pc", "python3", "-B", f"{ROOT}/tools/lab/flows.py"]
+    lan = SITES["a"]["lan"] + ".1"
+    with open(f"{OUT}/load.toml", "w") as f:
+        f.write(without_tunnels(open(f"{OUT}/a.toml").read()))
+
+    def load(port, disturb):
+        there = subprocess.Popen([w.format("b") for w in flows] + ["serve", str(port)],
+                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+        there.stdout.readline()
+        here = subprocess.Popen([w.format("a") for w in flows] + ["run", pc("b"), str(port), str(seconds)],
+                                stdout=subprocess.PIPE, text=True)
+        rounds, end = 0, time.monotonic() + seconds - 4
+        while time.monotonic() < end:
+            disturb(rounds)
+            rounds += 1
+        results = [json.loads(here.communicate()[0]), json.loads(there.communicate("")[0].splitlines()[-1])]
+        for r in results:
+            print(f"    {r}")
+            check(r["tcp_received"] > 1e6 and r["udp_received"] > 100, "data gets through")
+            wrong = [k for k in ("tcp_bad", "udp_bad", "udp_repeated", "checksum_errors") if r.get(k)]
+            check(not wrong, f"every byte is right, and nothing comes twice{': ' if wrong else ''}{', '.join(wrong)}")
+        return rounds, results
+
+    def fail(n):
+        stop_service("ab"[n % 2], SERVICES[n // 2 % len(SERVICES)])
+
+    def disturb(n):
+        if n % 4 == 3:
+            for file in ("load", "a"):
+                until(f"config {file} runs", 20, lambda: admin("a-pc", lan, "config", "apply", f"{OUT}/{file}.toml", "--allow-loss")[0])
+        else:
+            fail(n)
+
+    rounds, results = load(5301, disturb)
+    check(not any(r.get("udp_late") for r in results), f"after {rounds} disturbances: nothing is out of order")
+    lab("fault", "netem", "wan-a", "delay", "1ms", "corrupt", "2%", "duplicate", "10%", "reorder", "25%")
+    try:
+        load(5302, fail)
+    finally:
+        lab("fault", "clear")
+    until("the site tunnel works", 30, lambda: ping("a-pc", pc("b")))
+
+
 def admin(node, router, *args, site="a", key=None, wait=60, tool=None):
     """Run omniactl. Returns whether it succeeded, and all of its output."""
     command = [tool or OMNIACTL, "--router", router, "--router-key", key or ROUTER_KEYS[site], "--key", f"{OUT}/laptop", *args]
@@ -370,10 +424,8 @@ def administration():
 
     # Without tunnels, back again, and then with others, so with new sessions.
     good_text = open(good).read()
-    parts = re.split(r"\n(?=\[)", good_text)
-    parts = [p for p in parts if not re.match(r"\[(tunnel|nas)", p) and not re.search(r'"(hub|site)"', p)]
     with open(f"{OUT}/alone.toml", "w") as f:
-        f.write("\n".join(parts))
+        f.write(without_tunnels(good_text))
     # Hosts go on trying to reach the other site. The check of the WAN's traffic
     # at the end finds what gets out.
     trying = [subprocess.Popen([*LAB, "exec", "a-pc", "ping", "-n", "-q", "-i", "0.01", to], stdout=subprocess.DEVNULL)
@@ -927,7 +979,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -935,6 +987,7 @@ GROUPS = (
     ("internet", "monitoring", "policy", "throughput", "lossy_tunnel", "baseline", "bad_line", "small_mtu", "wan_closed"),
     ("services_fail", "one_address", "both_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
+    ("tunnel_load",),
     ("hub_moves", "forged_dns", "administration"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot", "updates"),
     ("first_start",),
@@ -949,7 +1002,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghi'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijkl'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:
