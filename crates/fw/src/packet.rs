@@ -61,6 +61,8 @@ pub enum Kind {
         flags: u8,
         seq: u32,
         ack: u32,
+        /// Bytes of data.
+        len: u16,
     },
     Udp,
     Echo,
@@ -138,6 +140,8 @@ pub fn classify(ip: &Ipv4) -> Option<(Key, Kind)> {
                 flags: t.flags(),
                 seq: t.seq(),
                 ack: t.ack(),
+                // At most 65535, as the length of a packet has 16 bits.
+                len: t.payload().len() as u16,
             }
         }
         proto::UDP => Kind::Udp,

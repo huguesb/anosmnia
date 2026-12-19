@@ -180,6 +180,27 @@ fn a_forged_reset_does_not_end_an_idle_connection() {
     receive(&mut f, LAN, &data, 7_000_000).on(WAN);
 }
 
+/// Without knowing any number, 65536 packets with a FIN are enough, some 4 MB.
+#[test]
+fn forged_fins_do_not_end_an_idle_connection() {
+    let mut f = router(1);
+    let (c, s, nat) = ("192.168.1.20:4000", "93.184.216.34:443", "100.64.0.11:4000");
+    open_tcp(&mut f, c, s);
+    for n in 0..=u16::MAX {
+        let seq = u32::from(n) << 16 | 0x1234;
+        receive(&mut f, WAN, &tcp_with(s, nat, 0x11, seq, 100, b""), 1000).on(LAN);
+    }
+    // Both sides go on, and then have nothing to say for five minutes.
+    let data = tcp_with(c, s, ACK, 105, 500, b"a question");
+    receive(&mut f, LAN, &data, 2000).on(WAN);
+    let data = tcp_with(s, nat, ACK, 500, 115, b"an answer");
+    receive(&mut f, WAN, &data, 2000).on(LAN);
+    let mut buf = [0; 100];
+    f.poll(&mut buf, 300_000);
+    let data = tcp_with(c, s, ACK, 115, 509, b"still here");
+    receive(&mut f, LAN, &data, 302_000).on(WAN);
+}
+
 #[test]
 fn a_refused_connection_lets_nothing_in() {
     let mut f = router(1);

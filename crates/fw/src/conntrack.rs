@@ -138,6 +138,9 @@ const DOUBTFUL_RESET: u32 = seconds(120);
 /// among 2^32 sequence numbers.
 const WINDOW: u32 = 1 << 16;
 
+/// More than this is never on its way: it is the largest window of TCP (RFC 7323).
+const LARGEST_WINDOW: u32 = 1 << 30;
+
 /// Whether a sequence number is one that may come next after `from`.
 fn fits(n: u32, from: u32) -> bool {
     n.wrapping_sub(from) < WINDOW
@@ -160,7 +163,7 @@ pub struct Flow {
     /// Largest packet that the outgoing link of each direction can carry.
     pub mtu: [u16; 2],
     pub state: State,
-    /// TCP: directions that have finished.
+    /// TCP: directions that have sent a FIN, one bit each. See `ends`.
     pub fins: u8,
     pub class: u8,
     /// The rule that approved it, or `NO_RULE`.
@@ -169,6 +172,10 @@ pub struct Flow {
     pub hash: u32,
     pub zone: u8,
     pub next_free: u32,
+    /// The number after the FIN of each direction. Anyone can send a FIN, but only
+    /// the real host at the other end knows whether it was one: it acknowledges
+    /// exactly this number, and then never another.
+    pub ends: [u32; 2],
 }
 
 impl Flow {
@@ -204,11 +211,27 @@ impl Flow {
     /// and the host there decides, but it changes nothing here.
     #[inline]
     pub fn advance(&mut self, dir: usize, kind: &Kind, now: u32) {
-        if let Kind::Tcp { flags, seq, ack } = *kind {
+        if let Kind::Tcp {
+            flags,
+            seq,
+            ack,
+            len,
+        } = *kind
+        {
             if flags & flags::RST != 0 {
                 return self.reset(dir, flags, seq, ack, now);
             }
-            self.advance_tcp(dir, flags, seq, ack);
+            if matches!(
+                self.state,
+                State::Opening | State::Crossed | State::Answered
+            ) {
+                self.open(dir, flags, seq, ack);
+            } else if flags & flags::ACK != 0 {
+                *self.acks(dir).0 = ack;
+            }
+            if flags & flags::FIN != 0 || self.fins != 0 {
+                self.finish(dir, flags, seq, len);
+            }
         } else if dir == 1 {
             self.state = State::Established;
         }
@@ -226,23 +249,34 @@ impl Flow {
         }
     }
 
-    #[inline]
-    fn advance_tcp(&mut self, dir: usize, f: u8, seq: u32, ack: u32) {
-        use State::{Answered, Established, HalfClosed};
-        if matches!(self.state, State::Opening | State::Crossed | Answered) {
-            self.open(dir, f, seq, ack);
-        } else if f & flags::ACK != 0 {
-            *self.acks(dir).0 = ack;
-        }
-        if f & flags::FIN != 0
-            && matches!(self.state, Answered | Established | HalfClosed)
-            && fits(seq, *self.acks(dir).1)
-        {
+    /// Decides anew with each packet, as a FIN may be forged. One that has not been
+    /// acknowledged only shortens the wait. A host that gets a forged one in its window
+    /// misses what comes before, says so, and that makes up for the shorter time.
+    fn finish(&mut self, dir: usize, f: u8, seq: u32, len: u16) {
+        use State::{Closed, Established, HalfClosed};
+        let [first, second] = self.acks;
+        let done = |s: &Self| {
+            let [a, b] = s.ends;
+            [
+                s.fins & 1 != 0 && a == second,
+                s.fins & 2 != 0 && b == first,
+            ]
+        };
+        let next = *self.acks(dir).1;
+        let ahead = seq.wrapping_sub(next);
+        let fin = f & flags::FIN != 0 && ahead < LARGEST_WINDOW;
+        let [a, b] = done(self);
+        if fin && !(if dir == 0 { a } else { b }) {
+            let end = seq.wrapping_add(u32::from(len)).wrapping_add(1);
+            let [first, second] = &mut self.ends;
+            *(if dir == 0 { first } else { second }) = end;
             self.fins |= if dir == 0 { 1 } else { 2 };
-            self.state = if self.fins == 3 {
-                State::Closed
-            } else {
-                HalfClosed
+        }
+        if matches!(self.state, Established | HalfClosed) {
+            self.state = match done(self) {
+                [true, true] => Closed,
+                [false, false] if !(fin && ahead < WINDOW) => Established,
+                _ => HalfClosed,
             };
         }
     }
@@ -395,6 +429,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
             hash: 0,
             zone: 0,
             next_free: 0,
+            ends: [0; 2],
         };
         Self {
             flows: [FLOW; FLOWS],
@@ -688,8 +723,18 @@ mod tests {
         assert!(t.index.iter().all(|l| l.0 == [0; 8]));
     }
 
+    fn segment(flags: u8, seq: u32, ack: u32) -> Kind {
+        let len = 0;
+        Kind::Tcp {
+            flags,
+            seq,
+            ack,
+            len,
+        }
+    }
+
     fn tcp(f: &mut Flow, dir: usize, flags: u8, seq: u32, ack: u32) -> (State, u32) {
-        f.advance(dir, &Kind::Tcp { flags, seq, ack }, 0);
+        f.advance(dir, &segment(flags, seq, ack), 0);
         (f.state, f.expires)
     }
 
@@ -714,8 +759,50 @@ mod tests {
         assert_eq!(tcp(&mut f, 0, FIN, 101, 501).0, State::HalfClosed);
         assert_eq!(tcp(&mut f, 0, FIN, 101, 501).0, State::HalfClosed);
         assert_eq!(tcp(&mut f, 1, flags::ACK, 501, 102).0, State::HalfClosed);
-        assert_eq!(tcp(&mut f, 1, FIN, 501, 102).0, State::Closed);
+        assert_eq!(tcp(&mut f, 1, FIN, 501, 102).0, State::HalfClosed);
         assert_eq!(tcp(&mut f, 0, flags::ACK, 102, 502).0, State::Closed);
+        // An old packet that was late changes nothing.
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 101, 501).0, State::Closed);
+    }
+
+    /// The usual end of an answer: a FIN with data, after more that is on its way.
+    #[test]
+    fn a_fin_after_data_that_nobody_has_acknowledged() {
+        for ahead in [3000, 1_000_000] {
+            let mut f = established();
+            let (flags, seq, ack, len) = (FIN, 501 + ahead, 101, 1000);
+            let fin = Kind::Tcp {
+                flags,
+                seq,
+                ack,
+                len,
+            };
+            f.advance(1, &fin, 0);
+            // The acknowledgement of what came first, and data that is sent again.
+            assert_eq!(tcp(&mut f, 0, flags::ACK, 101, 2001).0, State::Established);
+            assert_eq!(tcp(&mut f, 1, flags::ACK, 2001, 101).0, State::Established);
+            let end = seq + 1001;
+            assert_eq!(tcp(&mut f, 0, flags::ACK, 101, end).0, State::HalfClosed);
+            // The other side may have more to say.
+            assert_eq!(tcp(&mut f, 0, flags::ACK, 900, end).0, State::HalfClosed);
+            // A forged FIN does not replace the real one.
+            assert_eq!(tcp(&mut f, 1, FIN, end + 9, 101).0, State::HalfClosed);
+            assert_eq!(tcp(&mut f, 0, FIN, 1900, end).0, State::HalfClosed);
+            assert_eq!(tcp(&mut f, 1, flags::ACK, end, 1901).0, State::Closed);
+        }
+    }
+
+    /// The other host is gone and acknowledges nothing any more.
+    #[test]
+    fn a_fin_without_an_answer_shortens_the_wait() {
+        let mut f = established();
+        let waits = (State::HalfClosed, seconds(240));
+        assert_eq!(tcp(&mut f, 1, FIN, 501, 101), waits);
+        // It was forged: the host answers that it misses something.
+        let mut f = established();
+        assert_eq!(tcp(&mut f, 1, FIN, 999, 101), waits);
+        let up = (State::Established, seconds(7500));
+        assert_eq!(tcp(&mut f, 0, flags::ACK, 101, 501), up);
     }
 
     #[test]
@@ -739,6 +826,25 @@ mod tests {
         // Nor does a reset keep a flow alive.
         f.expires = 5;
         assert_eq!(tcp(&mut f, 1, flags::RST, 999, 0).1, 5);
+    }
+
+    /// A FIN in the window is as doubtful as a reset there: 65536 packets are enough to
+    /// hit it. What the real host sends afterwards shows that it has not finished.
+    #[test]
+    fn a_forged_fin_in_the_window_does_not_last() {
+        let up = (State::Established, seconds(7500));
+        let mut f = established();
+        let forged = (0..=u16::MAX).map(|n| u32::from(n) << 16 | 0x1234);
+        for seq in forged {
+            tcp(&mut f, 1, FIN, seq, 101);
+        }
+        // The connection goes on, far beyond the place of that FIN.
+        for n in 0..100 {
+            let seq = 501 + n * 1000;
+            tcp(&mut f, 1, flags::ACK, seq, 101);
+            tcp(&mut f, 0, flags::ACK, 101, seq + 1000);
+        }
+        assert_eq!((f.state, f.expires), up);
     }
 
     #[test]
@@ -784,7 +890,7 @@ mod tests {
             // Something may still be on its way, and be answered with a reset.
             for (dir, flags) in [(1, flags::ACK), (0, FIN), (1, flags::RST)] {
                 let (seq, ack) = (1, 1);
-                assert!(f.accepts(dir, &Kind::Tcp { flags, seq, ack }));
+                assert!(f.accepts(dir, &segment(flags, seq, ack)));
                 assert_eq!(tcp(&mut f, dir, flags, seq, ack), closed);
             }
         }
@@ -809,7 +915,7 @@ mod tests {
         for dir in [0, 1] {
             for flags in [flags::ACK, SYN_ACK, FIN, flags::RST, RST_ACK] {
                 let (seq, ack) = (501, 101);
-                assert!(!f.accepts(dir, &Kind::Tcp { flags, seq, ack }));
+                assert!(!f.accepts(dir, &segment(flags, seq, ack)));
             }
         }
     }
@@ -843,9 +949,9 @@ mod tests {
             f.dirs[0].proto = proto::TCP;
             tcp(&mut f, 0, flags::SYN, 100, 0);
             let (flags, seq, ack) = (SYN_ACK, 100, 501);
-            assert!(!f.accepts(0, &Kind::Tcp { flags, seq, ack }));
+            assert!(!f.accepts(0, &segment(flags, seq, ack)));
             assert_eq!(tcp(&mut f, 1, flags::SYN, 500, 0).0, State::Crossed);
-            assert!(f.accepts(0, &Kind::Tcp { flags, seq, ack }));
+            assert!(f.accepts(0, &segment(flags, seq, ack)));
             assert_eq!(tcp(&mut f, 0, SYN_ACK, 100, 501).0, State::Crossed);
             let seq = if last == SYN_ACK { 500 } else { 501 };
             assert_eq!(tcp(&mut f, 1, last, seq, 101).0, State::Answered);
