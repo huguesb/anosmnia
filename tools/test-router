@@ -1,0 +1,319 @@
+#!/usr/bin/env python3
+"""Test two routers in QEMU, joined by the simulated network of tools/lab:
+packets between LAN, internet, the hub and the other site, the firewall, both
+tunnels, and what happens when links fail.
+
+  tools/test-router [--keep] [CASE ...]
+
+Without CASE, all are run. --keep leaves the network and the routers running.
+Consoles are logged in target/test-router/.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+OUT = f"{ROOT}/target/test-router"
+LAB = [f"{ROOT}/tools/lab/lab", "--name", "tr"]
+WEB = "192.0.2.80"
+HUB = "10.99.0.1"
+SITES = {
+    "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
+    "b": {"lan": "10.2.0", "wan": "203.0.113", "tunnel": "10.99.0.3"},
+}
+
+
+class Failed(Exception):
+    pass
+
+
+def check(ok, text):
+    if not ok:
+        raise Failed(text)
+    print(f"  {text}")
+
+
+def sh(*args, **kw):
+    return subprocess.run([str(a) for a in args], text=True, capture_output=True, **kw)
+
+
+def lab(*args):
+    done = sh(*LAB, *args)
+    if done.returncode:
+        sys.exit(f"lab {' '.join(map(str, args))}: {done.stderr}")
+    return done.stdout
+
+
+def on(node, *args, root=False):
+    """Output of a command in a node, or None if it fails."""
+    done = sh(*LAB, "exec", *(["--root"] if root else []), node, *args)
+    return None if done.returncode else done.stdout
+
+
+def until(what, limit, test):
+    start = time.monotonic()
+    while not test():
+        if time.monotonic() - start > limit:
+            raise Failed(f"not within {limit} s: {what}")
+        time.sleep(0.2)
+    print(f"  {what} after {time.monotonic() - start:.1f} s")
+
+
+def ping(node, to, size=56):
+    return on(node, "ping", "-n", "-c1", "-W1", "-s", size, to) is not None
+
+
+def dns(node, server):
+    """The stand-in for the DNS server answers every query with SERVFAIL."""
+    out = on(node, "dig", f"@{server}", "+time=1", "+tries=1", "x.test") or ""
+    return "SERVFAIL" in out
+
+
+def tcp(node, to, port):
+    """'open', 'refused' or 'silent'."""
+    code = ("import socket\ntry: socket.create_connection((%r, %d), 1.5); print('open')\n"
+            "except ConnectionRefusedError: print('refused')\nexcept OSError: print('silent')")
+    return on(node, "python3", "-c", code % (to, port)).strip()
+
+
+def speed(node, to, *options, seconds=4):
+    """Received Mbit/s."""
+    out = on(node, "iperf3", "-J", "-t", seconds, "-c", to, *options)
+    return json.loads(out)["end"]["sum_received"]["bits_per_second"] / 1e6 if out else 0
+
+
+def config(site, info):
+    """The owner's policy with the addresses and keys of the lab."""
+    other = "b" if site == "a" else "a"
+    own, far = SITES[site], SITES[other]
+    text = open(f"{ROOT}/crates/config/ingress.toml").read()
+    text = text.replace("10.1.0.40", "OWN.10").replace("10.2.0.40", "FAR.10")
+    text = text.replace("10.1.0.", "OWN.").replace("10.2.0.", "FAR.")
+    text = text.replace("10.99.0.2", "OWN-TUNNEL").replace("10.99.0.3", "FAR-TUNNEL")
+    text = text.replace("OWN-TUNNEL", own["tunnel"]).replace("FAR-TUNNEL", far["tunnel"])
+    text = text.replace("OWN.", own["lan"] + ".").replace("FAR.", far["lan"] + ".")
+    text = text.replace("AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=", info["hub"]["key"])
+    text = text.replace("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=", info["sites"][other]["key"])
+    text = text.replace('host = "hub.example.net"', 'host = "hub.example.net"\nfallback = "192.0.2.10"')
+    return text.replace('name = "b"\nkey', f'name = "{other}"\nkey').replace(
+        'hostname = "ingress"', f'hostname = "{site}-ingress"')
+
+
+def build(site, info):
+    file = f"{OUT}/{site}.toml"
+    with open(file, "w") as f:
+        f.write(config(site, info))
+    wan = SITES[site]["wan"]
+    key = f"{OUT}/{site}.key"
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(sh("sudo", "cat", f"/run/omnia-lab/tr/{site}.key").stdout)
+    env = os.environ | {"CONFIG": file, "TUNNEL_KEY": key, "WAN": f"{wan}.100/24,{wan}.1"}
+    done = sh(f"{ROOT}/tools/build", "virt", env=env)
+    if done.returncode:
+        sys.exit(done.stderr)
+    shutil.copy(f"{ROOT}/target/kernel-virt.bin", f"{OUT}/{site}.bin")
+
+
+def start(site, info, cores=2):
+    log = f"{OUT}/{site}.log"
+    command = [
+        *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-smp", cores,
+        "-m", "256M", "-display", "none", "-monitor", "none", "-no-reboot",
+        "-chardev", f"socket,id=c,path={OUT}/{site}.sock,server=on,wait=off,logfile={log}", "-serial", "chardev:c",
+        "-global", "virtio-mmio.force-legacy=false", "-kernel", f"{OUT}/{site}.bin",
+        *info["sites"][site]["qemu"].split(),
+    ]
+    return subprocess.Popen([str(c) for c in command], start_new_session=True)
+
+
+def stop_service(site, name):
+    """Through the console, which takes in a few characters per second."""
+    log = f"{OUT}/{site}.log"
+    before = open(log).read().count(f"service {name} failed")
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(f"{OUT}/{site}.sock")
+        s.sendall(f"stop {name}\n".encode())
+        until(f"{site}: {name} is stopped", 10,
+              lambda: open(log).read().count(f"service {name} failed") > before)
+
+
+def hub_peer(site, info):
+    """Let the hub reach the LAN too, as the owner's does."""
+    own = SITES[site]
+    on("hub", "wg", "set", "wg0", "peer", info["sites"][site]["key"],
+       "allowed-ips", f"{own['tunnel']}/32,{own['lan']}.0/24", root=True)
+    on("hub", "ip", "route", "replace", f"{own['lan']}.0/24", "dev", "wg0", root=True)
+
+
+def tunnels_up(limit=30):
+    until("both hub tunnels are up", limit, lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
+    until("the site tunnel is up", limit, lambda: ping("a-pc", "10.2.0.20") and ping("b-pc", "10.1.0.20"))
+
+
+def internet():
+    for s in SITES:
+        check(ping(f"{s}-pc", WEB), f"{s}: a LAN host reaches the internet")
+        check(on(f"{s}-pc", "curl", "-sf", "-m", 5, f"http://{WEB}/"), f"{s}: and gets a web page")
+        check(ping(f"{s}-pc", WEB, 4000), f"{s}: fragments pass")
+
+
+def monitoring():
+    for s, own in SITES.items():
+        check(ping("hub", own["tunnel"]), f"hub: {s} answers ping")
+        check(dns("hub", own["tunnel"]), f"hub: {s} answers DNS over UDP")
+        check(tcp("hub", own["tunnel"], 53) == "refused", f"hub: {s} lets DNS over TCP in")
+    for node, to in (("a-pc", "10.2.0.1"), ("b-pc", "10.1.0.1")):
+        check(ping(node, to), f"{node}: {to} answers ping")
+        check(dns(node, to), f"{node}: {to} answers DNS over UDP")
+        check(tcp(node, to, 53) == "refused", f"{node}: {to} lets DNS over TCP in")
+
+
+def wan_closed():
+    for s, own in SITES.items():
+        wan = own["wan"] + ".100"
+        inside = (own["lan"] + ".1", own["tunnel"], own["lan"] + ".20")
+        for to in (wan, *inside):
+            if to != wan:
+                on("isp", "ip", "route", "add", to, "via", wan, root=True)
+                check(not ping("isp", to), f"{s}: {to} does not answer a ping from the WAN")
+            check(not dns("isp", to), f"{s}: no DNS for the WAN at {to}")
+            check(tcp("isp", to, 53) == "silent", f"{s}: nor over TCP")
+            if to != wan:
+                on("isp", "ip", "route", "del", to, root=True)
+
+
+def policy():
+    for s in SITES:
+        check(ping(f"{s}-pc", SITES[s]["lan"] + ".1"), f"{s}: the LAN can ping the router")
+        check(not ping(f"{s}-pc", HUB), f"{s}: a LAN host does not reach the hub")
+        check(tcp(f"{s}-nas", HUB, 443) == "refused", f"{s}: the NAS reaches port 443 of the hub")
+        check(ping("hub", SITES[s]["lan"] + ".20"), f"{s}: the hub reaches LAN hosts")
+        check(tcp(f"{s}-nas", HUB, 5454) != "open", f"{s}: but no other")
+
+
+def throughput():
+    # Only says that nothing is lost or stuck; QEMU is slow.
+    for what, node, to in (("NAT", "a-pc", WEB), ("the site tunnel", "a-pc", "10.2.0.20")):
+        for direction in ((), ("-R",)):
+            rate = speed(node, to, *direction)
+            check(rate > 5, f"TCP through {what} {'back' if direction else 'out'}: {rate:.0f} Mbit/s")
+
+
+def bad_line():
+    lab("fault", "netem", "wan-a", "loss", "5%", "delay", "10ms", "reorder", "10%")
+    try:
+        rate = speed("a-pc", "10.2.0.20", seconds=6)
+        check(rate > 0.2, f"TCP between sites on a bad line: {rate:.1f} Mbit/s")
+    finally:
+        lab("fault", "clear")
+
+
+def hub_down():
+    lab("fault", "hub", "down")
+    try:
+        time.sleep(2)
+        check(ping("a-pc", "10.2.0.20"), "without the hub, the sites reach each other")
+        check(ping("a-pc", WEB), "and the internet")
+    finally:
+        lab("fault", "hub", "up")
+    until("the hub reaches both routers again", 60,
+          lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
+
+
+def services_fail():
+    """Stop both services of both routers while data flows between the sites."""
+    flow = subprocess.Popen([*LAB, "exec", "a-pc", "iperf3", "-J", "-t", "12", "-c", "10.2.0.20"],
+                            stdout=subprocess.PIPE, text=True)
+    time.sleep(2)
+    for s in SITES:
+        for name in ("tunnel", "standin"):
+            stop_service(s, name)
+    steps = [i["sum"]["bits_per_second"] / 1e6 for i in json.loads(flow.communicate()[0])["intervals"]]
+    check(min(steps) > 5, f"no pause while services fail: at least {min(steps):.0f} Mbit/s in each second")
+    # The hub forgets its sessions, so new handshakes are needed.
+    info = json.loads(lab("info"))
+    for s, own in SITES.items():
+        on("hub", "wg", "set", "wg0", "peer", info["sites"][s]["key"], "remove", root=True)
+        hub_peer(s, info)
+    until("the restarted services renew the hub tunnels", 90,
+          lambda: ping("hub", "10.99.0.2") and ping("hub", "10.99.0.3"))
+
+
+def wan_down():
+    lab("fault", "link", "wan-a", "down")
+    try:
+        time.sleep(3)
+        check(ping("a-pc", "10.1.0.1"), "without the WAN, the LAN reaches the router")
+        check(not ping("a-pc", "10.2.0.20"), "but not the other site")
+    finally:
+        lab("fault", "link", "wan-a", "up")
+    tunnels_up(60)
+
+
+CASES = {f.__name__.replace("_", "-"): f for f in
+         (internet, monitoring, policy, throughput, bad_line, hub_down, wan_down, services_fail)}
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("--keep", action="store_true")
+    p.add_argument("--cores", type=int, default=2)
+    p.add_argument("case", nargs="*", choices=[[], *CASES])
+    args = p.parse_args()
+    os.makedirs(OUT, exist_ok=True)
+    if sh("cargo", "build", "--release", "-p", "hubd", cwd=ROOT).returncode:
+        sys.exit("hubd does not build")
+    lab("down")
+    lab("up", "--no-standin", "a", "--no-standin", "b")
+    routers, failed = [], []
+    try:
+        info = json.loads(lab("info"))
+        for s in SITES:
+            build(s, info)
+        for s, own in SITES.items():
+            hub_peer(s, info)
+            routers.append(start(s, info, args.cores))
+            for node, host in ((f"{s}-pc", 20), (f"{s}-nas", 10)):
+                on(node, "ip", "addr", "add", f"{own['lan']}.{host}/24", "dev", "eth0", root=True)
+                on(node, "ip", "route", "add", "default", "via", f"{own['lan']}.1", root=True)
+        on("b-pc", "iperf3", "-s", "-D")
+        tunnels_up()
+        for name in args.case or CASES:
+            print(f"{name}:")
+            try:
+                CASES[name]()
+            except Failed as e:
+                failed.append(name)
+                print(f"  FAILED: {e}")
+        found = sh(*LAB, "check")
+        print(found.stdout.strip())
+        if found.returncode:
+            failed.append("check")
+        # Last, as it puts private addresses on the WAN.
+        if not args.case:
+            print("wan-closed:")
+            wan_closed()
+        for s in SITES:
+            log = open(f"{OUT}/{s}.log", errors="replace").read()
+            if bad := re.findall(r".*(?:PANIC|FAULT|failed: (?!exit)|refused).*", log):
+                failed.append(f"log of {s}")
+                print("\n".join(bad[:10]))
+    except Failed as e:
+        failed.append(str(e))
+    finally:
+        if not args.keep:
+            lab("down")
+            for r in routers:
+                r.wait()
+    print(f"FAILED: {', '.join(failed)}" if failed else "all passed")
+    return bool(failed)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
