@@ -66,6 +66,12 @@ impl Store {
             changed: false,
             settings,
         };
+        // A build for tests that only reads runs from memory. It must do what the test
+        // asks for, whatever an earlier one has left on the disk.
+        let for_test = cfg!(feature = "dev") && !crate::platform::CAN_WRITE;
+        if for_test && store.begin(IN_IMAGE, " from the image") {
+            return store;
+        }
         let (stored, older) = (
             keeper.config(Area::Config),
             keeper.config(Area::OlderConfig),
