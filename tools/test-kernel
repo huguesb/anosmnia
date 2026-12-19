@@ -45,6 +45,8 @@ FAILURES = {
     "write-kernel": "permission denied, writing 0x80020000",
     "neon": "undefined instruction",
     "privileged": "undefined instruction",
+    "thumbee": "undefined instruction",
+    "debug-channel": "undefined instruction",
     "exit": "exit",
     "write-const": "permission denied, writing 0x0001",
 }

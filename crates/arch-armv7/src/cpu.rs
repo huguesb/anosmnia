@@ -63,6 +63,45 @@ pub fn wait_for_interrupt() {
     unsafe { asm!("dsb", "wfi", options(nostack, preserves_flags)) }
 }
 
+/// Close the registers that user mode could otherwise reach on this core. They
+/// are not saved with a process, so they would carry data from one to another
+/// and across restarts. Boot loaders may have opened them. Call it on each core.
+pub fn restrict_user_registers() {
+    // SAFETY: only takes away access to features that nothing here uses.
+    unsafe {
+        asm!(
+            "mcr p14, 6, {one}, c0, c0, 0",  // TEECR.XED: no ThumbEE registers
+            "mcr p14, 7, {zero}, c2, c0, 0", // JMCR: Jazelle off
+            "mcr p14, 7, {one}, c1, c0, 0",  // JOSCR.CD: no Jazelle registers
+            "mcr p15, 0, {zero}, c9, c14, 0", // PMUSERENR: no cycle counters
+            "isb",
+            one = in(reg) 1,
+            zero = in(reg) 0,
+            options(nostack, preserves_flags),
+        );
+    }
+    // On the Cortex-A9 the debug registers are undefined, also for user mode,
+    // while their power is off, and after that until DBGPRSR has been read.
+    let mut powered = 1;
+    if midr() >> 4 & 0xfff == 0xc09 {
+        // SAFETY: only clears the flag that power was lost.
+        unsafe { asm!("mrc p14, 0, {}, c1, c5, 4", "isb", out(reg) powered, options(nostack)) };
+    }
+    if powered & 1 != 0 {
+        // SAFETY: DBGDSCR.UDCCdis takes the debug channel away from user mode.
+        unsafe {
+            asm!(
+                "mrc p14, 0, {t}, c0, c2, 2",
+                "orr {t}, {t}, #1 << 12",
+                "mcr p14, 0, {t}, c0, c2, 2",
+                "isb",
+                t = out(reg) _,
+                options(nostack),
+            );
+        }
+    }
+}
+
 /// Move this core from the boot page table to the final ones, with no user
 /// mappings.
 ///

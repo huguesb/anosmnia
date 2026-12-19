@@ -84,4 +84,6 @@ pub const SERVICES: &[Service] = &[
     faulty("noise", 17, &[]),
     faulty("write-const", 18, &[]),
     faulty("call-spam", 19, &[]),
+    faulty("thumbee", 20, &[]),
+    faulty("debug-channel", 21, &[]),
 ];

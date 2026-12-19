@@ -99,6 +99,7 @@ extern "C" fn kmain(dtb: usize) {
 
         let spaces = mem::build();
         mem::activate();
+        cpu::restrict_user_registers();
         platform::init_caches();
         platform::GIC.init();
         platform::GIC.init_core();
@@ -138,6 +139,7 @@ extern "C" fn trap(frame: &mut Frame, kind: u32) {
 extern "C" fn kmain_secondary() -> ! {
     // SAFETY: the first core built the tables before starting this one.
     unsafe { mem::activate() };
+    cpu::restrict_user_registers();
     platform::GIC.init_core();
     net::run_second_core()
 }

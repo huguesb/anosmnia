@@ -91,6 +91,10 @@ fn main(env: Env) -> ! {
         19 => loop {
             abi::wait(0, 0);
         },
+        // SAFETY: none, as above. TEEHBR, a register that no process owns.
+        20 => unsafe { asm!("mcr p14, 6, {}, c1, c0, 0", in(reg) 1) },
+        // SAFETY: none, as above. The debug channel's status.
+        21 => unsafe { asm!("mrc p14, 0, {}, c0, c1, 0", out(reg) _) },
         n => panic!("unknown mode {n}"),
     }
     panic!("mode {} was not stopped", env.arg)
