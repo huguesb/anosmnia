@@ -24,6 +24,8 @@ pub mod mbus;
 pub mod mcu;
 pub mod mdio;
 mod mmio;
+#[cfg(test)]
+mod model;
 pub mod mvneta;
 pub mod phy;
 pub mod switch;

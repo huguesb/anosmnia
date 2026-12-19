@@ -16,15 +16,25 @@ impl Regs {
 
     #[inline(always)]
     pub(crate) fn read(self, offset: usize) -> u32 {
+        #[cfg(test)]
+        return crate::model::read(self.0 + offset);
+        #[cfg(not(test))]
         // SAFETY: `new` requires a mapped register block; offsets are the
         // drivers' constants, all multiples of four.
-        unsafe { ((self.0 + offset) as *const u32).read_volatile() }
+        unsafe {
+            ((self.0 + offset) as *const u32).read_volatile()
+        }
     }
 
     #[inline(always)]
     pub(crate) fn write(self, offset: usize, value: u32) {
+        #[cfg(test)]
+        return crate::model::write(self.0 + offset, value);
+        #[cfg(not(test))]
         // SAFETY: as for `read`.
-        unsafe { ((self.0 + offset) as *mut u32).write_volatile(value) }
+        unsafe {
+            ((self.0 + offset) as *mut u32).write_volatile(value)
+        }
     }
 
     pub(crate) fn modify(self, offset: usize, clear: u32, set: u32) {

@@ -757,3 +757,192 @@ impl<const N: usize> NetDev for Mvneta<N> {
         // clears it.
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::alloc::{Layout, alloc_zeroed};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    use super::*;
+    use crate::mbus::DramBank;
+    use crate::model::{Behaviour, Device, PHYS, frame, random, seed};
+    use hal::PoolMemory;
+
+    const BUFFERS: usize = 640;
+    const RESERVE: usize = 16;
+
+    /// The memory for DMA, in one piece as in the kernel.
+    #[repr(C)]
+    struct Memory {
+        rings: Rings,
+        pool: PoolMemory<BUFFERS>,
+    }
+
+    struct Bench {
+        device: &'static Device,
+        pool: &'static Pool<BUFFERS>,
+        port: Option<Mvneta<BUFFERS>>,
+    }
+
+    fn bench(behaviour: Behaviour) -> Bench {
+        // SAFETY: zeroes are valid for both, and the memory is never freed.
+        let (memory, all) = unsafe {
+            let memory = alloc_zeroed(Layout::new::<Memory>()).cast::<Memory>();
+            (memory, &*memory)
+        };
+        // SAFETY: as above.
+        let device = unsafe { Device::new(memory.cast(), size_of::<Memory>(), behaviour) };
+        // SAFETY: the only pool for this memory, filled once.
+        let pool: &'static Pool<BUFFERS> = unsafe {
+            let pool = Box::leak(Box::new(Pool::new(&all.pool)));
+            pool.fill();
+            pool
+        };
+        let banks = [Some(DramBank {
+            base: 0,
+            last: 0x3fff_ffff,
+            index: 0,
+        })];
+        let ranges = [(PHYS as u32, size_of::<Memory>() as u32)];
+        let windows = DmaWindows::new(&ranges, true, &banks).unwrap();
+        let offset = memory.addr() - PHYS;
+        let mac = [2, 0, 0, 0, 0, 1];
+        // SAFETY: the registers are those of the made-up device, and it reaches
+        // the memory at the addresses that `offset` leads to.
+        let mut port = unsafe {
+            Mvneta::new(Port::Wan, mac, &all.rings, pool, RESERVE, offset, &windows).unwrap()
+        };
+        port.set_link(Link {
+            up: true,
+            speed: Speed::M1000,
+            full_duplex: true,
+        });
+        Bench {
+            device,
+            pool,
+            port: Some(port),
+        }
+    }
+
+    fn send(b: &mut Bench, number: usize) -> bool {
+        let Some(mut buf) = b.pool.alloc(0) else {
+            return false;
+        };
+        let data = frame(number);
+        buf.set_len(data.len()).unwrap();
+        buf.copy_from_slice(&data);
+        b.port.as_mut().unwrap().transmit(buf).is_ok()
+    }
+
+    /// Both rings go round more than once while the device works at the same time.
+    #[test]
+    fn frames_pass_in_order_and_buffers_have_one_owner() {
+        const FRAMES: usize = if cfg!(miri) { 700 } else { 20_000 };
+        for s in 0..if cfg!(miri) { 1 } else { 8 } {
+            let mut b = bench(Behaviour::Correct);
+            let device = b.device;
+            let worker = std::thread::spawn(move || {
+                seed(s);
+                device.run();
+            });
+            seed(!s);
+            let (mut received, mut sent) = (0, 0);
+            let mut held = Vec::new();
+            loop {
+                let lost = b.port.as_ref().unwrap().stats.sw_no_buffer as usize;
+                if received + lost >= FRAMES && device.sent.load(Relaxed) == FRAMES {
+                    break;
+                }
+                assert!(!worker.is_finished(), "the device found a mistake");
+                for _ in 0..random() % 64 {
+                    if sent < FRAMES && send(&mut b, sent) {
+                        sent += 1;
+                    }
+                }
+                let port = b.port.as_mut().unwrap();
+                port.flush();
+                port.receive(random() as usize % 80, |buf| {
+                    let number = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+                    assert!(number >= received && buf[..] == frame(number)[..]);
+                    received += 1;
+                    held.push(buf);
+                });
+                // Others keep some for a while.
+                held.truncate(random() as usize % 40);
+                std::thread::yield_now();
+            }
+            // The controller may still store frames when the driver goes away.
+            b.port = None;
+            held.clear();
+            assert_eq!(b.pool.available(), BUFFERS);
+            for mut buf in std::iter::from_fn(|| b.pool.alloc(0)).collect::<Vec<_>>() {
+                buf.set_len(buf.capacity()).unwrap();
+                buf.fill(0);
+            }
+            device.end.store(true, Relaxed);
+            worker.join().unwrap();
+        }
+    }
+
+    /// The controller waits for each descriptor, and uses it at once.
+    #[test]
+    fn a_full_ring_is_emptied_in_small_steps() {
+        let mut b = bench(Behaviour::Correct);
+        let device = b.device;
+        let worker = std::thread::spawn(move || device.run());
+        let mut received = 0;
+        for step in 1..30 {
+            while !device.is_full() {
+                assert!(!worker.is_finished(), "the device found a mistake");
+                std::thread::yield_now();
+            }
+            b.port.as_mut().unwrap().receive(step % 3 + 1, |buf| {
+                assert_eq!(buf[..], frame(received)[..]);
+                received += 1;
+            });
+        }
+        assert!(received > 0);
+        b.port = None;
+        assert_eq!(b.pool.available(), BUFFERS);
+        device.end.store(true, Relaxed);
+        worker.join().unwrap();
+    }
+
+    /// Whatever the controller reports, the driver stays within its own memory.
+    #[test]
+    fn a_broken_controller_confuses_only_itself() {
+        for s in 0..if cfg!(miri) { 2 } else { 200 } {
+            seed(s);
+            let stuck = s % 2 == 1;
+            let mut b = bench(if stuck {
+                Behaviour::Stuck
+            } else {
+                Behaviour::Broken
+            });
+            for i in 0..if cfg!(miri) { 60 } else { 300 } {
+                let index = random() as usize % RX_RING;
+                let port = b.port.as_mut().unwrap();
+                // SAFETY: inside the ring, and nothing else uses it now.
+                unsafe {
+                    let desc = port.rx.cast::<RxDesc>().add(index).as_ptr();
+                    (*desc).status = random();
+                    (*desc).size = random();
+                    (*desc).buffer = random();
+                }
+                port.receive(random() as usize % 80, |buf| {
+                    assert!((14..=RX_ROOM).contains(&buf.len()));
+                    std::hint::black_box(buf.to_vec());
+                });
+                send(&mut b, i);
+                let port = b.port.as_mut().unwrap();
+                port.flush();
+                assert!(port.transmit_room() < TX_RING);
+            }
+            let ring = b.port.as_ref().unwrap();
+            let lost = if stuck { RX_RING + ring.tx_pending } else { 0 };
+            b.port = None;
+            // Nobody gets a buffer that the controller may still write to.
+            assert_eq!(b.pool.available(), BUFFERS - lost);
+        }
+    }
+}
