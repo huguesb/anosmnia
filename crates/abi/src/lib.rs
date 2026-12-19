@@ -61,7 +61,15 @@
 //! It is stopped, the reason is logged, and it is started again from scratch
 //! with all its memory reset and its incoming queues emptied. The delay starts
 //! at 100 ms, doubles up to 30 s, and starts over after a minute without
-//! failure. State that must survive has to be stored elsewhere. Failures are:
+//! failure. State that must survive has to be stored elsewhere.
+//!
+//! Messages it had already sent are still delivered: `Ok` from [`send`] keeps
+//! its meaning, and dropping them would not protect a receiver, which may have
+//! read them just before. Receivers are not told about the restart. So treat
+//! each message as untrusted, and make it complete in itself; where a series
+//! belongs together, have the sender mark its start.
+//!
+//! Failures are:
 //!
 //! - a panic, or returning a message through [`exit`];
 //! - a memory fault or undefined instruction. Floating point and NEON are not

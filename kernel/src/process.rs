@@ -410,7 +410,8 @@ impl Kernel {
                 State::Starting(done) => {
                     cleared = true;
                     if done == 0 {
-                        // What was sent to its previous life is lost.
+                        // What was sent to its previous life is lost. What that
+                        // life sent stays: it belongs to the receivers.
                         for port in p.service.ports {
                             if let Port::Recv(q) = port {
                                 self.queues[*q].clear();

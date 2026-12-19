@@ -62,6 +62,7 @@ Owner requirement: trouble in one service must not take down another. A panic, a
 - A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` sees WireGuard keys, apart from the session keys it hands to the kernel.
 - The kernel restarts a failed process with increasing delays and never gives up. A process that keeps failing does **not** reset the router.
 - Services must rebuild their state from storage or the kernel after a restart.
+- Messages to a failed process are lost. Messages it sent before are still delivered, so receivers treat every message as untrusted and complete in itself.
 
 ### 2.4 Memory protection
 
