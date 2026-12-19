@@ -1,0 +1,19 @@
+[package]
+name = "bringup"
+version.workspace = true
+edition.workspace = true
+description = "Standalone hardware test for the Turris Omnia network drivers"
+
+[dependencies]
+arch-armv7 = { path = "../crates/arch-armv7" }
+fdt = { path = "../crates/fdt" }
+hal = { path = "../crates/hal" }
+plat-omnia = { path = "../crates/plat-omnia" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "bringup"
+test = false
+bench = false

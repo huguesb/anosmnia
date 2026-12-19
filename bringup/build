@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# Build the driver test: bringup/build
+# Produces target/bringup.{elf,bin}; start it with tools/hwboot.
+set -euo pipefail
+cd "$(dirname "$(readlink -f "$0")")/.."
+cargo build --release -p bringup --target armv7a-none-eabi
+cp target/armv7a-none-eabi/release/bringup target/bringup.elf
+host=$(rustc -vV | sed -n 's/^host: //p')
+"$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy" -O binary target/bringup.elf target/bringup.bin
+stat -c '%n %s bytes' target/bringup.bin

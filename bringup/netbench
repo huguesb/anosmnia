@@ -1,0 +1,212 @@
+#!/usr/bin/env python3
+"""Network tests of bringup on router b, from this host.
+
+  sudo tools/lab/lab hw run --root --timeout 600 -- bringup/netbench TEST...
+
+The router must be running bringup, past its cache mode question. The host is
+10.77.0.1; a second host, 10.77.1.1, lives in a namespace of its own, so that
+traffic between the two must be routed by the board.
+
+  ping               ARP and ICMP echo, small and full size
+  rx:SIZE:SECONDS    UDP from host to router, counted by the router (SIZE is the
+                     payload; add :check to compare every byte there)
+  tx:SIZE:COUNT      UDP from router to host, every byte compared here
+  tcp:SECONDS        iperf3 between the two hosts, routed, each way in turn
+  both:SECONDS       the same in both directions at once
+  file:MIB           random data between the two hosts, compared by SHA-256
+  con:COMMAND        any console command of bringup (spaces as +)
+"""
+
+import hashlib
+import json
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+DEV = "enp197s0f0u2u2"
+PEER_NS = "omdrv-peer"
+ROUTER, PEER = "10.77.0.2", "10.77.1.1"
+USER = os.environ.get("SUDO_USER", "")
+LOG = os.path.expanduser(f"~{USER}/.local/state/omnia/console/b.log")
+UDP_SEGMENT, UDP_GRO = 103, 104
+
+
+def sh(*args, check=True, **kw):
+    return subprocess.run([str(a) for a in args], check=check, text=True, capture_output=True, **kw).stdout
+
+
+def console(command, timeout=300):
+    at = os.path.getsize(LOG)
+    for keys in (["-l", command], ["Enter"]):
+        sh("runuser", "-u", USER, "--", "tmux", "send-keys", "-t", "=omnia:b", *keys)
+    end = time.monotonic() + timeout
+    while time.monotonic() < end:
+        with open(LOG, "rb") as log:
+            log.seek(at)
+            text = log.read().decode("latin1").replace("\r", "")
+        if "PANIC" in text or "EXCEPTION" in text:
+            time.sleep(0.5)
+            sys.exit(f"the router stopped:\n{text}")
+        if f"\nok {command.split()[0]}\n" in text:
+            return text.split("\n", 1)[1].rsplit("\nok ", 1)[0]
+        time.sleep(0.02)
+    sys.exit(f"no answer to '{command}' on the console")
+
+
+def payload(seq, size):
+    base = seq % 251 * 0x01010101
+    words = (size - 4 + 3) // 4
+    body = struct.pack(f"<{words}I", *(base ^ (i * 0x9E3779B1 & 0xFFFFFFFF) for i in range(words)))
+    return struct.pack("<I", seq) + body[: size - 4]
+
+
+def ping():
+    print(sh("arping", "-c", 3, "-I", DEV, ROUTER, check=False).strip())
+    for size, count in ((56, 1000), (1472, 1000)):
+        out = sh("ping", "-q", "-i", "0.002", "-c", count, "-s", size, "-M", "do", ROUTER, check=False)
+        print(f"ping {size}: " + " | ".join(out.strip().splitlines()[-2:]))
+
+
+def rx(size, seconds, check=False):
+    size, seconds = int(size), float(seconds)
+    console("sink")
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
+    sock.setsockopt(socket.IPPROTO_UDP, UDP_SEGMENT, size)
+    sock.connect((ROUTER, 10 if check else 9))
+    group = max(1, min(64, 16000 // (size + 42)))
+    bodies = [payload(s, size)[4:] for s in range(251)] if check else [bytes(size - 4)] * 251
+    counter = f"/sys/class/net/{DEV}/statistics/tx_packets"
+    before = int(open(counter).read())
+    seq, end = 0, time.monotonic() + seconds
+    while time.monotonic() < end:
+        data = b"".join(struct.pack("<I", s) + bodies[s % 251] for s in range(seq, seq + group))
+        sock.send(data)
+        seq += group
+    time.sleep(0.5)
+    print(f"rx {size}{' checked' if check else ''}: sent={seq} "
+          f"left the host={int(open(counter).read()) - before} " + console("sink").strip())
+
+
+def tx(size, count):
+    size, count = int(size), int(count)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUFFORCE if hasattr(socket, "SO_RCVBUFFORCE") else 33, 64 << 20)
+    sock.setsockopt(socket.IPPROTO_UDP, UDP_GRO, 1)
+    sock.bind(("10.77.0.1", 9000))
+    bodies = [payload(s, size)[4:] for s in range(251)]
+    before = int(open(f"/sys/class/net/{DEV}/statistics/rx_packets").read())
+    child = os.fork()
+    if child == 0:
+        print(f"tx {size}: " + console(f"tx {size} {count} 1").strip().replace("\n", " | "), flush=True)
+        os._exit(0)
+    sock.settimeout(1.5)
+    got = bad = missing = expected = 0
+    sock.settimeout(5)
+    try:
+        while True:
+            data = sock.recv(65536)
+            sock.settimeout(1.5)
+            for at in range(0, len(data), size):
+                seq = int.from_bytes(data[at : at + 4], "little")
+                bad += data[at + 4 : at + size] != bodies[seq % 251]
+                missing += seq - expected
+                expected = seq + 1
+                got += 1
+    except TimeoutError:
+        pass
+    os.waitpid(child, 0)
+    after = int(open(f"/sys/class/net/{DEV}/statistics/rx_packets").read())
+    print(f"tx {size}: host interface got {after - before}, socket got {got}, bad={bad}, missing={missing}")
+
+
+def iperf(seconds, *extra):
+    server = subprocess.Popen(["ip", "netns", "exec", PEER_NS, "iperf3", "-s", "-1"], stdout=subprocess.DEVNULL)
+    time.sleep(0.5)
+    out = json.loads(sh("iperf3", "-J", "-c", PEER, "-t", seconds, *extra, check=False))
+    server.terminate()
+    server.wait()
+    if "error" in out:
+        return print("iperf3:", out["error"])
+    end = out["end"]
+    parts = [f"{k}={end[k]['bits_per_second'] / 1e6:.0f}Mbps" for k in end if k.startswith("sum_received")]
+    parts += [f"retransmits={end[k].get('retransmits')}" for k in end if k.startswith("sum_sent") and "retransmits" in end[k]]
+    print(f"iperf3 {' '.join(extra)}: " + " ".join(parts))
+
+
+def tcp(seconds):
+    iperf(seconds)
+    iperf(seconds, "-R")
+
+
+def both(seconds):
+    iperf(seconds, "--bidir")
+
+
+def file(mib):
+    mib = int(mib)
+    code = (
+        "import socket,hashlib,sys\n"
+        "s=socket.create_server(('0.0.0.0',7000));c,_=s.accept();h=hashlib.sha256();n=0\n"
+        "while d:=c.recv(1<<20):h.update(d);n+=len(d)\n"
+        "print(n,h.hexdigest())"
+    )
+    server = subprocess.Popen(["ip", "netns", "exec", PEER_NS, "python3", "-c", code], stdout=subprocess.PIPE, text=True)
+    time.sleep(0.5)
+    digest, start = hashlib.sha256(), time.monotonic()
+    with socket.create_connection((PEER, 7000), timeout=10) as sock:
+        for _ in range(mib):
+            block = os.urandom(1 << 20)
+            digest.update(block)
+            sock.sendall(block)
+    got = server.communicate(timeout=60)[0].split()
+    same = got == [str(mib << 20), digest.hexdigest()]
+    rate = (mib << 23) / (time.monotonic() - start) / 1e6
+    print(f"file {mib} MiB: {'identical' if same else 'DAMAGED: ' + str(got)} at {rate:.0f} Mbps")
+
+
+def setup():
+    sh("ip", "netns", "del", PEER_NS, check=False)
+    sh("ip", "netns", "add", PEER_NS)
+    sh("ip", "link", "add", "omdrv0", "link", DEV, "type", "macvlan", "mode", "private")
+    sh("ip", "link", "set", "omdrv0", "netns", PEER_NS)
+    for args in (
+        ["addr", "add", f"{PEER}/24", "dev", "omdrv0"],
+        ["link", "set", "omdrv0", "up"],
+        ["link", "set", "lo", "up"],
+        ["route", "add", "default", "via", "10.77.1.2"],
+    ):
+        sh("ip", "-n", PEER_NS, *args)
+    sh("ip", "route", "replace", "10.77.1.0/24", "via", ROUTER)
+    # The router learns both hosts from their ARP requests.
+    for _ in range(100):
+        if sh("ping", "-c", 1, "-W", 1, ROUTER, check=False).find(" 0% packet loss") >= 0:
+            break
+    sh("ip", "netns", "exec", PEER_NS, "ping", "-c", 1, "-W", 1, "10.77.1.2", check=False)
+
+
+if __name__ == "__main__":
+    if len(sys.argv) < 2:
+        sys.exit(__doc__)
+    if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
+        sys.exit("run this through tools/lab/lab hw run --root")
+    tests = {f.__name__: f for f in (ping, rx, tx, tcp, both, file)}
+    setup()
+    try:
+        for test in sys.argv[1:]:
+            name, *args = test.split(":")
+            if name == "con":
+                print(console(args[0].replace("+", " ")).strip())
+            else:
+                if name in ("rx", "tcp", "both"):
+                    console("load")
+                tests[name](*args)
+                if name in ("rx", "tcp", "both"):
+                    print("   " + console("load").strip())
+            sys.stdout.flush()
+    finally:
+        sh("ip", "netns", "del", PEER_NS, check=False)
