@@ -76,9 +76,11 @@ def main():
         times.append(login(router, context))
         time.sleep(PAUSE)
     first, second = ([t - wire for t in one] for one in zip(*times))
-    show = lambda all: f"{statistics.median(all):.1f} ms, {max(all):.1f} at most"
+    # TCP sends again after 200 ms.
+    late = [f"{n + 1}: {a:.0f} + {b:.0f}" for n, (a, b) in enumerate(zip(first, second)) if a + b > 150]
+    show = lambda all: f"{statistics.median(all):.1f} ms, {max((t for t in all if t < 150), default=0):.1f} at most"
     print(f"a stranger's first message: {show(first)}; the rest of a login: {show(second)}; "
-          f"without {wire:.2f} ms for the way")
+          f"without {wire:.2f} ms for the way; {len(late)} of {COUNT} had to send again {', '.join(late)}")
 
 
 if __name__ == "__main__":

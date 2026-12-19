@@ -10,8 +10,9 @@ If a LAN port is on the same network, there is a real LAN host too. Then WAN,
 LAN and this machine's one adapter share a wire, which limits those results.
 
 --admin tries the admin service from the LAN instead of measuring: a good config,
-one that locks the administrator out, and a restart. It also times logins. The image has no code to
-write to the eMMC, so the router must run the good one but refuse to keep it.
+one that locks the administrator out, and a restart. It also times logins, alone and
+while a host in the LAN attacks. The image has no code to write to the eMMC, so the
+router must run the good one but refuse to keep it.
 """
 import argparse
 import contextlib
@@ -34,8 +35,8 @@ OUT = f"{ROOT}/target/measure-router"
 DEV = "enp197s0f0u2u2"
 FAR = "203.0.113.80"
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
-# The namespaces: someone on the internet, the other site, and the LAN.
-HOSTS = HOST, SITE, LAN = "mr-host", "mr-site", "mr-lan"
+# The namespaces: someone on the internet, the other site, two hosts in the LAN, the hub.
+HOSTS = HOST, SITE, LAN, PC, HUB = "mr-host", "mr-site", "mr-lan", "mr-pc", "mr-hub"
 
 
 def tool_module(name):
@@ -133,13 +134,55 @@ def console_of(router):
     return f"{STATE}/omnia/console/{router}.log"
 
 
-def omniactl(*args):
-    """From the host on the LAN. That it is the right router is proven by its key."""
+def omniactl(*args, ns=LAN, to="10.1.0.1", wait=60):
+    """That it is the right router is proven by its key."""
     with open(f"{OUT}/identity.key") as f:
         router = identity.pin(f.read())
-    done = sh("sudo", "ip", "netns", "exec", LAN, "timeout", 60, test.OMNIACTL, "--router", "10.1.0.1",
+    done = sh("sudo", "ip", "netns", "exec", ns, "timeout", wait, test.OMNIACTL, "--router", to,
               "--router-key", router, "--key", f"{OUT}/laptop", *args)
     return done.returncode == 0, done.stdout + done.stderr
+
+
+def attack(router):
+    """A LAN host without a key does what it can, as in tools/test-router."""
+    host(PC, "10.1.0.21/24")
+    host(HUB, "10.77.0.4/24")
+    wireguard(HUB, "wg0", 51820, "hub", "a", f"{router}:51900", "10.99.0.2/32", "10.99.0.1/24", 1420)
+    root("ping", "-c1", "-w30", "10.99.0.2", ns=HUB)
+    for n in range(200, 220):
+        root("ip", "addr", "add", f"10.1.0.{n}/32", "dev", "eth0", ns=LAN)
+    folder = f"{OUT}/curl-laptop"
+    for ns, to, how in ((HUB, "10.99.0.2", ""), (PC, "10.1.0.1", ""), (HUB, "10.99.0.2", "flood"), (HUB, "10.99.0.2", "connections"),
+                        (PC, "10.1.0.1", "connections"), (PC, "10.1.0.1", "invented"), (PC, "10.1.0.1", "flood")):
+        time.sleep(6)  # the limits are for everyone in the LAN together
+        session = subprocess.Popen(["sudo", "ip", "netns", "exec", ns, sys.executable, "-c", test.SESSION, f"{folder}/omnia.crt", f"{folder}/omnia.key", to],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        test.check(session.stdout.readline() == "in\n", f"{ns}: an administrator is logged in")
+        stop = f"{OUT}/attack-ends"
+        if os.path.exists(stop):
+            os.unlink(stop)
+        attacker = how and subprocess.Popen(["sudo", "ip", "netns", "exec", LAN, "timeout", "90", sys.executable, "-c", test.ATTACK, "10.1.0.1", how, stop],
+                                            stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+        time.sleep(3)
+        count = lambda: int(root("cat", "/sys/class/net/eth0/statistics/tx_packets", ns=LAN))
+        packets, began, times = count(), time.monotonic(), []
+        for _ in range(10):
+            start = time.monotonic()
+            if omniactl("status", ns=ns, to=to, wait=5)[0]:
+                times.append(time.monotonic() - start)
+            time.sleep(0.3)
+        packets = (count() - packets) / (time.monotonic() - began)
+        slowest, _ = session.communicate("go\n")
+        if attacker:
+            test.check(attacker.poll() is None, "the attack goes on")
+            open(stop, "w").close()
+            attacker.wait()
+        print(f"{ns}, attack: {how or 'none'}, {packets:.0f} packets/s: gets in {len(times)} of 10 times, {max(times, default=0):.2f} s at most; "
+              f"who was in {f'waits {slowest.strip()} ms at most' if session.returncode == 0 else 'LOST the connection'}", flush=True)
+        # Nothing helps the LAN against as many packets as it can carry.
+        test.check(len(times) >= 9 and session.returncode == 0 or ns == PC and how == "flood", "which is good enough")
+    for n in range(200, 220):
+        root("ip", "addr", "del", f"10.1.0.{n}/32", "dev", "eth0", ns=LAN)
 
 
 def administration(name, router):
@@ -159,6 +202,7 @@ def administration(name, router):
         folder = f"{OUT}/curl-{ssh_key}"
         print(f"{kind}: " + root(sys.executable, "-B", f"{ROOT}/tools/handshake.py", "10.1.0.1",
                                 f"{folder}/omnia.crt", f"{folder}/omnia.key", ns=LAN).strip(), flush=True)
+    attack(router)
     for to in (router, "10.1.0.1", "10.99.0.2"):
         if to != router:
             root("ip", "route", "replace", to, "via", router, ns=HOST)
@@ -296,7 +340,7 @@ def main():
     return subprocess.run([
         f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
         "--wait", "handled by core", "--",
-        f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "400", "--",
+        f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "600", "--",
         sys.executable, "-B", os.path.abspath(__file__), args.router,
         "--seconds", str(args.seconds), "--inside", str(since), *["--admin"] * args.admin]).returncode
 
