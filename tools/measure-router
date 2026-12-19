@@ -82,6 +82,13 @@ def show(what, ns, to, seconds):
         print(f"{what}, {direction}: {speed:.0f} Mbit/s, {lost} retransmits", flush=True)
 
 
+def show_both(what, ns, to, seconds):
+    """Traffic both ways at once, which takes more of the router than of the wire."""
+    end = json.loads(root("iperf3", "-J", "-t", seconds, "-c", to, "--bidir", ns=ns))["end"]
+    speeds = [end[k]["bits_per_second"] / 1e6 for k in ("sum_received", "sum_received_bidir_reverse")]
+    print(f"{what}, both at once: {speeds[0]:.0f} + {speeds[1]:.0f} Mbit/s", flush=True)
+
+
 def inside(seconds):
     """Runs in the namespace that has the interface."""
     names = ("mr-host", "mr-site", "mr-lan")
@@ -110,6 +117,8 @@ def inside(seconds):
         print(root("ping", "-c20", "-i0.05", "-q", "10.1.0.1", ns="mr-site").splitlines()[-1], "in the tunnel")
         show("NAT", "mr-host", FAR, seconds)
         show("WireGuard and NAT", "mr-site", FAR, seconds)
+        show_both("NAT", "mr-host", FAR, seconds)
+        show_both("WireGuard and NAT", "mr-site", FAR, seconds)
         host("mr-lan", "10.1.0.20/24")
         if sh("sudo", "ip", "netns", "exec", "mr-lan", "ping", "-c1", "-W2", "10.1.0.1").returncode:
             print("no LAN port on this network")
