@@ -151,13 +151,16 @@ def run(cuts, off=None, on=None, state="on", during=None, **options):
         write = lambda s: f"echo {s} > {path}"
         off, on = (c.format(path=path, off=write("off"), on=write("on"), folder=folder) for c in (off or "{off}", on or "{on}"))
         test, ended, text = Test(folder, off, on, **options), None, io.StringIO()
+        interrupter = during and threading.Thread(target=during, args=(test,), daemon=True)
         if during:
-            threading.Thread(target=during, args=(test,), daemon=True).start()
+            interrupter.start()
         with contextlib.redirect_stdout(text):
             try:
                 test.run(cuts)
             except (Failed, plug.PlugFailed, SystemExit) as e:
                 ended = e
+        if during:
+            interrupter.join()  # or its last signals would hit the next test
         for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
             signal.signal(s, signal.default_int_handler if s == signal.SIGINT else signal.SIG_DFL)
         with open(path) as f:
