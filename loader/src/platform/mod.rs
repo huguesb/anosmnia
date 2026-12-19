@@ -24,15 +24,25 @@ pub const SYSTEM_SIZE: usize = layout::SLOT_SIZE;
 /// system: "RESC", and the same with all bits inverted.
 pub const RESCUE: [u32; 2] = [0x4353_4552, !0x4353_4552];
 
-/// For test programs that are done. tools/hwboot types "reboot"; otherwise the
-/// watchdog ends this.
-pub fn wait_for_reboot() -> ! {
-    let mut last = [0; 6];
-    while last != *b"reboot" {
+/// What was typed on the console last.
+#[derive(Default)]
+pub struct Typed([u8; 6]);
+
+impl Typed {
+    /// Whether it is "reboot", which tools/hwboot types.
+    pub fn reboot(&mut self) -> bool {
         if let Some(b) = getc() {
-            last.rotate_left(1);
-            last[5] = b;
+            self.0.rotate_left(1);
+            self.0[5] = b;
         }
+        self.0 == *b"reboot"
     }
+}
+
+/// For test programs that are done. Without anybody at the console, the watchdog
+/// ends this.
+pub fn wait_for_reboot() -> ! {
+    let mut typed = Typed::default();
+    while !typed.reboot() {}
     reset()
 }

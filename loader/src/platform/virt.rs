@@ -16,6 +16,8 @@ pub const NAME: &str = "virt";
 pub const SYSTEM: usize = 0x4001_0000;
 /// Memory for the message to a boot script. There is none here; tests look at it.
 pub const MESSAGE: usize = 0x43f0_0000;
+/// The test system finds updates on a second disk.
+pub const SPARE: Option<u32> = None;
 /// Whether this build contains code to write to the disk.
 pub const CAN_WRITE: bool = cfg!(feature = "write");
 

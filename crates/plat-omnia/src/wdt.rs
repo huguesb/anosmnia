@@ -16,6 +16,14 @@ pub fn feed(seconds: u32) {
     TIMERS.write(COUNTER, seconds.min(u32::MAX / HZ) * HZ);
 }
 
+/// Let the watchdog reset the board after this time.
+pub fn feed_us(us: u32) {
+    TIMERS.write(
+        COUNTER,
+        us.min(u32::MAX / (HZ / 1_000_000)) * (HZ / 1_000_000),
+    );
+}
+
 /// Reset the board now.
 pub fn reset() -> ! {
     SYSTEM.modify(RSTOUT_MASK, 0, 1);

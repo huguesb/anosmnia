@@ -11,6 +11,8 @@ pub const SYSTEM: usize = 0x0100_0000;
 /// Memory for the message to the boot script, which U-Boot and the programs it
 /// starts leave alone.
 pub const MESSAGE: usize = 0x0010_0000;
+/// Space on the disk outside all partitions, where the test system finds updates.
+pub const SPARE: Option<u32> = Some(4_400_000);
 /// Whether this build contains code to write to the disk.
 pub const CAN_WRITE: bool = cfg!(feature = "write");
 
