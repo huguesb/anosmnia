@@ -1,0 +1,270 @@
+//! A small TCP for the router's own services: a few connections that carry short
+//! messages. It has no I/O: the caller passes in packets and the time, and
+//! sends what comes out.
+//!
+//! It keeps to what RFC 9293 requires, and leaves out what only matters for
+//! speed. Segments that arrive out of order are dropped, to be sent again.
+//! Little is under way at a time, which takes the place of congestion control.
+//! There is no TIME-WAIT state: ports are not used again soon, and whoever
+//! repeats the end of a finished connection gets a reset, which ends it too.
+#![cfg_attr(not(test), no_std)]
+#![forbid(unsafe_code)]
+#![cfg_attr(
+    not(test),
+    deny(
+        clippy::arithmetic_side_effects,
+        clippy::expect_used,
+        clippy::indexing_slicing,
+        clippy::panic,
+        clippy::unwrap_used
+    )
+)]
+
+mod socket;
+
+use core::net::{Ipv4Addr, SocketAddrV4};
+pub use socket::MSS;
+use socket::Socket;
+use wire::checksum::transport;
+use wire::ipv4::{HEADER_LEN, Ipv4};
+use wire::proto;
+use wire::tcp::{Tcp, flags, make_reset};
+
+/// Room for the longest packet that is sent.
+pub const MAX_PACKET: usize = HEADER_LEN + wire::tcp::HEADER_LEN + MSS;
+
+/// What the connections need from their surroundings.
+pub trait Io {
+    /// Send an IPv4 packet. It may get lost.
+    fn send(&mut self, packet: &[u8]);
+    /// An unpredictable number.
+    fn random(&mut self) -> u32;
+}
+
+/// A connection. Numbers are not used again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Id(u32);
+
+/// Up to `N` connections with buffers of `RX` and `TX` bytes each. It is
+/// large. One address can have half of the connections at most.
+pub struct Stack<const N: usize, const RX: usize, const TX: usize> {
+    sockets: [Option<Socket<RX, TX>>; N],
+    last_id: u32,
+}
+
+impl<const N: usize, const RX: usize, const TX: usize> Default for Stack<N, RX, TX> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
+    pub const fn new() -> Self {
+        Self {
+            sockets: [const { None }; N],
+            last_id: 0,
+        }
+    }
+
+    fn get(&self, id: Id) -> Option<&Socket<RX, TX>> {
+        self.sockets.iter().flatten().find(|s| s.id == id.0)
+    }
+
+    fn get_mut(&mut self, id: Id) -> Option<&mut Socket<RX, TX>> {
+        self.sockets.iter_mut().flatten().find(|s| s.id == id.0)
+    }
+
+    /// The connection in a place from 0 to `N`, if there is one that is
+    /// established. It stays there until it is over.
+    pub fn at(&self, place: usize) -> Option<Id> {
+        let socket = self.sockets.get(place)?.as_ref()?;
+        socket.is_open().then_some(Id(socket.id))
+    }
+
+    /// Whether a connection still exists.
+    pub fn exists(&self, id: Id) -> bool {
+        self.get(id).is_some()
+    }
+
+    /// The other end.
+    pub fn remote(&self, id: Id) -> Option<SocketAddrV4> {
+        self.get(id).map(|s| s.remote)
+    }
+
+    /// Our end. The address is 0.0.0.0 while an outgoing connection has not
+    /// been answered.
+    pub fn local(&self, id: Id) -> Option<SocketAddrV4> {
+        self.get(id).map(|s| s.local)
+    }
+
+    /// What `receive` was given when it accepted this connection.
+    pub fn tag(&self, id: Id) -> Option<u8> {
+        self.get(id).map(|s| s.tag)
+    }
+
+    /// When something last arrived.
+    pub fn last_receive_ms(&self, id: Id) -> Option<u64> {
+        self.get(id).map(|s| s.last_receive_ms)
+    }
+
+    /// Bytes received and not consumed yet.
+    pub fn received(&self, id: Id) -> &[u8] {
+        self.get(id).map_or(&[], Socket::received)
+    }
+
+    /// Done with this many bytes.
+    pub fn consume(&mut self, id: Id, count: usize, io: &mut impl Io) {
+        if let Some(s) = self.get_mut(id) {
+            s.consume(count, io);
+        }
+    }
+
+    /// Whether the other side will not send any more.
+    pub fn is_finished(&self, id: Id) -> bool {
+        self.get(id).is_none_or(Socket::is_finished)
+    }
+
+    /// How many bytes `send` takes now.
+    pub fn room(&self, id: Id) -> usize {
+        self.get(id).map_or(0, Socket::room)
+    }
+
+    /// Sends all of the data, or nothing and returns false if there is not
+    /// enough room.
+    pub fn send(&mut self, id: Id, now_ms: u64, data: &[u8], io: &mut impl Io) -> bool {
+        self.get_mut(id).is_some_and(|s| s.send(now_ms, data, io))
+    }
+
+    /// Ends a connection once everything is sent.
+    pub fn close(&mut self, id: Id, now_ms: u64, io: &mut impl Io) {
+        if let Some(s) = self.get_mut(id) {
+            s.close(now_ms, io);
+        }
+    }
+
+    /// Ends a connection at once.
+    pub fn abort(&mut self, id: Id, io: &mut impl Io) {
+        for slot in &mut self.sockets {
+            if let Some(s) = slot.take_if(|s| s.id == id.0) {
+                s.reset(io);
+            }
+        }
+    }
+
+    /// Connects to a server. The local address is left to the caller's router:
+    /// packets have the source 0.0.0.0. `None` if there is no room.
+    pub fn connect(
+        &mut self,
+        now_ms: u64,
+        port: u16,
+        remote: SocketAddrV4,
+        io: &mut impl Io,
+    ) -> Option<Id> {
+        let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
+        let id = self.next_id()?;
+        let slot = self.sockets.iter_mut().find(|s| s.is_none())?;
+        let mut socket = Socket::connect(id, now_ms, local, remote, io.random());
+        socket.transmit(now_ms, io);
+        *slot = Some(socket);
+        Some(Id(id))
+    }
+
+    fn next_id(&mut self) -> Option<u32> {
+        self.last_id = self.last_id.checked_add(1)?;
+        Some(self.last_id)
+    }
+
+    /// Handles an IPv4 packet with a TCP segment. New connections are accepted
+    /// if there is a tag for them, else they are refused.
+    pub fn receive(&mut self, now_ms: u64, packet: &[u8], accept: Option<u8>, io: &mut impl Io) {
+        let Some(ip) = Ipv4::parse(packet).filter(|ip| !ip.is_fragment()) else {
+            return;
+        };
+        let Some(tcp) = Tcp::parse(ip.payload()) else {
+            return;
+        };
+        if ip.proto() != proto::TCP || transport(ip.src(), ip.dst(), proto::TCP, ip.payload()) != 0
+        {
+            return;
+        }
+        let local = SocketAddrV4::new(ip.dst(), tcp.dst_port());
+        let remote = SocketAddrV4::new(ip.src(), tcp.src_port());
+        let ours = |s: &&mut Option<Socket<RX, TX>>| {
+            s.as_ref().is_some_and(|s| {
+                s.remote == remote
+                    && s.local.port() == local.port()
+                    && (s.local.ip() == local.ip() || s.local.ip().is_unspecified())
+            })
+        };
+        if let Some(slot) = self.sockets.iter_mut().find(ours) {
+            if let Some(s) = slot
+                && s.receive(now_ms, *local.ip(), &tcp, io)
+            {
+                *slot = None;
+            }
+            return;
+        }
+        let new = tcp.flags() & (flags::SYN | flags::ACK | flags::RST) == flags::SYN;
+        if let Some(tag) = accept.filter(|_| new)
+            && let Some(place) = self.place_for(*remote.ip())
+            && let Some(id) = self.next_id()
+            && let Some(slot) = self.sockets.get_mut(place)
+        {
+            let mut socket = Socket::accept(id, now_ms, local, remote, &tcp, io.random());
+            socket.tag = tag;
+            socket.transmit(now_ms, io);
+            *slot = Some(socket);
+            return;
+        }
+        refuse(packet, io);
+    }
+
+    /// A place for a new connection. Those that are not established make room.
+    fn place_for(&self, remote: Ipv4Addr) -> Option<usize> {
+        let sockets = self.sockets.iter().flatten();
+        let same = sockets.filter(|s| *s.remote.ip() == remote && s.is_open());
+        if same.count() >= N.div_ceil(2) {
+            return None;
+        }
+        self.sockets.iter().position(Option::is_none).or_else(|| {
+            let half_open = self
+                .sockets
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| Some((i, s.as_ref().filter(|s| s.is_half_open())?.id)));
+            half_open.min_by_key(|(_, id)| *id).map(|(i, _)| i)
+        })
+    }
+
+    /// When `poll` has something to do.
+    pub fn deadline(&self) -> Option<u64> {
+        self.sockets
+            .iter()
+            .flatten()
+            .filter_map(Socket::deadline)
+            .min()
+    }
+
+    /// Repeats what was not acknowledged, and gives up connections that do not
+    /// answer.
+    pub fn poll(&mut self, now_ms: u64, io: &mut impl Io) {
+        for slot in &mut self.sockets {
+            if let Some(s) = slot
+                && s.deadline().is_some_and(|at| at <= now_ms)
+                && s.timer(now_ms, io)
+            {
+                *slot = None;
+            }
+        }
+    }
+}
+
+fn refuse(packet: &[u8], io: &mut impl Io) {
+    let mut buf = [0; 1500];
+    if let Some(start) = buf.get_mut(..packet.len()) {
+        start.copy_from_slice(packet);
+        if let Some(reset) = make_reset(&mut buf).and_then(|len| buf.get(..len)) {
+            io.send(reset);
+        }
+    }
+}
