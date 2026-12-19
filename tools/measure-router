@@ -6,7 +6,8 @@
 The image runs from RAM (tools/hwboot). Everything goes through the WAN port,
 which takes traffic both ways: this machine plays the internet, the other site,
 and a host whose packets the router sends back out of the port they came from.
-If a LAN port is on the same network, there is a real LAN host too.
+If a LAN port is on the same network, there is a real LAN host too. Then WAN,
+LAN and this machine's one adapter share a wire, which limits those results.
 """
 import argparse
 import importlib.machinery
@@ -123,10 +124,18 @@ def inside(seconds):
         if sh("sudo", "ip", "netns", "exec", "mr-lan", "ping", "-c1", "-W2", "10.1.0.1").returncode:
             print("no LAN port on this network")
             return
+        # Both ports hear every broadcast, so each must answer only for itself.
+        root("ping", "-c1", "-W2", ROUTER, ns="mr-host")
+        macs = [json.loads(root("ip", "-j", "neigh", "show", to, ns=ns))[0]["lladdr"]
+                for ns, to in (("mr-host", ROUTER), ("mr-lan", "10.1.0.1"))]
+        if macs[0] == macs[1]:
+            raise RuntimeError("WAN and LAN port answer with the same address")
         root("ip", "route", "add", "default", "via", "10.1.0.1", ns="mr-lan")
         subprocess.run(["sudo", "ip", "netns", "exec", "mr-lan", "iperf3", "-s", "-D"], check=True)
         show("LAN to WAN", "mr-lan", FAR, seconds)
         show("other site to LAN", "mr-site", "10.1.0.20", seconds)
+        show_both("LAN and WAN", "mr-lan", FAR, seconds)
+        show_both("other site and LAN", "mr-site", "10.1.0.20", seconds)
     finally:
         for n in names:
             for pid in sh("sudo", "ip", "netns", "pids", n).stdout.split():
@@ -152,7 +161,7 @@ def main():
     return subprocess.run([
         f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
         "--wait", "WAN address: Ok", "--",
-        f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "300", "--",
+        f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "400", "--",
         sys.executable, "-B", os.path.abspath(__file__), args.router,
         "--seconds", str(args.seconds), "--inside"]).returncode
 
