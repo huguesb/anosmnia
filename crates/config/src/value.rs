@@ -266,7 +266,8 @@ impl SshKey {
     /// From the fields in the base64, the first of which says the kind again.
     fn from_fields(kind: &str, fields: [Option<&[u8]>; 3]) -> Option<Self> {
         match (kind, fields) {
-            ("ssh-ed25519", [_, Some(key), None]) if key.len() == 32 => {
+            // Zeros are what somebody left empty, and no real key.
+            ("ssh-ed25519", [_, Some(key), None]) if key.len() == 32 && key != [0; 32] => {
                 Some(Self::of(&[&public_key::ED25519, key]))
             }
             ("ecdsa-sha2-nistp256", [_, Some(b"nistp256"), Some(point)])

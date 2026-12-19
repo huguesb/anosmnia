@@ -214,6 +214,37 @@ fn roles_are_enforced_and_strangers_refused() {
     assert_eq!(b.router.preshared.len(), 2);
 }
 
+/// Neither an answer nor the log repeats a preshared key, wherever a client puts it.
+#[test]
+fn a_preshared_key_is_never_repeated() {
+    let mut b = Bench::new();
+    let key = config::Key([7; 32]).to_string();
+    let long = format!("{key}{key}");
+    for (path, body) in [
+        ("hub-2", &key),
+        ("hub-1", &key),
+        ("hub-3", &long),
+        (&key[..], &key),
+        (&key[..32], &key),
+        (&format!("hub-3?key={key}")[..], &key),
+    ] {
+        let mut c = b.connect(ADMIN).unwrap();
+        let (_, answer) = b.ask(&mut c, &format!("PUT /psk/{path}"), body.as_bytes());
+        b.server.disconnect(c.id);
+        let mut c = b.connect(ADMIN).unwrap();
+        let (_, status) = b.ask(&mut c, "GET /status", b"");
+        b.server.disconnect(c.id);
+        let said = [&answer, &status, &b.router.lines.concat()].map(|s| s.contains(&key[..32]));
+        assert_eq!(said, [false; 3], "{path}: {answer}");
+    }
+    assert!(
+        b.router
+            .lines
+            .iter()
+            .any(|l| l == "laptop asks to store a preshared key")
+    );
+}
+
 #[test]
 fn preshared_keys_are_stored_under_a_name_that_the_config_may_use() {
     let mut b = Bench::new();

@@ -5,9 +5,10 @@
 //! |---|---|---|
 //! | `GET /status`, `/leases`, `/keys` | read | JSON |
 //! | `GET /logs`, `/config` | read | text |
-//! | `PUT /config?seconds=N` | admin | runs a config document for so long |
+//! | `PUT /config?seconds=N`, `&without_me=1` | admin | runs a config document for so long |
 //! | `POST /config/confirm?hash=H`, `&force=1` | admin | keeps it, over a new connection |
 //! | `POST /config/revert` | admin | returns to the stored one |
+//! | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | changes the preshared keys |
 //! | `PUT /image`, `?older=1` | admin | installs a system |
 //! | `POST /image/confirm` | admin | keeps the running system |
 //! | `POST /reboot` | admin | |

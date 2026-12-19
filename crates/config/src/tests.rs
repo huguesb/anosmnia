@@ -538,4 +538,7 @@ fn ssh_keys_are_read_as_in_their_files() {
         assert!(read(&of(kind)).unwrap_err().contains(why), "{kind}");
     }
     assert!(read(&format!("restrict {line}")).is_err());
+    let empty = format!("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI{}", "A".repeat(43));
+    assert!(read(&empty).is_err());
+    assert!(read(&empty.replace("IAAA", "IAAB")).is_ok());
 }
