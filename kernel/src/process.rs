@@ -648,6 +648,7 @@ impl Kernel {
             }
             if line == "hang" {
                 log!("hanging in the next packet for a tunnel");
+                while crate::log::flush() {} // nothing prints it afterwards
                 crate::net::HANG_IN_JOB.store(true, core::sync::atomic::Ordering::Relaxed);
             }
             for p in &mut self.processes {

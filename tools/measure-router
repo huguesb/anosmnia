@@ -190,13 +190,22 @@ def administration(name, router):
     kernel.stop_at_prompt(name, console)
 
 
+def remove(name):
+    """An open connection can keep a namespace alive for minutes after its end. Its
+    interface must go at once, or two hosts would answer for the same address."""
+    for pid in sh("sudo", "ip", "netns", "pids", name).stdout.split():
+        sh("sudo", "kill", pid)
+    sh("sudo", "ip", "-n", name, "link", "del", "eth0")
+    sh("sudo", "ip", "netns", "del", name)
+
+
 @contextlib.contextmanager
 def network(router):
     """The hosts, and servers for iperf3 at FAR and in LAN. `router` is its address."""
     server = None
     try:
         for n in HOSTS:
-            sh("sudo", "ip", "netns", "del", n)
+            remove(n)
         root("ip", "addr", "add", f"{FAR}/32", "dev", "lo")
         host(HOST, "10.77.0.3/24")
         root("ip", "route", "add", FAR, "via", router, ns=HOST)
@@ -212,9 +221,7 @@ def network(router):
         yield
     finally:
         for n in HOSTS:
-            for pid in sh("sudo", "ip", "netns", "pids", n).stdout.split():
-                sh("sudo", "kill", pid)
-            sh("sudo", "ip", "netns", "del", n)
+            remove(n)
         if server:
             server.terminate()
 
