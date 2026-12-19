@@ -180,13 +180,9 @@ impl Process {
                 log!("service {name} failed: forbidden {what}, pc={:#010x}", f.pc);
             }
             Failure::Fault(trap) => {
-                log!("service {name} failed: {}", Fault::current(trap, f.pc));
-                log!("  pc={:#010x} lr={:#010x} sp={:#010x}", f.pc, f.lr, f.sp);
-                // Repeated failures are usually the same one.
-                if self.failures <= 2 {
-                    log!("  r0-r5  {:08x?}", &f.r[..6]);
-                    log!("  r6-r12 {:08x?}", &f.r[6..]);
-                }
+                // No other registers: they could hold keys.
+                let fault = Fault::current(trap, f.pc);
+                log!("service {name} failed: {fault}, pc={:#010x}", f.pc);
             }
         }
         log!(
