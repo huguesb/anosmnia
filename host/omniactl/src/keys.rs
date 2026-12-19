@@ -47,7 +47,7 @@ pub fn generate(kind: Kind, path: &Path) -> Result<Key> {
 }
 
 fn read(kind: Kind, path: &Path) -> Result<[u8; 32]> {
-    let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    let text = crate::files::read_text(path, "a key", 1024)?;
     let secret = text.trim().strip_prefix(kind.label());
     let secret = secret.ok_or_else(|| format!("{}: not an {}", path.display(), kind.label()))?;
     Ok(secret.trim().parse::<Key>()?.0)

@@ -225,6 +225,54 @@ fn mistakes_are_found_before_anything_is_sent() {
 }
 
 #[test]
+fn files_that_cannot_be_right_are_not_read() {
+    let b = Bench::new();
+    let path = |name: &str| b.dir.path().join(name).to_str().unwrap().to_string();
+    let large = path("large");
+    let file = std::fs::File::create(&large).unwrap();
+    file.set_len(layout::SLOT_SIZE as u64 + 1).unwrap();
+    // If this goes wrong, it must not take all memory of the machine.
+    let run = |arguments: &[&str]| {
+        let mut command = Command::new("sh");
+        command.args(["-c", "ulimit -v 1000000; exec \"$@\"", "sh"]);
+        command.arg(env!("CARGO_BIN_EXE_omniactl")).args(arguments);
+        // Nobody answers there, so an attempt to connect fails in another way.
+        let key = b.environment[1].1.clone();
+        command.args(["--router", "127.0.0.1:9", "--router-key", &key]);
+        let output = command.output().unwrap();
+        assert!(!output.status.success());
+        String::from_utf8(output.stderr).unwrap()
+    };
+    let (admin, signing) = (path("admin"), path("signing"));
+    let key = good(&["pubkey", &signing]);
+    for (name, why) in [
+        ("/dev/zero", "not a regular file"),
+        (b.dir.path().to_str().unwrap(), "not a regular file"),
+        (&large, "too large"),
+    ] {
+        let sign = ["image", "sign", "--platform", "test", "--version", "1.0.0"];
+        let check = ["image", "check", "--platform", "test", "--public-key", &key];
+        for arguments in [
+            vec!["flash", name, "--key", &admin],
+            vec!["config", "check", name],
+            vec!["config", "apply", name, "--key", &admin],
+            vec!["pubkey", name],
+            vec!["status", "--key", name],
+            [&sign[..], &["--signing-key", &signing, name, &path("out")]].concat(),
+            [&sign[..], &["--signing-key", name, &admin, &path("out")]].concat(),
+            [&check[..], &[name]].concat(),
+        ] {
+            let text = run(&arguments);
+            assert!(text.contains(why), "{arguments:?}: {text}");
+        }
+    }
+    // One of the largest size is read.
+    file.set_len(layout::SLOT_SIZE as u64).unwrap();
+    let text = run(&["flash", &large, "--key", &admin]);
+    assert!(!text.contains("too large"), "{text}");
+}
+
+#[test]
 fn strangers_get_no_answer_and_readers_cannot_write() {
     let b = Bench::new();
     let key = b.dir.path().join("second").to_str().unwrap().to_string();

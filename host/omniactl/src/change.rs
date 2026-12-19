@@ -34,7 +34,7 @@ const PAUSE: Duration = Duration::from_millis(500);
 /// Reads a config as the admin wrote it and checks it.
 pub fn read_config(path: &std::path::Path) -> Result<(Config, String)> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", path.display());
-    let text = std::fs::read_to_string(path).map_err(|e| at(&e))?;
+    let text = crate::files::read_text(path, "a config", MAX_DOCUMENT)?;
     let config: Config = toml::from_str(&text).map_err(|e| at(&e))?;
     config.check().map_err(|e| at(&e))?;
     Ok((config, text))

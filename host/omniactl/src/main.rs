@@ -3,6 +3,7 @@
 
 mod change;
 mod client;
+mod files;
 mod keys;
 mod show;
 
@@ -151,8 +152,8 @@ enum ConfigCommand {
     Revert,
 }
 
-fn read(path: &Path) -> Result<Vec<u8>> {
-    std::fs::read(path).map_err(|e| format!("{}: {e}", path.display()).into())
+fn read_image(path: &Path) -> Result<Vec<u8>> {
+    files::read(path, "an image", layout::SLOT_SIZE)
 }
 
 fn get_config(mut client: Client) -> Result<()> {
@@ -185,7 +186,12 @@ fn run(cli: Cli) -> Result<()> {
         }) => {
             let version: Version = version.parse()?;
             let key = keys::signing(&signing_key)?;
-            let signed = change::sign(&platform, version, &read(&kernel)?, &key)?;
+            let signed = change::sign(
+                &platform,
+                version,
+                &files::read(&kernel, "a kernel", layout::SLOT_SIZE - store::BLOCK)?,
+                &key,
+            )?;
             std::fs::write(&image, signed)?;
             println!("{}: {platform} {version}", image.display());
         }
@@ -195,7 +201,7 @@ fn run(cli: Cli) -> Result<()> {
             image,
         }) => {
             let key: Key = public_key.parse()?;
-            let header = change::check(&read(&image)?, &platform, key)?;
+            let header = change::check(&read_image(&image)?, &platform, key)?;
             println!("good: {platform} {}, {} bytes", header.version, header.len);
         }
 
@@ -242,7 +248,7 @@ fn run(cli: Cli) -> Result<()> {
             wait,
         } => {
             let limit = Duration::from_secs(wait);
-            change::flash(&target.target()?, &read(&image)?, allow_older, limit)?;
+            change::flash(&target.target()?, &read_image(&image)?, allow_older, limit)?;
         }
         Command::FlashConfirm => {
             target.connect()?.done(&Request::FlashConfirm)?;
