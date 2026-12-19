@@ -1,0 +1,357 @@
+//! Translates the owner's configuration into settings of the packet path, and
+//! adds the rules that the configuration leaves out because every router needs
+//! them.
+
+use crate::{LAN, SITE, WAN};
+use config::{Config, Rule, State, Verdict};
+use core::net::Ipv4Addr;
+use fw::policy::{
+    Action, Addrs, Destination, DirectFlow, Masquerade, Policy, PortForward, Ports, Protocol,
+    Rule as FwRule, States, Zones,
+};
+use fw::shape::{CLASSES, Shape};
+use fw::{Limit, Zone};
+use heapless::Vec;
+use route::Prefix;
+use wg::Cidr;
+
+/// Most networks behind one tunnel: those in the config, and the peer itself.
+const NETWORKS: usize = 9;
+const DHCP_SERVER: u16 = 67;
+const DHCP_CLIENT: u16 = 68;
+/// What a packet takes on Ethernet beyond its own length: header, checksum,
+/// preamble and gap.
+const ETHERNET_OVERHEAD: u16 = 38;
+/// How long a queue on the WAN may get, as time at the full rate.
+const QUEUE_MS: u32 = 50;
+
+/// Why a valid configuration cannot be carried out.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Error {
+    /// Too many rules, or address or port sets.
+    TooLarge,
+    /// A name that refers to nothing.
+    UnknownName,
+    /// Established connections are always accepted.
+    EstablishedRefused,
+    /// Direct NAS traffic needs a UDP port of its own.
+    PortInUse,
+}
+
+/// The tunnels to the hub and, if there is one, to the other site.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Tunnel {
+    /// Our own address in both.
+    pub address: Ipv4Addr,
+    pub port: u16,
+    pub mtu: u16,
+    pub hub: Vec<Cidr, NETWORKS>,
+    pub site: Vec<Cidr, NETWORKS>,
+}
+
+/// Everything the packet path gets from the configuration. It is large.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Settings {
+    pub policy: Policy,
+    pub wan_mtu: u16,
+    /// Our LAN address and its prefix length.
+    pub lan: (Ipv4Addr, u8),
+    pub tunnel: Option<Tunnel>,
+    /// Shaping of the WAN.
+    pub shape: Option<Shape>,
+}
+
+impl Settings {
+    /// Accepts nothing and routes nothing.
+    pub const NONE: Self = Self {
+        policy: Policy::new(),
+        wan_mtu: 1500,
+        lan: (Ipv4Addr::UNSPECIFIED, 32),
+        tunnel: None,
+        shape: None,
+    };
+
+    /// Replaces everything. After an error, the contents are of no use.
+    pub fn translate(&mut self, config: &Config) -> Result<(), Error> {
+        *self = Self::NONE;
+        self.wan_mtu = config.wan.mtu;
+        self.lan = (config.lan.address.address(), config.lan.address.prefix());
+        self.tunnel = config.tunnel.as_ref().map(tunnel).transpose()?;
+        self.shape = config.shaping.as_ref().map(shape);
+        self.sets(config)?;
+        self.implied(config)?;
+        for r in &config.firewall.rule {
+            if let Some(r) = self.rule(config, r)? {
+                self.push(r)?;
+            }
+        }
+        for m in &config.nat.masquerade {
+            let m = Masquerade {
+                from: zones(Some(m.from)),
+                to: zones(Some(m.to)),
+                src: addrs(config, m.source.as_ref())?,
+            };
+            self.policy
+                .masquerades
+                .push(m)
+                .map_err(|_| Error::TooLarge)?;
+        }
+        self.forwards(config)
+    }
+
+    fn push(&mut self, rule: FwRule) -> Result<(), Error> {
+        self.policy.rules.push(rule).map_err(|_| Error::TooLarge)
+    }
+
+    /// Address sets keep the order of the config, so that their numbers match.
+    fn sets(&mut self, config: &Config) -> Result<(), Error> {
+        for set in &config.firewall.set {
+            let networks = set.networks.iter().map(|n| prefix(n.address(), n.prefix()));
+            let networks = networks.collect::<Option<_>>().ok_or(Error::TooLarge)?;
+            let sets = &mut self.policy.addr_sets;
+            sets.push(networks).map_err(|_| Error::TooLarge)?;
+        }
+        Ok(())
+    }
+
+    /// What every router needs. These rules come first, so that a rule against
+    /// the WAN in general does not cut it off. Accepted connections, their
+    /// answers and TCP segment sizes need no rules at all.
+    fn implied(&mut self, config: &Config) -> Result<(), Error> {
+        if let Some(s) = &config.shaping {
+            self.push(FwRule {
+                class: class(config, Some(&s.default))?,
+                ..FwRule::ANY
+            })?;
+        }
+        let from_wan = FwRule {
+            from: Zones::of(&[Zone::WAN]),
+            to: Zones::of(&[Zone::SELF]),
+            proto: Protocol::Udp,
+            action: Some(Action::Accept),
+            ..FwRule::ANY
+        };
+        self.push(FwRule {
+            sport: Ports::Range(DHCP_SERVER, DHCP_SERVER),
+            dport: Ports::Range(DHCP_CLIENT, DHCP_CLIENT),
+            ..from_wan
+        })?;
+        let mut reserved = heapless::Vec::<u16, 8>::new();
+        let mut reserve = |port| reserved.push(port).map_err(|_| Error::TooLarge);
+        reserve(DHCP_CLIENT)?;
+        if let Some(t) = &config.tunnel {
+            self.push(FwRule {
+                dport: Ports::Range(t.port, t.port),
+                ..from_wan
+            })?;
+            reserve(t.port)?;
+        }
+        if let Some(nas) = &config.nas {
+            // Both routers must come to the same choice.
+            let wan_port = nas.local.port().min(nas.remote.port());
+            if reserved.contains(&wan_port) {
+                return Err(Error::PortInUse);
+            }
+            reserved.push(wan_port).map_err(|_| Error::TooLarge)?;
+            let default = config.shaping.as_ref().map(|s| &s.default);
+            self.policy.direct = Some(DirectFlow {
+                wan: WAN,
+                local: (*nas.local.ip(), nas.local.port()),
+                remote: (*nas.remote.ip(), nas.remote.port()),
+                wan_port,
+                class: class(config, default)?.unwrap_or(0),
+            });
+        }
+        self.policy.reserved_ports = reserved;
+        let masquerade = Masquerade {
+            from: Zones::ANY,
+            to: Zones::of(&[Zone::WAN]),
+            src: Addrs::Any,
+        };
+        let all = &mut self.policy.masquerades;
+        all.push(masquerade).map_err(|_| Error::TooLarge)
+    }
+
+    /// `None` if the rule changes nothing.
+    fn rule(&mut self, config: &Config, r: &Rule) -> Result<Option<FwRule>, Error> {
+        let states = match r.state {
+            // A rule without a state is about connections. What fits none is
+            // dropped unless a rule asks for it by name.
+            None | Some(State::New) => States::NEW,
+            Some(State::Invalid) => States::INVALID,
+            Some(State::Established) if r.verdict == Verdict::Accept => return Ok(None),
+            Some(State::Established) => return Err(Error::EstablishedRefused),
+        };
+        Ok(Some(FwRule {
+            from: zones(r.from),
+            to: zones(r.to),
+            src: addrs(config, r.source.as_ref())?,
+            dst: addrs(config, r.destination.as_ref())?,
+            proto: r.protocol.map_or(Protocol::Any, protocol),
+            dport: self.ports(&r.ports)?,
+            states,
+            limit: r.per_second.map(|n| Limit {
+                per_minute: n.saturating_mul(60),
+                burst: u16::try_from(n).unwrap_or(u16::MAX).max(1),
+            }),
+            class: class(config, r.class.as_ref())?,
+            action: Some(match r.verdict {
+                Verdict::Accept => Action::Accept,
+                Verdict::Drop => Action::Drop,
+                Verdict::Reject => Action::Reject,
+            }),
+            ..FwRule::ANY
+        }))
+    }
+
+    fn ports(&mut self, ports: &[config::Ports]) -> Result<Ports, Error> {
+        match ports {
+            [] => Ok(Ports::Any),
+            [p] => Ok(Ports::Range(p.first(), p.last())),
+            many => {
+                let set = many.iter().map(|p| (p.first(), p.last())).collect();
+                let sets = &mut self.policy.port_sets;
+                let number = u8::try_from(sets.len()).map_err(|_| Error::TooLarge)?;
+                sets.push(set).map_err(|_| Error::TooLarge)?;
+                Ok(Ports::In(number))
+            }
+        }
+    }
+
+    fn forwards(&mut self, config: &Config) -> Result<(), Error> {
+        if config.nat.forward.is_empty() {
+            return Ok(());
+        }
+        // Allows exactly what the forwards redirect. It comes before the rules
+        // of the config for the same reason as the other implied ones.
+        let allow = FwRule {
+            from: Zones::of(&[Zone::WAN]),
+            forwarded: true,
+            action: Some(Action::Accept),
+            ..FwRule::ANY
+        };
+        let first = self.policy.rules.iter().position(|r| r.action.is_some());
+        let rules = &mut self.policy.rules;
+        rules
+            .insert(first.unwrap_or(0), allow)
+            .map_err(|_| Error::TooLarge)?;
+        for f in &config.nat.forward {
+            let direct = self
+                .policy
+                .direct
+                .is_some_and(|d| f.ports.contains(d.wan_port));
+            if direct && f.protocol == config::Protocol::Udp {
+                return Err(Error::PortInUse);
+            }
+            let forward = PortForward {
+                from: Zones::of(&[Zone::WAN]),
+                src: addrs(config, f.source.as_ref())?,
+                dst: Destination::Interface(WAN),
+                proto: protocol(f.protocol),
+                ports: (f.ports.first(), f.ports.last()),
+                to: f.to,
+                to_port: f.to_port,
+            };
+            let all = &mut self.policy.port_forwards;
+            all.push(forward).map_err(|_| Error::TooLarge)?;
+        }
+        Ok(())
+    }
+
+    /// The zone of each interface, and its largest packet.
+    pub fn interfaces(&self) -> [(route::Iface, fw::Interface); 4] {
+        let tunnel_mtu = self.tunnel.as_ref().map_or(1420, |t| t.mtu);
+        [
+            (WAN, Zone::WAN, self.wan_mtu),
+            (LAN, Zone::LAN, 1500),
+            (crate::HUB, Zone::HUB, tunnel_mtu),
+            (SITE, Zone::SITE, tunnel_mtu),
+        ]
+        .map(|(iface, zone, mtu)| (iface, fw::Interface { zone, mtu }))
+    }
+}
+
+fn prefix(address: Ipv4Addr, len: u8) -> Option<Prefix> {
+    Prefix::new(address, len)
+}
+
+fn zones(zone: Option<config::Zone>) -> Zones {
+    zone.map_or(Zones::ANY, |z| {
+        Zones::of(&[match z {
+            config::Zone::Wan => Zone::WAN,
+            config::Zone::Lan => Zone::LAN,
+            config::Zone::Hub => Zone::HUB,
+            config::Zone::Site => Zone::SITE,
+            config::Zone::Router => Zone::SELF,
+        }])
+    })
+}
+
+fn protocol(p: config::Protocol) -> Protocol {
+    match p {
+        config::Protocol::Tcp => Protocol::Tcp,
+        config::Protocol::Udp => Protocol::Udp,
+        config::Protocol::Icmp => Protocol::Icmp,
+    }
+}
+
+fn addrs(config: &Config, name: Option<&config::Name>) -> Result<Addrs, Error> {
+    let Some(name) = name else {
+        return Ok(Addrs::Any);
+    };
+    let at = config.firewall.set.iter().position(|s| s.name == *name);
+    let number = at.and_then(|i| u8::try_from(i).ok());
+    number.map(Addrs::In).ok_or(Error::UnknownName)
+}
+
+/// Classes keep the order of the config, which is that of their priority.
+fn class(config: &Config, name: Option<&config::Name>) -> Result<Option<u8>, Error> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    let classes = config.shaping.iter().flat_map(|s| &s.class);
+    let at = (0u8..).zip(classes).find(|(_, c)| c.name == *name);
+    at.map(|(i, _)| Some(i)).ok_or(Error::UnknownName)
+}
+
+fn shape(s: &config::Shaping) -> Shape {
+    let mut weights = [1; CLASSES];
+    for (w, c) in weights.iter_mut().zip(&s.class) {
+        // Shares in 32nds of the rate.
+        let share = u64::from(c.guaranteed_kbit).saturating_mul(32);
+        let share = share.checked_div(s.rate_kbit.into()).unwrap_or(1);
+        *w = u8::try_from(share.clamp(1, 32)).unwrap_or(1);
+    }
+    let rate = s.rate_kbit.saturating_mul(125);
+    let queue = (rate / 1000).saturating_mul(QUEUE_MS);
+    Shape {
+        rate: Some(rate),
+        overhead: ETHERNET_OVERHEAD,
+        limit: queue.clamp(16 << 10, 768 << 10),
+        weights,
+    }
+}
+
+fn tunnel(t: &config::Tunnel) -> Result<Tunnel, Error> {
+    let networks = |own: Option<Ipv4Addr>, nets: &[config::Net]| {
+        let own = own.map(|a| Cidr::new(a, 32));
+        let nets = nets.iter().map(|n| Cidr::new(n.network(), n.prefix()));
+        // The peer may be listed as a network too.
+        let nets = nets.filter(|n| Some(*n) != own);
+        let mut all = Vec::new();
+        for n in own.into_iter().chain(nets) {
+            all.push(n).map_err(|_| Error::TooLarge)?;
+        }
+        Ok(all)
+    };
+    Ok(Tunnel {
+        address: t.address,
+        port: t.port,
+        mtu: t.mtu,
+        hub: networks(None, &t.hub.networks)?,
+        site: match &t.site {
+            Some(s) => networks(Some(s.address), &s.networks)?,
+            None => Vec::new(),
+        },
+    })
+}

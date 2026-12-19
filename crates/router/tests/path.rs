@@ -1,0 +1,701 @@
+//! Two routers with the owner's policy (crates/config/ingress.toml), joined by
+//! their WAN, with simulated hosts around them.
+
+#[path = "../../fw/tests/common/mod.rs"]
+#[allow(clippy::duplicate_mod)]
+mod common;
+
+use common::{addr, assert_valid, describe, echo, ip, tcp, udp};
+use config::Config;
+use fw::{Firewall, Table};
+use hal::{Buf, Pool, PoolMemory};
+use route::Iface;
+use router::{HUB, HUB_PEER, Io, LAN, Lease, Router, SITE_PEER, Settings, Tunnels, WAN};
+use std::collections::HashSet;
+use std::net::Ipv4Addr;
+use wg::{Cidr, Command, NewSession, PeerRoutes, Role, Secret};
+use wire::Mac;
+use wire::arp::{Arp, Op};
+use wire::eth::{self, Frame, ethertype};
+use wire::ipv4::Ipv4;
+use wire::tcp::{Tcp, flags};
+use wire::{icmp, proto};
+
+const HOST: &str = "10.1.0.20";
+const NAS: &str = "10.1.0.40";
+const REMOTE: &str = "10.2.0.20";
+const HUB_SERVER: &str = "10.99.0.1";
+const INTERNET: &str = "192.0.2.80";
+const WAN_A: &str = "198.51.100.10";
+const WAN_B: &str = "203.0.113.10";
+
+fn config(site: u8) -> Config {
+    let text = include_str!("../../config/ingress.toml");
+    if site == 1 {
+        return toml::from_str(text).unwrap();
+    }
+    // The same for the other site.
+    let swapped = text
+        .replace("10.1.0.", "10.X.0.")
+        .replace("10.2.0.", "10.1.0.")
+        .replace("10.X.0.", "10.2.0.")
+        .replace("10.99.0.2", "10.99.0.Y")
+        .replace("10.99.0.3", "10.99.0.2")
+        .replace("10.99.0.Y", "10.99.0.3");
+    toml::from_str(&swapped).unwrap()
+}
+
+/// Every host answers ARP at once. Its MAC address contains its IP address.
+fn host_mac(a: Ipv4Addr) -> Mac {
+    let [a, b, c, d] = a.octets();
+    Mac([2, 0, a, b, c, d])
+}
+
+struct World {
+    pool: &'static Pool<256>,
+    /// What left through the WAN and the LAN, without ARP.
+    sent: Vec<(Iface, Buf)>,
+    requests: Vec<(Iface, Arp)>,
+    delivered: Vec<(Iface, Vec<u8>)>,
+    /// Ports with a service.
+    ports: HashSet<(u8, u16)>,
+    wanted: bool,
+    /// Whether what goes in is intact, so that what comes out must be too.
+    valid: bool,
+}
+
+impl Io for World {
+    fn alloc(&mut self) -> Option<Buf> {
+        self.pool.alloc(0)
+    }
+
+    fn transmit(&mut self, to: Iface, frame: Buf) {
+        let f = Frame::parse(&frame).unwrap();
+        if f.ethertype == ethertype::ARP {
+            let arp = Arp::parse(f.payload).unwrap();
+            return self.requests.push((to, arp));
+        }
+        if self.valid {
+            assert_valid(f.payload);
+        }
+        self.sent.push((to, frame));
+    }
+
+    fn deliver(&mut self, from: Iface, packet: Buf) -> Option<Buf> {
+        let ip = Ipv4::parse(&packet).unwrap();
+        let port = ip.payload().get(2..4);
+        let port = port.map_or(0, |p| u16::from_be_bytes([p[0], p[1]]));
+        if !self.ports.contains(&(ip.proto(), port)) {
+            return Some(packet);
+        }
+        self.delivered.push((from, packet.to_vec()));
+        None
+    }
+
+    fn tunnel_wanted(&mut self) {
+        self.wanted = true;
+    }
+}
+
+type Tunnel = Tunnels<aead::Portable>;
+
+struct Site {
+    router: Router<'static, aead::Portable, 1024, 512>,
+    tunnels: &'static Tunnel,
+    io: World,
+    now: u64,
+}
+
+fn mac(site: u8, iface: Iface) -> Mac {
+    Mac([2, 1, 0, 0, site, iface.0])
+}
+
+fn site(n: u8) -> Site {
+    site_with(n, &config(n))
+}
+
+fn site_with(n: u8, config: &Config) -> Site {
+    config.check().unwrap();
+    let mut settings = Settings::NONE;
+    settings.translate(config).unwrap();
+    let t = settings.tunnel.as_ref().unwrap();
+    let peer = |allowed| PeerRoutes {
+        allowed,
+        endpoint: None,
+        persistent_keepalive: 0,
+    };
+    let tunnels = Tunnel::new(aead::Portable, t.mtu, &[peer(&t.hub), peer(&t.site)]);
+    let tunnels: &'static Tunnel = Box::leak(Box::new(tunnels.unwrap()));
+    let table = Box::leak(Box::<Table<1024, 512>>::default());
+    let fw = Firewall::new(table, [1, n.into()]);
+    let macs = [mac(n, WAN).0, mac(n, LAN).0];
+    let mut router = Router::new(fw, macs, &settings, Some(tunnels)).unwrap();
+    let address = ip([WAN_A, WAN_B][usize::from(n) - 1]);
+    let [a, b, c, _] = address.octets();
+    router.set_lease(Some(Lease {
+        address,
+        prefix: 24,
+        gateway: Ipv4Addr::new(a, b, c, 1),
+    }));
+    let memory = Box::leak(Box::new(PoolMemory::new()));
+    // SAFETY: fresh memory, filled once.
+    let pool = unsafe {
+        let pool: &'static Pool<256> = Box::leak(Box::new(Pool::new(memory)));
+        pool.fill();
+        pool
+    };
+    let io = World {
+        pool,
+        sent: Vec::new(),
+        requests: Vec::new(),
+        delivered: Vec::new(),
+        ports: HashSet::new(),
+        wanted: false,
+        valid: true,
+    };
+    let now = 1000;
+    Site {
+        router,
+        tunnels,
+        io,
+        now,
+    }
+}
+
+impl Site {
+    fn frame(&mut self, from: Iface, dst: Mac, src: Mac, kind: u16, payload: &[u8]) {
+        let mut buf = self.io.alloc().unwrap();
+        buf.set_len(14 + payload.len()).unwrap();
+        eth::write(&mut buf, dst, src, kind).unwrap();
+        buf[14..].copy_from_slice(payload);
+        self.router.receive(&mut self.io, from, buf, self.now);
+        self.answer_arp();
+    }
+
+    fn own_mac(&self, iface: Iface) -> Mac {
+        let n = if self.router.firewall().routes().lookup(ip(WAN_A)) == Some(route::Target::Local) {
+            1
+        } else {
+            2
+        };
+        mac(n, iface)
+    }
+
+    fn answer_arp(&mut self) {
+        while let Some((iface, q)) = self.io.requests.pop() {
+            if q.op == Op::Reply {
+                continue;
+            }
+            let answer = Arp {
+                op: Op::Reply,
+                sender_mac: host_mac(q.target),
+                sender: q.target,
+                target_mac: q.sender_mac,
+                target: q.sender,
+            };
+            let mut buf = self.io.alloc().unwrap();
+            buf.set_len(100).unwrap();
+            let len = answer.write_frame(&mut buf, q.sender_mac).unwrap();
+            buf.set_len(len).unwrap();
+            self.router.receive(&mut self.io, iface, buf, self.now);
+        }
+    }
+
+    /// A packet from a host on the WAN or the LAN.
+    fn input(&mut self, from: Iface, packet: &[u8]) {
+        let to = self.own_mac(from);
+        self.frame(from, to, host_mac(ip(HOST)), ethertype::IPV4, packet);
+    }
+
+    /// A packet from one of the router's own services.
+    fn send(&mut self, packet: &[u8]) {
+        let mut buf = self.io.alloc().unwrap();
+        buf.set_len(packet.len()).unwrap();
+        buf.copy_from_slice(packet);
+        self.router.send(&mut self.io, buf, self.now);
+        self.answer_arp();
+    }
+
+    /// The only packet that left, without its frame.
+    #[track_caller]
+    fn output(&mut self, to: Iface) -> Vec<u8> {
+        assert_eq!(self.io.sent.len(), 1, "packets sent");
+        let (iface, frame) = self.io.sent.pop().unwrap();
+        assert_eq!(iface, to);
+        let f = Frame::parse(&frame).unwrap();
+        assert_eq!(f.src, self.own_mac(to));
+        let len = Ipv4::parse(f.payload).unwrap().total_len();
+        f.payload[..len].to_vec()
+    }
+
+    #[track_caller]
+    fn silent(&mut self) {
+        assert!(self.io.sent.is_empty() && self.io.delivered.is_empty());
+    }
+
+    fn poll(&mut self) {
+        self.router.poll(&mut self.io, self.now);
+        self.answer_arp();
+    }
+
+    fn install(&self, peer: u8, role: Role, keys: [u8; 2], endpoint: &str) {
+        let command = Command::Install(NewSession {
+            peer,
+            role,
+            local_index: 16 + u32::from(peer),
+            remote_index: 16 + u32::from(peer),
+            send: Secret::from_bytes([keys[0]; 32]),
+            receive: Secret::from_bytes([keys[1]; 32]),
+            endpoint: addr(endpoint),
+            timestamp: [1; 12],
+        });
+        self.tunnels.apply(self.now, &command).unwrap();
+    }
+}
+
+/// Both routers with a session between them.
+fn two_sites() -> [Site; 2] {
+    let sites = [site(1), site(2)];
+    let endpoint = |a| format!("{a}:51900");
+    sites[0].install(SITE_PEER, Role::Initiator, [1, 2], &endpoint(WAN_B));
+    sites[1].install(SITE_PEER, Role::Responder, [2, 1], &endpoint(WAN_A));
+    sites
+}
+
+fn syn(from: &str, to: &str, port: u16) -> Vec<u8> {
+    tcp(&format!("{from}:4000"), &format!("{to}:{port}"), flags::SYN)
+}
+
+#[test]
+fn a_lan_host_reaches_the_internet_through_nat() {
+    let mut a = site(1);
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    let out = a.output(WAN);
+    assert_eq!(describe(&out), format!("{WAN_A}:4000 > {INTERNET}:80"));
+    let answer = tcp(
+        &format!("{INTERNET}:80"),
+        &format!("{WAN_A}:4000"),
+        flags::SYN | flags::ACK,
+    );
+    a.input(WAN, &answer);
+    let back = a.output(LAN);
+    assert_eq!(describe(&back), format!("{INTERNET}:80 > {HOST}:4000"));
+}
+
+#[test]
+fn waits_for_the_gateway_and_uses_its_address() {
+    let mut a = site(1);
+    let mut buf = a.io.alloc().unwrap();
+    let packet = syn(HOST, INTERNET, 80);
+    buf.set_len(14 + packet.len()).unwrap();
+    eth::write(&mut buf, mac(1, LAN), host_mac(ip(HOST)), ethertype::IPV4).unwrap();
+    buf[14..].copy_from_slice(&packet);
+    a.router.receive(&mut a.io, LAN, buf, a.now);
+    a.silent();
+    let (iface, request) = a.io.requests[0];
+    assert_eq!((iface, request.target), (WAN, ip("198.51.100.1")));
+    a.answer_arp();
+    let frame = &a.io.sent[0].1;
+    let gateway = host_mac(ip("198.51.100.1"));
+    assert_eq!(Frame::parse(frame).unwrap().dst, gateway);
+}
+
+#[test]
+fn ignores_frames_for_others() {
+    let mut a = site(1);
+    let packet = syn(HOST, INTERNET, 80);
+    let other = Mac([2, 9, 9, 9, 9, 9]);
+    for dst in [other, Mac::BROADCAST] {
+        a.frame(LAN, dst, host_mac(ip(HOST)), ethertype::IPV4, &packet);
+    }
+    a.frame(LAN, mac(1, LAN), other, 0x86dd, &packet);
+    a.silent();
+}
+
+#[test]
+fn without_a_lease_nothing_uses_the_wan() {
+    let mut a = site(1);
+    a.router.set_lease(None);
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.send(&udp("0.0.0.0:68", &format!("{INTERNET}:53"), b"x"));
+    assert!(a.io.sent.iter().all(|(to, _)| *to == LAN));
+    // An address that no router can have changes nothing.
+    let bad = Lease {
+        address: ip("198.51.100.255"),
+        prefix: 24,
+        gateway: ip("198.51.100.1"),
+    };
+    a.router.set_lease(Some(bad));
+    assert!(!bad.is_valid());
+}
+
+#[test]
+fn services_get_what_they_listen_for() {
+    let mut a = site(1);
+    a.io.ports.insert((proto::UDP, 53));
+    a.io.ports.insert((proto::UDP, 51900));
+    let query = udp(&format!("{HOST}:5000"), "10.1.0.1:53", b"query");
+    a.input(LAN, &query);
+    assert_eq!(a.io.delivered.pop(), Some((LAN, query)));
+    // The answer goes through the firewall like any packet.
+    a.send(&udp("0.0.0.0:53", &format!("{HOST}:5000"), b"answer"));
+    let answer = a.output(LAN);
+    assert_eq!(describe(&answer), format!("10.1.0.1:53 > {HOST}:5000"));
+    // A handshake from anywhere; the rest only from known sessions.
+    for (kind, services) in [(1u8, 1), (2, 1), (3, 1), (4, 0)] {
+        let message = udp("192.0.2.9:7", &format!("{WAN_A}:51900"), &[kind; 40]);
+        a.input(WAN, &message);
+        assert_eq!(a.io.delivered.drain(..).count(), services, "type {kind}");
+        a.silent();
+    }
+}
+
+#[test]
+fn closed_ports_refuse_the_lan_and_ignore_the_wan() {
+    let mut a = site(1);
+    a.input(LAN, &syn(HOST, "10.1.0.1", 22));
+    let reset = a.output(LAN);
+    assert_ne!(Tcp::parse(&reset[20..]).unwrap().flags() & flags::RST, 0);
+    a.input(LAN, &udp(&format!("{HOST}:5000"), "10.1.0.1:9", b"x"));
+    let error = a.output(LAN);
+    assert_eq!(error[20..22], [icmp::kind::UNREACHABLE, 3]);
+    a.input(WAN, &syn(INTERNET, WAN_A, 22));
+    a.input(WAN, &udp("192.0.2.80:5", &format!("{WAN_A}:53"), b"x"));
+    a.silent();
+}
+
+#[test]
+fn answers_pings() {
+    let mut a = site(1);
+    for (iface, from, to) in [(LAN, HOST, "10.1.0.1"), (WAN, INTERNET, WAN_A)] {
+        a.input(iface, &echo(from, to, icmp::kind::ECHO_REQUEST, 7));
+        let answer = a.output(iface);
+        let expected = echo(to, from, icmp::kind::ECHO_REPLY, 7);
+        assert_eq!(answer[12..], expected[12..]);
+    }
+}
+
+#[test]
+fn the_wan_only_gets_in_where_allowed() {
+    let mut a = site(1);
+    for to in [WAN_A, HOST, NAS, REMOTE, HUB_SERVER] {
+        a.input(WAN, &syn(INTERNET, to, 443));
+        a.silent();
+    }
+    // Nor with an address that belongs inside.
+    for from in [HOST, REMOTE, HUB_SERVER] {
+        a.input(WAN, &syn(from, NAS, 443));
+        a.silent();
+    }
+}
+
+#[test]
+fn only_the_nas_reaches_the_hub() {
+    let mut a = site(1);
+    a.install(HUB_PEER, Role::Initiator, [1, 2], "192.0.2.10:51820");
+    a.input(LAN, &syn(NAS, HUB_SERVER, 443));
+    let sealed = a.output(WAN);
+    assert_eq!(
+        describe(&sealed),
+        format!("{WAN_A}:51900 > 192.0.2.10:51820")
+    );
+    a.input(LAN, &syn(HOST, HUB_SERVER, 443));
+    let reset = a.output(LAN);
+    assert_ne!(Tcp::parse(&reset[20..]).unwrap().flags() & flags::RST, 0);
+}
+
+#[test]
+fn sites_reach_each_other() {
+    let [mut a, mut b] = two_sites();
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    let sealed = a.output(WAN);
+    assert_eq!(describe(&sealed), format!("{WAN_A}:51900 > {WAN_B}:51900"));
+    b.input(WAN, &sealed);
+    let out = b.output(LAN);
+    assert_eq!(describe(&out), format!("{HOST}:4000 > {REMOTE}:22"));
+    // The first message confirmed B's session, so the answer gets back.
+    b.input(
+        LAN,
+        &tcp(
+            &format!("{REMOTE}:22"),
+            &format!("{HOST}:4000"),
+            flags::SYN | flags::ACK,
+        ),
+    );
+    let sealed = b.output(WAN);
+    a.input(WAN, &sealed);
+    let out = a.output(LAN);
+    assert_eq!(describe(&out), format!("{REMOTE}:22 > {HOST}:4000"));
+    // A message counts once.
+    a.input(WAN, &sealed);
+    a.silent();
+}
+
+#[test]
+fn large_packets_cross_the_tunnel_in_pieces() {
+    let [mut a, mut b] = two_sites();
+    // Has the gateway's address looked up, where only one packet can wait.
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    a.io.sent.clear();
+    let data = [7; 1472];
+    let large = common::udp_with(&format!("{HOST}:1"), &format!("{REMOTE}:2"), &data, |h| {
+        h.dont_fragment = false;
+        h.id = 5;
+    });
+    a.input(LAN, &large);
+    let sealed = std::mem::take(&mut a.io.sent);
+    assert_eq!(sealed.len(), 2);
+    for (_, frame) in &sealed {
+        assert!(frame.len() <= 1514);
+        b.input(
+            WAN,
+            &Frame::parse(frame).unwrap().payload[..frame.len() - 14],
+        );
+    }
+    let parts = b.io.sent.iter().map(|(_, f)| f.len() - 34);
+    assert_eq!(parts.sum::<usize>(), 1480);
+}
+
+#[test]
+fn packets_wait_for_a_session_and_never_leave_in_the_clear() {
+    let mut a = site(1);
+    a.input(LAN, &syn(HOST, INTERNET, 80));
+    a.io.sent.clear();
+    for port in 0..40 {
+        a.input(LAN, &syn(HOST, REMOTE, 1000 + port));
+    }
+    a.silent();
+    assert!(a.io.wanted);
+    a.poll();
+    a.silent();
+    a.install(
+        SITE_PEER,
+        Role::Initiator,
+        [1, 2],
+        &format!("{WAN_B}:51900"),
+    );
+    a.poll();
+    assert_eq!(a.io.sent.len(), 16, "the newest ones");
+    // Old ones are not worth sending.
+    let mut a = site(1);
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    a.now += 6000;
+    a.install(
+        SITE_PEER,
+        Role::Initiator,
+        [1, 2],
+        &format!("{WAN_B}:51900"),
+    );
+    a.poll();
+    // Only checks of the direct path go out.
+    let to_tunnel = |f: &Buf| describe(&f[14..]).ends_with(":51900");
+    assert!(!a.io.sent.iter().any(|(_, f)| to_tunnel(f)));
+}
+
+#[test]
+fn a_peer_only_sends_from_its_own_addresses() {
+    let [mut a, b] = two_sites();
+    // B's router is taken over and sends with a hub address.
+    let mut buf = b.io.pool.alloc(0).unwrap();
+    let packet = syn(HUB_SERVER, NAS, 22);
+    buf.set_len(packet.len() + 100).unwrap();
+    buf[16..16 + packet.len()].copy_from_slice(&packet);
+    // It must hear from us first, being the responder.
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    let mut b = b;
+    b.input(WAN, &a.output(WAN));
+    let sealed = b
+        .tunnels
+        .seal(b.now, SITE_PEER, &mut buf, packet.len())
+        .unwrap();
+    a.input(
+        WAN,
+        &udp(
+            &format!("{WAN_B}:51900"),
+            &format!("{WAN_A}:51900"),
+            &buf[..sealed.len],
+        ),
+    );
+    a.silent();
+}
+
+#[test]
+fn an_endpoint_inside_the_tunnel_goes_nowhere() {
+    let mut a = site(1);
+    a.install(
+        SITE_PEER,
+        Role::Initiator,
+        [1, 2],
+        &format!("{REMOTE}:51900"),
+    );
+    a.install(
+        HUB_PEER,
+        Role::Initiator,
+        [1, 2],
+        &format!("{REMOTE}:51900"),
+    );
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    a.input(LAN, &syn(NAS, HUB_SERVER, 443));
+    a.silent();
+}
+
+#[test]
+fn nas_traffic_takes_the_direct_path() {
+    let [mut a, mut b] = two_sites();
+    // Any traffic tells the routers where the other one is.
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    b.input(WAN, &a.output(WAN));
+    b.io.sent.clear();
+    // Then they check the direct path.
+    for _ in 0..50 {
+        for s in [&mut a, &mut b] {
+            s.now += 100;
+            s.poll();
+        }
+        for _ in 0..4 {
+            for (_, f) in std::mem::take(&mut a.io.sent) {
+                b.input(WAN, &f[14..]);
+            }
+            for (_, f) in std::mem::take(&mut b.io.sent) {
+                a.input(WAN, &f[14..]);
+            }
+        }
+    }
+    let backup = udp("10.1.0.40:51821", "10.2.0.40:51821", b"backup");
+    a.input(LAN, &backup);
+    let direct = a.output(WAN);
+    assert_eq!(describe(&direct), format!("{WAN_A}:51821 > {WAN_B}:51821"));
+    b.input(WAN, &direct);
+    assert_eq!(b.output(LAN)[12..], backup[12..]);
+}
+
+#[test]
+fn shaping_holds_back_the_wan_only() {
+    let mut c = config(1);
+    let class = |name: &str, kbit| config::Class {
+        name: name.try_into().unwrap(),
+        guaranteed_kbit: kbit,
+    };
+    c.shaping = Some(config::Shaping {
+        rate_kbit: 8_000,
+        class: [class("fast", 6_000), class("bulk", 2_000)]
+            .into_iter()
+            .collect(),
+        default: "bulk".try_into().unwrap(),
+    });
+    let mut a = site_with(1, &c);
+    let big = udp(&format!("{HOST}:1"), &format!("{INTERNET}:2"), &[0; 1000]);
+    for _ in 0..100 {
+        a.input(LAN, &big);
+    }
+    assert!(a.io.sent.len() < 10);
+    for _ in 0..1000 {
+        a.now += 1;
+        a.poll();
+    }
+    // Nothing is lost but what did not fit the queue of 50 ms.
+    assert!((45..=60).contains(&a.io.sent.len()), "{}", a.io.sent.len());
+    a.io.sent.clear();
+    for _ in 0..50 {
+        a.input(LAN, &echo(HOST, "10.1.0.1", icmp::kind::ECHO_REQUEST, 1));
+    }
+    assert_eq!(a.io.sent.len(), 50);
+}
+
+/// Damaged and random frames from all sides must not cause a panic, nor get
+/// anything out to the LAN that the policy forbids.
+#[test]
+fn survives_damaged_frames() {
+    let [mut a, _] = two_sites();
+    a.io.valid = false;
+    a.io.ports.insert((proto::UDP, 53));
+    let mut x = 0x1234_5678u32;
+    let mut random = move || {
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        x
+    };
+    let seeds = [
+        syn(HOST, INTERNET, 80),
+        syn(HOST, REMOTE, 80),
+        syn(NAS, HUB_SERVER, 443),
+        syn(INTERNET, WAN_A, 80),
+        udp(&format!("{HOST}:5000"), "10.1.0.1:53", &[1; 300]),
+        udp(
+            &format!("{WAN_B}:51900"),
+            &format!("{WAN_A}:51900"),
+            &[4; 132],
+        ),
+        echo(HOST, "10.1.0.1", icmp::kind::ECHO_REQUEST, 1),
+        echo(INTERNET, WAN_A, icmp::kind::ECHO_REQUEST, 1),
+    ];
+    let rounds = if cfg!(debug_assertions) {
+        200_000
+    } else {
+        5_000_000
+    };
+    for _ in 0..rounds {
+        let mut p = seeds[random() as usize % seeds.len()].clone();
+        for _ in 0..random() % 4 {
+            let at = random() as usize % p.len();
+            p[at] = random() as u8;
+        }
+        if random() % 8 == 0 {
+            p.truncate(random() as usize % p.len());
+        }
+        if random() % 2 == 0 && p.len() >= 20 {
+            p[10..12].fill(0);
+            let sum = wire::checksum::checksum(&p[..20]);
+            p[10..12].copy_from_slice(&sum.to_be_bytes());
+        }
+        let from = Iface((random() % 2) as u8);
+        let kind = [ethertype::IPV4, ethertype::IPV4, ethertype::ARP][random() as usize % 3];
+        let to = a.own_mac(from);
+        a.frame(from, to, host_mac(ip(HOST)), kind, &p);
+        a.now += u64::from(random() % 3);
+        if random() % 64 == 0 {
+            a.poll();
+        }
+        a.io.sent.clear();
+        a.io.delivered.clear();
+    }
+    drop(a.router);
+    // Every buffer came back.
+    assert_eq!(a.io.pool.available(), 256);
+}
+
+#[test]
+fn the_hub_interface_has_the_tunnel_address() {
+    let mut a = site(1);
+    a.install(HUB_PEER, Role::Initiator, [1, 2], "192.0.2.10:51820");
+    a.send(&udp(
+        "0.0.0.0:5454",
+        &format!("{HUB_SERVER}:5454"),
+        b"where is b",
+    ));
+    // The other end of the session, to look inside.
+    let allowed = [Cidr::new(ip("10.99.0.0"), 24)];
+    let peer = PeerRoutes {
+        allowed: &allowed,
+        endpoint: None,
+        persistent_keepalive: 0,
+    };
+    let hub = Tunnel::new(aead::Portable, 1420, &[peer]).unwrap();
+    let command = Command::Install(NewSession {
+        peer: 0,
+        role: Role::Responder,
+        local_index: 16,
+        remote_index: 16,
+        send: Secret::from_bytes([2; 32]),
+        receive: Secret::from_bytes([1; 32]),
+        endpoint: addr("198.51.100.10:51900"),
+        timestamp: [1; 12],
+    });
+    hub.apply(1000, &command).unwrap();
+    let mut message = a.output(WAN)[28..].to_vec();
+    let opened = hub.open(1000, addr("1.2.3.4:5"), &mut message).unwrap();
+    let inside = describe(&message[opened.packet]);
+    assert_eq!(inside, format!("10.99.0.2:5454 > {HUB_SERVER}:5454"));
+    assert_ne!(HUB, WAN);
+}

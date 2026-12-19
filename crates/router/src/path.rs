@@ -1,0 +1,647 @@
+//! The path of a packet through the router.
+
+use crate::settings::Settings;
+use crate::{HUB, HUB_PEER, LAN, PEERS, SITE, SITE_PEER, WAN};
+use aead::Aead;
+use core::net::{Ipv4Addr, SocketAddrV4};
+use fw::{Egress, Firewall, Shaper, Verdict};
+use hal::Buf;
+use heapless::Deque;
+use route::{Hop, Iface, Neighbours, Outcome, Prefix, Target, Timer};
+use wg::{Cidr, DataPath, SealError};
+use wire::Mac;
+use wire::arp::Arp;
+use wire::checksum::Delta;
+use wire::eth::{self, Frame, ethertype};
+use wire::icmp::{self, Icmp};
+use wire::ipv4::{self, Fragments, Header, Ipv4, Ipv4Mut};
+use wire::udp::{self, Udp};
+use wire::{proto, tcp};
+
+/// Four neighbours each: every address of a /24 has a place of its own.
+const NEIGHBOUR_SETS: usize = 64;
+/// Packets that wait for a tunnel, per peer, and for how long.
+const PENDING: usize = 16;
+const PENDING_MS: u64 = 5_000;
+const HOUSEKEEPING_MS: u64 = 100;
+/// Packets taken from the shaper per call.
+const SHAPER_BATCH: usize = 64;
+/// First byte of a WireGuard data message.
+const WG_DATA: u8 = 4;
+
+/// The WireGuard data path of the router.
+pub type Tunnels<A> = DataPath<A, PEERS, 20>;
+
+/// What the path needs from its surroundings.
+pub trait Io {
+    /// An empty buffer, or `None` if there are too few.
+    fn alloc(&mut self) -> Option<Buf>;
+
+    /// Send a frame out of the WAN or the LAN. If that is not possible now, it
+    /// is dropped.
+    fn transmit(&mut self, to: Iface, frame: Buf);
+
+    /// Give an unfragmented IPv4 packet for the router to the service that it is
+    /// for. Hands it back if there is none.
+    fn deliver(&mut self, from: Iface, packet: Buf) -> Option<Buf>;
+
+    /// Traffic waits for a tunnel: have its timers looked at soon.
+    fn tunnel_wanted(&mut self);
+}
+
+/// The router's WAN address, as the ISP assigned it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    pub address: Ipv4Addr,
+    pub prefix: u8,
+    pub gateway: Ipv4Addr,
+}
+
+impl Lease {
+    /// Whether this is an address that a router could have.
+    pub fn is_valid(&self) -> bool {
+        let host = |a: Ipv4Addr| {
+            !(a.is_unspecified() || a.is_loopback() || a.is_multicast() || a.is_broadcast())
+        };
+        let subnet = Prefix::new(self.address, self.prefix);
+        (8..=32).contains(&self.prefix)
+            && host(self.address)
+            && host(self.gateway)
+            && self.gateway != self.address
+            && subnet.is_some_and(|s| {
+                let edge = |a| self.prefix < 31 && (a == s.network() || a == s.last());
+                s.contains(self.gateway) && !edge(self.address) && !edge(self.gateway)
+            })
+    }
+}
+
+/// A packet that waits for its neighbour's address.
+struct Held {
+    packet: Buf,
+    class: u8,
+    flow: u32,
+}
+
+struct Ethernet {
+    iface: Iface,
+    mac: Mac,
+    neighbours: Neighbours<Held, NEIGHBOUR_SETS>,
+}
+
+/// The whole packet path. It is large; keep it off small stacks.
+pub struct Router<'a, A, const FLOWS: usize, const LINES: usize> {
+    fw: Firewall<'a, FLOWS, LINES>,
+    /// The WAN and the LAN.
+    links: [Ethernet; 2],
+    /// Our address on each interface.
+    addrs: [Option<Ipv4Addr>; 4],
+    shaper: Option<Shaper<Buf, 1024, 256>>,
+    tunnels: Option<&'a Tunnels<A>>,
+    tunnel_port: u16,
+    pending: [Deque<(u64, Buf), PENDING>; PEERS],
+    lease: Option<Lease>,
+    /// Identifies fragments of tunnel packets.
+    id: u16,
+    next_housekeeping: u64,
+}
+
+impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, LINES> {
+    /// `macs` are those of the WAN and the LAN device. The WAN has no address
+    /// until [`Router::set_lease`]. Without `tunnels`, traffic for them is
+    /// dropped.
+    pub fn new(
+        mut fw: Firewall<'a, FLOWS, LINES>,
+        macs: [[u8; 6]; 2],
+        settings: &Settings,
+        tunnels: Option<&'a Tunnels<A>>,
+    ) -> Option<Self> {
+        fw.set_policy(&settings.policy).ok()?;
+        for (iface, config) in settings.interfaces() {
+            fw.set_interface(iface, config).ok()?;
+        }
+        let (address, len) = settings.lan;
+        fw.set_addr(LAN, Some((address, len))).ok()?;
+        let mut addrs = [None, Some(address), None, None];
+        if let Some(t) = &settings.tunnel {
+            for iface in [HUB, SITE] {
+                fw.set_addr(iface, Some((t.address, 32))).ok()?;
+                if let Some(a) = addrs.get_mut(usize::from(iface.0)) {
+                    *a = Some(t.address);
+                }
+            }
+            // These exist whether the tunnel is up or not, so that its traffic
+            // never goes to the WAN instead.
+            let networks = [(HUB, &t.hub), (SITE, &t.site)];
+            for (iface, net) in networks.iter().flat_map(|(i, n)| n.iter().map(|c| (*i, c))) {
+                let Cidr { address, prefix } = *net;
+                let prefix = Prefix::new(address, prefix)?;
+                let gateway = None;
+                fw.update_routes(|r| r.insert(prefix, Target::Via { iface, gateway }))
+                    .ok()?;
+            }
+        }
+        let [wan, lan] = macs.map(Mac);
+        let link = |iface, mac| Ethernet {
+            iface,
+            mac,
+            neighbours: Neighbours::new(mac),
+        };
+        let mut links = [link(WAN, wan), link(LAN, lan)];
+        links[1]
+            .neighbours
+            .set_addr(Prefix::new(address, len).map(|p| (address, p)));
+        Some(Self {
+            fw,
+            links,
+            addrs,
+            shaper: settings.shape.map(Shaper::new),
+            tunnels,
+            tunnel_port: settings.tunnel.as_ref().map_or(0, |t| t.port),
+            pending: [const { Deque::new() }; PEERS],
+            lease: None,
+            id: 0,
+            next_housekeeping: 0,
+        })
+    }
+
+    /// Changes the WAN address.
+    pub fn set_lease(&mut self, lease: Option<Lease>) {
+        let lease = lease.filter(Lease::is_valid);
+        if lease == self.lease {
+            return;
+        }
+        self.lease = lease;
+        self.addrs[0] = lease.map(|l| l.address);
+        // There is room for these few routes.
+        let _ = self.fw.set_addr(WAN, lease.map(|l| (l.address, l.prefix)));
+        self.fw.update_routes(|r| match lease {
+            Some(l) => {
+                let gateway = Some(l.gateway);
+                let _ = r.insert(
+                    Prefix::ALL,
+                    Target::Via {
+                        iface: WAN,
+                        gateway,
+                    },
+                );
+            }
+            None => r.remove(Prefix::ALL),
+        });
+        let subnet = lease.and_then(|l| Some((l.address, Prefix::new(l.address, l.prefix)?)));
+        self.links[0].neighbours.set_addr(subnet);
+    }
+
+    /// The firewall, for its counters.
+    pub fn firewall(&self) -> &Firewall<'a, FLOWS, LINES> {
+        &self.fw
+    }
+
+    /// Handles a frame that arrived on the WAN or the LAN.
+    #[inline]
+    pub fn receive(&mut self, io: &mut impl Io, from: Iface, mut frame: Buf, now: u64) {
+        let Some(link) = self.links.get_mut(usize::from(from.0)) else {
+            return;
+        };
+        let Some(f) = Frame::parse(&frame).filter(|f| f.tag.is_none()) else {
+            return;
+        };
+        match f.ethertype {
+            ethertype::IPV4 if f.dst == link.mac => {
+                if frame.trim_front(eth::HEADER_LEN).is_some() {
+                    self.packet(io, from, frame, now);
+                }
+            }
+            ethertype::ARP => {
+                if let Some(arp) = Arp::parse(f.payload) {
+                    let to_us = f.dst == link.mac || f.dst == Mac::BROADCAST;
+                    if to_us && f.src == arp.sender_mac {
+                        self.arp(io, from, &arp, now);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn arp(&mut self, io: &mut impl Io, from: Iface, arp: &Arp, now: u64) {
+        let Some(link) = self.links.get_mut(usize::from(from.0)) else {
+            return;
+        };
+        let received = link.neighbours.receive(arp, now);
+        if let Some(reply) = received.reply {
+            send_arp(io, from, &reply, reply.target_mac);
+        }
+        if let Some((mac, held)) = received.release {
+            self.frame(io, from, mac, held, now);
+        }
+    }
+
+    /// Handles a packet from an interface, tunnels included.
+    #[inline]
+    fn packet(&mut self, io: &mut impl Io, from: Iface, mut packet: Buf, now: u64) {
+        let len = packet.len();
+        // The firewall may need the space behind the packet for an answer.
+        if packet.set_len(packet.capacity()).is_none() {
+            return;
+        }
+        match self.fw.receive(from, &mut packet, len, now) {
+            Verdict::Send(e) => self.forward(io, packet, e, now),
+            Verdict::Local { len } => {
+                if packet.set_len(len).is_some() {
+                    self.local(io, from, packet, now);
+                }
+            }
+            Verdict::Drop(_) => {}
+        }
+    }
+
+    /// Sends a packet of one of the router's services. An unspecified source
+    /// address stands for the one of the interface it leaves through.
+    pub fn send(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
+        if self.fill_source(&mut packet).is_some() {
+            self.send_own(io, packet, now);
+        }
+    }
+
+    fn fill_source(&self, packet: &mut Buf) -> Option<()> {
+        let mut ip = Ipv4Mut::parse(packet)?;
+        let (src, dst, proto) = (ip.view().src(), ip.view().dst(), ip.view().proto());
+        if !src.is_unspecified() {
+            return Some(());
+        }
+        let hop = self.fw.routes().lookup(dst)?.hop(dst)?;
+        let new = (*self.addrs.get(usize::from(hop.iface.0))?)?;
+        let delta = Delta::NONE.long(src.to_bits(), new.to_bits());
+        ip.set_addrs(new, dst, delta);
+        let at = match proto {
+            proto::UDP => 6,
+            proto::TCP => 16,
+            _ => return Some(()),
+        };
+        let field = ip.payload_mut().get_mut(at..)?.first_chunk_mut::<2>()?;
+        // A UDP checksum of zero means that there is none.
+        if proto != proto::UDP || *field != [0, 0] {
+            let sum = match delta.apply(u16::from_be_bytes(*field)) {
+                0 if proto == proto::UDP => 0xffff,
+                v => v,
+            };
+            *field = sum.to_be_bytes();
+        }
+        Some(())
+    }
+
+    fn send_own(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
+        let len = packet.len();
+        if packet.set_len(packet.capacity()).is_none() {
+            return;
+        }
+        if let Verdict::Send(e) = self.fw.send(&mut packet, len, now) {
+            self.forward(io, packet, e, now);
+        }
+    }
+
+    /// Takes an accepted packet to its next hop, in pieces if necessary.
+    #[inline]
+    fn forward(&mut self, io: &mut impl Io, mut packet: Buf, e: Egress, now: u64) {
+        if packet.set_len(e.len).is_none() {
+            return;
+        }
+        let Some(mtu) = e.fragment else {
+            let (class, flow) = (e.class, e.flow);
+            return self.output(
+                io,
+                e.hop,
+                Held {
+                    packet,
+                    class,
+                    flow,
+                },
+                now,
+            );
+        };
+        let whole = Ipv4::parse(&packet).and_then(|ip| Fragments::new(ip, mtu.into()));
+        let Some(mut fragments) = whole else { return };
+        while let Some(mut part) = io.alloc() {
+            if part.set_len(mtu.into()).is_none() {
+                return;
+            }
+            let Some(len) = fragments.write_next(&mut part) else {
+                return;
+            };
+            if part.set_len(len).is_none() {
+                return;
+            }
+            let held = Held {
+                packet: part,
+                class: e.class,
+                flow: e.flow,
+            };
+            self.output(io, e.hop, held, now);
+        }
+    }
+
+    #[inline]
+    fn output(&mut self, io: &mut impl Io, hop: Hop, held: Held, now: u64) {
+        match hop.iface {
+            HUB => return self.seal(io, HUB_PEER, held.packet, now),
+            SITE => return self.seal(io, SITE_PEER, held.packet, now),
+            _ => {}
+        }
+        let Some(link) = self.links.get_mut(usize::from(hop.iface.0)) else {
+            return;
+        };
+        match link.neighbours.resolve(hop.addr, now, held) {
+            Outcome::Send(mac, held) => self.frame(io, hop.iface, mac, held, now),
+            Outcome::Wait { request, .. } => {
+                if let Some(request) = request {
+                    send_arp(io, hop.iface, &request, Mac::BROADCAST);
+                }
+            }
+            Outcome::Refused(_) => {}
+        }
+    }
+
+    /// Puts a packet into a frame and sends it, through the shaper on the WAN.
+    #[inline]
+    fn frame(&mut self, io: &mut impl Io, to: Iface, mac: Mac, held: Held, now: u64) {
+        let Some(link) = self.links.get(usize::from(to.0)) else {
+            return;
+        };
+        let Held {
+            mut packet,
+            class,
+            flow,
+        } = held;
+        let len = u16::try_from(packet.len()).unwrap_or(u16::MAX);
+        if packet.grow_front(eth::HEADER_LEN).is_none()
+            || eth::write(&mut packet, mac, link.mac, ethertype::IPV4).is_none()
+        {
+            return;
+        }
+        match &mut self.shaper {
+            Some(shaper) if to == WAN => {
+                let mut dropped = shaper.enqueue(packet, len, class, flow);
+                while dropped.is_some() {
+                    dropped = shaper.trim();
+                }
+                self.drain_shaper(io, now);
+            }
+            _ => io.transmit(to, packet),
+        }
+    }
+
+    fn drain_shaper(&mut self, io: &mut impl Io, now: u64) {
+        let Some(shaper) = &mut self.shaper else {
+            return;
+        };
+        for _ in 0..SHAPER_BATCH {
+            let Some(frame) = shaper.dequeue(now) else {
+                return;
+            };
+            io.transmit(WAN, frame);
+        }
+    }
+
+    /// Handles a packet for the router itself.
+    fn local(&mut self, io: &mut impl Io, from: Iface, mut packet: Buf, now: u64) {
+        let Some(ip) = Ipv4::parse(&packet) else {
+            return;
+        };
+        // Services get whole packets only. None of them needs large ones.
+        if ip.is_fragment() {
+            return;
+        }
+        let (own, protocol) = (ip.dst(), ip.proto());
+        if protocol == proto::ICMP {
+            if answer_ping(&mut packet).is_some() {
+                self.send_own(io, packet, now);
+            }
+            return;
+        }
+        if protocol == proto::UDP
+            && from == WAN
+            && self.tunnel_port != 0
+            && let Some(datagram) = Udp::parse(ip.payload())
+            && datagram.dst_port() == self.tunnel_port
+            && datagram.payload().first() == Some(&WG_DATA)
+        {
+            let source = SocketAddrV4::new(ip.src(), datagram.src_port());
+            let start = ip.header_len().saturating_add(udp::HEADER_LEN);
+            let len = datagram.payload().len();
+            if packet.trim_front(start).is_some() && packet.set_len(len).is_some() {
+                self.open(io, source, packet, now);
+            }
+            return;
+        }
+        let Some(mut packet) = io.deliver(from, packet) else {
+            return;
+        };
+        // Nobody listens there.
+        let len = packet.len();
+        if packet.set_len(packet.capacity()).is_none() {
+            return;
+        }
+        let answer = match protocol {
+            proto::TCP => tcp::make_reset(&mut packet),
+            proto::UDP => packet
+                .get_mut(..len.saturating_add(28))
+                .and_then(|p| icmp::make_error(p, icmp::Error::PortUnreachable, own)),
+            _ => None,
+        };
+        if answer.and_then(|len| packet.set_len(len)).is_some() {
+            self.send_own(io, packet, now);
+        }
+    }
+
+    /// Opens a WireGuard data message and handles the packet in it.
+    #[inline]
+    fn open(&mut self, io: &mut impl Io, source: SocketAddrV4, mut message: Buf, now: u64) {
+        let Some(tunnels) = self.tunnels else { return };
+        let Ok(opened) = tunnels.open(now, source, &mut message) else {
+            return;
+        };
+        // The first message on a new session shows that we may send too.
+        self.send_pending(io, opened.peer, now);
+        let len = opened.packet.len();
+        let from = match opened.peer {
+            HUB_PEER => HUB,
+            _ => SITE,
+        };
+        if len > 0
+            && message.trim_front(opened.packet.start).is_some()
+            && message.set_len(len).is_some()
+        {
+            self.packet(io, from, message, now);
+        }
+    }
+
+    /// Sends a packet through a tunnel. Without a session, it waits for one.
+    #[inline]
+    fn seal(&mut self, io: &mut impl Io, peer: u8, mut packet: Buf, now: u64) {
+        let Some(tunnels) = self.tunnels else { return };
+        let len = packet.len();
+        let room = tunnels.sealed_len(len);
+        if packet.grow_front(wg::HEADER_LEN).is_none() || packet.set_len(room).is_none() {
+            return;
+        }
+        match tunnels.seal(now, peer, &mut packet, len) {
+            Ok(sealed) => {
+                if packet.set_len(sealed.len).is_some() {
+                    self.send_sealed(io, packet, sealed.to, now);
+                }
+            }
+            Err(SealError::NoSession | SealError::NoEndpoint) => {
+                let waiting = self.pending.get_mut(usize::from(peer));
+                let unchanged = packet.trim_front(wg::HEADER_LEN);
+                if let (Some(queue), Some(())) = (waiting, unchanged.and(packet.set_len(len))) {
+                    if queue.is_full() {
+                        queue.pop_front();
+                    }
+                    let _ = queue.push_back((now, packet));
+                }
+                io.tunnel_wanted();
+            }
+            Err(_) => {}
+        }
+    }
+
+    /// Sends a WireGuard message to a peer: `message` is the payload of a UDP
+    /// datagram from the tunnel port.
+    pub fn send_sealed(&mut self, io: &mut impl Io, message: Buf, to: SocketAddrV4, now: u64) {
+        let Some(lease) = self.lease else { return };
+        // The outer packet must leave through a real interface. Otherwise an
+        // endpoint inside a tunnel would send packets round in circles.
+        let hop = self.fw.routes().lookup(*to.ip());
+        let hop = hop.and_then(|t| t.hop(*to.ip()));
+        if hop.is_none_or(|h| h.iface != WAN && h.iface != LAN) {
+            return;
+        }
+        let mut packet = message;
+        self.id = self.id.wrapping_add(1);
+        let header = Header {
+            // Better in pieces than not at all.
+            dont_fragment: false,
+            id: self.id,
+            ..Header::new(lease.address, *to.ip(), proto::UDP)
+        };
+        let port = self.tunnel_port;
+        if put_udp_header(&mut packet, header, port, to.port()).is_some() {
+            self.send_own(io, packet, now);
+        }
+    }
+
+    /// Sends what waited for a session, oldest first.
+    fn send_pending(&mut self, io: &mut impl Io, peer: u8, now: u64) {
+        let Some(queue) = self.pending.get_mut(usize::from(peer)) else {
+            return;
+        };
+        if queue.is_empty() {
+            return;
+        }
+        while queue
+            .front()
+            .is_some_and(|(since, _)| now.saturating_sub(*since) > PENDING_MS)
+        {
+            queue.pop_front();
+        }
+        let up = self
+            .tunnels
+            .and_then(|t| t.report(now, peer))
+            .is_some_and(|r| r.session_age.is_some());
+        if !up {
+            return;
+        }
+        // Those that still find no session go back into the queue.
+        for (_, packet) in core::mem::take(queue) {
+            self.seal(io, peer, packet, now);
+        }
+    }
+
+    /// Does work that is due. Returns when to call this again at the latest.
+    pub fn poll(&mut self, io: &mut impl Io, now: u64) -> u64 {
+        self.drain_shaper(io, now);
+        self.send_pending(io, HUB_PEER, now);
+        self.send_pending(io, SITE_PEER, now);
+        if now >= self.next_housekeeping {
+            self.next_housekeeping = now.saturating_add(HOUSEKEEPING_MS);
+            self.housekeeping(io, now);
+        }
+        match &self.shaper {
+            Some(s) if !s.is_empty() => now.saturating_add(1),
+            _ => self.next_housekeeping,
+        }
+    }
+
+    fn housekeeping(&mut self, io: &mut impl Io, now: u64) {
+        for link in &mut self.links {
+            while let Some(timer) = link.neighbours.poll(now) {
+                // An unreachable packet is dropped.
+                if let Timer::Request(request, to) = timer {
+                    send_arp(io, link.iface, &request, to);
+                }
+            }
+        }
+        if let Some(tunnels) = self.tunnels {
+            // Authenticated packets tell where the other site is.
+            let site = tunnels.report(now, SITE_PEER).and_then(|r| r.endpoint);
+            self.fw.set_direct_peer(site.map(|e| *e.ip()));
+        }
+        // The firewall's timers must run even when there is no buffer.
+        let Some(mut packet) = io.alloc() else {
+            self.fw.poll(&mut [], now);
+            return;
+        };
+        if packet.set_len(packet.capacity()).is_some()
+            && let Some(e) = self.fw.poll(&mut packet, now)
+        {
+            self.forward(io, packet, e, now);
+        }
+    }
+}
+
+fn send_arp(io: &mut impl Io, to: Iface, arp: &Arp, mac: Mac) {
+    let Some(mut frame) = io.alloc() else { return };
+    let room = frame.capacity();
+    if frame.set_len(room).is_some()
+        && let Some(len) = arp.write_frame(&mut frame, mac)
+        && frame.set_len(len).is_some()
+    {
+        io.transmit(to, frame);
+    }
+}
+
+/// Turns an echo request into the answer.
+fn answer_ping(packet: &mut Buf) -> Option<()> {
+    let ip = Ipv4::parse(packet)?;
+    let (src, dst, id) = (ip.src(), ip.dst(), ip.id());
+    let message = Icmp::parse(ip.payload())?;
+    if message.kind() != icmp::kind::ECHO_REQUEST || !message.checksum_ok() {
+        return None;
+    }
+    let len = ip.payload().len();
+    packet.trim_front(ip.header_len())?;
+    *packet.first_mut()? = icmp::kind::ECHO_REPLY;
+    icmp::fill_checksum(packet)?;
+    packet.grow_front(ipv4::HEADER_LEN)?;
+    let header = Header {
+        id,
+        ..Header::new(dst, src, proto::ICMP)
+    };
+    header.write(packet, len)?;
+    Some(())
+}
+
+/// Puts IPv4 and UDP headers in front of a payload. There is no UDP checksum:
+/// WireGuard messages carry a stronger one.
+fn put_udp_header(packet: &mut Buf, header: Header, src: u16, dst: u16) -> Option<()> {
+    let len = packet.len().checked_add(udp::HEADER_LEN)?;
+    packet.grow_front(udp::HEADER_LEN)?;
+    let h = packet.first_chunk_mut::<{ udp::HEADER_LEN }>()?;
+    [h[0], h[1]] = src.to_be_bytes();
+    [h[2], h[3]] = dst.to_be_bytes();
+    [h[4], h[5]] = u16::try_from(len).ok()?.to_be_bytes();
+    [h[6], h[7]] = [0, 0];
+    packet.grow_front(ipv4::HEADER_LEN)?;
+    header.write(packet, len)?;
+    Some(())
+}

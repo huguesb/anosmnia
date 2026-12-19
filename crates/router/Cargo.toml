@@ -1,0 +1,21 @@
+[package]
+name = "router"
+version.workspace = true
+edition.workspace = true
+description = "The packet path of the router: everything between the Ethernet drivers and the services"
+
+[dependencies]
+aead = { package = "omnia-aead", path = "../aead" }
+config = { path = "../config" }
+fw = { path = "../fw" }
+hal = { path = "../hal" }
+heapless = { version = "0.9", default-features = false }
+route = { path = "../route" }
+wg = { path = "../wg" }
+wire = { path = "../wire" }
+
+[dev-dependencies]
+toml = "0.9"
+
+[lints]
+workspace = true
