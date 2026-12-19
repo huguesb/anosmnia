@@ -18,6 +18,7 @@ mod restart;
 #[cfg(feature = "selftest")]
 mod selftest;
 mod services;
+mod space;
 mod storage;
 mod sync;
 
