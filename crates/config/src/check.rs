@@ -5,7 +5,7 @@ use core::fmt;
 use core::net::Ipv4Addr;
 
 use crate::schema::*;
-use crate::value::{Key, Net, Ports, SshKey};
+use crate::value::{Key, Net, Ports};
 
 /// The first problem found, and where.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -494,9 +494,10 @@ impl Config {
             "at least one key needs the role admin",
         )?;
         for (i, key) in admin.key.iter().enumerate() {
-            let missing = key.ssh == SshKey::Ed25519([0; 32]);
-            need_at(!missing, "admin.key", i, "missing key")?;
+            need_at(is_label(&key.name), "admin.key", i, LABEL)?;
         }
+        let names = admin.key.iter().map(|k| &k.name);
+        unique(names, "admin.key", "the name is already used")?;
         unique(
             admin.key.iter().map(|k| k.ssh),
             "admin.key",

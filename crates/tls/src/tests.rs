@@ -46,7 +46,7 @@ struct Pair {
 impl Pair {
     fn new(key: &PrivateKey, pin: Pin) -> Self {
         let provider = provider(random);
-        let known = [ed25519().public(), p256().public()];
+        let known = [ed25519().public().id(), p256().public().id()];
         Self {
             client: connect(&provider, key, pin).unwrap(),
             server: server(&provider, &known).accept().unwrap(),
@@ -91,7 +91,7 @@ fn both_sides_prove_their_keys() {
         let mut p = Pair::new(&key, router().pin());
         assert!(p.server.client().is_none());
         assert!(p.run(piece, |_| ()));
-        assert_eq!(p.server.client(), Some(&key.public()));
+        assert_eq!(p.server.client(), Some(&key.public().id()));
         assert!(!p.client.is_handshaking());
 
         let long = vec![7; 40_000];
@@ -176,7 +176,7 @@ fn damage_ends_the_handshake_and_never_panics() {
 #[test]
 fn junk_never_panics() {
     let provider = provider(random);
-    let server = server(&provider, &[ed25519().public()]);
+    let server = server(&provider, &[ed25519().public().id()]);
     let (mut out, mut data) = (vec![], vec![]);
     for len in 0..300 {
         let mut junk = vec![0; len * 20];
@@ -219,7 +219,7 @@ fn pins_have_the_form_of_curl() {
 #[test]
 fn damaged_certificates_never_panic() {
     let good = p256().certificate("me", &["10.1.0.1".parse().unwrap()], &["router"]);
-    let known = keys::Known::new(&[p256().public()]);
+    let known = keys::Known::new(&[p256().public().id()]);
     assert_eq!(known.find(&good), Some(p256().public()));
     for at in 0..good.len() {
         for bit in [1, 0x10, 0x80] {

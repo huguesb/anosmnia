@@ -49,6 +49,7 @@ fn counted<T>(act: impl FnOnce() -> T) -> T {
 }
 
 const CLIENTS: usize = 8;
+const HERE: std::net::Ipv4Addr = std::net::Ipv4Addr::new(10, 1, 0, 20);
 
 struct Bench {
     server: Box<Server<CLIENTS>>,
@@ -108,7 +109,12 @@ fn eight_clients_fit() {
     };
     report("idle");
     let mut clients: Vec<_> = (0..CLIENTS)
-        .map(|_| (counted(|| b.server.connect(0)).unwrap(), client(ADMIN)))
+        .map(|_| {
+            (
+                counted(|| b.server.connect(0, HERE)).unwrap(),
+                client(ADMIN),
+            )
+        })
         .collect();
     // All of them stop in the middle of the handshake.
     for (id, client) in &mut clients {
@@ -122,7 +128,10 @@ fn eight_clients_fit() {
     let mut clients: Vec<_> = (0..CLIENTS)
         .map(|_| {
             b.server.disconnect(clients.remove(0).0);
-            let (id, mut client) = (counted(|| b.server.connect(0)).unwrap(), client(ADMIN));
+            let (id, mut client) = (
+                counted(|| b.server.connect(0, HERE)).unwrap(),
+                client(ADMIN),
+            );
             b.pass(id, &mut client);
             assert_eq!(b.server.rank(id), Some(tcp::Rank::Essential));
             (id, client)
@@ -146,7 +155,10 @@ fn eight_clients_fit() {
     for path in [
         "/leases", "/leases", "/logs", "/logs", "/logs", "/logs", "/logs", "/logs",
     ] {
-        let (id, mut client) = (counted(|| b.server.connect(0)).unwrap(), client(ADMIN));
+        let (id, mut client) = (
+            counted(|| b.server.connect(0, HERE)).unwrap(),
+            client(ADMIN),
+        );
         b.pass(id, &mut client);
         b.stall(id, &mut client, path);
         clients.push((id, client));

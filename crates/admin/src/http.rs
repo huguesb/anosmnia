@@ -138,8 +138,10 @@ pub enum Request {
     Logs,
     Config,
     /// Runs the config in the body for so many seconds, or as long as it says itself.
+    /// `without_me` accepts that the client's own key cannot change anything with it.
     Apply {
         seconds: Option<u16>,
+        without_me: bool,
     },
     /// Keeps the running config. `force` accepts that something stopped working.
     Confirm {
@@ -169,6 +171,22 @@ impl Request {
         }
     }
 
+    /// What it changes, for the log.
+    pub fn change(&self) -> Option<&'static str> {
+        Some(match self {
+            Self::Status | Self::Leases | Self::Keys | Self::Logs | Self::Config => return None,
+            Self::Apply { .. } => "try a config",
+            Self::Confirm { .. } => "keep the config",
+            Self::Revert => "take the config back",
+            Self::Install { .. } => "install an image",
+            Self::ConfirmSystem => "keep this system",
+            Self::Reboot => "restart",
+            Self::AddPreshared(_) => "store a preshared key",
+            Self::RemovePreshared(_) => "remove a preshared key",
+            Self::DiscardPreshared => "discard the damaged preshared keys",
+        })
+    }
+
     pub fn has_body(&self) -> bool {
         matches!(
             self,
@@ -193,6 +211,7 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
                 Some(n) => Some(n.parse().map_err(|_| Refusal::Malformed)?),
                 None => None,
             },
+            without_me: fields.flag("without_me")?,
         },
         (Post, "/config/confirm") => Request::Confirm {
             hash: fields

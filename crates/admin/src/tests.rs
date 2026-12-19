@@ -1,6 +1,5 @@
 use std::io::{Read, Write};
 
-use config::Document;
 use tls::client::rustls::ClientConnection;
 
 use super::*;
@@ -22,6 +21,11 @@ struct Client {
     tls: ClientConnection,
     text: Vec<u8>,
     reboot: bool,
+}
+
+/// Where each client is.
+fn address(who: u8) -> std::net::Ipv4Addr {
+    std::net::Ipv4Addr::new(10, 1, 0, who)
 }
 
 /// What a request says after its first line, for our router.
@@ -95,7 +99,7 @@ impl Bench {
 
     fn connect(&mut self, who: u8) -> Option<Client> {
         self.now += 1000; // stay below the handshake limit
-        let id = self.server.connect(self.now)?;
+        let id = self.server.connect(self.now, address(who))?;
         let mut c = Client {
             id,
             tls: client(who),
@@ -148,9 +152,13 @@ impl Bench {
         applied.seconds
     }
 
-    fn trial(&mut self, c: &mut Client) -> Option<TrialStatus> {
+    fn status(&mut self, c: &mut Client) -> Status {
         let (_, text) = self.ask(c, "GET /status", b"");
-        serde_json::from_str::<Status>(&text).unwrap().config.trial
+        serde_json::from_str(&text).unwrap()
+    }
+
+    fn trial(&mut self, c: &mut Client) -> Option<TrialStatus> {
+        self.status(c).config.trial
     }
 }
 
@@ -253,7 +261,7 @@ fn the_config_is_text_with_its_generation() {
         format!("GET /config HTTP/1.1\r\n{HOST}\r\n").as_bytes(),
     );
     let (head, body) = answer.split_once("\r\n\r\n").unwrap();
-    assert_eq!(body, example());
+    assert_eq!(body, example_with(&KEYS));
     assert!(head.contains("Config-Generation: 1\r\n"), "{head}");
     assert!(
         head.contains(&format!("Config-Hash: {}", document(1).1)),
@@ -577,24 +585,114 @@ fn browsers_and_unknown_hosts_are_refused() {
     assert!(options.starts_with("HTTP/1.1 405"), "{options}");
 }
 
+/// Two administrators, each with a key for one computer.
 #[test]
-fn a_removed_key_loses_its_connection() {
+fn keys_come_and_go_while_others_are_in_use() {
+    const DESKTOP: u8 = 4;
     let mut b = Bench::new();
-    let mut c = b.connect(READER).unwrap();
-    assert_eq!(b.ask(&mut c, "GET /logs", b"").0, 200);
-    let text = example();
-    let start = text.rfind("[[admin.key]]").unwrap();
-    let end = text.find("# Nothing else with a private").unwrap();
-    let text = [&text[..start], &text[end..]].concat();
-    let config = toml::from_str(&text).unwrap();
-    let mut out = vec![0; config::MAX_DOCUMENT];
-    let len = Document::write(2, &config, &text, &mut out).unwrap();
-    let mut admin = b.connect(ADMIN).unwrap();
-    assert_eq!(b.ask(&mut admin, "PUT /config", &out[..len]).0, 200);
-    let request = format!("GET /logs HTTP/1.1\r\n{HOST}\r\n");
-    assert_eq!(b.say(&mut c, request.as_bytes()), "");
-    assert!(!b.server.is_open(c.id));
-    assert!(b.connect(READER).is_none());
+    let mut laptop = b.connect(ADMIN).unwrap();
+    let mut reader = b.connect(READER).unwrap();
+    assert!(b.connect(DESKTOP).is_none());
+    let both = [KEYS[0], KEYS[1], (DESKTOP, "desktop", "admin")];
+    let (second, hash) = document_with(2, &both);
+    assert_eq!(b.ask(&mut laptop, "PUT /config", &second).0, 200);
+    let mut desktop = b.connect(DESKTOP).unwrap();
+    // The new key may keep it, too.
+    let trial = b.trial(&mut desktop).unwrap();
+    assert_eq!(trial.applied_by, "laptop");
+    let keep = format!("POST /config/confirm?hash={hash}");
+    assert_eq!(b.ask(&mut desktop, &keep, b"").0, 200);
+    let status = b.status(&mut laptop);
+    assert_eq!(status.config.applied_by.unwrap(), "laptop");
+    let clients = status.clients.iter();
+    let clients: Vec<_> = clients.map(|c| (&c.name[..], c.role, c.address)).collect();
+    let (admin, read) = (config::Role::Admin, config::Role::Read);
+    assert_eq!(
+        clients,
+        [
+            ("laptop", admin, address(ADMIN)),
+            ("monitor", read, address(READER)),
+            ("desktop", admin, address(DESKTOP)),
+        ]
+    );
+
+    // The laptop is lost. Its connection ends at once, and so does the reader's.
+    let (third, hash) = document_with(3, &both[2..]);
+    assert_eq!(b.ask(&mut desktop, "PUT /config", &third).0, 200);
+    b.poll(b.now);
+    assert!(!b.server.is_open(laptop.id) && !b.server.is_open(reader.id));
+    assert!(b.server.is_open(desktop.id));
+    assert_eq!(b.say(&mut reader, b"GET /logs HTTP/1.1\r\n"), "");
+    for gone in [ADMIN, READER] {
+        assert!(b.connect(gone).is_none());
+    }
+    let mut new = b.connect(DESKTOP).unwrap();
+    let keep = format!("POST /config/confirm?hash={hash}");
+    assert_eq!(b.ask(&mut new, &keep, b"").0, 200);
+    assert_eq!(
+        b.router.lines,
+        [
+            "laptop (admin) is here, from 10.1.0.1",
+            "monitor (read) is here, from 10.1.0.2",
+            "laptop asks to try a config",
+            "desktop (admin) is here, from 10.1.0.4",
+            "desktop asks to keep the config",
+            "desktop asks to try a config",
+            "desktop asks to keep the config",
+        ]
+    );
+}
+
+/// Nobody removes the key he uses by mistake. Whoever wants that has to show that there
+/// is another one that works.
+#[test]
+fn removing_the_own_key_needs_permission_and_another_key() {
+    let mut b = Bench::new();
+    let swapped = [(READER, "monitor", "admin")];
+    let demoted = [(ADMIN, "laptop", "read"), (READER, "monitor", "admin")];
+    for keys in [&swapped[..], &demoted[..]] {
+        let mut c = b.connect(ADMIN).unwrap();
+        let (document, _) = document_with(2, keys);
+        let (code, why) = b.fails(&mut c, "PUT /config", &document);
+        assert!(code == 409 && why.contains("--confirm-with"), "{why}");
+        assert_eq!(b.router.runs(), 1);
+    }
+    let mut c = b.connect(ADMIN).unwrap();
+    let (document, hash) = document_with(2, &swapped);
+    // The answer still arrives.
+    let what = "PUT /config?without_me=1&seconds=30";
+    assert_eq!(b.ask(&mut c, what, &document).0, 200);
+    b.poll(b.now);
+    assert!(!b.server.is_open(c.id) && b.connect(ADMIN).is_none());
+    b.poll(b.now + 30_000);
+    assert_eq!(b.router.runs(), 1);
+
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut c, what, &document).0, 200);
+    let mut other = b.connect(READER).unwrap();
+    let keep = format!("POST /config/confirm?hash={hash}");
+    assert_eq!(b.ask(&mut other, &keep, b"").0, 200);
+    assert_eq!(b.router.generation(), 2);
+}
+
+/// Whoever comes back again and again gets one line in the log.
+#[test]
+fn the_log_says_who_is_there_but_not_each_time() {
+    let mut b = Bench::new();
+    let lines = |b: &Bench| b.router.lines.len();
+    for _ in 0..50 {
+        let mut c = b.connect(READER).unwrap();
+        b.ask(&mut c, "GET /logs", b"");
+        b.server.disconnect(c.id);
+    }
+    assert_eq!(lines(&b), 1);
+    b.connect(ADMIN).unwrap();
+    assert_eq!(lines(&b), 2);
+    b.now += 700_000;
+    b.connect(READER).unwrap();
+    assert_eq!(lines(&b), 3);
+    assert!(b.connect(STRANGER).is_none());
+    assert_eq!(lines(&b), 3);
 }
 
 #[test]
@@ -605,7 +703,7 @@ fn unproven_connections_make_room_and_time_out() {
     let hello = output(&mut client(ADMIN));
     for _ in 0..20 {
         b.now += 1000;
-        let id = b.server.connect(b.now).unwrap();
+        let id = b.server.connect(b.now, address(ADMIN)).unwrap();
         assert!(b.send(id, &hello).1.len() > 1000);
     }
     b.ask(&mut good, "GET /logs", b"");
@@ -663,7 +761,13 @@ fn heads_are_read_strictly() {
     );
     assert_eq!((head.host, head.length), ("router", Some(7)));
     assert!(head.waits && head.close);
-    assert_eq!(route(&head), Ok(Request::Apply { seconds: Some(9) }));
+    assert_eq!(
+        route(&head),
+        Ok(Request::Apply {
+            seconds: Some(9),
+            without_me: false
+        })
+    );
     let with = |line: &str| format!("GET / HTTP/1.1\r\nHost: a\r\n{line}\r\n\r\n");
     read(&with("a: b")).unwrap();
     for bad in [

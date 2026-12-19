@@ -3,7 +3,7 @@
 use core::fmt::Write;
 use core::net::Ipv4Addr;
 
-use config::{AdminKey, Config, Role, SshKey};
+use config::{AdminKey, Config, SshKey};
 use heapless::{String, Vec};
 
 /// What `omniactl` calls every router. It has checked the key, and may have come here
@@ -41,8 +41,8 @@ impl Access {
         }
     }
 
-    pub fn role(&self, key: &SshKey) -> Option<Role> {
-        self.keys.iter().find(|k| k.ssh == *key).map(|k| k.role)
+    pub fn who(&self, key: &SshKey) -> Option<&AdminKey> {
+        self.keys.iter().find(|k| k.ssh == *key)
     }
 
     pub fn keys(&self) -> Vec<SshKey, 8> {

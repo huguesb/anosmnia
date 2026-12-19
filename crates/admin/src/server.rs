@@ -1,19 +1,24 @@
 use alloc::vec::Vec;
 use core::mem::take;
+use core::net::Ipv4Addr;
 
-use config::Role;
+use config::{Name, Role};
 use tcp::Rank;
 use tls::{PrivateKey, Provider};
 use zeroize::Zeroizing;
 
 use crate::access::Access;
 use crate::http::{self, Answer, CONTINUE, MAX_HEAD, Request};
-use crate::message::{Problem, Refusal};
+use crate::message::{Connected, Problem, Refusal};
 use crate::work::{Context, Router, Work};
 
 /// A client must prove who he is in this time.
 const HANDSHAKE_MS: u64 = 5_000;
 const IDLE_MS: u64 = 60_000;
+
+/// Someone who was silent for this long gets a line in the log when he comes back. curl
+/// makes a connection for each request, and a line for each would push out the others.
+const AWAY_MS: u64 = 600_000;
 
 /// Data in one record.
 const PIECE: usize = 4096;
@@ -48,10 +53,14 @@ pub struct Server<const N: usize> {
     sessions: [Option<Session>; N],
     last_id: u32,
     work: Work,
+    /// Who was here last, from where and when.
+    seen: heapless::Vec<(Name, Ipv4Addr, u64), 8>,
 }
 
 struct Session {
     id: u32,
+    address: Ipv4Addr,
+    since_ms: u64,
     rank: Rank,
     deadline_ms: u64,
     tls: tls::Connection,
@@ -123,6 +132,7 @@ impl<const N: usize> Server<N> {
             sessions: [const { None }; N],
             last_id: 0,
             work: Work::new(now_ms, system_on_trial),
+            seen: heapless::Vec::new(),
         };
         server.work.resume(router);
         server.renew(router);
@@ -142,10 +152,10 @@ impl<const N: usize> Server<N> {
         );
     }
 
-    /// A client connected. Returns the number to use for him, or `None` to
+    /// A client connected from this address. Returns the number to use for him, or `None` to
     /// close the connection. Clients that have not proven who they are make
     /// room for new ones, and then those who may only read.
-    pub fn connect(&mut self, now_ms: u64) -> Option<u32> {
+    pub fn connect(&mut self, now_ms: u64, address: Ipv4Addr) -> Option<u32> {
         let place = match self.sessions.iter().position(Option::is_none) {
             Some(free) => free,
             None => {
@@ -162,6 +172,8 @@ impl<const N: usize> Server<N> {
         self.last_id = self.last_id.checked_add(1)?;
         *place = Some(Session {
             id: self.last_id,
+            address,
+            since_ms: now_ms,
             rank: Rank::New,
             deadline_ms: now_ms.saturating_add(HANDSHAKE_MS),
             tls: self.tls.as_ref()?.accept()?,
@@ -190,7 +202,57 @@ impl<const N: usize> Server<N> {
     /// Whether a step without input would send something.
     pub fn has_output(&self, id: u32) -> bool {
         let session = self.session(id);
-        session.is_some_and(|s| !s.records.is_empty() || s.answer.is_some())
+        session.is_some_and(Session::has_output)
+    }
+
+    /// Everyone who has proven a key.
+    fn clients(&self, now_ms: u64) -> heapless::Vec<Connected, 8> {
+        let sessions = self.sessions.iter().flatten();
+        let known = sessions.filter_map(|s| {
+            let who = self.access.who(s.tls.client()?)?;
+            let seconds = now_ms.saturating_sub(s.since_ms) / 1000;
+            Some(Connected {
+                name: who.name.clone(),
+                role: who.role,
+                address: s.address,
+                seconds: u32::try_from(seconds).unwrap_or(u32::MAX),
+            })
+        });
+        known.take(8).collect()
+    }
+
+    /// Someone is here. Tells the log if that is news.
+    fn greet(&mut self, now_ms: u64, id: u32, router: &mut impl Router) {
+        let Some(session) = self.session(id) else {
+            return;
+        };
+        let address = session.address;
+        let Some(who) = session.tls.client().and_then(|k| self.access.who(k)) else {
+            return;
+        };
+        let known = |(n, a, _): &&mut (Name, Ipv4Addr, u64)| *n == who.name && *a == address;
+        if let Some((.., seen)) = self.seen.iter_mut().find(known) {
+            let away = now_ms.saturating_sub(*seen);
+            *seen = now_ms;
+            if away < AWAY_MS {
+                return;
+            }
+        } else {
+            let entry = (who.name.clone(), address, now_ms);
+            if let Err(entry) = self.seen.push(entry)
+                && let Some(oldest) = self.seen.iter_mut().min_by_key(|(.., seen)| *seen)
+            {
+                *oldest = entry;
+            }
+        }
+        let role = match who.role {
+            Role::Read => "read",
+            Role::Admin => "admin",
+        };
+        router.log(format_args!(
+            "{} ({role}) is here, from {address}",
+            who.name
+        ));
     }
 
     /// Readers get half of the places. One more takes that of the reader who has
@@ -216,6 +278,17 @@ impl<const N: usize> Server<N> {
         self.work.disconnect(id);
     }
 
+    /// Someone whose time is over, or whose key is not in the config any more. He still
+    /// gets the answer that he has asked for.
+    fn over(&self, now_ms: u64) -> Option<u32> {
+        let mut sessions = self.sessions.iter().flatten();
+        let over = sessions.find(|s| {
+            let removed = s.tls.client().is_some_and(|k| self.access.who(k).is_none());
+            now_ms >= s.deadline_ms || (removed && !s.has_output())
+        });
+        over.map(|s| s.id)
+    }
+
     /// When `poll` has something to do next.
     pub fn next_poll(&self) -> Option<u64> {
         let sessions = self.sessions.iter().flatten().map(|s| s.deadline_ms);
@@ -224,8 +297,7 @@ impl<const N: usize> Server<N> {
 
     /// Ends what has run out of time. Returns true if the router must restart.
     pub fn poll(&mut self, now_ms: u64, router: &mut impl Router) -> bool {
-        let late = |s: &&Session| now_ms >= s.deadline_ms;
-        while let Some(id) = self.sessions.iter().flatten().find(late).map(|s| s.id) {
+        while let Some(id) = self.over(now_ms) {
             self.disconnect(id);
         }
         let restart = self.work.poll(now_ms, router);
@@ -252,6 +324,9 @@ impl<const N: usize> Server<N> {
             ..Step::default()
         });
         step.rank = self.rank(id);
+        if step.rank > Some(Rank::New) && step.used > 0 {
+            self.greet(now_ms, id, router);
+        }
         if step.close {
             self.disconnect(id);
         }
@@ -294,29 +369,34 @@ impl<const N: usize> Server<N> {
                 ..step
             });
         }
+        // Only now, as this client may have proven its key a moment ago.
+        let clients = self.clients(now_ms);
+        let session = self.sessions.iter_mut().flatten().find(|s| s.id == id)?;
         if let Some(key) = session.tls.client() {
             // It may have been removed from the config since.
-            let role = self.access.role(key)?;
-            session.rank = match role {
+            let who = self.access.who(key)?;
+            session.rank = match who.role {
                 Role::Read => Rank::Useful,
                 Role::Admin => Rank::Essential,
             };
             if used > 0 {
                 session.deadline_ms = now_ms.saturating_add(IDLE_MS);
             }
-            let limit = match role {
+            let limit = match who.role {
                 Role::Read => ANSWERS_MAX / 2,
                 Role::Admin => ANSWERS_MAX,
             };
             let context = Context {
                 now_ms,
+                who,
+                clients: &clients,
                 client: id,
                 newest: self.last_id,
                 room: limit.saturating_sub(in_use),
             };
             if !data.is_empty() {
                 let is_host = |host: &str| self.access.is_host(host);
-                session.hear(context, role, &data, is_host, &mut self.work, router);
+                session.hear(context, &data, is_host, &mut self.work, router);
             }
         }
         let step = session.send(out)?.unwrap_or_default();
@@ -330,6 +410,10 @@ impl<const N: usize> Server<N> {
 }
 
 impl Session {
+    fn has_output(&self) -> bool {
+        !self.records.is_empty() || self.answer.is_some()
+    }
+
     /// Sends the next part of what is waiting. `Some(None)` if there is nothing.
     fn send(&mut self, out: &mut [u8]) -> Option<Option<Step>> {
         if !self.records.is_empty() {
@@ -369,8 +453,7 @@ impl Session {
     /// time for one.
     fn hear(
         &mut self,
-        context: Context,
-        role: Role,
+        context: Context<'_>,
         data: &[u8],
         is_host: impl Fn(&str) -> bool,
         work: &mut Work,
@@ -390,10 +473,14 @@ impl Session {
                 }
                 return;
             };
-            let (request, length, waits, then) = match admit(head, rest, role, is_host) {
+            let (request, length, waits, then) = match admit(head, rest, context.who.role, is_host)
+            {
                 Ok(admitted) => admitted,
                 Err((refusal, then)) => return self.refuse(&refusal, then),
             };
+            if let Some(change) = request.change() {
+                router.log(format_args!("{} asks to {change}", context.who.name));
+            }
             if request.has_body() {
                 if let Err(refusal) = work.begin(context.client, &request, length) {
                     return self.refuse(&refusal, Then::Close);

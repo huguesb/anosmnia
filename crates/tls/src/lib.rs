@@ -32,7 +32,7 @@ mod keys;
 mod provider;
 mod server;
 
-pub use keys::{Pin, PrivateKey};
+pub use keys::{Pin, PrivateKey, PublicKey};
 pub use provider::{Provider, provider};
 pub use server::{Connection, FIRST_INPUT, Failed, MAX_INPUT, Server};
 

@@ -7,9 +7,9 @@ use core::net::Ipv4Addr;
 use core::str::FromStr;
 
 use base64ct::{Base64, Encoding};
-use heapless::Vec;
 use serde::de::{Deserialize, Deserializer, Error, Visitor};
 use serde::ser::{Serialize, Serializer};
+use sha2::{Digest, Sha256};
 
 /// Reads a type from its text form.
 struct Text<T>(PhantomData<T>);
@@ -231,45 +231,51 @@ impl FromStr for Key {
 
 text_and_binary!(Key, [u8; 32], |k| k.0, |k| Some(Key(k)));
 
-/// The public key of an SSH identity, written as in its `.pub` file. Another kind
-/// needs a place here, its fields in `split` and `Display`, and support in crate
-/// `tls`.
+/// An SSH key, as far as the router needs it: the SHA-256 of the public key in the form
+/// that certificates have (SubjectPublicKeyInfo). TOML has the line of its `.pub` file.
+///
+/// The hash has the same size for every kind of key. So a new kind needs nothing but a
+/// case here, where the line is read, and support in crate `tls`. The router's form of
+/// the config stays as it is.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum SshKey {
-    Ed25519([u8; 32]),
-    /// ECDSA with P-256: the point, not compressed.
-    P256([u8; 65]),
+pub struct SshKey(pub [u8; 32]);
+
+/// What comes before the key itself in that form, for each kind that we know.
+pub mod public_key {
+    /// Before 32 bytes.
+    pub const ED25519: [u8; 12] = [0x30, 42, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 33, 0];
+    /// Before the 65 bytes of a point that is not compressed.
+    pub const P256: [u8; 26] = [
+        0x30, 89, 0x30, 19, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 8, 0x2a, 0x86, 0x48, 0xce,
+        0x3d, 3, 1, 7, 3, 66, 0,
+    ];
 }
 
-const ED25519: &str = "ssh-ed25519";
-const P256: &str = "ecdsa-sha2-nistp256";
-const CURVE: &str = "nistp256";
-/// The largest key inside the base64, and the text of that.
+/// The largest key inside the base64.
 const SSH_MAX: usize = 104;
-const SSH_TEXT_MAX: usize = 140;
 
 impl SshKey {
-    /// The fields after the name of the kind. Each one follows its length.
-    fn fields(&self) -> (&'static str, [&[u8]; 2]) {
-        match self {
-            Self::Ed25519(key) => (ED25519, [key, &[]]),
-            Self::P256(point) => (P256, [CURVE.as_bytes(), point]),
-        }
+    /// The hash of a key in the form of certificates, which may come in parts.
+    pub fn of(parts: &[&[u8]]) -> Self {
+        let hash = parts
+            .iter()
+            .fold(Sha256::new(), |hash, part| hash.chain_update(part));
+        Self(hash.finalize().into())
     }
 
-    fn from_fields(kind: &str, fields: [Option<&[u8]>; 2]) -> Option<Self> {
+    /// From the fields in the base64, the first of which says the kind again.
+    fn from_fields(kind: &str, fields: [Option<&[u8]>; 3]) -> Option<Self> {
         match (kind, fields) {
-            (ED25519, [Some(key), None]) => Some(Self::Ed25519(key.try_into().ok()?)),
-            (P256, [Some(curve), Some(point)]) if curve == CURVE.as_bytes() => {
-                Self::from_point(point)
+            ("ssh-ed25519", [_, Some(key), None]) if key.len() == 32 => {
+                Some(Self::of(&[&public_key::ED25519, key]))
+            }
+            ("ecdsa-sha2-nistp256", [_, Some(b"nistp256"), Some(point)])
+                if point.len() == 65 && point.first() == Some(&4) =>
+            {
+                Some(Self::of(&[&public_key::P256, point]))
             }
             _ => None,
         }
-    }
-
-    fn from_point(point: &[u8]) -> Option<Self> {
-        let point: [u8; 65] = point.try_into().ok()?;
-        (point[0] == 4).then_some(Self::P256(point))
     }
 }
 
@@ -281,21 +287,10 @@ fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
     Some(field)
 }
 
+/// As `curl --pinnedpubkey` writes it.
 impl fmt::Display for SshKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (kind, fields) = self.fields();
-        let mut bytes = Vec::<u8, SSH_MAX>::new();
-        let fields = fields.into_iter().filter(|f| !f.is_empty());
-        for field in core::iter::once(kind.as_bytes()).chain(fields) {
-            let len = u32::try_from(field.len()).map_err(|_| fmt::Error)?;
-            let parts = bytes.extend_from_slice(&len.to_be_bytes());
-            parts
-                .and_then(|()| bytes.extend_from_slice(field))
-                .map_err(|_| fmt::Error)?;
-        }
-        let mut text = [0; SSH_TEXT_MAX];
-        let text = Base64::encode(&bytes, &mut text).map_err(|_| fmt::Error)?;
-        write!(f, "{kind} {text}")
+        write!(f, "sha256//{}", Key(self.0))
     }
 }
 
@@ -312,25 +307,16 @@ impl FromStr for SshKey {
         if kind == "ssh-rsa" {
             return Err("RSA keys are not supported; use ssh-ed25519 or ecdsa-sha2-nistp256");
         }
+        if kind.contains("mldsa") {
+            return Err("post-quantum SSH keys are not supported yet; use ssh-ed25519");
+        }
         let mut bytes = [0; SSH_MAX];
         let mut rest = Base64::decode(words.next().ok_or(WRONG)?, &mut bytes).map_err(|_| WRONG)?;
-        let named = field(&mut rest) == Some(kind.as_bytes());
-        let fields = [field(&mut rest), field(&mut rest)];
+        let fields = [(); 3].map(|()| field(&mut rest));
         Self::from_fields(kind, fields)
-            .filter(|_| named && rest.is_empty())
+            .filter(|_| fields[0] == Some(kind.as_bytes()) && rest.is_empty())
             .ok_or(WRONG)
     }
 }
 
-text_and_binary!(
-    SshKey,
-    Vec<u8, 65>,
-    |k| match k {
-        SshKey::Ed25519(key) => key.iter().copied().collect(),
-        SshKey::P256(point) => point.iter().copied().collect(),
-    },
-    |bytes| match <[u8; 32]>::try_from(&bytes[..]) {
-        Ok(key) => Some(SshKey::Ed25519(key)),
-        Err(_) => SshKey::from_point(&bytes),
-    }
-);
+text_and_binary!(SshKey, [u8; 32], |k| k.0, |hash| Some(SshKey(hash)));

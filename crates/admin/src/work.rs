@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use abi::admin::SAVED;
-use config::{Document, Key, MAX_DOCUMENT, Name};
+use config::{AdminKey, Document, Key, MAX_DOCUMENT, Name, Role};
 use heapless::String;
 use store::{BLOCK, Block};
 use zeroize::Zeroize;
@@ -12,7 +12,8 @@ use zeroize::Zeroize;
 use crate::access::Access;
 use crate::http::{Answer, Request};
 use crate::message::{
-    Applied, HashText, Health, Lease, Preshared, PresharedChange, PresharedRefusal, Refusal, Status,
+    Applied, Connected, HashText, Health, Lease, Preshared, PresharedChange, PresharedRefusal,
+    Refusal, Status,
 };
 use crate::trial::Trial;
 
@@ -34,6 +35,8 @@ pub trait Router {
     /// `Status::config` and `system_on_trial` are filled in by the server.
     fn status(&mut self) -> Status;
     fn health(&mut self) -> Health;
+    /// Adds a line to the log.
+    fn log(&mut self, line: core::fmt::Arguments<'_>);
     /// Recent entries of the log.
     fn logs(&mut self) -> &[u8];
     /// Calls this for each lease of the LAN.
@@ -70,8 +73,11 @@ pub trait Router {
 
 /// Who asks, and when.
 #[derive(Clone, Copy)]
-pub struct Context {
+pub struct Context<'a> {
     pub now_ms: u64,
+    pub who: &'a AdminKey,
+    /// Everyone who is connected.
+    pub clients: &'a [Connected],
     /// Number of the connection, and of the newest one.
     pub client: u32,
     pub newest: u32,
@@ -84,6 +90,8 @@ pub struct Work {
     /// The document being sent, or the first block of an image.
     buffer: [u8; MAX_DOCUMENT],
     trial: Option<Trial>,
+    /// Who applied the stored config, if we know.
+    applied_by: Option<Name>,
     /// When the running system gives up waiting to be confirmed.
     system_deadline_ms: Option<u64>,
     /// Another config runs since somebody last looked.
@@ -94,6 +102,7 @@ pub struct Work {
 enum Upload {
     Config {
         seconds: Option<u16>,
+        without_me: bool,
         len: usize,
         received: usize,
     },
@@ -119,6 +128,7 @@ impl Work {
             upload: None,
             buffer: [0; MAX_DOCUMENT],
             trial: None,
+            applied_by: None,
             system_deadline_ms: system_on_trial.then_some(now_ms.saturating_add(SYSTEM_TRIAL_MS)),
             changed: false,
         }
@@ -173,6 +183,8 @@ impl Work {
                 let mut status = router.status();
                 status.system_on_trial = self.system_deadline_ms.is_some();
                 status.config.generation = router.generation();
+                status.config.applied_by = self.applied_by.clone();
+                status.clients = context.clients.iter().cloned().collect();
                 let trial = self.trial.as_ref();
                 status.config.trial = trial.map(|t| t.status(context.now_ms, &status.health));
                 return Ok(Answer::json(200, &status));
@@ -202,7 +214,7 @@ impl Work {
                     self.restore(router);
                     return Err(refusal);
                 }
-                self.trial = None;
+                self.applied_by = self.trial.take().map(|t| t.by);
                 router.remember(&[]);
             }
             Request::Revert => {
@@ -248,8 +260,12 @@ impl Work {
             Request::AddPreshared(_) => {
                 return Err(Refusal::Preshared(PresharedRefusal::BadName));
             }
-            Request::Apply { seconds } if len <= MAX_DOCUMENT => Upload::Config {
+            Request::Apply {
+                seconds,
+                without_me,
+            } if len <= MAX_DOCUMENT => Upload::Config {
                 seconds: *seconds,
+                without_me: *without_me,
                 len,
                 received: 0,
             },
@@ -292,6 +308,7 @@ impl Work {
                 _,
                 Upload::Config {
                     seconds,
+                    without_me,
                     len,
                     received,
                 },
@@ -299,8 +316,9 @@ impl Work {
                 if !collect(&mut self.buffer, received, *len, data)? {
                     return Ok(None);
                 }
-                let (seconds, len) = (*seconds, *len);
-                self.apply(context, seconds, len, router).map(Some)
+                let (seconds, without_me, len) = (*seconds, *without_me, *len);
+                let result = self.apply(context, seconds, without_me, len, router);
+                result.map(Some)
             }
             Some((
                 _,
@@ -360,6 +378,7 @@ impl Work {
         &mut self,
         context: Context,
         seconds: Option<u16>,
+        without_me: bool,
         len: usize,
         router: &mut impl Router,
     ) -> Result<Answer, Refusal> {
@@ -373,6 +392,10 @@ impl Work {
         if Some(document.generation) != generation.checked_add(1) {
             return Err(Refusal::Outdated { generation });
         }
+        let mut keys = document.config.admin.key.iter();
+        if !without_me && !keys.any(|k| k.ssh == context.who.ssh && k.role == Role::Admin) {
+            return Err(Refusal::OwnKey);
+        }
         let seconds = seconds
             .unwrap_or(document.config.admin.confirm_secs)
             .clamp(*TRIAL_SECONDS.start(), *TRIAL_SECONDS.end());
@@ -383,13 +406,7 @@ impl Work {
             return Err(Refusal::MissingKey(name.clone()));
         }
         let baseline = router.health();
-        let trial = Trial::new(
-            context.now_ms,
-            seconds,
-            document.hash,
-            baseline,
-            context.newest,
-        );
+        let trial = Trial::new(&context, seconds, document.hash, baseline);
         // First this: if we fail in between, somebody has to know that there is a trial.
         router.remember(trial.remember(&mut [0; SAVED]));
         let applied = router.apply(&document, bytes, seconds);

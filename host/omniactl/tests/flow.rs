@@ -147,9 +147,8 @@ impl Files {
 
 /// The example with our own key as its admin.
 fn config_text(admin: &str) -> String {
-    let old = config::SshKey::Ed25519([3; 32]).to_string() + " me@laptop";
-    assert!(EXAMPLE.contains(&old));
-    EXAMPLE.replace(&old, admin)
+    let old = EXAMPLE.split('"').find(|t| t.starts_with("ssh-ed25519"));
+    EXAMPLE.replace(old.unwrap(), admin)
 }
 
 #[test]
@@ -329,12 +328,53 @@ fn strangers_get_nothing_and_readers_cannot_write() {
     let tunnel = config::Key([7; 32]).to_string();
     assert!(b.good(&["keys"]).contains(&tunnel));
 
-    let reader = format!("[[admin.key]]\nrole = \"read\"\nssh = \"{public}\"\n\n[[admin.key]]");
+    let reader = format!(
+        "[[admin.key]]\nname = \"monitor\"\nrole = \"read\"\nssh = \"{public}\"\n\n[[admin.key]]"
+    );
     let new = b.config("[[admin.key]]", &reader);
     b.good(&["config", "apply", &new]);
     b.good(&["--key", &key, "status"]);
     b.fails(&["--key", &key, "reboot"], "may only read");
     b.fails(&["--key", &key, "config", "apply", &new], "may only read");
+}
+
+/// The desktop gets a key beside the laptop's, and then the laptop's is removed.
+#[test]
+fn an_administrator_does_not_remove_himself_by_mistake() {
+    let b = Bench::new();
+    let desktop = b.dir.path().join("desktop").to_str().unwrap().to_string();
+    let entry = format!(
+        "[[admin.key]]\nname = \"desktop\"\nrole = \"admin\"\nssh = \"{}\"\n\n",
+        ssh_key("ed25519", &desktop)
+    );
+    let both = b.config("[[admin.key]]", &(entry.clone() + "[[admin.key]]"));
+    b.good(&["config", "apply", &both]);
+    b.status_has("applied by laptop\n");
+    let status = b.good(&["--key", &desktop, "status"]);
+    assert!(
+        status.contains("desktop (admin) from 127.0.0.1"),
+        "{status}"
+    );
+
+    let old = std::fs::read_to_string(b.dir.path().join("1.toml")).unwrap();
+    let start = old.find("[[admin.key]]").unwrap();
+    let end = old.find("# Nothing else with a private").unwrap();
+    let one = b.config(&old[start..end], &entry);
+    b.fails(&["config", "apply", &one], "--confirm-with");
+    b.status_has("generation 2\n");
+    // A key that does not get in confirms nothing.
+    let stranger = b.dir.path().join("stranger").to_str().unwrap().to_string();
+    ssh_key("ed25519", &stranger);
+    let apply = ["config", "apply", "--seconds", "10", &one, "--confirm-with"];
+    b.fails(
+        &[&apply[..], &[&stranger]].concat(),
+        "does not know your key",
+    );
+    returns_to(&b, "generation 2\n");
+    b.good(&[&apply[..], &[&desktop]].concat());
+    b.fails(&["status"], "does not know your key");
+    let status = b.good(&["--key", &desktop, "status"]);
+    assert!(status.contains("generation 3\n") && status.contains("applied by laptop"));
 }
 
 #[test]

@@ -159,5 +159,6 @@ from = "hub"
 to = "lan"
 
 [[admin.key]]
+name = "laptop"
 ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD me@laptop"
 role = "admin"

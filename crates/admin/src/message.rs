@@ -6,7 +6,7 @@ use heapless::{String, Vec};
 use image::{Reject, Slot, Version};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use config::{Hash, Key, Label, Mac, Name, Net};
+use config::{Hash, Key, Label, Mac, Name, Net, Role};
 
 /// A change of the preshared keys. It takes effect when a config names the key, or at
 /// once if the running one already does and the key was missing.
@@ -114,6 +114,8 @@ pub enum Refusal {
     },
     /// The body is too long or too short for what it should be.
     WrongLength,
+    /// Whoever sent the config could not change anything with it.
+    OwnKey,
     /// The config breaks a rule.
     Invalid(String<96>),
     /// The config could not be applied, and the old one was restored.
@@ -195,6 +197,7 @@ impl Refusal {
             | Self::OtherConfig
             | Self::OldConnection
             | Self::OlderImage
+            | Self::OwnKey
             | Self::MissingKey(_) => 409,
             Self::Preshared(PresharedRefusal::BadName) => 422,
             Self::Preshared(PresharedRefusal::Damaged) => 500,
@@ -243,6 +246,9 @@ impl fmt::Display for Refusal {
             }
             Self::WrongLength => "the body does not have the right length",
             Self::Invalid(problem) => return write!(f, "invalid config: {problem}"),
+            Self::OwnKey => {
+                "in this config, your key does not have the role admin any more: if you mean it, confirm with another key, with --confirm-with or ?without_me=1"
+            }
             Self::NotApplied => "the config could not be applied; the old one is back",
             Self::NoTrial => "nothing is on trial",
             Self::OtherConfig => "a different config is on trial",
@@ -330,6 +336,8 @@ pub struct Status {
     pub last_reset: String<64>,
     pub keys: Keys,
     pub config: ConfigStatus,
+    /// Who is connected. Each has proven a key in the config.
+    pub clients: Vec<Connected, 8>,
     pub health: Health,
     pub wan: Option<WanLease>,
     pub links: Vec<Link, 8>,
@@ -340,6 +348,16 @@ pub struct Status {
     pub dns_uses_hub: bool,
     pub services: Vec<Service, 16>,
     pub counters: Vec<Counter, 48>,
+}
+
+/// A connection to the admin interface.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Connected {
+    /// Of the key, from the config.
+    pub name: Name,
+    pub role: Role,
+    pub address: Ipv4Addr,
+    pub seconds: u32,
 }
 
 /// The names of the preshared keys. The keys themselves cannot be read by anyone.
@@ -354,12 +372,15 @@ pub struct Preshared {
 pub struct ConfigStatus {
     /// Of the stored config. The one on trial has the next number.
     pub generation: u32,
+    /// Who has applied it. `None` if that was before the admin service last started.
+    pub applied_by: Option<Name>,
     pub trial: Option<TrialStatus>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct TrialStatus {
     pub hash: HashText,
+    pub applied_by: Name,
     pub seconds_left: u16,
     /// What worked before and does not now.
     pub lost: Health,

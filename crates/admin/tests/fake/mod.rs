@@ -59,19 +59,37 @@ pub fn output(client: &mut ClientConnection) -> Vec<u8> {
     out
 }
 
-/// The example with our keys, as text and as a document.
-pub fn example() -> String {
-    let start = EXAMPLE.find("[[admin.key]]").unwrap();
-    let end = EXAMPLE.find("# Nothing else with a private").unwrap();
-    let keys = [(ADMIN, "admin"), (READER, "read")].map(|(who, role)| {
-        let ssh = secret(who).public();
-        format!("[[admin.key]]\nssh = \"{ssh} someone\"\nrole = \"{role}\"\n")
-    });
-    [&EXAMPLE[..start], &keys.concat(), &EXAMPLE[end..]].concat()
+/// The line of an SSH key.
+pub fn ssh(who: u8) -> String {
+    use base64ct::{Base64, Encoding};
+    let tls::PublicKey::Ed25519(key) = secret(who).public() else {
+        unreachable!()
+    };
+    let kind = b"\0\0\0\x0bssh-ed25519\0\0\0\x20";
+    let fields = [&kind[..], &key].concat();
+    format!("ssh-ed25519 {}", Base64::encode_string(&fields))
 }
 
+/// The example with these keys, given with their names and roles.
+pub fn example_with(keys: &[(u8, &str, &str)]) -> String {
+    let start = EXAMPLE.find("[[admin.key]]").unwrap();
+    let end = EXAMPLE.find("# Nothing else with a private").unwrap();
+    let keys = keys.iter().map(|(who, name, role)| {
+        let ssh = ssh(*who);
+        format!("[[admin.key]]\nname = \"{name}\"\nssh = \"{ssh}\"\nrole = \"{role}\"\n")
+    });
+    let keys: String = keys.collect();
+    [&EXAMPLE[..start], &keys, &EXAMPLE[end..]].concat()
+}
+
+pub const KEYS: [(u8, &str, &str); 2] = [(ADMIN, "laptop", "admin"), (READER, "monitor", "read")];
+
 pub fn document(generation: u32) -> (Vec<u8>, HashText) {
-    let text = example();
+    document_with(generation, &KEYS)
+}
+
+pub fn document_with(generation: u32, keys: &[(u8, &str, &str)]) -> (Vec<u8>, HashText) {
+    let text = example_with(keys);
     let config = toml::from_str(&text).unwrap();
     let mut out = vec![0; config::MAX_DOCUMENT];
     let len = Document::write(generation, &config, &text, &mut out).unwrap();
@@ -91,6 +109,8 @@ pub struct Fake {
     pub remembered: Vec<u8>,
     pub flash: Vec<String>,
     pub log: Vec<u8>,
+    /// Lines that were added to the log.
+    pub lines: Vec<String>,
     pub leases: usize,
     pub preshared: Vec<(config::Name, [u8; 32])>,
 }
@@ -111,6 +131,7 @@ impl Default for Fake {
             remembered: vec![],
             flash: vec![],
             log: b"log text".to_vec(),
+            lines: vec![],
             leases: 2,
             preshared: ["hub-1", "site-1"]
                 .map(|n| (n.try_into().unwrap(), [1; 32]))
@@ -144,8 +165,10 @@ impl Router for Fake {
             },
             config: ConfigStatus {
                 generation: 0,
+                applied_by: None,
                 trial: None,
             },
+            clients: Small::new(),
             health: self.health,
             wan: None,
             links: Small::new(),
@@ -160,6 +183,9 @@ impl Router for Fake {
     }
     fn health(&mut self) -> Health {
         self.health
+    }
+    fn log(&mut self, line: std::fmt::Arguments<'_>) {
+        self.lines.push(line.to_string());
     }
     fn logs(&mut self) -> &[u8] {
         &self.log

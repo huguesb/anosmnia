@@ -27,11 +27,17 @@ pub fn status(s: &Status) -> String {
         format!("{} (last reset: {})", time(s.uptime_secs), s.last_reset),
     );
     line("config", format!("generation {}", s.config.generation));
+    if let Some(name) = &s.config.applied_by {
+        line("", format!("applied by {name}"));
+    }
     if let Some(trial) = &s.config.trial {
         let next = s.config.generation.saturating_add(1);
         line(
             "",
-            format!("generation {next} ON TRIAL, {} s left", trial.seconds_left),
+            format!(
+                "generation {next} ON TRIAL, {} s left, applied by {}",
+                trial.seconds_left, trial.applied_by
+            ),
         );
         if trial.lost != Health::default() {
             line("", admin::Refusal::Unhealthy(trial.lost).to_string());
@@ -103,6 +109,17 @@ pub fn status(s: &Status) -> String {
         }
         .into(),
     );
+    for client in &s.clients {
+        let role = match client.role {
+            config::Role::Read => "read",
+            config::Role::Admin => "admin",
+        };
+        let since = time(client.seconds);
+        line(
+            "client",
+            format!("{} ({role}) from {}, {since}", client.name, client.address),
+        );
+    }
     for service in &s.services {
         let state = if service.running { "running" } else { "FAILED" };
         let mut text = format!(

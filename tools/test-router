@@ -364,9 +364,9 @@ def tunnel_load():
     until("the site tunnel works", 30, lambda: ping("a-pc", pc("b")))
 
 
-def admin(node, router, *args, site="a", key=None, wait=60, tool=None):
+def admin(node, router, *args, site="a", key=None, wait=60, tool=None, who="laptop"):
     """Run omniactl. Returns whether it succeeded, and all of its output."""
-    command = [tool or OMNIACTL, "--router", router, "--router-key", key or ROUTER_KEYS[site], "--key", f"{OUT}/laptop", *args]
+    command = [tool or OMNIACTL, "--router", router, "--router-key", key or ROUTER_KEYS[site], "--key", f"{OUT}/{who}", *args]
     done = sh(*LAB, "exec", node, "timeout", wait, *command)
     return done.returncode == 0, done.stdout + done.stderr
 
@@ -588,16 +588,19 @@ def https():
     # A second key, for a reader, in a config that only curl sends.
     line = identity.ssh(f"{OUT}/p256", "ecdsa")
     record = '[[dns.record]]\nname = "curl"\naddress = "10.1.0.79"\n\n[tunnel]'
-    file = changed("curl-config", ("[tunnel]", record), ("[[admin.key]]", f'[[admin.key]]\nssh = "{line}"\nrole = "read"\n\n[[admin.key]]'))
+    file = changed("curl-config", ("[tunnel]", record), ("[[admin.key]]", f'[[admin.key]]\nname = "monitor"\nssh = "{line}"\nrole = "read"\n\n[[admin.key]]'))
     first = generation()
     applied = json.loads(says("a config on trial", curl("a-pc", lan, "-T", pack(file, "packed"), "/config?seconds=60"), 200))
     says("another one meanwhile", curl("a-pc", lan, "-T", f"{OUT}/packed", "/config"), 409, "busy")
     confirm = ("-X", "POST", f"/config/confirm?hash={applied['hash']}")
     # The admin service fails. The trial goes on, and nothing but a request confirms it.
+    # The wait shows that its time does not begin again.
+    time.sleep(2)
     stop_service("a", "admin")
     until("the admin service is back", 5, lambda: get()[1] == 200)
     trial = json.loads(get()[2])["config"]
-    check(trial["generation"] == first and trial["trial"]["hash"] == applied["hash"] and 30 < trial["trial"]["seconds_left"] < 60,
+    check(trial["trial"]["applied_by"] == "laptop", "which laptop has applied")
+    check(trial["generation"] == first and trial["trial"]["hash"] == applied["hash"] and 30 < trial["trial"]["seconds_left"] < 59,
           f"after its failure, the config is still on trial, for {trial['trial']['seconds_left']} s")
     says("the new key may read", get(name="curl-p256"), 200)
     says("and nothing else", curl("a-pc", lan, *confirm, name="curl-p256"), 403, "may only read")
@@ -607,6 +610,36 @@ def https():
     ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
     check(ok, f"omniactl goes back to the first{'' if ok else ': ' + out}")
     fails("the key that was removed", get(name="curl-p256"))
+    own_keys(lan)
+
+
+def own_keys(lan):
+    """A key for a second computer comes, and that of the first one goes."""
+    entry = f'[[admin.key]]\nname = "desktop"\nssh = "{identity.ssh(f"{OUT}/desktop")}"\nrole = "admin"\n'
+    good_text = open(f"{OUT}/a.toml").read()
+    laptop = re.search(r'\[\[admin.key\]\]\nname = "laptop"\nssh = .*\nrole = "admin"\n', good_text)[0]
+    session = subprocess.Popen([*LAB, "exec", "a-pc", sys.executable, "-c", SESSION, f"{OUT}/curl/omnia.crt", f"{OUT}/curl/omnia.key", lan],
+                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    check(session.stdout.readline() == "in\n", "laptop is logged in and asks again and again")
+    session.stdin.write("go\n")
+    session.stdin.flush()
+    ok, out = admin("a-pc", lan, "config", "apply", changed("two", (laptop, laptop + entry)))
+    check(ok, f"laptop adds a key for desktop{'' if ok else ': ' + out}")
+    ok, out = admin("a-pc", lan, "status", who="desktop")
+    check(ok and "laptop (admin) from 10.1.0." in out and "desktop (admin) from 10.1.0." in out and "applied by laptop" in out,
+          "the status says who is connected, and who has applied the config")
+    ok, out = admin("a-pc", lan, "config", "apply", changed("three", (laptop, entry)))
+    check(not ok and "--confirm-with" in out and "applied by laptop" in admin("a-pc", lan, "status")[1], "laptop does not remove its own key by mistake")
+    slowest, problem = session.communicate()
+    check(session.returncode == 0, f"laptop has had all answers meanwhile, after {slowest.strip()} ms at most{problem[-300:]}")
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/three.toml", who="desktop")
+    check(ok and not admin("a-pc", lan, "status")[0], f"desktop removes it{'' if ok else ': ' + out}")
+    log = admin("a-pc", lan, "logs", who="desktop")[1]
+    for line in ("laptop (admin) is here, from 10.1.0.", "desktop (admin) is here, from 10.1.0.", "laptop asks to try a config", "desktop asks to keep the config"):
+        check(line in log, f"the log says: {line}")
+    # Back again, which removes the key in use.
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml", "--confirm-with", f"{OUT}/laptop", who="desktop")
+    check(ok and admin("a-pc", lan, "status")[0], f"with laptop's key to confirm, desktop removes its own{'' if ok else ': ' + out}")
 
 
 def interrupted_upload(lan):

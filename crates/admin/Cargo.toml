@@ -20,6 +20,7 @@ tls = { path = "../tls" }
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+base64ct = { version = "1", features = ["alloc"] }
 tls = { path = "../tls", features = ["client"] }
 toml = "0.9"
 wire = { path = "../wire" }

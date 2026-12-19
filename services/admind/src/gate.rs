@@ -220,8 +220,10 @@ impl Router for Gate {
             },
             config: ConfigStatus {
                 generation: self.generation,
+                applied_by: None,
                 trial: None,
             },
+            clients: Vec::new(),
             health: self.health(),
             wan: network.lease.and_then(|l| {
                 Some(WanLease {
@@ -257,6 +259,10 @@ impl Router for Gate {
             hub: is_alive(HUB),
             site: is_alive(SITE),
         }
+    }
+
+    fn log(&mut self, line: core::fmt::Arguments<'_>) {
+        abi::log!("{line}");
     }
 
     fn logs(&mut self) -> &[u8] {

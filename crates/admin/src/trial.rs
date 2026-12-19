@@ -1,16 +1,19 @@
 //! A change that is taken back unless the admin confirms it.
 
 use abi::admin::SAVED;
-use config::Hash;
+use config::{Hash, Name};
 use serde::{Deserialize, Serialize};
 
 use crate::message::{HashText, Health, Refusal, TrialStatus};
+use crate::work::Context;
 
 /// A config that runs but is not stored. It knows nothing about connections
 /// except the order in which they were made.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Trial {
     hash: Hash,
+    /// Who applied it.
+    pub by: Name,
     /// What worked before the change.
     baseline: Health,
     /// The newest connection when the change was made. After a failure of the service
@@ -21,11 +24,13 @@ pub struct Trial {
 }
 
 impl Trial {
-    pub fn new(now_ms: u64, seconds: u16, hash: Hash, baseline: Health, connection: u32) -> Self {
+    pub fn new(context: &Context, seconds: u16, hash: Hash, baseline: Health) -> Self {
+        let now_ms = context.now_ms;
         Self {
             hash,
+            by: context.who.name.clone(),
             baseline,
-            connection,
+            connection: context.newest,
             deadline_ms: now_ms.saturating_add(u64::from(seconds).saturating_mul(1000)),
         }
     }
@@ -77,8 +82,33 @@ impl Trial {
         let left = self.deadline_ms.saturating_sub(now_ms).div_ceil(1000);
         TrialStatus {
             hash: HashText(self.hash),
+            applied_by: self.by.clone(),
             seconds_left: u16::try_from(left).unwrap_or(u16::MAX),
             lost: self.baseline.lost(health),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What does not fit would be lost when the service fails, and the trial with it.
+    #[test]
+    fn the_longest_one_can_be_remembered() {
+        let trial = Trial {
+            hash: [0xff; 32],
+            by: "x".repeat(32).as_str().try_into().unwrap(),
+            baseline: Health {
+                wan: true,
+                hub: true,
+                site: true,
+            },
+            connection: 0,
+            deadline_ms: u64::MAX,
+        };
+        let mut room = [0; SAVED];
+        let same = Trial::resume(trial.remember(&mut room), &[0xff; 32]).unwrap();
+        assert_eq!((same.by, same.deadline_ms), (trial.by, u64::MAX));
     }
 }

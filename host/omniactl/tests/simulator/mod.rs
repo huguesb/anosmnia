@@ -250,8 +250,10 @@ impl Router for Kernel {
             },
             config: ConfigStatus {
                 generation: 0,
+                applied_by: None,
                 trial: None,
             },
+            clients: heapless::Vec::new(),
             health: self.health(),
             wan: Some(WanLease {
                 address: "198.51.100.7/24".parse().unwrap(),
@@ -284,6 +286,7 @@ impl Router for Kernel {
             name: "printer".try_into().unwrap(),
         });
     }
+    fn log(&mut self, _: std::fmt::Arguments<'_>) {}
     fn logs(&mut self) -> &[u8] {
         &self.log
     }
@@ -450,7 +453,10 @@ fn serve(
             return "not confirmed";
         }
         while let Ok((stream, _)) = listener.accept() {
-            if let Some(id) = server.connect(now).filter(|_| kernel.reachable()) {
+            if let Some(id) = server
+                .connect(now, [127, 0, 0, 1].into())
+                .filter(|_| kernel.reachable())
+            {
                 stream.set_nonblocking(true).unwrap();
                 clients.push((id, stream));
             }

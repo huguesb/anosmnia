@@ -179,6 +179,10 @@ enum ConfigCommand {
         /// Where the router is after the change, if that changes.
         #[arg(long)]
         new_address: Option<String>,
+        /// Another private SSH key to confirm with, for a config without your own. It must
+        /// be an administrator's, which shows that somebody can still get in.
+        #[arg(long)]
+        confirm_with: Option<PathBuf>,
         /// Keep the config even if something no longer works.
         #[arg(long)]
         allow_loss: bool,
@@ -292,17 +296,18 @@ fn run(cli: Cli) -> Result<()> {
             file,
             seconds,
             new_address,
+            confirm_with,
             allow_loss,
         }) => {
             let config = change::read_config(&file)?;
-            let new_address = new_address.as_deref().map(with_port);
-            change::apply(
-                &mut target.target()?,
-                &config,
+            let new_key = confirm_with.map(|file| keys::Identity::read(&file)?.key());
+            let options = change::Options {
                 seconds,
-                new_address,
+                new_address: new_address.as_deref().map(with_port),
+                new_key: new_key.transpose()?,
                 allow_loss,
-            )?;
+            };
+            change::apply(&mut target.target()?, &config, options)?;
         }
         Command::Config(ConfigCommand::Revert) => {
             target.connect()?.post("/config/revert")?;

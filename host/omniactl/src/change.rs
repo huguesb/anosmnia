@@ -6,6 +6,7 @@ use admin::{HashText, Health, Refusal, Status};
 use config::{Config, Document, MAX_DOCUMENT};
 use image::{Header, Trust, Version};
 use store::BLOCK;
+use tls::PrivateKey;
 
 use crate::Result;
 use crate::client::{Client, Refused, Target};
@@ -52,22 +53,36 @@ pub fn pack(generation: u32, config: &Config, text: &str) -> Result<Vec<u8>> {
     Ok(document)
 }
 
-/// Applies a config, then confirms it over new connections to `target.address`
-/// or, if the change moves the router, to `new_address`.
+/// What an administrator may say about a new config.
+pub struct Options {
+    pub seconds: Option<u16>,
+    /// Where the router is then.
+    pub new_address: Option<String>,
+    /// The key to confirm with, if ours is not in the config any more.
+    pub new_key: Option<PrivateKey>,
+    pub allow_loss: bool,
+}
+
+/// Applies a config, then confirms it over new connections, as someone would who comes
+/// later.
 pub fn apply(
     target: &mut Target,
     (config, text): &(Config, String),
-    seconds: Option<u16>,
-    new_address: Option<String>,
-    allow_loss: bool,
+    options: Options,
 ) -> Result<()> {
+    let Options {
+        seconds,
+        new_address,
+        new_key,
+        allow_loss,
+    } = options;
     let mut client = Client::connect(target)?;
     let base = client.status()?.config.generation;
     let document = pack(base + 1, config, text)?;
     let hash = HashText(*document.last_chunk().ok_or("empty document")?);
 
     let started = Stopwatch::start();
-    let limit = match client.apply(&document, seconds) {
+    let limit = match client.apply(&document, seconds, new_key.is_some()) {
         Ok(applied) => Duration::from_secs(applied.seconds.into()),
         Err(e) if e.is::<Refused>() => return Err(e),
         Err(_) => {
@@ -84,6 +99,9 @@ pub fn apply(
     );
     if let Some(address) = new_address {
         target.address = address;
+    }
+    if let Some(key) = new_key {
+        target.key = key;
     }
 
     let mut last = String::from("never reached");

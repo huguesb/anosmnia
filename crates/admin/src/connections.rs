@@ -160,7 +160,8 @@ impl<const N: usize> Connections<N> {
         let id = self.tcp.at(place).filter(|id| !self.tcp.is_closing(*id))?;
         let slot = self.clients.get_mut(place)?;
         if slot.is_none() {
-            let Some(number) = self.server.connect(now_ms) else {
+            let address = *self.tcp.remote(id)?.ip();
+            let Some(number) = self.server.connect(now_ms, address) else {
                 self.tcp.abort(id, io);
                 return None;
             };

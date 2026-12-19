@@ -357,6 +357,8 @@ pub struct Admin {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminKey {
+    /// Who or what has it, such as a laptop. The log and the status say it.
+    pub name: Name,
     /// The line in the `.pub` file of an SSH identity.
     pub ssh: SshKey,
     pub role: Role,

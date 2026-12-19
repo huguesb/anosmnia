@@ -102,6 +102,7 @@ name = "bulk"
 guaranteed_kbit = 100000
 
 [[admin.key]]
+name = "laptop"
 ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD me@laptop"
 role = "admin"
 

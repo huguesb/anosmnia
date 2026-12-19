@@ -67,7 +67,7 @@ def build(platform="omnia"):
     text = test.config("a", {"hub": {"key": keys["hub"]}, "sites": {n: {"key": keys[n], "nas_mac": "02:00:00:00:01:10"} for n in "ab"}})
     text = text.replace("192.0.2.10", "10.77.0.4")  # there is no hub
     text = identity.administrator(text, identity.ssh(f"{OUT}/laptop"))
-    text += f'\n[[admin.key]]\nssh = "{identity.ssh(f"{OUT}/p256", "ecdsa")}"\nrole = "read"\n'
+    text += f'\n[[admin.key]]\nname = "p256"\nssh = "{identity.ssh(f"{OUT}/p256", "ecdsa")}"\nrole = "read"\n'
     text += '\n[private]\nwan = ["10.77.0.0/24"]\n'  # the network of the bench
     # Only for this: route from the WAN back to the WAN.
     text = text.replace('[[firewall.rule]]\nname = "wan-drop"',

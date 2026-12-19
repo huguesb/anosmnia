@@ -8,19 +8,16 @@ use core::net::Ipv4Addr;
 use core::str::FromStr;
 
 use base64ct::{Base64, Encoding};
-use config::SshKey;
+use config::{SshKey, public_key};
 use ed25519_dalek::Signer as _;
 use p256::ecdsa::signature::Verifier as _;
 use rustls::pki_types::CertificateDer;
 use rustls::server::ParsedCertificate;
 use rustls::sign::{Signer, SigningKey};
 use rustls::{Error, SignatureAlgorithm, SignatureScheme};
-use sha2::{Digest, Sha256};
 
 /// Object identifiers with their type and length.
 const ID_ED25519: &[u8] = &[6, 3, 0x2b, 0x65, 0x70];
-const ID_EC_KEY: &[u8] = &[6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1];
-const ID_P256: &[u8] = &[6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 3, 1, 7];
 #[cfg(feature = "client")]
 const ID_ECDSA_SHA256: &[u8] = &[6, 8, 0x2a, 0x86, 0x48, 0xce, 0x3d, 4, 3, 2];
 const ID_COMMON_NAME: &[u8] = &[6, 3, 0x55, 4, 3];
@@ -53,51 +50,66 @@ fn der(kind: u8, parts: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// A public key as certificates contain it (SubjectPublicKeyInfo).
-fn public_key(key: &SshKey) -> Vec<u8> {
-    let algorithm: &[&[u8]] = match key {
-        SshKey::Ed25519(_) => &[ID_ED25519],
-        SshKey::P256(_) => &[ID_EC_KEY, ID_P256],
-    };
-    let key: &[u8] = match key {
-        SshKey::Ed25519(key) => key,
-        SshKey::P256(point) => point,
-    };
-    der(
-        SEQUENCE,
-        &[&der(SEQUENCE, algorithm), &der(BITS, &[&[0], key])],
-    )
+/// A key of a kind that we can check. Another kind needs a place here and in
+/// [`SCHEMES`], and a line in `config::SshKey`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PublicKey {
+    Ed25519([u8; 32]),
+    /// ECDSA with P-256: the point, not compressed.
+    P256([u8; 65]),
 }
 
-/// The key in a certificate, in the same form. Nothing else in it counts.
-pub fn key_of(certificate: &CertificateDer) -> Result<Vec<u8>, Error> {
+impl PublicKey {
+    /// From the form that certificates have (SubjectPublicKeyInfo).
+    fn read(info: &[u8]) -> Option<Self> {
+        if let Some(key) = info.strip_prefix(&public_key::ED25519) {
+            return Some(Self::Ed25519(key.try_into().ok()?));
+        }
+        let point = info.strip_prefix(&public_key::P256)?;
+        Some(Self::P256(point.try_into().ok()?))
+    }
+
+    fn parts(&self) -> [&[u8]; 2] {
+        match self {
+            Self::Ed25519(key) => [&public_key::ED25519, key],
+            Self::P256(point) => [&public_key::P256, point],
+        }
+    }
+
+    /// What the config has for this key.
+    pub fn id(&self) -> SshKey {
+        SshKey::of(&self.parts())
+    }
+}
+
+/// The key in a certificate, as it is there. Nothing else in it counts.
+fn key_of(certificate: &CertificateDer) -> Result<Vec<u8>, Error> {
     let parsed = ParsedCertificate::try_from(certificate)?;
     Ok(parsed.subject_public_key_info().to_vec())
 }
 
 /// The key of a router, which has this kind only.
 #[cfg(feature = "client")]
-pub fn ed25519_of(certificate: &CertificateDer) -> Result<SshKey, Error> {
-    let found = key_of(certificate)?;
-    let key = found.last_chunk().map(|key| SshKey::Ed25519(*key));
-    key.filter(|key| public_key(key) == found)
+pub fn ed25519_of(certificate: &CertificateDer) -> Result<PublicKey, Error> {
+    let key = PublicKey::read(&key_of(certificate)?);
+    key.filter(|key| matches!(key, PublicKey::Ed25519(_)))
         .ok_or(Error::General("the router has another kind of key".into()))
 }
 
-/// Keys that may connect, each with the form it has in a certificate.
+/// Keys that may connect.
 #[derive(Debug)]
-pub struct Known(Vec<(SshKey, Vec<u8>)>);
+pub struct Known(Vec<SshKey>);
 
 impl Known {
     pub fn new(keys: &[SshKey]) -> Self {
-        Self(keys.iter().map(|k| (*k, public_key(k))).collect())
+        Self(keys.to_vec())
     }
 
     /// The one that a certificate is for.
-    pub fn find(&self, certificate: &CertificateDer) -> Option<SshKey> {
+    pub fn find(&self, certificate: &CertificateDer) -> Option<PublicKey> {
         let key = key_of(certificate).ok()?;
-        let known = self.0.iter().find(|(_, known)| *known == key);
-        known.map(|(key, _)| *key)
+        let known = self.0.contains(&SshKey::of(&[&key]));
+        PublicKey::read(&key).filter(|_| known)
     }
 }
 
@@ -107,15 +119,15 @@ pub const SCHEMES: [SignatureScheme; 2] = [
 ];
 
 /// Whether this key has signed the message.
-pub fn verify(key: &SshKey, scheme: SignatureScheme, message: &[u8], signature: &[u8]) -> bool {
+pub fn verify(key: &PublicKey, scheme: SignatureScheme, message: &[u8], signature: &[u8]) -> bool {
     match (key, scheme) {
-        (SshKey::Ed25519(key), SignatureScheme::ED25519) => {
+        (PublicKey::Ed25519(key), SignatureScheme::ED25519) => {
             let key = ed25519_dalek::VerifyingKey::from_bytes(key);
             let signature = ed25519_dalek::Signature::from_slice(signature);
             let both = key.ok().zip(signature.ok());
             both.is_some_and(|(key, signature)| key.verify_strict(message, &signature).is_ok())
         }
-        (SshKey::P256(point), SignatureScheme::ECDSA_NISTP256_SHA256) => {
+        (PublicKey::P256(point), SignatureScheme::ECDSA_NISTP256_SHA256) => {
             let key = p256::ecdsa::VerifyingKey::from_sec1_bytes(point);
             let signature = p256::ecdsa::DerSignature::from_bytes(signature);
             let both = key.ok().zip(signature.ok());
@@ -134,7 +146,7 @@ const PIN: &str = "sha256//";
 
 impl Pin {
     pub fn of(certificate: &CertificateDer) -> Result<Self, Error> {
-        Ok(Self(Sha256::digest(key_of(certificate)?).into()))
+        Ok(Self(SshKey::of(&[&key_of(certificate)?]).0))
     }
 }
 
@@ -190,9 +202,9 @@ impl PrivateKey {
         Some(Self(Secret::P256(key)))
     }
 
-    pub fn public(&self) -> SshKey {
+    pub fn public(&self) -> PublicKey {
         match &self.0 {
-            Secret::Ed25519(key) => SshKey::Ed25519(key.verifying_key().to_bytes()),
+            Secret::Ed25519(key) => PublicKey::Ed25519(key.verifying_key().to_bytes()),
             #[cfg(feature = "client")]
             Secret::P256(key) => {
                 let mut point = [0; 65];
@@ -201,13 +213,13 @@ impl PrivateKey {
                     .iter_mut()
                     .zip(bytes.as_bytes())
                     .for_each(|(o, b)| *o = *b);
-                SshKey::P256(point)
+                PublicKey::P256(point)
             }
         }
     }
 
     pub fn pin(&self) -> Pin {
-        Pin(Sha256::digest(public_key(&self.public())).into())
+        Pin(self.public().id().0)
     }
 
     fn sign(&self, message: &[u8]) -> Vec<u8> {
@@ -265,7 +277,7 @@ impl PrivateKey {
                 &name,
                 &validity,
                 &name,
-                &public_key(&self.public()),
+                &self.public().parts().concat(),
                 &der(EXTENSIONS, &[&der(SEQUENCE, &[&extensions])]),
             ],
         );

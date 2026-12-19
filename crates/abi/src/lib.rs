@@ -241,7 +241,7 @@ pub mod admin {
     /// and is well below this, since memory that is free may be in pieces.
     pub const HEAP: usize = 1280 << 10;
     /// Bytes to keep for its next life.
-    pub const SAVED: usize = 48;
+    pub const SAVED: usize = 80;
 }
 
 mod network;

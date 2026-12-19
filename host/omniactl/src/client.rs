@@ -213,12 +213,22 @@ impl Client {
         parse(&self.get("/status")?.body)
     }
 
-    /// Runs a config on trial. Returns for how long.
-    pub fn apply(&mut self, document: &[u8], seconds: Option<u16>) -> Result<Applied> {
+    /// Runs a config on trial. Returns for how long. `without_me` is needed if our key
+    /// cannot confirm it.
+    pub fn apply(
+        &mut self,
+        document: &[u8],
+        seconds: Option<u16>,
+        without_me: bool,
+    ) -> Result<Applied> {
         // The change may cut this connection, and the trial's time is running.
         self.patience = CONNECT;
-        let query = seconds.map_or(String::new(), |s| format!("?seconds={s}"));
-        parse(&self.ask("PUT", &format!("/config{query}"), document)?.body)
+        let seconds = seconds.map(|s| format!("seconds={s}"));
+        let without_me = without_me.then(|| "without_me=1".into());
+        let fields: Vec<String> = seconds.into_iter().chain(without_me).collect();
+        let query = if fields.is_empty() { "" } else { "?" };
+        let target = format!("/config{query}{}", fields.join("&"));
+        parse(&self.ask("PUT", &target, document)?.body)
     }
 
     pub fn confirm(&mut self, hash: HashText, force: bool) -> Result<()> {

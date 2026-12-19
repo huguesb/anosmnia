@@ -178,7 +178,7 @@ impl Connection {
         self.input.drain(..used.min(self.input.len()));
         if self.client.is_none() && !self.failed && !self.tls.is_handshaking() {
             let certificate = self.tls.peer_certificates().and_then(<[_]>::first);
-            self.client = certificate.and_then(|c| self.known.find(c));
+            self.client = certificate.and_then(|c| Some(self.known.find(c)?.id()));
             self.failed = self.client.is_none();
         }
         match self.failed {

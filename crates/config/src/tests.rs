@@ -350,6 +350,7 @@ fn each_rule_is_enforced() {
         ),
         ("500000", "850000", "shaping.class: the guarantees"),
         ("role = \"admin\"", "role = \"read\"", "admin.key: at least"),
+        ("name = \"laptop\"", "name = \"my laptop\"", "admin.key"),
         (
             "[[admin.key]]",
             "[admin]\nconfirm_secs = 5\n[[admin.key]]",
@@ -464,7 +465,8 @@ fn sizes_stay_within_their_limits() {
     fill(
         &mut c.admin.key,
         AdminKey {
-            ssh: SshKey::P256([4; 65]),
+            name: long(),
+            ssh: SshKey([4; 32]),
             role: Role::Admin,
         },
     );
@@ -501,37 +503,39 @@ const P256: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlz
 
 #[test]
 fn ssh_keys_are_read_as_in_their_files() {
-    let ed = SshKey::Ed25519([3; 32]);
-    assert!(EXAMPLE.contains(&format!("{ed} me@laptop")));
     let read = |text: &str| text.parse::<SshKey>();
-    assert_eq!(read(&format!("  {ed}  a comment \n")), Ok(ed));
-    let SshKey::P256(point) = read(P256).unwrap() else {
-        panic!("another kind")
-    };
-    assert_eq!(point[0], 4);
-    assert!(P256.starts_with(&SshKey::P256(point).to_string()));
-    for key in [ed, SshKey::P256(point)] {
+    let line = EXAMPLE.split('"').find(|t| t.starts_with("ssh-ed25519"));
+    let line = line.unwrap().strip_suffix(" me@laptop").unwrap();
+    // From "openssl pkey -pubin -outform DER" and sha256.
+    let hashes = [
+        (line, "sha256//JRv3xDc3XiHzRWDNfSoRFfHKXjwCPElbHpHQ0SFXrn4="),
+        (P256, "sha256//CgyOtc3QISMkKjRiHW2ZNuLie9IqbK7WS6avryk2Gbo="),
+    ];
+    for (line, hash) in hashes {
+        let key = read(line).unwrap();
+        assert_eq!(key.to_string(), hash);
+        assert_eq!(read(&format!("  {line}  a comment \n")), Ok(key));
         let binary = postcard::to_stdvec(&key).unwrap();
+        assert_eq!(binary.len(), 32);
         assert_eq!(postcard::from_bytes(&binary), Ok(key));
-        assert!(postcard::from_bytes::<SshKey>(&binary[..binary.len() - 1]).is_err());
-        let text = key.to_string();
-        for at in 0..text.len() {
-            let mut bytes = text.clone().into_bytes();
+        let line = line.strip_suffix(" someone@example").unwrap_or(line);
+        for at in 0..line.len() {
+            let mut bytes = line.as_bytes().to_vec();
             bytes[at] = b'Q';
             let changed = String::from_utf8(bytes).unwrap();
             // It may be another key, but never the same.
-            assert!(changed == text || read(&changed) != Ok(key), "{changed}");
-            assert!(read(&text[..at]).is_err(), "{at}");
+            assert!(changed == line || read(&changed) != Ok(key), "{changed}");
+            assert!(read(&line[..at]).is_err(), "{at}");
         }
     }
-    let of = |kind: &str| ed.to_string().replace("ssh-ed25519", kind);
-    assert!(read(&of("ssh-rsa")).unwrap_err().contains("RSA"));
-    assert!(
-        read(&of("sk-ssh-ed25519@openssh.com"))
-            .unwrap_err()
-            .contains("security key")
-    );
-    assert!(read(&of("ecdsa-sha2-nistp256")).is_err());
-    assert!(read(&format!("restrict {ed}")).is_err());
-    assert!(postcard::from_bytes::<SshKey>(&postcard::to_stdvec(&vec![5u8; 65]).unwrap()).is_err());
+    let of = |kind: &str| line.replace("ssh-ed25519", kind);
+    for (kind, why) in [
+        ("ssh-rsa", "RSA"),
+        ("sk-ssh-ed25519@openssh.com", "security key"),
+        ("ssh-mldsa44-ed25519", "post-quantum"),
+        ("ecdsa-sha2-nistp256", "expected"),
+    ] {
+        assert!(read(&of(kind)).unwrap_err().contains(why), "{kind}");
+    }
+    assert!(read(&format!("restrict {line}")).is_err());
 }
