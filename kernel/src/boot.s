@@ -187,7 +187,11 @@ high:
 @ SVC stack, which is always empty then: the kernel never blocks or nests.
 @ Exceptions from kernel mode are bugs; they are reported on a separate stack,
 @ since the SVC stack may be the problem. Interrupts are masked in the kernel.
+@ So are asynchronous aborts, which a system call or an undefined instruction
+@ does not mask by itself: a late bus error waits until user mode, where it is
+@ reported without harm.
     .macro  from_user kind, adjust
+    cpsid   a
     sub     lr, lr, #\adjust
     srsdb   sp!, #MODE_SVC
     cps     #MODE_SVC
@@ -241,7 +245,13 @@ v_irq:   from_user 6, 4
 enter:
     mov     r0, #1
     mcr     p15, 0, r0, c3, c0, 0       @ DACR: user memory out of reach
-    isb
+    cmp     r1, #3
+    bne     1f
+    @ A jump to a kernel address can train the branch predictor to steer the
+    @ kernel. It ends in a fetch fault, so forget what was learnt right here.
+    mcr     p15, 0, r0, c7, c5, 6       @ invalidate branch predictor
+    dsb
+1:  isb
     sub     sp, sp, #4                  @ keep the stack 8-byte aligned
     add     r0, sp, #4
     bl      trap
