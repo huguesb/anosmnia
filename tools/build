@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Build the services and the kernel for one platform:
-#   tools/build omnia|virt [selftest]
+#   tools/build omnia|virt [selftest|calls]
 # RELEASE=1 leaves out development aids (restart on console input).
 # DISK_WRITE=1 lets an omnia kernel write to the eMMC. Without it there is no code
 # for that in the image, which must stay so for a router with a system we keep.
@@ -16,12 +16,12 @@
 # NEXT_SCHEMA=1 pretends that there is a newer config schema, to test the way back from one.
 # BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
-# Produces target/kernel-<platform>[-write][-selftest].{elf,bin}, or the same in BUILD_DIR.
+# Produces target/kernel-<platform>[-write][-selftest|-calls].{elf,bin}, or the same in BUILD_DIR.
 # Every variant has a folder of its own there: different ones can be built at the
 # same time, and one that has not changed takes no time.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
-usage="usage: tools/build omnia|virt [selftest]"
+usage="usage: tools/build omnia|virt [selftest|calls]"
 p="${1:?$usage}"
 target=armv7a-none-eabi
 features="$p"
@@ -47,6 +47,9 @@ case "${2:-}" in
   selftest)
     features+=",selftest"; name+=-selftest; packages=(selftest)
     unset CONFIG TUNNEL_KEY ADMIN_KEY ;;
+  calls)
+    features+=",calls"; name+=-calls; packages=(selftest)
+    CONFIG=crates/config/example.toml ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
 

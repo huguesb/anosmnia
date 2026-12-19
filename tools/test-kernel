@@ -4,6 +4,8 @@ the kernel's own memory protection must work.
 
   tools/test-kernel [--repeat N] [--no-build] [--hardware a|b] [CASE ...]
 
+"calls" makes random system calls with every right, for --seconds in all.
+
 Without CASE, all are run, in parallel. Logs are kept in target/test-kernel/.
 
 With --hardware, the same checks run on a real router, one after the other. The
@@ -18,6 +20,7 @@ import os
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -28,6 +31,7 @@ import limit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = f"{ROOT}/target/kernel-virt-selftest.bin"
+CALLS_IMAGE = f"{ROOT}/target/kernel-virt-calls.bin"
 LOGS = f"{ROOT}/target/test-kernel"
 
 # Faulty service: what the kernel must say about it. See table_selftest.rs.
@@ -59,6 +63,7 @@ FAILURES = {
 HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival", "short-frames", "net-flood"]
 # Frames per second that net-flood may send to each device.
 FLOOD_RATE = 1000
+SECONDS = 45
 
 # Time passes with each instruction, and at once when nothing is to be done.
 SIMULATED = "-icount", "shift=2,sleep=off"
@@ -98,7 +103,7 @@ class Machine:
     """A running QEMU with its serial log, and optionally two network links.
     Nobody reads from the second, so that its device cannot send."""
 
-    def __init__(self, name, *options, cores=2, net=False):
+    def __init__(self, name, *options, cores=2, net=False, image=IMAGE):
         self.dir = tempfile.mkdtemp(prefix="test-kernel-")
         self.log_path = f"{LOGS}/{name}.log"
         open(self.log_path, "w").close()
@@ -106,7 +111,7 @@ class Machine:
             "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-m", "256M",
             "-smp", str(cores), "-display", "none", "-monitor", "none",
             "-serial", f"file:{self.log_path}", "-no-reboot",
-            "-global", "virtio-mmio.force-legacy=false", "-kernel", IMAGE, *options,
+            "-global", "virtio-mmio.force-legacy=false", "-kernel", image, *options,
         ]
         if net:
             guest, host = f"{self.dir}/guest", f"{self.dir}/host"
@@ -346,6 +351,44 @@ def stuck_line(name, cores):
         return f"{check_isolation(m.log(), 5_000 if simulated else 50_000, 3)}; echo in {rtt:.0f} us"
 
 
+def calls(name, cores):
+    """Random system calls of services with every right, with a disk behind them."""
+    with tempfile.TemporaryDirectory(prefix="test-kernel-") as d:
+        disk = f"{d}/disk"
+        with open(disk, "wb") as f:
+            f.write(bytes(446) + struct.pack("<B3xB3xII", 0, 0xda, 2048, 176128) + bytes(48) + b"\x55\xaa")
+            f.truncate(100 << 20)
+        with Machine(name, "-drive", f"file={disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk",
+                     cores=cores, net=True, image=CALLS_IMAGE) as m:
+            m.wait_log("packets are handled by", 10)
+            end = time.monotonic() + SECONDS
+            sent = 0
+            while time.monotonic() < end:
+                check(m.process.poll() is None, "the kernel ended")
+                for link in (m.link, m.other):
+                    link.setblocking(False)
+                    with contextlib.suppress(BlockingIOError):
+                        for _ in range(500):  # there is always more
+                            link.recv(2048)
+                lost = [m.ping(sent + i) for i in range(20)].count(None)
+                check(not lost, f"{lost} of 20 frames lost after {sent}")
+                sent += 20
+                time.sleep(0.1)
+            log = m.log()
+            check("KERNEL" not in log and "watchdog not serviced" not in log, "the kernel failed")
+            for service in ("ticker", "echo", "caller"):
+                failed = re.search(rf"service {service} failed: .*", log)
+                check(not failed, failed and failed[0])
+            wild = [f for f in re.findall(r"^\[ *[\d.]+\] service wild-caller failed: (.*)", log, re.M)
+                    if not f.startswith(("forbidden ", "exit"))]
+            check(not wild, f"wild-caller: {wild[:1]}")
+            made = re.findall(r"\] caller: calls=(\d+) worked=(\w+)", log)
+            check(made, "no system calls")
+            # All but EXIT, REBOOT and SET_LEASE, which that service does not call.
+            check(made[-1][1] == "0xffffe9f", f"only these calls ever worked: {made[-1][1]}")
+            return f"{uptime(log):.0f} s, {int(made[-1][0]):,} calls, wild-caller stopped {log.count('service wild-caller failed')} times"
+
+
 def link_down(name, cores):
     """Frames sent to a device without a link must not use up the buffers."""
     with Machine(name, cores=cores, net=True) as m:
@@ -476,6 +519,8 @@ CASES = {
     "link-down": lambda n: link_down(n, 2),
     "short-frames": lambda n: short_frames(n, 2),
     "short-frames-one-core": lambda n: short_frames(n, 1),
+    "calls": lambda n: calls(n, 2),
+    "calls-one-core": lambda n: calls(n, 1),
     "timing": lambda n: timing(n, 2),
     "timing-one-core": lambda n: timing(n, 1),
     **{f"kernel-{f}": lambda n, f=f: kernel_fault(n, f) for f in KERNEL_FAULTS},
@@ -483,7 +528,7 @@ CASES = {
 
 
 # These take up to a minute. Started first, so that none runs alone.
-LONG = ["timing", "timing-one-core", "stuck-line-one-core"]
+LONG = ["timing", "timing-one-core", "stuck-line-one-core", "calls", "calls-one-core"]
 CASES = {c: CASES[c] for c in [*LONG, *(c for c in CASES if c not in LONG)]}
 
 
@@ -509,14 +554,17 @@ def run(case, round_, router, retry=False):
 
 
 def main():
+    global SECONDS
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("cases", nargs="*", metavar="CASE", help=", ".join(CASES))
     parser.add_argument("--repeat", type=int, default=1, metavar="N")
     parser.add_argument("--no-build", action="store_true")
     parser.add_argument("--short", action="store_true", help="only cases that take less than ten seconds")
     parser.add_argument("--long", action="store_true", help="only the others")
+    parser.add_argument("--seconds", type=int, default=SECONDS, help="how long to make random system calls")
     parser.add_argument("--hardware", choices=["a", "b"])
     args = parser.parse_args()
+    SECONDS = args.seconds
     router = args.hardware
     cases = HARDWARE_CASES if router else list(CASES)
     if args.short or args.long:
@@ -524,6 +572,8 @@ def main():
     unknown = set(args.cases) - set(cases)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
+    if not args.no_build and any(c.startswith("calls") for c in args.cases or cases):
+        subprocess.run([f"{ROOT}/tools/build", "virt", "calls"], check=True)
     if not args.no_build:
         subprocess.run([f"{ROOT}/tools/build", "omnia" if router else "virt", "selftest"], check=True)
     os.makedirs(LOGS, exist_ok=True)

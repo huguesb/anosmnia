@@ -22,6 +22,11 @@ test = false
 bench = false
 
 [[bin]]
+name = "caller"
+test = false
+bench = false
+
+[[bin]]
 name = "faulty"
 test = false
 bench = false

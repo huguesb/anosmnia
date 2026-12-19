@@ -8,8 +8,11 @@ use storage::Area;
 #[cfg(not(feature = "selftest"))]
 #[path = "table.rs"]
 mod table;
-#[cfg(feature = "selftest")]
+#[cfg(all(feature = "selftest", not(feature = "calls")))]
 #[path = "table_selftest.rs"]
+mod table;
+#[cfg(feature = "calls")]
+#[path = "table_calls.rs"]
 mod table;
 
 pub use table::{QUEUES, SERVICES};

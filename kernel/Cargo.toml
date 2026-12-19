@@ -15,6 +15,8 @@ disk-write = ["plat-omnia?/emmc-write"]
 dev = ["storage/fetch"]
 # Replace the services with the isolation test set; see tools/test-kernel.
 selftest = []
+# The same with services that make random system calls.
+calls = ["selftest"]
 
 [dependencies]
 abi = { path = "../crates/abi" }
