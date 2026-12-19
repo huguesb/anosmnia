@@ -1,12 +1,14 @@
 //! Small formats: what the loader and the kernel read from a disk, from U-Boot and
 //! from processes.
 use std::collections::BTreeMap;
+use std::net::SocketAddrV4;
 use std::sync::LazyLock;
 
 use abi::image::{BASE, STACK_TOP};
 use ed25519_dalek::SigningKey;
 use image::{BootState, Header, Started, Trust, Version};
 use layout::Layout;
+use peerlookup::Addresses;
 use storage::keyring::{self, Keyring, Refused};
 use store::{BLOCK, Block};
 
@@ -267,6 +269,38 @@ fn pointers(i: &mut Input) {
     }
 }
 
+/// The last addresses of the peers, beside a list.
+fn addresses(i: &mut Input) {
+    let mut bytes = Addresses::default().encode().to_vec();
+    let len = usize::from(i.u8());
+    bytes.resize(len.max(1), 0);
+    bytes[0] = i.u8() % 2;
+    for b in &mut bytes[1..] {
+        *b = i.u8();
+    }
+    let mut a = Addresses::decode(&bytes);
+    assert_eq!(Addresses::decode(&a.encode()), a);
+    let known = [0, 1].map(|n| {
+        let entry = bytes.get(1 + 38 * n..39 + 38 * n)?;
+        a.get(n, entry[..32].try_into().unwrap())
+    });
+    for (n, at) in known.into_iter().enumerate() {
+        let Some(at) = at else { continue };
+        let ip = at.ip();
+        assert!(bytes[0] == 1 && at.port() != 0, "{at}");
+        assert!(
+            !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast())
+        );
+        assert_eq!(
+            a.get(n, &[0xee; 32]).is_some(),
+            bytes[1 + 38 * n..].starts_with(&[0xee; 32])
+        );
+        let to = SocketAddrV4::new([192, 0, 2, 1].into(), 7);
+        assert!(a.set(n, [5; 32], to) && !a.set(n, [5; 32], to));
+        assert_eq!(a.get(n, &[5; 32]), Some(to));
+    }
+}
+
 /// What processes and the kernel tell each other. The other side may be hostile.
 fn messages(i: &mut Input) {
     macro_rules! again {
@@ -276,11 +310,24 @@ fn messages(i: &mut Input) {
             assert_eq!(<$t>::decode(&bytes).encode(), bytes);
         }};
     }
-    match i.u8() % 5 {
+    match i.u8() % 7 {
         0 => again!(abi::Lease),
         1 => again!(abi::Network),
         2 => again!(abi::ServiceStatus),
         3 => again!(abi::Preshared),
+        4 => {
+            let first = wg::Command::decode(&i.array());
+            if let Some(c) = first {
+                let bytes = c.encode();
+                let again = wg::Command::decode(&bytes).unwrap().encode();
+                assert_eq!(*again, *bytes);
+            }
+        }
+        5 => {
+            if let Some(r) = wg::PeerReport::decode(&i.array()) {
+                assert_eq!(wg::PeerReport::decode(&r.encode()), Some(r));
+            }
+        }
         _ => again!(abi::System),
     }
 }
@@ -288,15 +335,15 @@ fn messages(i: &mut Input) {
 pub fn run(data: &[u8]) {
     let mut i = Input(data);
     let parts = [
-        partitions, header, boot_state, keys, tree, pointers, messages,
+        partitions, header, boot_state, keys, tree, pointers, messages, addresses,
     ];
     parts[i.below(parts.len())](&mut i);
 }
 
 pub fn seeds() -> Vec<Vec<u8>> {
-    let mut all = random(210, 100);
+    let mut all = random(240, 100);
     for (n, s) in all.iter_mut().enumerate() {
-        s[0] = (n % 7) as u8;
+        s[0] = (n % 8) as u8;
     }
     // One that changes nothing.
     all.push(vec![1]);

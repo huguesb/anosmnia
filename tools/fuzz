@@ -88,7 +88,7 @@ def build(quiet=False):
     path = f"{os.environ['PATH']}:{os.path.expanduser('~/.cargo/bin')}"
     # Comparisons stay branches, so that the fuzzer sees them.
     subprocess.run(["rustup", "run", nightly(), "cargo", "fuzz", "build", "--features", "fuzz", "-s", "none",
-                    "--release", "--debug-assertions", "--target-dir", BUILD, "--fuzz-dir", FUZZ],
+                    "--release", "--target-dir", BUILD, "--fuzz-dir", FUZZ],
                    cwd=ROOT, check=True, env={**os.environ, "PATH": path, "CARGO_BUILD_JOBS": str(CORES)},
                    stderr=subprocess.DEVNULL if quiet else None)
 

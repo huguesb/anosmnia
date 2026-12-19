@@ -2,6 +2,7 @@
 //! invent messages, and knows the public keys. Only what a node has sent may come
 //! out at the other one, once, and afterwards the tunnel must work again.
 use std::collections::HashSet;
+use std::net::SocketAddrV4;
 
 use ::wg::{Cidr, HEADER_LEN, PublicKey};
 use blake2::digest::{Digest, KeyInit, Mac, consts::U16};
@@ -31,12 +32,22 @@ struct Attack {
     keys: [PublicKey; 2],
     /// Packets that were sent and have not arrived.
     under_way: HashSet<Vec<u8>>,
+    /// From where each node has heard something that its peer has really sent.
+    heard: [HashSet<SocketAddrV4>; 2],
     /// Messages came from other places than their senders.
     moved: bool,
 }
 
 impl Attack {
     fn check(&mut self) {
+        for (n, heard) in self.net.nodes.iter().zip(&self.heard) {
+            let report = n.data.report(self.net.time, 0).unwrap();
+            let at = report.endpoint.filter(|_| report.proven);
+            assert!(
+                at.is_none_or(|at| heard.contains(&at)),
+                "{at:?} is not proven"
+            );
+        }
         for n in &mut self.net.nodes {
             for p in n.got.drain(..) {
                 assert!(self.under_way.remove(&p), "never sent, or twice: {p:02x?}");
@@ -69,10 +80,12 @@ fn attack(i: &mut Input) {
     );
     net.keep_log = true;
     let keys = [0, 1].map(|n: usize| *net.nodes[n].control.as_ref().unwrap().public_key());
+    let heard = [1, 0].map(|n: usize| HashSet::from([net.nodes[n].address]));
     let mut a = Attack {
         net,
         keys,
         under_way: HashSet::new(),
+        heard,
         moved: false,
     };
     if mode & 4 == 0 {
@@ -153,6 +166,9 @@ fn attack(i: &mut Input) {
                 if what & 6 == 6 {
                     from = addr("192.0.2.66:666");
                     a.moved = true;
+                }
+                if a.net.log.iter().any(|m| m.bytes == bytes) {
+                    a.heard[node].insert(from);
                 }
                 a.net.deliver(node, from, bytes);
             }

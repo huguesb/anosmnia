@@ -10,7 +10,8 @@ use ::layout::{BLOCKS, KIND, Layout};
 use ed25519_dalek::SigningKey;
 use image::{BootState, Check, Header, Loader, Slot, Start, Started, Trust, Version, verify};
 use storage::{
-    Area, CONFIG_SIZE, LEASES_SIZE, MEMORY, Refusal, SECRETS_SIZE, Secrets, Storage, Update,
+    ADDRESSES_SIZE, Area, CONFIG_SIZE, LEASES_SIZE, MEMORY, Refusal, SECRETS_SIZE, Secrets,
+    Storage, Update,
 };
 use store::{BLOCK, Block, BlockDev, Record, Request, StepDev};
 
@@ -181,11 +182,12 @@ fn load(disk: &Disk) -> Started {
 /// What may be found in an area after a cut.
 type Possible = BTreeMap<u8, Vec<Option<Vec<u8>>>>;
 
-const AREAS: [(Area, usize); 4] = [
+const AREAS: [(Area, usize); 5] = [
     (Area::Config, CONFIG_SIZE),
     (Area::OlderConfig, CONFIG_SIZE),
     (Area::Leases, LEASES_SIZE),
     (Area::TimeMark, 64),
+    (Area::Addresses, ADDRESSES_SIZE),
 ];
 
 pub fn run(data: &[u8]) {
@@ -197,7 +199,7 @@ pub fn run(data: &[u8]) {
     all.resize(all.len().next_multiple_of(BLOCK), 0);
     disk.clone().write(FIXED.layout.slot_a.first, &all).unwrap();
 
-    let mut possible: Possible = (0..6).map(|n| (n, vec![None])).collect();
+    let mut possible: Possible = (0..7).map(|n| (n, vec![None])).collect();
     let mut now = 0;
     while !i.is_empty() {
         let started = load(&disk);
@@ -249,7 +251,7 @@ fn use_it(
         let op = i.u8();
         match op & 0x1f {
             0..8 => {
-                let n = usize::from(op & 3);
+                let n = i.below(AREAS.len());
                 let (area, most) = AREAS[n];
                 let sizes = [0, 1, 33, 64, 511, 5000, most, most + 1];
                 let data = vec![i.u8(); i.pick(&sizes)];
@@ -268,7 +270,7 @@ fn use_it(
                     "replaced secrets"
                 );
                 if blank {
-                    possible.get_mut(&4).unwrap().push(Some(data.to_vec()));
+                    possible.get_mut(&5).unwrap().push(Some(data.to_vec()));
                 }
             }
             9 => {
@@ -286,7 +288,7 @@ fn use_it(
                 match storage.change_preshared(keys.bytes(), false) {
                     Ok(()) => {
                         let new = Some(keys.bytes().to_vec());
-                        possible.get_mut(&5).unwrap().push(new);
+                        possible.get_mut(&6).unwrap().push(new);
                     }
                     Err(e) => assert_eq!(e, Refusal::Busy),
                 }
@@ -360,8 +362,8 @@ fn keep(storage: &Storage<Disk>, possible: &mut Possible) {
         }
     }
     for (n, area, state) in [
-        (4, Area::Secrets, storage.secrets()),
-        (5, Area::Preshared, storage.preshared()),
+        (5, Area::Secrets, storage.secrets()),
+        (6, Area::Preshared, storage.preshared()),
     ] {
         if state == Secrets::Stored {
             let p = possible.get_mut(&n).unwrap();
