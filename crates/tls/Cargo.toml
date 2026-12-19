@@ -24,4 +24,5 @@ x25519-dalek = { version = "3", default-features = false, features = ["static_se
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+erase = { path = "../erase" }
 rustls = { version = "0.23.49", default-features = false, features = ["std"] }

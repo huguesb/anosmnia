@@ -9,6 +9,7 @@ use abi::{Env, PACKET_HEADER, Port};
 use admin::{Connections, DIRECTIONS, HEAP, Restart};
 use common::lease::Lease;
 use config::MAX_DOCUMENT;
+use erase::Erasing;
 use gate::Gate;
 use linked_list_allocator::LockedHeap;
 use tls::PrivateKey;
@@ -16,9 +17,10 @@ use zeroize::Zeroizing;
 
 abi::entry!(main);
 
-/// For the connections. If it is ever full, this service starts again.
+/// For the connections. If it is ever full, this service starts again. Keys are in it,
+/// so it erases what is freed.
 #[global_allocator]
-static ALLOCATOR: LockedHeap = LockedHeap::empty();
+static ALLOCATOR: Erasing<LockedHeap> = Erasing(LockedHeap::empty());
 
 /// Each direction has queues of its own, so that a flood in one does not reach the
 /// others: the LAN, the hub and the other site.
@@ -61,7 +63,7 @@ struct Admin {
 fn main(env: Env) -> ! {
     let (heap, rest) = env.heap.split_at_mut(HEAP);
     // SAFETY: nobody else has this memory, now or later, and this happens once.
-    unsafe { ALLOCATOR.lock().init(heap.as_mut_ptr(), heap.len()) };
+    unsafe { ALLOCATOR.0.lock().init(heap.as_mut_ptr(), heap.len()) };
     let (document, log) = rest.split_at_mut(MAX_DOCUMENT);
     let Some(gate) = Gate::new(document, log) else {
         common::idle("no config");
