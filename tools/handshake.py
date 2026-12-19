@@ -55,9 +55,10 @@ def login(router, context):
 
 
 def round_trip(router):
-    """How long the router takes to answer when there is nothing to do: a SYN is a ping."""
+    """How long the router takes to answer when there is nothing to do: a SYN is a ping.
+    Not more than it accepts at once, or their repeated ends would take the place of logins."""
     times = []
-    for _ in range(20):
+    for _ in range(8):
         start = time.perf_counter()
         socket.create_connection((router, 4747), 5).close()
         times.append((time.perf_counter() - start) * 1000)
