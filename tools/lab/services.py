@@ -54,7 +54,7 @@ def dhcpd(lab, dev, site, server):
             options += [
                 (51, struct.pack("!I", state["lease"])),
                 (1, socket.inet_aton("255.255.255.0")),
-                (3, me),
+                (3, socket.inet_aton(address.rsplit(".", 1)[0] + ".1")),
                 (6, socket.inet_aton(state["isp_dns"])),
                 (15, b"isp.example"),
             ]

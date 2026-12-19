@@ -13,6 +13,7 @@
   lab fault netem SEGMENT SETTINGS...   loss 10%, delay 50ms, reorder 25%, duplicate 5%
   lab fault link SEGMENT up|down        SEGMENT: wan-a wan-b lan-a lan-b core
   lab fault address a|b|both            the ISP assigns new addresses
+  lab fault address a|b ADDRESS         or this one
   lab fault dhcp a|b ok|silent|refuse
   lab fault hub up|down                 lab fault hub-dns up|down
   lab fault hub-address ADDRESS         the hub moves, and its public name follows
@@ -74,6 +75,8 @@ def fault(lab, args):
             lab.link(segment, to == "up")
         case ["address", ("a" | "b" | "both") as site]:
             lab.change_address(*(SITES if site == "both" else site))
+        case ["address", ("a" | "b") as site, address]:
+            lab.set_address(site, address)
         case ["dhcp", ("a" | "b") as site, ("ok" | "silent" | "refuse") as mode]:
             lab.dhcp(site, mode)
         case ["hub", ("up" | "down") as to]:

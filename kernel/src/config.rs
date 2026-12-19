@@ -135,13 +135,23 @@ impl Store {
         }
     }
 
-    /// Run the stored document again.
-    pub fn restore(&mut self, net: &mut Host) -> Result<(), Error> {
+    /// Run the stored document again. This cannot fail: the end of a trial is what
+    /// an administrator relies on who has locked himself out.
+    pub fn restore(&mut self, net: &mut Host, keeper: &mut Keeper) {
         if !self.is_on_trial() {
-            return Ok(());
+            return;
         }
         log!("config: back to the stored one");
-        self.switch(self.stored, net)
+        if self.switch(self.stored, net).is_ok() {
+            return;
+        }
+        // The ISP may have assigned an address during the trial that the stored
+        // config does not allow.
+        log!("config: trying again without the WAN's address");
+        let _ = net.set_lease(None);
+        if self.switch(self.stored, net).is_err() {
+            keeper.restart(format_args!("the stored config does not work"));
+        }
     }
 
     fn switch(&mut self, to: usize, net: &mut Host) -> Result<(), Error> {

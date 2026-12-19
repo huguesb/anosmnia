@@ -558,14 +558,15 @@ impl Kernel {
         let failed = |p: &Process| p.service.admin && matches!(p.state, State::Failed(_));
         if self.store.is_on_trial() && self.processes.iter().any(failed) {
             // Nobody is left who would take it back.
-            if self.store.restore(&mut self.net).is_err() {
-                self.keeper
-                    .restart(format_args!("the stored config does not work"));
-            }
+            self.store.restore(&mut self.net, &mut self.keeper);
         }
         if self.store.take_changed() {
+            // Going back may have cost the WAN's address. The DHCP client has to ask
+            // for another.
+            let lost = self.net.status().lease.is_none();
             for p in &mut self.processes {
-                if p.service.configured && !matches!(p.state, State::Unusable) {
+                let affected = p.service.configured || p.service.lease && lost;
+                if affected && !matches!(p.state, State::Unusable) {
                     p.published = 0;
                     p.state = State::Starting(0);
                 }
@@ -847,7 +848,10 @@ fn system_call(
         sys::CHANGE_CONFIG if p.service.admin => done(match a0 {
             n if n == ConfigChange::Run as u32 => store.run(a1 as usize, net),
             n if n == ConfigChange::Keep as u32 => store.keep(keeper),
-            _ => store.restore(net),
+            _ => {
+                store.restore(net, keeper);
+                Ok(())
+            }
         }),
         sys::SYSTEM => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;

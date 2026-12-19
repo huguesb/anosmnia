@@ -309,6 +309,13 @@ class Lab:
         self.state(address=state["address"])
         self.apply_isp_rules()
 
+    def set_address(self, site, address):
+        """The ISP assigns this address, perhaps of another network."""
+        state = load(f"{self.dir}/state.json")
+        self.ip("isp", "addr", "replace", f"{address.rsplit('.', 1)[0]}.1/24", "dev", f"wan-{site}")
+        self.state(address=state["address"] | {site: address})
+        self.apply_isp_rules()
+
     def dhcp(self, site, mode):
         self.state(dhcp=load(f"{self.dir}/state.json")["dhcp"] | {site: mode})
 

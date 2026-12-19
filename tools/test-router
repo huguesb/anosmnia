@@ -411,6 +411,29 @@ def administration():
         f.write(good_text)
 
 
+def trial_and_lease():
+    """During the trial of a config without tunnels, the ISP hands out an address
+    from the other site's network, which the stored config does not allow. The
+    trial must end all the same."""
+    lan = "10.1.0.1"
+    parts = re.split(r"\n(?=\[)", open(f"{OUT}/a.toml").read())
+    parts = [p for p in parts if not re.match(r"\[(tunnel|nas)", p) and not re.search(r'"(hub|site)"', p)]
+    with open(f"{OUT}/alone.toml", "w") as f:
+        f.write("\n".join(parts))
+    running = lambda: admin("a-pc", lan, "config", "get")[1]
+    check("[tunnel" in running(), "the stored config has tunnels")
+    start = time.monotonic()
+    trial = subprocess.Popen([*LAB, "exec", "a-pc", OMNIACTL, "--router", lan, "--router-key", ROUTER_KEYS["a"], "--key",
+                              f"{OUT}/laptop", "config", "apply", f"{OUT}/alone.toml", "--seconds", "60"],
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    until("the new config runs", 10, lambda: "[tunnel" not in running())
+    lab("fault", "address", "a", "10.2.0.77")
+    until("the router uses the ISP's new address", 50, lambda: "10.2.0.77/24" in admin("a-pc", lan, "status")[1])
+    trial.wait(90)
+    time.sleep(max(0, start + 65 - time.monotonic()))
+    until("the stored config is back", 30, lambda: "[tunnel" in running())
+
+
 def reboot():
     """Router a restarts. The other end of a tunnel remembers the last timestamp."""
     lan, log = "10.1.0.1", f"{OUT}/a.log"
@@ -641,8 +664,9 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, reboot, updates, first_start, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, services_fail, administration, trial_and_lease, reboot, updates, first_start, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
+PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
 GROUPS = (
     ("internet", "monitoring", "policy", "throughput", "lossy_tunnel", "baseline", "bad_line", "small_mtu", "wan_closed"),
@@ -651,6 +675,7 @@ GROUPS = (
     ("hub_moves", "forged_dns", "administration"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot", "updates"),
     ("first_start",),
+    ("trial_and_lease",),
 )
 
 
@@ -659,7 +684,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdef'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefg'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:
@@ -707,8 +732,8 @@ def main():
             until(f"{s}: a LAN host has an address", 10, lambda: pc(s))
         tunnels_up()
         for name in args.case or CASES:
-            if name == "wan_closed":
-                # It puts private addresses on the WAN itself.
+            if name in PRIVATE_WAN:
+                # They put private addresses on the WAN themselves.
                 failed += violations()
             print(f"{name}:")
             try:
@@ -716,10 +741,12 @@ def main():
             except Failed as e:
                 failed.append(name)
                 print(f"  FAILED: {e}")
-        if "wan_closed" not in (args.case or CASES):
+        if not PRIVATE_WAN & set(args.case or CASES):
             failed += violations()
         for s in SITES:
             log = open(f"{OUT}/{s}.log", errors="replace").read()
+            if "trial_and_lease" in (args.case or CASES):
+                log = log.replace("config: the packet path refused it: Refused", "", 1)  # so was that
             if bad := re.findall(r".*(?:PANIC|FAULT|failed: (?!exit)|refused).*", log):
                 failed.append(f"log of {s}")
                 print("\n".join(bad[:10]))
