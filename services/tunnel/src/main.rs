@@ -55,6 +55,10 @@ fn main(_env: Env) -> ! {
             abi::wait(0, None);
         }
     };
+    // There are none in the first seconds after boot.
+    while abi::random(&mut [0]).is_err() {
+        abi::sleep_ms(200);
+    }
     for peer in [HUB, SITE] {
         if let Some(report) = report(peer) {
             tunnel.handshaker.report(abi::now_ms(), &report);
@@ -74,7 +78,7 @@ fn main(_env: Env) -> ! {
 }
 
 fn random(out: &mut [u8]) {
-    // Without randomness there is no safe way to go on.
+    // Checked at the start, and it does not run out.
     abi::random(out).expect("random numbers");
 }
 

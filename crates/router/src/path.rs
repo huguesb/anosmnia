@@ -191,6 +191,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         self.links[0].neighbours.set_addr(subnet);
     }
 
+    /// Gives the firewall another secret key. Forgets all connections.
+    pub fn set_firewall_key(&mut self, key: [u32; 2]) {
+        self.fw.set_key(key);
+    }
+
     /// The firewall, for its counters.
     pub fn firewall(&self) -> &Firewall<'a, FLOWS, LINES> {
         &self.fw

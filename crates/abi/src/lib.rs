@@ -104,12 +104,13 @@
 //! # Randomness
 //!
 //! [`random`] gives bytes fit for keys. The kernel seeds a ChaCha20 generator
-//! once at boot: on the Omnia with 64 bytes from the hardware generator of the
+//! once after boot: on the Omnia with 64 bytes from the hardware generator of the
 //! board's microcontroller, in QEMU with the seed that QEMU takes from its host
 //! and puts into the device tree. The generator replaces its key after every
 //! call, so earlier output cannot be computed from its state. Without a seed
-//! every call returns `Unavailable`, until the next boot: there is no weaker
-//! source to fall back to.
+//! every call returns `Unavailable`: there is no weaker source to fall back to.
+//! That is normal for the first seconds after boot, as the microcontroller needs
+//! five to collect a seed.
 //!
 //! # Network
 //!

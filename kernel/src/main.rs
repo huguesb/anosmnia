@@ -117,7 +117,7 @@ extern "C" fn kmain(dtb: usize) {
                 .expect("sized for all queues");
             queue::Queue::new(own, spec.size)
         });
-        random::init();
+        random::poll();
         let settings = config::load();
         Kernel::new(spaces, queues, net::Host::start(settings))
     };

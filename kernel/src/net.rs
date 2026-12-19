@@ -97,7 +97,9 @@ static HANDOVER: Lock<Option<Forwarder>> = Lock::new(None);
 static HOST_POLLS: AtomicBool = AtomicBool::new(false);
 /// The WAN address in use.
 static LEASE: Lock<Option<Lease>> = Lock::new(None);
-/// Tells the forwarder that there is a new address or tunnel session.
+/// A new key for the firewall.
+static FIREWALL_KEY: Lock<Option<[u32; 2]>> = Lock::new(None);
+/// Tells the forwarder that there is a new address, tunnel session or key.
 static NEWS: AtomicBool = AtomicBool::new(false);
 /// Tells the first core that traffic waits for a tunnel.
 static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
@@ -210,6 +212,9 @@ impl Forwarder {
         if NEWS.swap(false, Ordering::Acquire)
             && let Some(router) = &mut self.router
         {
+            if let Some(key) = FIREWALL_KEY.lock().take() {
+                router.set_firewall_key(key);
+            }
             router.set_lease(*LEASE.lock());
             self.router_due = 0;
         }
@@ -627,6 +632,12 @@ impl Host {
         *LEASE.lock() = lease;
         self.tell_forwarder();
         Ok(())
+    }
+
+    /// Random numbers are available now.
+    pub fn randomness_ready(&mut self) {
+        *FIREWALL_KEY.lock() = path::firewall_key();
+        self.tell_forwarder();
     }
 
     fn tell_forwarder(&mut self) {

@@ -52,20 +52,21 @@ pub unsafe fn make(
         }
         None => None,
     };
-    let mut key = [0; 8];
-    if !random::fill(&mut key) {
-        // The router still works, but others could guess ports and slow it down
-        // with chosen addresses.
-        log!("random numbers: none for the firewall");
-        key = crate::platform::now_us().to_le_bytes();
-    }
-    let [a, b, c, d, e, f, g, h] = key;
-    let key = [[a, b, c, d], [e, f, g, h]].map(u32::from_le_bytes);
+    // Without random numbers the router still works, but others could guess
+    // ports and slow it down with chosen addresses. It gets a new key when there
+    // are some.
+    let key = firewall_key().unwrap_or([crate::platform::now_us() as u32, 0]);
     let Some(router) = Router::new(Firewall::new(table, key), macs, settings, tunnels) else {
         log!("config: the router cannot use it");
         return None;
     };
     Some((path.write(router), tunnels))
+}
+
+/// A key for the firewall, if there are random numbers.
+pub fn firewall_key() -> Option<[u32; 2]> {
+    let mut key = [[0; 4]; 2];
+    random::fill(key.as_flattened_mut()).then(|| key.map(u32::from_le_bytes))
 }
 
 /// Keeps the way through a firewall on the path open, and lets each side

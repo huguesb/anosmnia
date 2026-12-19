@@ -490,6 +490,9 @@ impl Kernel {
 
     /// Once a second: report drops, and service the watchdog if all is well.
     fn check(&mut self, now: u64) {
+        if random::poll() {
+            self.net.randomness_ready();
+        }
         for p in &mut self.processes {
             let dropped = core::mem::take(&mut p.log_dropped);
             if dropped > 0 {

@@ -196,6 +196,11 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         }
     }
 
+    /// Uses another key, as for [`Firewall::new`]. Forgets all flows.
+    pub fn set_key(&mut self, key: [u32; 2]) {
+        self.table.reset(key);
+    }
+
     /// Installs a policy. Resets the counters of the rules.
     pub fn set_policy(&mut self, policy: &Policy) -> Result<(), Invalid> {
         policy.validate()?;
