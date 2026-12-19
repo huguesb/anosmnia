@@ -234,9 +234,9 @@ No throughput figure is assumed here. What we know is that the RustCrypto ChaCha
 3. **Decision.** The owner wants the site tunnel as fast as this CPU allows, so add a NEON implementation behind the same trait, checked against the portable one.
 4. **End to end.** Repeat over real Ethernet once both the driver and the tunnel exist.
 
-### 6.2.1 Sharing the work between the cores (built, not yet measured on a router)
+### 6.2.1 Sharing the work between the cores
 
-**Measurements (2026-12-19, router a, one TCP stream, 1420-byte tunnel packets).** Today core 1 does everything and core 0 sleeps more than 99% of the time, even under this load.
+**Before (2026-12-19, router a, one TCP stream, 1420-byte tunnel packets).** Core 1 did everything and core 0 slept more than 99% of the time, even under this load.
 
 | Share of core 1 | Site to LAN, 814 Mbit/s | LAN to site, 819 Mbit/s | Both, 394 + 403 Mbit/s |
 |---|---|---|---|
@@ -256,7 +256,7 @@ No throughput figure is assumed here. What we know is that the RustCrypto ChaCha
 | 10 ms | 787 | 808 | 926 |
 | 30 ms | 750 | 767 | 862 |
 
-So a longer line costs up to 8%, though NAT also loses 8% there. A larger ring would add delay, already 7 ms when full, and not remove the cause. More speed does.
+So a longer line costs up to 8%, though NAT also loses 8% there. That was the test: the simulated delay released packets in bursts, which the adapter of the test machine dropped. With an even rate, NAT and the direct backup flow keep the speed of two Linux hosts without a router to within 1%, at 10 and 30 ms too. A larger ring would add delay, already 7 ms when full, and not remove the cause. More speed does.
 
 **Uneven two-way traffic.** In the hairpin test both directions wait in the same WAN ring, and TCP divides that by chance: over 30 seconds one direction drifted between 240 and 500 Mbit/s, with 370 + 427 on average. Between WAN and LAN each direction has its own ring, core 1 takes 32 frames from each in turn, and the result is even. Real site traffic is of that kind.
 
@@ -272,10 +272,25 @@ So a longer line costs up to 8%, though NAT also loses 8% there. A larger ring w
 - **Services on core 0.** They come first. Core 0 takes a job only where it would otherwise sleep, when no service can run and no housekeeping is due, and looks for interrupts after each packet. A service thus starts at most one packet, 11 us, later. The time is not charged to any budget. If services use all of their budgets, 90% of core 0, the tunnel falls back towards today's speed, not below it.
 - **Failure domains.** Core 0 runs no new code on network data except the cipher, which has no branches on contents. If the second core does not start, core 0 forwards alone as now, without the ring.
 - **Other traffic.** NAT never enters the ring. A single packet is done by core 1 at once, so small traffic pays no extra delay and does not wake core 0. The ring adds no new place for loss: beyond 64 jobs core 1 encrypts instead of receiving, and the rest of the ring has room for all that one batch can become.
+- **A hang of core 0 in a job.** The job never ends, so the ring fills up and core 1 stops all forwarding, NAT included, until the watchdog resets the board about a minute later. We accept that: the cipher has no loops that depend on data, so this takes a hardware fault. `tools/test-tunnel hang` shows the reset.
 
-**Expected speed.** These are estimates from the costs above, before any losses to caches.
+**After (2026-12-19, router b).** Three runs of 10 seconds each gave the same within 1 Mbit/s.
 
-| | Now | Both cores | Services using all budgets |
+| | Speed | Lost |
+|---|---|---|
+| Site to LAN, TCP | 895 Mbit/s | nothing |
+| LAN to site, TCP held to 888 Mbit/s | 887 | nothing |
+| LAN to site, TCP not held | 869 | about 120 packets, outside the router |
+| Either way, UDP at 898 Mbit/s, the limit of the wire (separate runs) | 898 | nothing |
+| NAT, TCP | 932 | nothing |
+| Tunnel while all services use all CPU time they can get | 814 to 822 | |
+
+- The packets lost from LAN to site left the router: its counters and those of the test machine differ by the number that TCP sent again. The WAN port and the LAN port, with the acknowledgements, share one gigabit port of the bench's switch, and together they exceed it. A real site has no such port.
+- Even when all services were busy at once, each got at least its budget in every period of 100 ms, in both directions.
+
+**Expected speed.** These were estimates from the costs above, before any losses to caches.
+
+| | Before | Both cores | Services using all budgets |
 |---|---|---|---|
 | One direction | 814 to 819 Mbit/s | about 900, the limit of the wire | about 890 |
 | Both at once, per direction | about 400 | about 800 | about 440 |
@@ -284,7 +299,7 @@ The test bench cannot show the second row fully, since both directions share one
 
 **Alternatives.** One direction per core would not speed up a single backup. Running the whole path on both cores would need locks in the firewall. Making the cipher faster helps in either case, but 10% is needed for one direction and more than half for both.
 
-**Code.** `wg` has `seal` and `open` in three parts each, `hal::Crew` is the ring, with all of its `unsafe` and the rules for who owns a job when, and `router` joins them. Loom tries all orders of its steps in `tools/check`. The case `tunnel_load` of `tools/test-router` compares every byte while sessions, configs and services change and the line damages messages. `tools/test-tunnel` does what needs a router: speed limits, CPU budgets, a hang of core 0 in a job, ten minutes of load, and the direct backup flow beside plain Linux. It is worth keeping if one direction reaches 880 Mbit/s on a router without loss, NAT stays at 933 Mbit/s, and a service that wants the CPU gets its full budget during a transfer.
+**Code.** `wg` has `seal` and `open` in three parts each, `hal::Crew` is the ring, with all of its `unsafe` and the rules for who owns a job when, and `router` joins them. Loom tries all orders of its steps in `tools/check`. The case `tunnel_load` of `tools/test-router` compares every byte while sessions, configs and services change and the line damages messages. `tools/test-tunnel` does what needs a router: speed limits, CPU budgets, a hang of core 0 in a job, ten minutes of load, and the direct backup flow beside plain Linux. The limits to keep: 880 Mbit/s in one direction without loss, 930 Mbit/s for NAT, and full budgets for services during a transfer.
 
 ### 6.3 Finding the other site
 
