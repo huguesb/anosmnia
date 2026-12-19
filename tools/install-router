@@ -1,0 +1,132 @@
+#!/usr/bin/env python3
+"""Replace everything on a router's eMMC by a disk that host/mkdisk has built.
+
+  tools/install-router a|b DISK --unit-file FILE
+
+THIS ERASES WHAT IS INSTALLED, up to the end of our partition. FILE holds the serial
+number of the router, and nothing is written to any other. U-Boot writes, from its
+prompt on the serial console. Its own flash chip and settings, and the card's boot
+partitions and settings, stay as they are.
+
+The partition table is cleared first and written last, so an installation that was
+interrupted starts nothing: do it again. The disk is loaded over TFTP, which borrows the
+lab's network interface. At the end all of it is read back and compared, and the router
+starts by itself.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import re
+import subprocess
+import sys
+import time
+import zlib
+
+sys.dont_write_bytecode = True
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+source = importlib.machinery.SourceFileLoader("hwboot", f"{ROOT}/tools/hwboot")
+hwboot = importlib.util.module_from_spec(importlib.util.spec_from_loader("hwboot", source))
+source.exec_module(hwboot)
+
+BLOCK = 512
+END = 262144 + 176128  # of our partition, as in host/mkdisk
+PIECE = 1 << 20
+CHUNK = 16 << 20
+FILES, ZEROS = 0x10000000, 0x20000000
+KIND = 0xDA
+
+
+def read_disk(path):
+    with open(path, "rb") as f:
+        disk = f.read(END * BLOCK)
+    entry = disk[446 + 32 : 446 + 48]
+    ours = (262144).to_bytes(4, "little") + (176128).to_bytes(4, "little")
+    if len(disk) != END * BLOCK or disk[510:512] != b"\x55\xaa" or entry[4] != KIND or entry[8:] != ours:
+        raise hwboot.Failure(2, f"{path} is not a disk from mkdisk")
+    return disk
+
+
+class Card:
+    def __init__(self, con):
+        self.con = con
+        # The user area. The boot partitions and RPMB have other numbers.
+        if "mmc0(part 0) is current device" not in self("mmc dev 0 0"):
+            raise hwboot.Failure(6, "U-Boot does not select the eMMC")
+
+    def __call__(self, text, timeout=60):
+        return hwboot.command(self.con, text, timeout).decode(errors="replace").replace("\r", "")
+
+    def move(self, action, ram, block, count):
+        if block < 0 or block + count > END:
+            raise hwboot.Failure(6, f"refusing to use block {block}")
+        if action == "write":
+            # Without this, U-Boot's writes sometimes fail (docs/install.md).
+            self("mw.l 0xf1018454 2")
+        reply = self(f"mmc {action} {ram:#x} {block:#x} {count:#x}", 120)
+        if not re.search(rf"\b{count} blocks (written|read): OK", reply):
+            raise hwboot.Failure(6, f"block {block}: {reply}")
+
+    def crc(self, ram, size):
+        return int(re.search(r"==> (\w{8})", self(f"crc32 {ram:#x} {size:#x}"))[1], 16)
+
+
+def install(con, disk):
+    pieces = range(0, len(disk), PIECE)
+    used = [at for at in pieces if any(disk[at : at + PIECE])]
+    packed = b"".join(disk[at : at + PIECE] for at in used)
+    card = Card(con)
+    hwboot.say(f"loading {len(packed) >> 20} MiB")
+    for _ in range(3):
+        hwboot.LOAD_ADDR = FILES
+        if hwboot.load_tftp(con, packed, None) and card.crc(FILES, len(packed)) == zlib.crc32(packed):
+            break
+    else:
+        raise hwboot.Failure(6, "could not load the disk; nothing was written")
+    card(f"mw.b {ZEROS:#x} 0 {CHUNK:#x}")
+    hwboot.say("erasing what is installed")
+    began = time.monotonic()
+    for at in range(0, len(disk), CHUNK):
+        card.move("write", ZEROS, at // BLOCK, min(CHUNK, len(disk) - at) // BLOCK)
+    hwboot.say(f"done after {time.monotonic() - began:.0f} s; writing the new system")
+    # The first piece has the partition table.
+    for n, at in reversed(list(enumerate(used))):
+        card.move("write", FILES + n * PIECE, at // BLOCK, PIECE // BLOCK)
+    hwboot.say("reading all of it back")
+    for at in range(0, len(disk), CHUNK):
+        want = disk[at : at + CHUNK]
+        card(f"mw.b {FILES:#x} 0xa5 {len(want):#x}")
+        card.move("read", FILES, at // BLOCK, len(want) // BLOCK)
+        if card.crc(FILES, len(want)) != zlib.crc32(want):
+            raise hwboot.Failure(6, f"what was written from block {at // BLOCK} on reads back differently")
+    hwboot.say(f"{len(disk) >> 20} MiB are as they should be")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("router", choices=["a", "b"])
+    p.add_argument("disk")
+    p.add_argument("--unit-file", required=True)
+    args = p.parse_args()
+    disk = read_disk(args.disk)
+    with hwboot.take_lock(args.router, 60):
+        con = hwboot.Console(args.router)
+        con.keys("C-c")
+        if not con.expect(hwboot.PROMPT + rb"\s*$", 2):
+            hwboot.reboot(con, installed_system=True)
+            hwboot.stop_autoboot(con)
+        hwboot.check_unit(con, args.unit_file)
+        install(con, disk)
+        con.mark()
+        con.line("reset")
+        if not con.expect(rb"packets are handled by core[^\n]*\n", 90):
+            raise hwboot.Failure(7, "the new system does not start:\n" + con.seen.decode(errors="replace")[-2000:])
+        print(con.seen[con.seen.rfind(b"loader 0.") :].decode(errors="replace").replace("\r", ""))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except hwboot.Failure as e:
+        hwboot.say(str(e))
+        sys.exit(e.code)
