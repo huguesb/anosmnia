@@ -22,7 +22,9 @@ impl<T> Lock<T> {
     }
 
     pub fn try_lock(&self) -> Option<Guard<'_, T>> {
-        (!self.taken.swap(true, Ordering::Acquire)).then_some(Guard(self))
+        // Not `then_some`, which makes the guard in any case, and dropping that
+        // would release the lock of the other core.
+        (!self.taken.swap(true, Ordering::Acquire)).then(|| Guard(self))
     }
 
     /// Hold it only briefly: the other core spins meanwhile.

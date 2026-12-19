@@ -30,6 +30,17 @@ enum Fault {
 static CHOSEN: Lock<Option<Fault>> = Lock::new(None);
 static mut CODE: u32 = 0xe12f_ff1e; // bx lr
 
+/// A failed attempt must not release the lock of whoever has it.
+pub fn check_lock() {
+    let lock = Lock::new(());
+    let first = lock.try_lock();
+    assert!(first.is_some(), "a free lock was not given");
+    assert!(lock.try_lock().is_none(), "lock given twice");
+    assert!(lock.try_lock().is_none(), "a failed attempt released it");
+    drop(first);
+    assert!(lock.try_lock().is_some(), "the lock was not released");
+}
+
 pub fn configure(command_line: &str) {
     let name = command_line
         .split_ascii_whitespace()

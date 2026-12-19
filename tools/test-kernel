@@ -323,8 +323,10 @@ def link_down(name, cores):
         m.wait_uptime(5, 20)  # net-flood sends enough to fill any ring
         rtt = m.check_echo("while net1 is down")
         m.set_link(True)
-        m.wait_uptime(uptime(m.log()) + 2, 20)
-        check(m.log().count("net1: link up") == 2, "link did not come back")
+        end = time.monotonic() + 5  # The kernel looks once a second.
+        while m.log().count("net1: link up") < 2:
+            check(time.monotonic() < end, "link did not come back")
+            time.sleep(0.05)
         return f"echo in {rtt:.0f} us"
 
 

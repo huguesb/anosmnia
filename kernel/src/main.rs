@@ -79,6 +79,8 @@ fn read_device_tree(phys: usize) {
         None => log!("memory: not described"),
     }
     #[cfg(feature = "selftest")]
+    selftest::check_lock();
+    #[cfg(feature = "selftest")]
     selftest::configure(tree.prop_str("chosen", "bootargs").unwrap_or(""));
 }
 
