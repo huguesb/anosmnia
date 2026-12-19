@@ -124,12 +124,12 @@ pub const QUEUES: &[QueueSpec] = &[
     between(1, 4),
     between(32, LEASE),
     between(1, 1),
-    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_LAN),
-    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_HUB),
-    receive(32, PACKET, Endpoint::Tcp(admin::PORT), FROM_SITE),
-    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
-    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
-    send(32, PACKET, Endpoint::Tcp(admin::PORT), 5_000),
+    receive(32, PACKET, Endpoint::Tcp(abi::admin::PORT), FROM_LAN),
+    receive(32, PACKET, Endpoint::Tcp(abi::admin::PORT), FROM_HUB),
+    receive(32, PACKET, Endpoint::Tcp(abi::admin::PORT), FROM_SITE),
+    send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
+    send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
+    send(32, PACKET, Endpoint::Tcp(abi::admin::PORT), 5_000),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -238,8 +238,8 @@ pub const SERVICES: &[Service] = &[
         name: "admin",
         image: service_image!("admind"),
         arg: 0,
-        // A document as it is received, the log, and connections.
-        ram: 128 << 10,
+        // What the connections need, a document, and the log.
+        ram: abi::admin::HEAP + (128 << 10),
         stack: 1 << 20,
         cpu_us: 15_000,
         reboot: true,
@@ -248,7 +248,7 @@ pub const SERVICES: &[Service] = &[
         admin: true,
         key: Some(Key::Admin),
         configured: false,
-        saved: 0,
+        saved: abi::admin::SAVED,
         stored: None,
         ports: &[
             Port::Recv(ADMIN_FROM_LAN),

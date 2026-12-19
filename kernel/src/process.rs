@@ -603,9 +603,15 @@ impl Kernel {
             }
         }
 
-        let failed = |p: &Process| p.service.admin && matches!(p.state, State::Failed(_));
-        if self.store.is_on_trial() && self.processes.iter().any(failed) {
-            // Nobody is left who would take it back.
+        // One failure does not end the trial of a config, and does not make it longer.
+        let gone = |p: &Process| match p.state {
+            State::Failed(_) => p.service.admin && p.failures >= DISCARD_AFTER,
+            State::Unusable => p.service.admin,
+            _ => false,
+        };
+        let on_trial = self.store.is_on_trial();
+        if on_trial && (self.store.is_overdue(now) || self.processes.iter().any(gone)) {
+            log!("config: nobody has ended the trial");
             self.store.restore(&mut self.net, &mut self.keeper);
         }
         if self.store.take_changed() {
@@ -904,7 +910,7 @@ fn system_call(
             done(store.stage(a0 as usize, part))
         }
         sys::CHANGE_CONFIG if p.service.admin => done(match a0 {
-            n if n == ConfigChange::Run as u32 => store.run(a1 as usize, net),
+            n if n == ConfigChange::Run as u32 => store.run(a1 as usize, a2, now, net),
             n if n == ConfigChange::Keep as u32 => store.keep(keeper),
             _ => {
                 store.restore(net, keeper);
@@ -914,7 +920,12 @@ fn system_call(
         sys::SYSTEM => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             let out: &mut [u8; abi::SYSTEM_LEN] = out.try_into().map_err(|_| "length")?;
-            *out = keeper.system().encode();
+            let config_on_trial = store.is_on_trial();
+            let system = abi::System {
+                config_on_trial,
+                ..keeper.system()
+            };
+            *out = system.encode();
             Ok(Outcome::Return(0))
         }
         sys::UPDATE if p.service.admin => {

@@ -25,6 +25,7 @@ import sys
 import time
 
 sys.dont_write_bytecode = True
+import identity
 import limit
 import reserved
 
@@ -63,12 +64,9 @@ def build(platform="omnia"):
             f.write(public)
     if sh("cargo", "build", "--release", "-p", "omniactl", cwd=ROOT).returncode:
         sys.exit("omniactl does not build")
-    if not os.path.exists(f"{OUT}/laptop"):
-        sh(test.OMNIACTL, "keygen", "admin", f"{OUT}/laptop")
-    laptop = sh(test.OMNIACTL, "pubkey", f"{OUT}/laptop").stdout.strip()
     text = test.config("a", {"hub": {"key": keys["hub"]}, "sites": {n: {"key": keys[n], "nas_mac": "02:00:00:00:01:10"} for n in "ab"}})
     text = text.replace("192.0.2.10", "10.77.0.4")  # there is no hub
-    text = text.replace("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", laptop)
+    text = identity.administrator(text, identity.ssh(f"{OUT}/laptop"))
     text += '\n[private]\nwan = ["10.77.0.0/24"]\n'  # the network of the bench
     # Only for this: route from the WAN back to the WAN.
     text = text.replace('[[firewall.rule]]\nname = "wan-drop"',
@@ -136,10 +134,10 @@ def console_of(router):
 
 def omniactl(*args):
     """From the host on the LAN. That it is the right router is proven by its key."""
-    with open(f"{OUT}/identity.pub") as f:
-        identity = f.read()
+    with open(f"{OUT}/identity.key") as f:
+        router = identity.pin(f.read())
     done = sh("sudo", "ip", "netns", "exec", LAN, "timeout", 60, test.OMNIACTL, "--router", "10.1.0.1",
-              "--router-key", identity, "--key", f"{OUT}/laptop", *args)
+              "--router-key", router, "--key", f"{OUT}/laptop", *args)
     return done.returncode == 0, done.stdout + done.stderr
 
 

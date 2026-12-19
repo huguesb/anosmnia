@@ -49,6 +49,7 @@ import time
 import zlib
 
 sys.dont_write_bytecode = True
+import identity
 import limit
 import plug
 import powercuts
@@ -106,7 +107,7 @@ class Images:
         public = {}
         for name in ("one", "two", "wrong"):
             path = f"{keys}/{name}.key"
-            make = ("pubkey",) if os.path.exists(path) else ("keygen", "signing")
+            make = ("pubkey",) if os.path.exists(path) else ("keygen",)
             public[name] = run(self.omniactl, *make, path)
         self.keys = keys
         run(f"{ROOT}/tools/build-loader", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}")
@@ -115,10 +116,7 @@ class Images:
         # A LAN that no other router on the test network has.
         with open(f"{ROOT}/crates/config/ingress.toml") as f:
             config = f.read().replace("10.1.0.", "10.87.0.")
-        tool, laptop = self.omniactl, f"{self.dir}/laptop"
-        if not os.path.exists(laptop):
-            run(tool, "keygen", "admin", laptop)
-        config = config.replace("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", run(tool, "pubkey", laptop))
+        config = identity.administrator(config, identity.ssh(f"{self.dir}/laptop"))
         with open(f"{self.dir}/config.toml", "w") as f:
             f.write(config)
         folder = f"{ROOT}/target/with-config"  # apart from the builds of tools/check
@@ -485,7 +483,7 @@ def admin():
     """Runs in the namespace that has the lab's interface."""
     out = f"{ROOT}/target/test-storage"
     with open(f"{out}/admin.key") as f:
-        key = subprocess.run(["wg", "pubkey"], stdin=f, capture_output=True, text=True).stdout.strip()
+        key = identity.pin(f.read())
 
     def tool(*args):
         began = time.monotonic()

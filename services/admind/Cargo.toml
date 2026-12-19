@@ -11,9 +11,10 @@ common = { path = "../common" }
 config = { path = "../../crates/config" }
 heapless = { version = "0.9", default-features = false }
 image = { path = "../../crates/image" }
-noise = { path = "../../crates/noise" }
+linked_list_allocator = "0.10.6"
 store = { path = "../../crates/store" }
 tcp = { path = "../../crates/tcp" }
+tls = { path = "../../crates/tls" }
 wg = { path = "../../crates/wg" }
 zeroize = { version = "1.9", default-features = false }
 

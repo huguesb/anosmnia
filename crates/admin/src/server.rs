@@ -1,72 +1,32 @@
-use core::fmt::Write;
+use alloc::vec::Vec;
+use core::mem::take;
 
-use config::{Document, MAX_DOCUMENT, Role};
-use heapless::String;
-use store::Block;
+use config::Role;
 use tcp::Rank;
-use zeroize::Zeroize;
+use tls::{PrivateKey, Provider};
+use zeroize::Zeroizing;
 
-use crate::message::{Health, Preshared, PresharedChange, Refusal, Reply, Request, Status};
-use crate::secure::{Channel, Listener, MESSAGE1};
-use crate::trial::Trial;
-use crate::{MAX_DATA, MAX_FRAME};
+use crate::access::Access;
+use crate::http::{self, Answer, CONTINUE, MAX_HEAD, Request};
+use crate::message::{Problem, Refusal};
+use crate::work::{Context, Router, Work};
 
-/// A client must finish the handshake and send its first request in this time.
+/// A client must prove who he is in this time.
 const HANDSHAKE_MS: u64 = 5_000;
 const IDLE_MS: u64 = 60_000;
-/// A new system resets itself after this long without `FlashConfirm`.
-const SYSTEM_TRIAL_MS: u64 = 600_000;
-/// Limits for the time a config runs without being confirmed, in seconds.
-const TRIAL_SECONDS: core::ops::RangeInclusive<u16> = 10..=600;
 
-/// Part of something longer: its total length, and how much was copied.
-type Part = Option<(u32, usize)>;
+/// Data in one record.
+const PIECE: usize = 4096;
+/// The most that one step sends: a record, and one that says that nothing follows.
+pub const MAX_OUT: usize = PIECE + 64;
 
-/// The rest of the router reports why in its log.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Failed;
+/// Memory for the answers that are being sent. Those who may only read get half of it.
+const ANSWERS_MAX: usize = 400 << 10;
 
-/// What the protocol needs from the rest of the router.
-pub trait Router {
-    /// `Status::config` and `system_on_trial` are filled in by the server.
-    fn status(&mut self) -> Status;
-    fn health(&mut self) -> Health;
-    /// Copies log text from this byte on into `out`.
-    fn logs(&mut self, offset: u32, out: &mut [u8]) -> Part;
-
-    /// Copies the list of leases from this byte on into `out`.
-    fn leases(&mut self, offset: u32, out: &mut [u8]) -> Part;
-
-    /// The role of a key in the running config.
-    fn role(&mut self, key: &[u8; 32]) -> Option<Role>;
-    /// The generation of the stored config; 0 if there is none.
-    fn generation(&mut self) -> u32;
-    /// Copies the stored config document from this byte on into `out`.
-    fn config(&mut self, offset: u32, out: &mut [u8]) -> Part;
-    /// Runs a config without storing it. `bytes` is the whole document. After
-    /// an error, `restore` follows.
-    fn apply(&mut self, document: &Document<'_>, bytes: &[u8]) -> Result<(), Failed>;
-    /// Stores the document that is running now.
-    fn store(&mut self, document: &[u8]) -> Result<(), Refusal>;
-    /// Runs the config that is stored.
-    fn restore(&mut self);
-
-    /// Which preshared keys are stored.
-    fn preshared(&mut self) -> Preshared;
-    /// Afterwards it is stored for good.
-    fn change_preshared(&mut self, change: PresharedChange<'_>) -> Result<(), Refusal>;
-
-    /// These follow `image::BootState` and `image::Update`.
-    fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal>;
-    fn flash_data(&mut self, data: &[u8]) -> Result<(), Refusal>;
-    fn flash_finish(&mut self) -> Result<(), Refusal>;
-    fn flash_confirm(&mut self) -> Result<(), Refusal>;
-}
-
-/// What to do after passing in received bytes.
+/// What to do after a step.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub struct Step {
-    /// Input bytes consumed. Pass in the rest again after sending the reply.
+    /// Input bytes consumed.
     pub used: usize,
     /// Bytes of the output buffer to send.
     pub reply: usize,
@@ -76,81 +36,111 @@ pub struct Step {
     pub reboot: bool,
 }
 
-/// The router's side of the protocol for up to `N` connections. It is large,
-/// since it holds a complete config document: keep it in static memory.
-pub struct Server<L: Listener, const N: usize> {
-    listener: L,
-    sessions: [Option<Session<L::Channel>>; N],
+/// The router's side of the admin interface for up to `N` connections. It is large,
+/// since it holds a complete config document, and the connections need a heap.
+pub struct Server<const N: usize> {
+    provider: Provider,
+    key: PrivateKey,
+    access: Access,
+    tls: Option<tls::Server>,
+    sessions: [Option<Session>; N],
     last_id: u32,
-    core: Core,
+    work: Work,
 }
 
-struct Session<C> {
+struct Session {
     id: u32,
     rank: Rank,
-    peer: Option<Peer<C>>,
     deadline_ms: u64,
-    frame: [u8; MAX_FRAME],
-    filled: usize,
+    tls: tls::Connection,
+    /// Records of the handshake that have to be sent.
+    records: Vec<u8>,
+    /// What has arrived of the head of a request.
+    head: Zeroizing<Vec<u8>>,
+    /// The body of a request is arriving. Afterwards the connection may have to end.
+    body: Option<Then>,
+    answer: Option<Outgoing>,
 }
 
-struct Peer<C> {
-    channel: C,
-    key: [u8; 32],
+/// An answer on its way.
+struct Outgoing {
+    head: Vec<u8>,
+    body: Vec<u8>,
+    sent: usize,
+    then: Then,
 }
 
-struct Core {
-    upload: Upload,
-    /// The document being sent, or the one on trial.
-    document: [u8; MAX_DOCUMENT],
-    trial: Option<(Trial, usize)>,
-    /// When the running system gives up waiting to be confirmed.
-    system_deadline_ms: Option<u64>,
-    scratch: [u8; MAX_DATA],
+/// What follows an answer.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Then {
+    Next,
+    Close,
+    Reboot,
 }
 
-/// What a client is sending. It ends with the client's connection.
-#[derive(Clone, Copy, PartialEq)]
-enum Upload {
-    None,
-    Config {
-        client: u32,
-        len: usize,
-        received: usize,
-    },
-    Image {
-        client: u32,
-    },
-}
-
-impl Upload {
-    fn client(&self) -> Option<u32> {
-        match self {
-            Self::None => None,
-            Self::Config { client, .. } | Self::Image { client } => Some(*client),
+impl Outgoing {
+    fn new(answer: Answer, then: Then) -> Self {
+        Self {
+            head: answer.head(then == Then::Close),
+            body: answer.body,
+            sent: 0,
+            then,
         }
+    }
+
+    fn size(&self) -> usize {
+        self.head.capacity().saturating_add(self.body.capacity())
+    }
+
+    /// Copies the next piece. Returns its length, and whether it is the last one.
+    fn piece(&mut self, out: &mut [u8; PIECE]) -> (usize, bool) {
+        let rest = self.head.iter().chain(&self.body).skip(self.sent);
+        let count = out.iter_mut().zip(rest).map(|(o, b)| *o = *b).count();
+        self.sent = self.sent.saturating_add(count);
+        let all = self.head.len().saturating_add(self.body.len());
+        (count, self.sent >= all)
     }
 }
 
-impl<L: Listener, const N: usize> Server<L, N> {
-    /// `system_on_trial` says whether the loader started an unconfirmed image.
-    pub fn new(now_ms: u64, listener: L, system_on_trial: bool) -> Self {
-        Self {
-            listener,
+impl<const N: usize> Server<N> {
+    /// `key` is the router's. `system_on_trial` says whether the loader started an
+    /// unconfirmed image. A config that was put on trial before this service failed
+    /// stays on trial.
+    pub fn new(
+        now_ms: u64,
+        provider: Provider,
+        key: PrivateKey,
+        system_on_trial: bool,
+        router: &mut impl Router,
+    ) -> Self {
+        let mut server = Self {
+            provider,
+            key,
+            access: Access::default(),
+            tls: None,
             sessions: [const { None }; N],
             last_id: 0,
-            core: Core {
-                upload: Upload::None,
-                document: [0; MAX_DOCUMENT],
-                trial: None,
-                system_deadline_ms: system_on_trial
-                    .then_some(now_ms.saturating_add(SYSTEM_TRIAL_MS)),
-                scratch: [0; MAX_DATA],
-            },
-        }
+            work: Work::new(now_ms, system_on_trial),
+        };
+        server.work.resume(router);
+        server.renew(router);
+        server
     }
 
-    /// A client connected. Returns the number to use for it, or `None` to
+    /// Uses the names and keys of the config that runs now.
+    fn renew(&mut self, router: &mut impl Router) {
+        self.work.changed = false;
+        self.access = router.access();
+        self.tls = tls::Server::new(
+            &self.provider,
+            &self.key,
+            &self.access.addresses,
+            &self.access.names(),
+            &self.access.keys(),
+        );
+    }
+
+    /// A client connected. Returns the number to use for him, or `None` to
     /// close the connection. Clients that have not proven who they are make
     /// room for new ones, and then those who may only read.
     pub fn connect(&mut self, now_ms: u64) -> Option<u32> {
@@ -163,22 +153,42 @@ impl<L: Listener, const N: usize> Server<L, N> {
                 weak.min_by_key(|(_, s)| (s.rank, s.deadline_ms))?.0
             }
         };
+        let place = self.sessions.get_mut(place)?;
+        if let Some(old) = place.take() {
+            self.work.disconnect(old.id);
+        }
         self.last_id = self.last_id.checked_add(1)?;
-        *self.sessions.get_mut(place)? = Some(Session {
+        *place = Some(Session {
             id: self.last_id,
             rank: Rank::New,
-            peer: None,
             deadline_ms: now_ms.saturating_add(HANDSHAKE_MS),
-            frame: [0; MAX_FRAME],
-            filled: 0,
+            tls: self.tls.as_ref()?.accept()?,
+            records: Vec::new(),
+            head: Zeroizing::default(),
+            body: None,
+            answer: None,
         });
         Some(self.last_id)
     }
 
+    fn session(&self, id: u32) -> Option<&Session> {
+        self.sessions.iter().flatten().find(|s| s.id == id)
+    }
+
     /// What a connection is worth, or `None` if it is to be closed.
     pub fn rank(&self, id: u32) -> Option<Rank> {
-        let session = self.sessions.iter().flatten().find(|s| s.id == id);
-        session.map(|s| s.rank)
+        self.session(id).map(|s| s.rank)
+    }
+
+    /// Whether to keep a connection open. Check it after `poll` and `connect`.
+    pub fn is_open(&self, id: u32) -> bool {
+        self.session(id).is_some()
+    }
+
+    /// Whether a step without input would send something.
+    pub fn has_output(&self, id: u32) -> bool {
+        let session = self.session(id);
+        session.is_some_and(|s| !s.records.is_empty() || s.answer.is_some())
     }
 
     /// Readers get half of the places. One more takes that of the reader who has
@@ -197,52 +207,36 @@ impl<L: Listener, const N: usize> Server<L, N> {
         }
     }
 
-    /// Whether to keep a connection open. Check it after `poll` and `connect`.
-    pub fn is_open(&self, id: u32) -> bool {
-        self.sessions.iter().flatten().any(|s| s.id == id)
-    }
-
     pub fn disconnect(&mut self, id: u32) {
         for session in &mut self.sessions {
-            if session.as_ref().is_some_and(|s| s.id == id) {
-                *session = None;
-            }
+            session.take_if(|s| s.id == id);
         }
-        if self.core.upload.client() == Some(id) {
-            self.core.upload = Upload::None;
-        }
+        self.work.disconnect(id);
     }
 
     /// When `poll` has something to do next.
     pub fn next_poll(&self) -> Option<u64> {
         let sessions = self.sessions.iter().flatten().map(|s| s.deadline_ms);
-        let trial = self.core.trial.as_ref().map(|(t, _)| t.deadline_ms());
-        sessions
-            .chain(trial)
-            .chain(self.core.system_deadline_ms)
-            .min()
+        sessions.chain(self.work.next_poll()).min()
     }
 
     /// Ends what has run out of time. Returns true if the router must restart.
     pub fn poll(&mut self, now_ms: u64, router: &mut impl Router) -> bool {
-        let late = |s: &&Session<L::Channel>| now_ms >= s.deadline_ms;
+        let late = |s: &&Session| now_ms >= s.deadline_ms;
         while let Some(id) = self.sessions.iter().flatten().find(late).map(|s| s.id) {
             self.disconnect(id);
         }
-        if self
-            .core
-            .trial
-            .as_ref()
-            .is_some_and(|(t, _)| t.expired(now_ms))
-        {
-            self.core.trial = None;
-            router.restore();
+        let restart = self.work.poll(now_ms, router);
+        if self.work.changed {
+            self.renew(router);
         }
-        self.core.system_deadline_ms.is_some_and(|at| now_ms >= at)
+        restart
     }
 
-    /// Handles bytes from a client. `out` must hold [`MAX_FRAME`] bytes.
-    pub fn receive(
+    /// Sends the next part of what is waiting, or else handles bytes from a client: at
+    /// most one request, or the work of one handshake. `out` must hold [`MAX_OUT`]
+    /// bytes.
+    pub fn step(
         &mut self,
         id: u32,
         now_ms: u64,
@@ -250,7 +244,7 @@ impl<L: Listener, const N: usize> Server<L, N> {
         router: &mut impl Router,
         out: &mut [u8],
     ) -> Step {
-        let step = self.step(id, now_ms, input, router, out);
+        let step = self.advance(id, now_ms, input, router, out);
         let step = step.unwrap_or(Step {
             close: true,
             ..Step::default()
@@ -259,11 +253,14 @@ impl<L: Listener, const N: usize> Server<L, N> {
             self.disconnect(id);
         }
         self.limit_readers(id);
+        if self.work.changed {
+            self.renew(router);
+        }
         step
     }
 
     /// `None` closes the connection without a word.
-    fn step(
+    fn advance(
         &mut self,
         id: u32,
         now_ms: u64,
@@ -271,280 +268,211 @@ impl<L: Listener, const N: usize> Server<L, N> {
         router: &mut impl Router,
         out: &mut [u8],
     ) -> Option<Step> {
+        let answers = self.sessions.iter().flatten();
+        let in_use = answers
+            .filter_map(|s| s.answer.as_ref())
+            .fold(0, |sum: usize, a| sum.saturating_add(a.size()));
         let session = self.sessions.iter_mut().flatten().find(|s| s.id == id)?;
-        let mut used = 0;
-        let len = loop {
-            let need = match session.frame.first_chunk::<2>() {
-                Some(len) if session.filled >= 2 => usize::from(u16::from_le_bytes(*len)),
-                _ => 0,
-            };
-            let end = need.checked_add(2)?;
-            if session.filled == end && need > 0 {
-                break need;
+        if let Some(step) = session.send(out)? {
+            if session.rank > Rank::New {
+                session.deadline_ms = now_ms.saturating_add(IDLE_MS);
             }
-            // A frame of length 0 or beyond the limit ends the connection.
-            let space = session
-                .frame
-                .get_mut(session.filled..end)
-                .filter(|s| !s.is_empty())?;
-            let rest = input.get(used..)?;
-            let count = space.len().min(rest.len());
-            if count == 0 {
-                return Some(Step {
-                    used,
-                    ..Step::default()
-                });
-            }
-            space.iter_mut().zip(rest).for_each(|(o, b)| *o = *b);
-            session.filled = session.filled.checked_add(count)?;
-            used = used.checked_add(count)?;
-        };
-        session.filled = 0;
-        let frame = session.frame.get_mut(2..)?.get_mut(..len)?;
-        let (length_out, body) = out.split_first_chunk_mut::<2>()?;
+            return Some(step);
+        }
 
-        let mut reboot = false;
-        let reply = if let Some(peer) = &mut session.peer {
-            let message = peer.channel.open(frame)?;
-            let role = router.role(&peer.key)?;
-            // A request has arrived, so the handshake was no recording.
+        // There may be a secret in it.
+        let mut data = Zeroizing::new(Vec::new());
+        let (used, result) = session.tls.receive(input, &mut session.records, &mut data);
+        if result.is_err() {
+            let step = session.send(out)?.unwrap_or_default();
+            return Some(Step {
+                used,
+                close: true,
+                ..step
+            });
+        }
+        if let Some(key) = session.tls.client() {
+            // It may have been removed from the config since.
+            let role = self.access.role(key)?;
             session.rank = match role {
                 Role::Read => Rank::Useful,
                 Role::Admin => Rank::Essential,
             };
-            session.deadline_ms = now_ms.saturating_add(IDLE_MS);
-            let reply = match postcard::take_from_bytes::<Request>(message) {
-                Ok((request, [])) if request.role() > role => Reply::Refused(Refusal::Denied),
-                Ok((request, [])) => {
-                    reboot = request == Request::Reboot;
-                    let result = self.core.handle(id, self.last_id, now_ms, request, router);
-                    result.unwrap_or_else(Reply::Refused)
-                }
-                _ => Reply::Refused(Refusal::Malformed),
+            if used > 0 {
+                session.deadline_ms = now_ms.saturating_add(IDLE_MS);
+            }
+            let limit = match role {
+                Role::Read => ANSWERS_MAX / 2,
+                Role::Admin => ANSWERS_MAX,
             };
-            let plain = postcard::to_slice(&reply, body).ok()?.len();
-            // The request may have had a secret in it.
-            session.frame.zeroize();
-            peer.channel.seal(body, plain)?
-        } else {
-            // Do not spend time on what cannot be one. There is only one attempt for
-            // each connection.
-            (frame.len() == MESSAGE1).then_some(())?;
-            let router = core::cell::RefCell::new(router);
-            let known = |key: &[u8; 32]| router.borrow_mut().role(key).is_some();
-            let (channel, key, len) = self.listener.accept(frame, known, body)?;
-            session.peer = Some(Peer { channel, key });
-            session.rank = Rank::Answered;
-            len
-        };
-        *length_out = u16::try_from(reply).ok()?.to_le_bytes();
+            let context = Context {
+                now_ms,
+                client: id,
+                newest: self.last_id,
+                room: limit.saturating_sub(in_use),
+            };
+            if !data.is_empty() {
+                let is_host = |host: &str| self.access.is_host(host);
+                session.hear(context, role, &data, is_host, &mut self.work, router);
+            }
+        }
+        let step = session.send(out)?.unwrap_or_default();
+        let ended = session.tls.has_ended() && session.answer.is_none();
         Some(Step {
             used,
-            reply: reply.checked_add(2)?,
-            close: false,
-            reboot,
+            close: step.close || ended,
+            ..step
         })
     }
 }
 
-impl Core {
-    fn handle(
-        &mut self,
-        client: u32,
-        last_client: u32,
-        now_ms: u64,
-        request: Request<'_>,
-        router: &mut impl Router,
-    ) -> Result<Reply<'_>, Refusal> {
-        match request {
-            Request::Status => {
-                let mut status = router.status();
-                status.system_on_trial = self.system_deadline_ms.is_some();
-                status.config.generation = router.generation();
-                let trial = self.trial.as_ref();
-                status.config.trial = trial.map(|(t, _)| t.status(now_ms, &status.health));
-                return Ok(Reply::Status(status));
+impl Session {
+    /// Sends the next part of what is waiting. `Some(None)` if there is nothing.
+    fn send(&mut self, out: &mut [u8]) -> Option<Option<Step>> {
+        if !self.records.is_empty() {
+            let count = self.records.len().min(out.len());
+            for (to, from) in out.iter_mut().zip(self.records.drain(..count)) {
+                *to = from;
             }
-            Request::Logs { offset } => {
-                let part = router.logs(offset, &mut self.scratch);
-                return self.data(part);
-            }
-            Request::Leases { offset } => {
-                let part = router.leases(offset, &mut self.scratch);
-                return self.data(part);
-            }
-            Request::ConfigRead { offset } => {
-                let part = match &self.trial {
-                    Some((_, len)) => copy_part(&self.document, *len, offset, &mut self.scratch),
-                    None => router.config(offset, &mut self.scratch),
-                };
-                return self.data(part);
-            }
-
-            Request::ConfigBegin { base, len } => {
-                self.ready(client)?;
-                let generation = router.generation();
-                if base != generation {
-                    return Err(Refusal::Outdated { generation });
-                }
-                let len = usize::try_from(len).map_err(|_| Refusal::WrongLength)?;
-                if len > MAX_DOCUMENT {
-                    return Err(Refusal::WrongLength);
-                }
-                self.upload = Upload::Config {
-                    client,
-                    len,
-                    received: 0,
-                };
-            }
-            Request::ConfigData(data) => self.config_data(client, data)?,
-            Request::ConfigApply { seconds } => {
-                let seconds = self.config_apply(client, last_client, now_ms, seconds, router)?;
-                return Ok(Reply::Applied { seconds });
-            }
-            Request::ConfigConfirm { hash, force } => {
-                let (trial, len) = self.trial.as_ref().ok_or(Refusal::NoTrial)?;
-                trial.confirm(now_ms, client, &hash, &router.health(), force)?;
-                let document = self.document.get(..*len).ok_or(Refusal::WrongLength)?;
-                let stored = router.store(document);
-                self.trial = None;
-                if let Err(refusal) = stored {
-                    // Run whatever can be read back, so that a restart changes
-                    // nothing.
-                    router.restore();
-                    return Err(refusal);
-                }
-            }
-            Request::ConfigRevert => {
-                self.trial.take().ok_or(Refusal::NoTrial)?;
-                router.restore();
-            }
-
-            Request::FlashBegin {
-                header,
-                allow_older,
-            } => {
-                self.ready(client)?;
-                let header = header.try_into().map_err(|_| Refusal::Malformed)?;
-                router.flash_begin(header, allow_older)?;
-                self.upload = Upload::Image { client };
-            }
-            Request::FlashData(data) => {
-                self.sending_image(client)?;
-                router
-                    .flash_data(data)
-                    .inspect_err(|_| self.upload = Upload::None)?;
-            }
-            Request::FlashFinish => {
-                self.sending_image(client)?;
-                self.upload = Upload::None;
-                router.flash_finish()?;
-            }
-            Request::FlashConfirm => {
-                self.system_deadline_ms.ok_or(Refusal::NoTrial)?;
-                router.flash_confirm()?;
-                self.system_deadline_ms = None;
-            }
-            Request::Reboot => {}
-
-            Request::Preshared(change) => router.change_preshared(change)?,
+            return Some(Some(Step {
+                reply: count,
+                ..Step::default()
+            }));
         }
-        Ok(Reply::Done)
-    }
-
-    fn data(&self, part: Part) -> Result<Reply<'_>, Refusal> {
-        let (total, len) = part.ok_or(Refusal::Storage)?;
-        let bytes = self.scratch.get(..len).ok_or(Refusal::Storage)?;
-        Ok(Reply::Data { total, bytes })
-    }
-
-    /// Whether a client may start to send a config or image. One client can
-    /// start over, but not interrupt another.
-    fn ready(&self, client: u32) -> Result<(), Refusal> {
-        if self.system_deadline_ms.is_some() {
-            return Err(Refusal::SystemOnTrial);
-        }
-        let other = self.upload.client().is_some_and(|c| c != client);
-        if self.trial.is_some() || other {
-            return Err(Refusal::Busy);
-        }
-        Ok(())
-    }
-
-    fn sending_image(&self, client: u32) -> Result<(), Refusal> {
-        let ok = self.upload == Upload::Image { client };
-        ok.then_some(()).ok_or(Refusal::WrongLength)
-    }
-
-    fn config_data(&mut self, client: u32, data: &[u8]) -> Result<(), Refusal> {
-        let Upload::Config {
-            client: sender,
-            len,
-            received,
-        } = &mut self.upload
-        else {
-            return Err(Refusal::WrongLength);
+        let Some(answer) = &mut self.answer else {
+            return Some(None);
         };
-        let end = received.checked_add(data.len()).filter(|end| end <= len);
-        let end = end
-            .filter(|_| *sender == client)
-            .ok_or(Refusal::WrongLength)?;
-        let space = self.document.get_mut(*received..end);
-        space.ok_or(Refusal::WrongLength)?.copy_from_slice(data);
-        *received = end;
-        Ok(())
+        let mut piece = [0; PIECE];
+        let (len, last) = answer.piece(&mut piece);
+        let then = if last { answer.then } else { Then::Next };
+        if last {
+            self.answer = None;
+        }
+        let mut reply = self.tls.send(piece.get(..len)?, out).ok()?;
+        if then == Then::Close {
+            let end = self.tls.close(out.get_mut(reply..)?).ok()?;
+            reply = reply.checked_add(end)?;
+        }
+        Some(Some(Step {
+            used: 0,
+            reply,
+            close: then == Then::Close,
+            reboot: then == Then::Reboot,
+        }))
     }
 
-    fn config_apply(
+    /// Takes data from a client who has proven who he is. Leaves the answer, if it is
+    /// time for one.
+    fn hear(
         &mut self,
-        client: u32,
-        last_client: u32,
-        now_ms: u64,
-        seconds: Option<u16>,
+        context: Context,
+        role: Role,
+        data: &[u8],
+        is_host: impl Fn(&str) -> bool,
+        work: &mut Work,
         router: &mut impl Router,
-    ) -> Result<u16, Refusal> {
-        let len = match self.upload {
-            Upload::Config {
-                client: sender,
-                len,
-                received,
-            } if sender == client && received == len => len,
-            _ => return Err(Refusal::WrongLength),
+    ) {
+        let (result, then) = if let Some(then) = self.body {
+            (work.receive(context, data, router), then)
+        } else {
+            self.head.extend_from_slice(data);
+            let head = take(&mut self.head);
+            let Some((head, rest)) = http::head_len(&head).and_then(|n| head.split_at_checked(n))
+            else {
+                if head.len() < MAX_HEAD {
+                    self.head = head;
+                } else {
+                    self.refuse(&Refusal::LongHead, Then::Close);
+                }
+                return;
+            };
+            let (request, length, waits, then) = match admit(head, rest, role, is_host) {
+                Ok(admitted) => admitted,
+                Err((refusal, then)) => return self.refuse(&refusal, then),
+            };
+            if request.has_body() {
+                if let Err(refusal) = work.begin(context.client, &request, length) {
+                    return self.refuse(&refusal, Then::Close);
+                }
+                self.body = Some(then);
+                if waits && rest.is_empty() {
+                    self.answer = Some(Outgoing {
+                        head: CONTINUE.to_vec(),
+                        body: Vec::new(),
+                        sent: 0,
+                        then: Then::Next,
+                    });
+                    return;
+                }
+                (work.receive(context, rest, router), then)
+            } else {
+                let result = work.handle(context, &request, router);
+                let then = if request == Request::Reboot && result.is_ok() {
+                    Then::Reboot
+                } else {
+                    then
+                };
+                (result.map(Some), then)
+            }
         };
-        self.upload = Upload::None;
-        let bytes = self.document.get(..len).ok_or(Refusal::WrongLength)?;
-        let document = Document::parse(bytes).map_err(|error| {
-            let mut text = String::new();
-            let _ = write!(text, "{error}"); // cut off if it is too long
-            Refusal::Invalid(text)
-        })?;
-        let generation = router.generation();
-        if Some(document.generation) != generation.checked_add(1) {
-            return Err(Refusal::Outdated { generation });
+        match result {
+            Ok(Some(answer)) => {
+                self.body = None;
+                self.answer = Some(Outgoing::new(answer, then));
+            }
+            Ok(None) => {}
+            // More of the body may follow, which nobody would read.
+            Err(refusal) if self.body.is_some() => self.refuse(&refusal, Then::Close),
+            Err(refusal) => self.refuse(&refusal, then),
         }
-        let seconds = seconds
-            .unwrap_or(document.config.admin.confirm_secs)
-            .clamp(*TRIAL_SECONDS.start(), *TRIAL_SECONDS.end());
-        let tunnel = document.config.tunnel.as_ref();
-        let mut needed = tunnel.into_iter().flat_map(|t| t.preshared_keys());
-        let stored = router.preshared().stored;
-        if let Some(name) = needed.find_map(|n| n.filter(|n| !stored.contains(n))) {
-            return Err(Refusal::MissingKey(name.clone()));
-        }
-        let baseline = router.health();
-        if router.apply(&document, bytes).is_err() {
-            router.restore();
-            return Err(Refusal::NotApplied);
-        }
-        let trial = Trial::new(now_ms, seconds, document.hash, baseline, last_client);
-        self.trial = Some((trial, len));
-        Ok(seconds)
+    }
+
+    fn refuse(&mut self, refusal: &Refusal, then: Then) {
+        let mut error = alloc::string::String::new();
+        let _ = core::fmt::write(&mut error, format_args!("{refusal}"));
+        let answer = Answer::json(refusal.code(), &Problem { error });
+        self.body = None;
+        self.answer = Some(Outgoing::new(answer, then));
     }
 }
 
-fn copy_part(from: &[u8], len: usize, offset: u32, out: &mut [u8]) -> Part {
-    let rest = from.get(..len)?.get(usize::try_from(offset).ok()?..)?;
-    let count = rest.len().min(out.len());
-    out.iter_mut().zip(rest).for_each(|(o, b)| *o = *b);
-    Some((u32::try_from(len).ok()?, count))
+/// Checks all that can be said about a request before its body. `rest` is what came
+/// with the head. Returns the request, the length of the body, whether the client waits
+/// for permission, and what follows the answer.
+fn admit(
+    head: &[u8],
+    rest: &[u8],
+    role: Role,
+    is_host: impl Fn(&str) -> bool,
+) -> Result<(Request, usize, bool, Then), (Refusal, Then)> {
+    if head.len() > MAX_HEAD {
+        return Err((Refusal::LongHead, Then::Close));
+    }
+    let head = http::parse(head).map_err(|refusal| (refusal, Then::Close))?;
+    let length = head.length.unwrap_or(0);
+    let then = if head.close || length > 0 || !rest.is_empty() {
+        Then::Close
+    } else {
+        Then::Next
+    };
+    let check = || {
+        if !is_host(head.host) {
+            return Err(Refusal::UnknownHost);
+        }
+        let request = http::route(&head)?;
+        if request.role() > role {
+            return Err(Refusal::Denied);
+        }
+        if request.has_body() && head.length.is_none() {
+            return Err(Refusal::NoLength);
+        }
+        // More than the request says would be the next one. Nobody needs that.
+        if rest.len() > length || (length > 0 && !request.has_body()) {
+            return Err(Refusal::Malformed);
+        }
+        Ok(request)
+    };
+    let request = check().map_err(|refusal| (refusal, then))?;
+    let then = if head.close { Then::Close } else { Then::Next };
+    Ok((request, length, head.waits, then))
 }

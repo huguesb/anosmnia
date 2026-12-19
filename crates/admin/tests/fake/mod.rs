@@ -1,0 +1,249 @@
+//! Both sides of a connection, for the tests of this crate and of its memory.
+
+// Neither user needs everything.
+#![allow(dead_code)]
+
+use std::sync::OnceLock;
+
+use config::Document;
+use heapless::Vec as Small;
+use image::{Reject, Slot};
+use store::Block;
+use tls::client::connect;
+use tls::client::rustls::ClientConnection;
+use tls::{PrivateKey, Provider};
+
+use super::*;
+
+const EXAMPLE: &str = include_str!("../../../config/example.toml");
+
+pub fn random(out: &mut [u8]) {
+    use std::cell::Cell;
+    std::thread_local!(static STATE: Cell<u64> = const { Cell::new(1) });
+    for byte in out {
+        let next = STATE
+            .get()
+            .wrapping_mul(0x5851_f42d_4c95_7f2d)
+            .wrapping_add(11);
+        STATE.set(next);
+        *byte = (next >> 56) as u8;
+    }
+}
+
+pub fn provider() -> Provider {
+    static PROVIDER: OnceLock<Provider> = OnceLock::new();
+    PROVIDER.get_or_init(|| tls::provider(random)).clone()
+}
+
+pub const ROUTER: u8 = 9;
+pub const ADMIN: u8 = 1;
+pub const READER: u8 = 2;
+pub const STRANGER: u8 = 3;
+
+pub fn secret(n: u8) -> PrivateKey {
+    PrivateKey::ed25519(&[n; 32])
+}
+
+pub fn client(who: u8) -> ClientConnection {
+    let mut client = connect(&provider(), &secret(who), secret(ROUTER).pin()).unwrap();
+    client.set_buffer_limit(None);
+    client
+}
+
+/// What a client wants to send now.
+pub fn output(client: &mut ClientConnection) -> Vec<u8> {
+    let mut out = vec![];
+    while client.wants_write() {
+        client.write_tls(&mut out).unwrap();
+    }
+    out
+}
+
+/// The example with our keys, as text and as a document.
+pub fn example() -> String {
+    let start = EXAMPLE.find("[[admin.key]]").unwrap();
+    let end = EXAMPLE.find("# Nothing else with a private").unwrap();
+    let keys = [(ADMIN, "admin"), (READER, "read")].map(|(who, role)| {
+        let ssh = secret(who).public();
+        format!("[[admin.key]]\nssh = \"{ssh} someone\"\nrole = \"{role}\"\n")
+    });
+    [&EXAMPLE[..start], &keys.concat(), &EXAMPLE[end..]].concat()
+}
+
+pub fn document(generation: u32) -> (Vec<u8>, HashText) {
+    let text = example();
+    let config = toml::from_str(&text).unwrap();
+    let mut out = vec![0; config::MAX_DOCUMENT];
+    let len = Document::write(generation, &config, &text, &mut out).unwrap();
+    out.truncate(len);
+    let hash = HashText(*out.last_chunk().unwrap());
+    (out, hash)
+}
+
+/// Records what the server asks for.
+pub struct Fake {
+    pub stored: Vec<u8>,
+    pub running: Vec<u8>,
+    pub health: Health,
+    pub refuse_apply: bool,
+    pub refuse_store: bool,
+    pub restored: u32,
+    pub remembered: Vec<u8>,
+    pub flash: Vec<String>,
+    pub log: Vec<u8>,
+    pub leases: usize,
+    pub preshared: Vec<(config::Name, [u8; 32])>,
+}
+
+impl Default for Fake {
+    fn default() -> Self {
+        Self {
+            stored: document(1).0,
+            running: document(1).0,
+            health: Health {
+                wan: true,
+                hub: true,
+                site: false,
+            },
+            refuse_apply: false,
+            refuse_store: false,
+            restored: 0,
+            remembered: vec![],
+            flash: vec![],
+            log: b"log text".to_vec(),
+            leases: 2,
+            preshared: ["hub-1", "site-1"]
+                .map(|n| (n.try_into().unwrap(), [1; 32]))
+                .into(),
+        }
+    }
+}
+
+impl Fake {
+    /// The generation that runs.
+    pub fn runs(&self) -> u32 {
+        Document::parse(&self.running).unwrap().generation
+    }
+}
+
+impl Router for Fake {
+    fn access(&mut self) -> Access {
+        Access::new(&Document::parse(&self.running).unwrap().config)
+    }
+    fn status(&mut self) -> Status {
+        Status {
+            version: "1.0.0".parse().unwrap(),
+            slot: Some(Slot::A),
+            disk: Disk::Good,
+            system_on_trial: false,
+            uptime_secs: 5,
+            last_reset: "power".try_into().unwrap(),
+            keys: Keys {
+                tunnel: None,
+                in_image: false,
+            },
+            config: ConfigStatus {
+                generation: 0,
+                trial: None,
+            },
+            health: self.health,
+            wan: None,
+            links: Small::new(),
+            lan_leases: 0,
+            hub: None,
+            site: None,
+            preshared: Preshared::default(),
+            dns_uses_hub: true,
+            services: Small::new(),
+            counters: Small::new(),
+        }
+    }
+    fn health(&mut self) -> Health {
+        self.health
+    }
+    fn logs(&mut self) -> &[u8] {
+        &self.log
+    }
+    fn leases(&mut self, each: &mut dyn FnMut(&Lease)) {
+        for n in 0..self.leases {
+            each(&Lease {
+                address: (u32::MAX - n as u32).into(),
+                mac: config::Mac([0xff; 6]),
+                seconds_left: u32::MAX,
+                name: "x".repeat(63).as_str().try_into().unwrap(),
+            });
+        }
+    }
+    fn generation(&mut self) -> u32 {
+        Document::parse(&self.stored).unwrap().generation
+    }
+    fn running(&mut self) -> &[u8] {
+        &self.running
+    }
+    fn apply(&mut self, _: &Document<'_>, bytes: &[u8], _: u16) -> Result<(), Failed> {
+        assert!(!self.remembered.is_empty());
+        if self.refuse_apply {
+            return Err(Failed);
+        }
+        self.running = bytes.to_vec();
+        Ok(())
+    }
+    fn store(&mut self) -> Result<(), Refusal> {
+        if self.refuse_store {
+            return Err(Refusal::Storage);
+        }
+        self.stored = self.running.clone();
+        Ok(())
+    }
+    fn restore(&mut self) {
+        self.restored += 1;
+        self.running = self.stored.clone();
+    }
+    fn remember(&mut self, trial: &[u8]) {
+        self.remembered = trial.to_vec();
+    }
+    fn remembered(&mut self) -> Option<Small<u8, SAVED>> {
+        let on_trial = self.running != self.stored;
+        on_trial.then(|| Small::from_slice(&self.remembered).unwrap())
+    }
+    fn preshared(&mut self) -> Preshared {
+        Preshared {
+            stored: self.preshared.iter().map(|(n, _)| n.clone()).collect(),
+            damaged: false,
+        }
+    }
+    fn change_preshared(&mut self, change: PresharedChange) -> Result<(), Refusal> {
+        match change {
+            PresharedChange::Add { name, key } => {
+                self.preshared.push((name.try_into().unwrap(), *key));
+            }
+            PresharedChange::Remove { name } => self.preshared.retain(|(n, _)| n != name),
+            PresharedChange::DiscardDamaged => {
+                return Err(Refusal::Preshared(PresharedRefusal::NotDamaged));
+            }
+        }
+        Ok(())
+    }
+    fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal> {
+        if header != &[7; 512] {
+            return Err(Refusal::Image(Reject::WrongSignature));
+        }
+        self.flash.push(format!("begin {allow_older}"));
+        Ok(())
+    }
+    fn flash_data(&mut self, data: &[u8]) -> Result<(), Refusal> {
+        if data.starts_with(b"bad") {
+            return Err(Refusal::Image(Reject::WrongPayload));
+        }
+        self.flash.push(format!("data {}", data.len()));
+        Ok(())
+    }
+    fn flash_finish(&mut self) -> Result<(), Refusal> {
+        self.flash.push("finish".into());
+        Ok(())
+    }
+    fn flash_confirm(&mut self) -> Result<(), Refusal> {
+        self.flash.push("confirm".into());
+        Ok(())
+    }
+}

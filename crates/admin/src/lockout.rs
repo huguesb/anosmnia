@@ -1,5 +1,6 @@
 //! What must not keep an administrator out.
 
+use std::io::{Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4};
 
 use wire::checksum::transport;
@@ -9,8 +10,8 @@ use wire::tcp::{Tcp, flags};
 
 use super::*;
 use crate::limits::{Limits, Origin};
-use crate::secure::{NoiseCaller, NoiseListener};
-use crate::tests::{ADMIN, Fake, READER, ROUTER, frame, random, secret};
+use crate::tests::{ADMIN, Fake, READER, ROUTER, STRANGER, client, output, provider, secret};
+use tls::client::rustls::ClientConnection;
 
 /// As in `services/admind`.
 const CLIENTS: usize = 8;
@@ -20,8 +21,6 @@ const SECOND: u64 = 1000;
 const LAN: u8 = 0;
 const HUB: u8 = 1;
 const SITE: u8 = 2;
-
-type Fill = Box<dyn FnMut(&mut [u8])>;
 
 /// Packets from the router.
 #[derive(Default)]
@@ -41,20 +40,23 @@ impl tcp::Io for Line {
 }
 
 struct Service {
-    connections: Box<Connections<NoiseListener<Fill>, CLIENTS>>,
+    connections: Box<Connections<CLIENTS>>,
     router: Fake,
     line: Line,
 }
 
-fn listener() -> NoiseListener<Fill> {
-    NoiseListener::new(secret(ROUTER), Box::new(random(7)) as Fill)
+/// The first message of a client. To the router it could be anyone's.
+fn hello() -> Vec<u8> {
+    output(&mut client(STRANGER))
 }
 
 impl Service {
     fn new() -> Self {
+        let mut router = Fake::default();
+        let connections = Connections::new(0, provider(), secret(ROUTER), false, &mut router);
         Self {
-            connections: Box::new(Connections::new(0, listener(), false)),
-            router: Fake::default(),
+            connections: Box::new(connections),
+            router,
             line: Line::default(),
         }
     }
@@ -64,8 +66,18 @@ impl Service {
         for p in packets {
             self.connections.receive(now, p, Some(from), &mut self.line);
         }
-        self.connections.poll(now, &mut self.router, &mut self.line);
+        self.finish(now);
         std::mem::take(&mut self.line.out)
+    }
+
+    /// Polls as often as the service would, until nothing is left to do.
+    fn finish(&mut self, now: u64) {
+        loop {
+            self.connections.poll(now, &mut self.router, &mut self.line);
+            if self.connections.next_poll() != Some(0) {
+                break;
+            }
+        }
     }
 
     fn tcp_in(&mut self, now: u64, packet: &[u8]) -> Vec<Vec<u8>> {
@@ -117,15 +129,14 @@ fn gets_in(s: &mut Service, now: u64, port: u16) -> bool {
     if kind & flags::SYN == 0 {
         return false;
     }
-    let (own, to) = (secret(ADMIN), secret(ROUTER).public().0);
-    let (_, message) = NoiseCaller::start(&own, &to, &mut random(4)).unwrap();
-    let hello = segment(me, 2, ack, flags::ACK | flags::PSH, &frame(&message));
-    let got = s.round(now, LAN, &[hello]);
+    let message = hello();
+    let first = segment(me, 2, ack, flags::ACK | flags::PSH, &message);
+    let got = s.round(now, LAN, &[first]);
     let answered = got.iter().any(|p| {
         let ip = Ipv4::parse(p).unwrap();
         ip.dst() == *me.ip() && !Tcp::parse(ip.payload()).unwrap().payload().is_empty()
     });
-    let end = 2 + frame(&message).len() as u32;
+    let end = 2 + message.len() as u32;
     s.round(now, LAN, &[segment(me, end, ack, flags::RST, &[])]);
     answered
 }
@@ -211,11 +222,9 @@ fn the_lan_does_not_keep_out_the_hub() {
             }
         }
     };
-    let (own, to) = (secret(ADMIN), secret(ROUTER).public().0);
     for attempt in 0..50u16 {
         let me = SocketAddrV4::new(Ipv4Addr::new(10, 99, 0, 1), 1000 + attempt);
-        let (_, message) = NoiseCaller::start(&own, &to, &mut random(4)).unwrap();
-        let hello = frame(&message);
+        let hello = hello();
         let mut ack = 0;
         for (seq, kind, data) in [
             (1, flags::SYN, &[][..]),
@@ -257,7 +266,7 @@ enum Then {
 #[test]
 fn the_right_one_makes_room() {
     use Then::{Free, Leaves, Refused};
-    use tcp::Rank::{Answered, Essential, New, Useful};
+    use tcp::Rank::{Essential, New, Useful};
     let [a, b, c, d] = [66, 67, 68, 69].map(|host| at(LAN, host));
     let (hub, hub2, site) = (at(HUB, 66), at(HUB, 67), at(SITE, 66));
     let groups = |groups: &[(usize, Origin, tcp::Rank)]| -> Vec<_> {
@@ -310,8 +319,8 @@ fn the_right_one_makes_room() {
             Leaves(5),
         ),
         (
-            "the largest direction comes first, even if others are weaker",
-            vec![(3, hub, New), (3, a, Answered), (2, b, Answered)],
+            "the largest direction comes first",
+            vec![(3, hub, New), (3, a, New), (2, b, New)],
             site,
             Leaves(3),
         ),
@@ -322,8 +331,8 @@ fn the_right_one_makes_room() {
             Leaves(4),
         ),
         (
-            "the weakest there, even if another address has more",
-            vec![(3, a, Answered), (2, b, New), (3, hub, New)],
+            "strangers first, even if another address has more",
+            vec![(3, a, Useful), (2, b, New), (3, hub, New)],
             site,
             Leaves(3),
         ),
@@ -346,6 +355,19 @@ fn the_right_one_makes_room() {
                 (1, b, New),
                 (1, c, New),
                 (1, d, New),
+                (3, hub, New),
+                (1, site, New),
+            ],
+            site,
+            Leaves(0),
+        ),
+        (
+            "someone's own connections do not make him greedy",
+            vec![
+                (1, b, New),
+                (1, a, Essential),
+                (1, a, New),
+                (1, c, New),
                 (3, hub, New),
                 (1, site, New),
             ],
@@ -405,7 +427,7 @@ fn an_address_gets_a_limited_number_of_connections() {
     let mut s = Service::new();
     let now = 100 * SECOND;
     // Whoever gets a connection loses it for this, and the others hear nothing.
-    let junk = frame(&[0; 50]);
+    let junk = vec![0; 50];
     let mut accepted = |now, host, direction, ports: std::ops::Range<u16>| {
         let mut count = 0;
         for port in ports {
@@ -432,7 +454,7 @@ fn a_connection_needs_our_number() {
     let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 9);
     let got = s.round(0, LAN, &[segment(me, 1, 0, flags::SYN, &[])]);
     let (_, ack) = answers(&got, me)[0];
-    let junk = frame(&[0; 50]);
+    let junk = vec![0; 50];
     let mut opens = |seq, ack, direction| {
         let hello = segment(me, seq, ack, flags::ACK, &junk);
         s.connections
@@ -444,7 +466,7 @@ fn a_connection_needs_our_number() {
         !refused
     };
     assert!(!opens(2, ack.wrapping_add(1), LAN));
-    assert!(!opens(3, ack, LAN));
+    assert!(!opens(1, ack, LAN));
     assert!(!opens(2, ack, HUB));
     assert!(opens(2, ack, LAN));
 }
@@ -531,19 +553,13 @@ fn readers_do_not_keep_the_administrator_out() {
     assert!(Peer::enter(&mut s, &mut now, ADMIN, end(30, 1), SITE).is_none());
 }
 
-fn seal(channel: &mut impl secure::Channel, request: Request, out: &mut [u8]) -> Vec<u8> {
-    let len = postcard::to_slice(&request, out).unwrap().len();
-    let len = channel.seal(out, len).unwrap();
-    frame(&out[..len])
-}
-
 /// Someone with a connection.
 struct Peer {
     from: SocketAddrV4,
     direction: u8,
     seq: u32,
     ack: u32,
-    channel: Option<crate::secure::NoiseChannel>,
+    tls: ClientConnection,
 }
 
 impl Peer {
@@ -563,28 +579,27 @@ impl Peer {
             direction,
             seq: 2,
             ack,
-            channel: None,
+            tls: client(who),
         };
-        let (own, to) = (secret(who), secret(ROUTER).public().0);
-        let (caller, hello) = NoiseCaller::start(&own, &to, &mut random(*now as u8)).unwrap();
         *now += 1;
-        let answer = peer.exchange(s, *now, &frame(&hello))?;
-        peer.channel = Some(caller.finish(&answer[2..]).unwrap());
+        peer.exchange(s, *now)?;
         *now += 1;
         peer.asks(s, *now).then_some(peer)
     }
 
-    /// Sends data and returns what the router answers.
-    fn exchange(&mut self, s: &mut Service, now: u64, data: &[u8]) -> Option<Vec<u8>> {
+    /// The next segment from him.
+    fn segment(&mut self) -> Vec<u8> {
+        let data = output(&mut self.tls);
         let kind = flags::ACK | flags::PSH;
-        let got = s.round(
-            now,
-            self.direction,
-            &[segment(self.from, self.seq, self.ack, kind, data)],
-        );
+        let segment = segment(self.from, self.seq, self.ack, kind, &data);
         self.seq += data.len() as u32;
+        segment
+    }
+
+    /// Takes what is for him from the router's packets. Returns the number of bytes.
+    fn hear(&mut self, packets: &[Vec<u8>]) -> usize {
         let mut answer = vec![];
-        for p in &got {
+        for p in packets {
             let ip = Ipv4::parse(p).unwrap();
             let t = Tcp::parse(ip.payload()).unwrap();
             if (ip.dst(), t.dst_port()) == (*self.from.ip(), self.from.port()) {
@@ -592,21 +607,40 @@ impl Peer {
             }
         }
         self.ack = self.ack.wrapping_add(answer.len() as u32);
+        let mut rest = &answer[..];
+        while !rest.is_empty() {
+            self.tls.read_tls(&mut rest).unwrap();
+            self.tls.process_new_packets().unwrap();
+        }
+        answer.len()
+    }
+
+    /// Sends what he has to say. `None` if there is no answer.
+    fn exchange(&mut self, s: &mut Service, now: u64) -> Option<()> {
+        let segments = [self.segment()];
+        let got = s.round(now, self.direction, &segments);
+        let count = self.hear(&got);
         let ok = segment(self.from, self.seq, self.ack, flags::ACK, &[]);
         s.round(now, self.direction, &[ok]);
-        (!answer.is_empty()).then_some(answer)
+        (count > 0).then_some(())
+    }
+
+    fn write_request(&mut self) {
+        let request = b"GET /logs HTTP/1.1\r\nHost: router\r\n\r\n";
+        self.tls.writer().write_all(request).unwrap();
+    }
+
+    /// The text that has arrived.
+    fn read(&mut self) -> String {
+        let mut text = vec![];
+        let _ = self.tls.reader().read_to_end(&mut text);
+        String::from_utf8(text).unwrap()
     }
 
     /// Whether the router answers a request.
     fn asks(&mut self, s: &mut Service, now: u64) -> bool {
-        let mut out = [0; MAX_FRAME];
-        let channel = self.channel.as_mut().unwrap();
-        let request = seal(channel, Request::Logs { offset: 0 }, &mut out);
-        let Some(mut answer) = self.exchange(s, now, &request) else {
-            return false;
-        };
-        let channel = self.channel.as_mut().unwrap();
-        channel.open(&mut answer[2..]).is_some()
+        self.write_request();
+        self.exchange(s, now).is_some() && self.read().ends_with("log text")
     }
 }
 
@@ -705,7 +739,7 @@ fn a_crowd_does_not_keep_the_administrator_out() {
     let (mut now, mut good, mut longest) = (0, 0, 0);
     let mut held: Vec<(SocketAddrV4, u32)> = vec![];
     let mut port = 1024;
-    let junk = frame(&[0; crate::secure::MESSAGE1]);
+    let junk = hello();
     let mut wait = |s: &mut Service, now: &mut u64, ms: u64| {
         for _ in 0..ms {
             *now += 1;
@@ -741,9 +775,7 @@ fn a_crowd_does_not_keep_the_administrator_out() {
         let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 5000 + attempt);
         let got = s.round(now, LAN, &[segment(me, 1, 0, flags::SYN, &[])]);
         let (_, ack) = answers(&got, me)[0];
-        let (own, to) = (secret(ADMIN), secret(ROUTER).public().0);
-        let (_, message) = NoiseCaller::start(&own, &to, &mut random(4)).unwrap();
-        let hello = segment(me, 2, ack, flags::ACK | flags::PSH, &frame(&message));
+        let hello = segment(me, 2, ack, flags::ACK | flags::PSH, &hello());
         s.round(now, LAN, &[segment(me, 2, ack, flags::ACK, &[])]);
         for pause in [200, 400, 800, 1600, 0] {
             let got = s.round(now, LAN, std::slice::from_ref(&hello));
@@ -772,4 +804,108 @@ fn a_crowd_does_not_keep_the_administrator_out() {
     }
     println!("{good} of 50 attempts, {longest} ms at most");
     assert!(good >= 40, "{good} of 50 attempts got in");
+}
+
+/// A handshake with a stranger takes milliseconds. However many of them wait, a known
+/// client is served first, and one who comes through the hub after one of them.
+#[test]
+fn one_stranger_at_a_time_holds_the_service() {
+    let mut s = Service::new();
+    let mut now = SECOND;
+    let end = |host, port| SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, host), port);
+    let mut admin = Peer::enter(&mut s, &mut now, ADMIN, end(20, 1), LAN).unwrap();
+    let late = SocketAddrV4::new(Ipv4Addr::new(10, 99, 0, 1), 1);
+    now += 10 * SECOND;
+
+    // Five strangers in the LAN say hello in the same moment, just before both.
+    let open = |s: &mut Service, from, direction| {
+        let got = s.round(now, direction, &[segment(from, 1, 0, flags::SYN, &[])]);
+        answers(&got, from)[0].1
+    };
+    let strangers: Vec<_> = (0..5).map(|n| end(100 + n, 1)).collect();
+    let acks: Vec<_> = strangers.iter().map(|f| open(&mut s, *f, LAN)).collect();
+    let mut hub = Peer {
+        from: late,
+        direction: HUB,
+        seq: 2,
+        ack: open(&mut s, late, HUB),
+        tls: client(ADMIN),
+    };
+    for (from, ack) in strangers.iter().zip(acks) {
+        let first = segment(*from, 2, ack, flags::ACK | flags::PSH, &hello());
+        s.connections.receive(now, &first, Some(LAN), &mut s.line);
+    }
+    admin.write_request();
+    for (peer, direction) in [(&mut hub, HUB), (&mut admin, LAN)] {
+        let segment = peer.segment();
+        s.connections
+            .receive(now, &segment, Some(direction), &mut s.line);
+    }
+
+    // The answer to a hello is the only one that begins with a plain record.
+    let is_hello = |p: &&Vec<u8>| {
+        let ip = Ipv4::parse(p).unwrap();
+        Tcp::parse(ip.payload())
+            .unwrap()
+            .payload()
+            .starts_with(&[22, 3, 3])
+    };
+    let mut hub_after = None;
+    let mut handshakes = 0;
+    for turn in 1.. {
+        s.line.out.clear();
+        s.connections.poll(now, &mut s.router, &mut s.line);
+        let got = std::mem::take(&mut s.line.out);
+        let now_done = got.iter().filter(is_hello).count();
+        assert!(now_done <= 1, "{now_done} handshakes in one turn");
+        handshakes += now_done;
+        if turn == 1 {
+            admin.hear(&got);
+            assert!(admin.read().ends_with("log text"));
+        }
+        if hub_after.is_none() && hub.hear(&got) > 0 {
+            hub_after = Some(turn);
+        }
+        if s.connections.next_poll() != Some(0) {
+            break;
+        }
+    }
+    assert_eq!(handshakes, 6);
+    assert!(hub_after <= Some(2), "{hub_after:?}");
+}
+
+/// The first message of a handshake may take two segments. Whoever has to wait gets no
+/// answer to either, not even that there is no connection, and goes on later.
+#[test]
+fn whoever_comes_too_often_waits() {
+    let mut s = Service::new();
+    let now = 100 * SECOND;
+    let mut ways = [false; 2];
+    let message = hello();
+    let (one, two) = message.split_at(1000);
+    for port in 1..=12 {
+        let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), port);
+        let got = s.round(now, LAN, &[segment(me, 1, 0, flags::SYN, &[])]);
+        let (_, ack) = answers(&got, me)[0];
+        let hello = [
+            segment(me, 2, ack, flags::ACK, &[]),
+            segment(me, 2, ack, flags::ACK, one),
+            segment(me, 2 + 1000, ack, flags::ACK | flags::PSH, two),
+        ];
+        let answered = |packets: &[Vec<u8>]| {
+            let kinds = answers(packets, me);
+            assert!(kinds.iter().all(|(kind, _)| kind & flags::RST == 0));
+            !kinds.is_empty()
+        };
+        let at_once = answered(&s.round(now, LAN, &hello));
+        ways[usize::from(at_once)] = true;
+        // In the wrong order, too: the second one alone is no reason to give up.
+        if !at_once {
+            assert!(!answered(&s.round(now, LAN, &hello[2..])));
+            assert!(answered(&s.round(now + SECOND, LAN, &hello[1..])));
+        }
+        let end = 2 + message.len() as u32;
+        s.round(now, LAN, &[segment(me, end, ack, flags::RST, &[])]);
+    }
+    assert_eq!(ways, [true; 2]);
 }

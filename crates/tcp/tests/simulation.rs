@@ -160,6 +160,40 @@ fn a_bad_line_loses_nothing() {
     }
 }
 
+/// Someone who is refused while he still sends more than fits gets to hear why.
+#[test]
+fn last_words_arrive() {
+    let mut io = wire(6);
+    let (mut a, mut b) = (Box::new(End::new()), Box::new(End::new()));
+    let client = a.connect(0, 1000, server(), &mut io).unwrap();
+    let mut sent = 0;
+    for _ in 0..100 {
+        while a.room(client) >= 1000 && sent < 50_000 {
+            assert!(a.send(client, 0, &[7; 1000], &mut io));
+            sent += 1000;
+        }
+        if let Some(id) = b.at(0)
+            && b.received(id).len() == 4096
+            && !b.is_closing(id)
+        {
+            assert!(b.send(id, 0, b"no", &mut io));
+            b.close(id, 0, &mut io);
+        }
+        for p in std::mem::take(&mut io.out).into_iter().map(with_source) {
+            match p[16..20] == CLIENT {
+                true => a.receive(0, &p, None, &mut io),
+                false => b.receive(0, &p, Some(0), &mut io),
+            }
+        }
+    }
+    assert_eq!((sent, a.room(client)), (50_000, 3000));
+    assert_eq!(a.received(client), b"no");
+    assert!(a.is_finished(client));
+    a.close(client, 0, &mut io);
+    b.receive(0, &with_source(io.out.pop().unwrap()), None, &mut io);
+    assert!(b.at(0).is_none());
+}
+
 #[test]
 fn refuses_and_limits() {
     let mut io = wire(3);

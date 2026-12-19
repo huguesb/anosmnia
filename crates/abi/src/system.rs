@@ -1,7 +1,7 @@
 //! The running system and its storage, for the admin service.
 
 /// Length of an encoded [`System`].
-pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN + 1 + 32;
+pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN + 1 + 32 + 1;
 /// Room for why the router started.
 pub const LAST_START_LEN: usize = 64;
 
@@ -48,11 +48,13 @@ pub struct System {
     pub keys: Keys,
     /// The public key of its tunnels. Zero if there is none.
     pub tunnel_key: [u8; 32],
+    /// The config that is running is not the one that is stored.
+    pub config_on_trial: bool,
 }
 
 impl System {
     /// Slot or 255, trial, disk, whether there is a version, the version with the
-    /// low bytes first, the text, and the keys.
+    /// low bytes first, the text, the keys, and whether a config is on trial.
     pub fn encode(&self) -> [u8; SYSTEM_LEN] {
         let mut out = [0; SYSTEM_LEN];
         out[0] = self.slot.unwrap_or(u8::MAX);
@@ -65,7 +67,8 @@ impl System {
         let (last_start, keys) = out[16..].split_at_mut(LAST_START_LEN);
         last_start.copy_from_slice(&self.last_start);
         keys[0] = self.keys as u8;
-        keys[1..].copy_from_slice(&self.tunnel_key);
+        keys[1..33].copy_from_slice(&self.tunnel_key);
+        keys[33] = self.config_on_trial.into();
         out
     }
 
@@ -89,6 +92,7 @@ impl System {
                 _ => Keys::None,
             },
             tunnel_key: core::array::from_fn(|i| b[17 + LAST_START_LEN + i]),
+            config_on_trial: b[49 + LAST_START_LEN] != 0,
         }
     }
 }
@@ -172,12 +176,14 @@ mod tests {
             last_start: [b'x'; LAST_START_LEN],
             keys: Keys::Own,
             tunnel_key: core::array::from_fn(|i| i as u8),
+            config_on_trial: true,
         };
         let none = System {
             slot: None,
             version: None,
             disk: Disk::Missing,
             keys: Keys::None,
+            config_on_trial: false,
             ..some
         };
         for system in [some, none] {

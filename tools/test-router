@@ -30,6 +30,7 @@ import types
 import zlib
 
 sys.dont_write_bytecode = True
+import identity
 import limit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -64,7 +65,7 @@ def check(ok, text):
 
 
 def sh(*args, **kw):
-    return subprocess.run([str(a) for a in args], text=True, capture_output=True, **kw)
+    return subprocess.run([str(a) for a in args], **{"text": True, "capture_output": True} | kw)
 
 
 def lab(*args):
@@ -147,13 +148,12 @@ def config(site, info):
 
 def build(site, info):
     file = f"{OUT}/{site}.toml"
-    laptop = sh(OMNIACTL, "pubkey", f"{OUT}/laptop").stdout.strip()
     with open(file, "w") as f:
-        f.write(config(site, info).replace("AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=", laptop))
-    identity = sh("wg", "genkey").stdout
+        f.write(identity.administrator(config(site, info), identity.ssh(f"{OUT}/laptop")))
+    secret = sh("wg", "genkey").stdout
     with open(os.open(f"{OUT}/{site}.identity", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        f.write(identity)
-    ROUTER_KEYS[site] = sh("wg", "pubkey", input=identity).stdout.strip()
+        f.write(secret)
+    ROUTER_KEYS[site] = identity.pin(secret)
     key = f"{OUT}/{site}.key"
     with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(sh("sudo", "cat", f"/run/omnia-lab/{NAME}/{site}.key").stdout)
@@ -463,30 +463,193 @@ def administration():
     until("he gets in again", 10, lambda: admin("a-pc", lan, "status")[0])
     check(names() == "10.1.0.77" and generation() == first + 4, "with the old config")
 
-    # The same, but the admin service fails before the time is over.
-    trial = subprocess.Popen([*LAB, "exec", "a-pc", OMNIACTL, "--router", lan, "--router-key", ROUTER_KEYS["a"], "--key",
-                              f"{OUT}/laptop", "config", "apply", bad, "--seconds", "60"], stdout=subprocess.DEVNULL,
-                             stderr=subprocess.DEVNULL)
+    # The same, but the admin service fails before the time is over. It goes on where it was.
+    def attempt(seconds):
+        return subprocess.Popen([*LAB, "exec", "a-pc", OMNIACTL, "--router", lan, "--router-key", ROUTER_KEYS["a"], "--key",
+                                 f"{OUT}/laptop", "config", "apply", bad, "--seconds", str(seconds)],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    start = time.monotonic()
+    trial = attempt(20)
     until("the bad config runs", 10, lambda: names() == "10.1.0.78")
     stop_service("a", "admin")
-    until("the kernel took it back", 5, lambda: names() == "10.1.0.77" and admin("a-pc", lan, "status")[0])
+    while names() == "10.1.0.78" and time.monotonic() - start < 40:
+        time.sleep(0.2)
+    took = time.monotonic() - start
+    check(19 < took < 24, f"a failure of the admin service does not change its end: {took:.1f} s after the start")
+    until("he gets in again", 5, lambda: admin("a-pc", lan, "status")[0])
+    check(names() == "10.1.0.77", "with the old config")
+    trial.wait()
+
+    trial = attempt(60)
+    until("the bad config runs", 10, lambda: names() == "10.1.0.78")
+    for _ in range(3):
+        stop_service("a", "admin")
+    until("after three failures the kernel took it back", 5, lambda: names() == "10.1.0.77" and admin("a-pc", lan, "status")[0])
     trial.terminate()
     trial.wait()
     with open(f"{OUT}/a.toml", "w") as f:
         f.write(good_text)
 
 
+def curl(node, router, *args, name="curl", site="a", pin=None):
+    """Runs curl as omniactl's instructions say. Returns its exit code, the status code of
+    HTTP and what came. The keys are in the folder `name`."""
+    folder = f"{OUT}/{name}"
+    *args, url = args
+    if url.startswith("/"):
+        url = f"https://{router}:4747{url}"
+    trust = () if "--cacert" in args else ("-k", "--pinnedpubkey", pin or ROUTER_KEYS[site])
+    done = sh(*LAB, "exec", node, "curl", "-sS", "-m", 60, "-w", "\n%{http_code}", "--cert", f"{folder}/omnia.crt",
+              "--key", f"{folder}/omnia.key", *trust, *args, url)
+    out, _, code = done.stdout.rpartition("\n")
+    return done.returncode, int(code or 0), out + done.stderr
+
+
+def curl_key(name, key):
+    """What curl needs from an SSH key."""
+    shutil.rmtree(f"{OUT}/{name}", ignore_errors=True)
+    done = sh(OMNIACTL, "--key", f"{OUT}/{key}", "curl-key", f"{OUT}/{name}")
+    check(done.returncode == 0, f"a certificate for curl from the SSH key {key}{done.stderr if done.returncode else ''}")
+
+
+def https():
+    """The admin interface with curl and openssl, right and wrong."""
+    lan, hub = "10.1.0.1", "10.99.0.2"
+    identity.ssh(f"{OUT}/p256", "ecdsa")
+    identity.ssh(f"{OUT}/stranger")
+    for name, key in (("curl", "laptop"), ("curl-p256", "p256"), ("curl-stranger", "stranger")):
+        curl_key(name, key)
+
+    def says(what, done, code, text=""):
+        ended, got, out = done
+        good = ended == 0 and got == code and text in out
+        check(good, f"{what}: {code}" if good else f"{what}: exit code {ended}, {got}, {out[-300:]}")
+        return out
+
+    def get(path="/status", **more):
+        return curl("a-pc", lan, path, **more)
+
+    def fails(what, done):
+        check(done[0] != 0 and done[1] == 0, f"{what} fails: {done[2].strip().splitlines()[-1]}")
+        return done[0]
+
+    status = json.loads(says("status", get(), 200))
+    check(status["wan"]["address"] == "198.51.100.100/24" and status["hub"], "as JSON")
+    says("through the hub", curl("hub", hub, "/keys"), 200, "tunnel")
+    says("the leases", get("/leases"), 200, pc("a"))
+    says("the log", get("/logs"), 200, "packets are handled by core")
+    text = open(f"{OUT}/a.toml").read()
+    check(get("/config")[2] == text, "the config is the text as it was written")
+
+    done = admin("a-pc", lan, "certificate")
+    check(done[0], "omniactl prints the router's certificate")
+    with open(f"{OUT}/router.pem", "w") as f:
+        f.write(done[1])
+    trust = ("--cacert", f"{OUT}/router.pem")
+    says("with this certificate and the address", curl("a-pc", lan, *trust, "/status"), 200)
+    named = ("--resolve", f"a-ingress.a.home.arpa:4747:{lan}", "https://a-ingress.a.home.arpa:4747/status")
+    says("and with the name", curl("a-pc", lan, *trust, *named), 200)
+
+    check(fails("another pin", get(pin=ROUTER_KEYS["b"])) == 90, "before anything is sent")
+    fails("a key that is not in the config", get(name="curl-stranger"))
+    node = lambda *args: sh(*LAB, "exec", "a-pc", "timeout", 10, *args)
+    done = node("curl", "-sSk", "-m", 5, f"https://{lan}:4747/status")
+    check(done.returncode != 0 and not done.stdout, f"no certificate fails: {done.stderr.strip()}")
+    done = node("curl", "-sS", "-m", 5, f"http://{lan}:4747/status")
+    check(done.returncode != 0 and not done.stdout, f"HTTP without TLS fails: {done.stderr.strip()}")
+    for what, options in (("TLS 1.2", ("--tls-max", "1.2")), ("X25519 alone", ("--curves", "X25519")),
+                          ("P-256 for the key exchange", ("--curves", "P-256")),
+                          ("AES", ("--tls13-ciphers", "TLS_AES_128_GCM_SHA256"))):
+        fails(what, curl("a-pc", lan, *options, "/status"))
+    session = f"{OUT}/session"
+    if os.path.exists(session):
+        os.unlink(session)
+    key = ("-cert", f"{OUT}/curl/omnia.crt", "-key", f"{OUT}/curl/omnia.key")
+    out = sh(*LAB, "exec", "a-pc", "timeout", 10, "openssl", "s_client", "-connect", f"{lan}:4747", *key, "-ign_eof",
+             "-sess_out", session, input="GET /keys HTTP/1.1\r\nHost: a-ingress\r\nConnection: close\r\n\r\n").stdout
+    check("200 OK" in out and "X25519MLKEM768" in out and "TLSv1.3" in out and "CHACHA20" in out, f"openssl s_client works{'' if '200 OK' in out else ': ' + out[-600:]}")
+    check(not os.path.exists(session) and "0-RTT" not in out.replace("Early data was not sent", ""), "it gets no ticket to come back with")
+
+    for header in ("Origin: https://evil.example", "Referer: https://evil.example/", "Cookie: a=b", "Sec-Fetch-Mode: cors"):
+        says(header, curl("a-pc", lan, "-H", header, "/status"), 403, "not for browsers")
+    says("Host: evil.example", curl("a-pc", lan, "-H", "Host: evil.example", "/status"), 421)
+    says("OPTIONS", curl("a-pc", lan, "-X", "OPTIONS", "/config"), 405)
+    says("a path that does not exist", get("/"), 404)
+    says("a chunked body", curl("a-pc", lan, "-X", "PUT", "-H", "Transfer-Encoding: chunked", "-d", "x", "/config"), 501)
+    says("a config that is none", curl("a-pc", lan, "-T", f"{OUT}/a.toml", "/config"), 422)
+
+    def pack(file, name):
+        done = sh(OMNIACTL, "config", "pack", "--generation", generation() + 1, file, cwd=ROOT, text=False)
+        with open(f"{OUT}/{name}", "wb") as f:
+            f.write(done.stdout)
+        return f"{OUT}/{name}"
+
+    # A second key, for a reader, in a config that only curl sends.
+    line = identity.ssh(f"{OUT}/p256", "ecdsa")
+    record = '[[dns.record]]\nname = "curl"\naddress = "10.1.0.79"\n\n[tunnel]'
+    file = changed("curl-config", ("[tunnel]", record), ("[[admin.key]]", f'[[admin.key]]\nssh = "{line}"\nrole = "read"\n\n[[admin.key]]'))
+    first = generation()
+    applied = json.loads(says("a config on trial", curl("a-pc", lan, "-T", pack(file, "packed"), "/config?seconds=60"), 200))
+    says("another one meanwhile", curl("a-pc", lan, "-T", f"{OUT}/packed", "/config"), 409, "busy")
+    confirm = ("-X", "POST", f"/config/confirm?hash={applied['hash']}")
+    # The admin service fails. The trial goes on, and nothing but a request confirms it.
+    stop_service("a", "admin")
+    until("the admin service is back", 5, lambda: get()[1] == 200)
+    trial = json.loads(get()[2])["config"]
+    check(trial["generation"] == first and trial["trial"]["hash"] == applied["hash"] and 30 < trial["trial"]["seconds_left"] < 60,
+          f"after its failure, the config is still on trial, for {trial['trial']['seconds_left']} s")
+    says("the new key may read", get(name="curl-p256"), 200)
+    says("and nothing else", curl("a-pc", lan, *confirm, name="curl-p256"), 403, "may only read")
+    says("a confirm for something else", curl("a-pc", lan, "-X", "POST", f"/config/confirm?hash={'0' * 64}"), 409)
+    says("the confirm", curl("a-pc", lan, *confirm), 200)
+    check(generation() == first + 1, "it is stored")
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+    check(ok, f"omniactl goes back to the first{'' if ok else ': ' + out}")
+    fails("the key that was removed", get(name="curl-p256"))
+
+
+def interrupted_upload(lan):
+    """Whoever begins to send an image and does not go on."""
+    begin = ("import socket, ssl, sys, time\nc = ssl._create_unverified_context()\nc.load_cert_chain(sys.argv[1], sys.argv[2])\n"
+             "s = c.wrap_socket(socket.create_connection((sys.argv[3], 4747)))\n"
+             "s.sendall(b'PUT /image HTTP/1.1\\r\\nHost: a-ingress\\r\\nContent-Length: 9000000\\r\\n\\r\\n' + bytes(100))\n"
+             "print('there', flush=True)\ntime.sleep(60)")
+    slow = subprocess.Popen([*LAB, "exec", "a-pc", sys.executable, "-c", begin, f"{OUT}/curl/omnia.crt", f"{OUT}/curl/omnia.key", lan],
+                            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+    check(slow.stdout.readline() == "there\n", "a client begins to send an image")
+    ended, code, out = curl("a-pc", lan, "-T", f"{OUT}/a.bin", "/image")
+    check(code == 409 and "busy" in out, f"nobody else can meanwhile: {code}, {out.strip()}")
+    os.killpg(slow.pid, signal.SIGKILL)
+    slow.wait()
+    until("when he is gone, others can", 10, lambda: curl("a-pc", lan, "-T", f"{OUT}/a.bin", "/image")[1] == 422)
+
+
 # Runs on a LAN host as root. It has no key, but 20 addresses. Every connection it can
-# get either says nothing or sends what looks like a handshake. With "flood" it also
+# get either says nothing or begins a real handshake. With "flood" it also
 # sends other segments for the port as fast as it can.
 ATTACK = r"""
-import os, select, socket, struct, sys, time
+import os, select, socket, ssl, struct, sys, time
 router, sources, held = sys.argv[1], [f"10.1.0.{n}" for n in range(200, 220)], {}
 raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
 raw.setblocking(False)
 segment = struct.pack("!HHIIBBHHH", 9999, 4747, 1, 0, 5 << 4, 2, 1000, 0, 0)
 header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 0, 0, 64, 6, 0, socket.inet_aton(sources[0]), socket.inet_aton(router))
 n = 0
+context = ssl._create_unverified_context()
+
+
+def hello():
+    # What a real client begins with. The answer costs the router a key exchange and a signature.
+    to_router = ssl.MemoryBIO()
+    try:
+        context.wrap_bio(ssl.MemoryBIO(), to_router).do_handshake()
+    except ssl.SSLWantReadError:
+        pass
+    return to_router.read()
+
+
+hellos = [hello() for _ in range(20)]
 while "invented" in sys.argv and not os.path.exists(sys.argv[3]):
     # 300 packets per second that ask for a connection, from 170 addresses in turn.
     n += 1
@@ -515,7 +678,7 @@ while not os.path.exists(sys.argv[3]):
     readable, writable, _ = select.select(list(held), writable, [], 0)
     for s in writable:
         try:
-            s.send(b"\x60\0" + os.urandom(96))
+            s.send(hellos[n % 20])
             held[s] = 0
         except OSError:
             pass
@@ -529,14 +692,45 @@ while not os.path.exists(sys.argv[3]):
 """
 
 
+# An administrator who is logged in asks again and again. Prints the longest time in ms.
+SESSION = r"""
+import socket, ssl, sys, time
+context = ssl._create_unverified_context()
+context.load_cert_chain(sys.argv[1], sys.argv[2])
+s = context.wrap_socket(socket.create_connection((sys.argv[3], 4747)))
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+s.settimeout(5)
+print("in", flush=True)
+sys.stdin.readline()
+worst = 0
+for _ in range(200):
+    start = time.monotonic()
+    s.sendall(b"GET /keys HTTP/1.1\r\nHost: a-ingress\r\n\r\n")
+    answer = b""
+    while not answer.endswith(b"}\n"):
+        part = s.recv(4096)
+        assert part, "the connection ended"
+        answer += part
+    assert answer.startswith(b"HTTP/1.1 200 "), answer
+    worst = max(worst, time.monotonic() - start)
+    time.sleep(0.02)
+print(round(worst * 1000))
+"""
+
+
 def attack():
     """A LAN host without a key does what it can to keep the administrator out."""
+    curl_key("curl", "laptop")
     lan, hub = "10.1.0.1", "10.99.0.2"
     dev = json.loads(on("a-pc", "ip", "-j", "route", "get", lan))[0]["dev"]
     for n in range(200, 220):
         on("a-pc", "ip", "addr", "add", f"10.1.0.{n}/32", "dev", dev, root=True)
     # Nothing helps the LAN against a flood of packets, but the hub has its own queues.
-    for node, address, how, least in (("hub", hub, "flood", 10), ("a-nas", lan, "connections", 9), ("a-nas", lan, "invented", 9)):
+    # A handshake with one of its connections may be in the way, but not many.
+    for node, address, how, least, longest in (("hub", hub, "flood", 10, 1), ("a-nas", lan, "connections", 9, 5), ("a-nas", lan, "invented", 9, 5)):
+        session = subprocess.Popen([*LAB, "exec", node, sys.executable, "-c", SESSION, f"{OUT}/curl/omnia.crt", f"{OUT}/curl/omnia.key", address],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        check(session.stdout.readline() == "in\n", f"{node}: an administrator is logged in")
         stop = f"{OUT}/attack-{how}-ends"
         if os.path.exists(stop):
             os.unlink(stop)
@@ -549,11 +743,15 @@ def attack():
             if admin(node, address, "status", wait=5)[0]:
                 times.append(time.monotonic() - start)
             time.sleep(0.3)
+        slowest, problem = session.communicate("go\n")
         if host.poll() is not None:
             raise Failed(f"the attack ended early: {host.stderr.read()[-500:]}")
         open(stop, "w").close()
         host.wait()
-        check(len(times) >= least, f"{node}: against {how}, the administrator gets in {len(times)} of 10 times, {max(times, default=0):.1f} s at most")
+        check(len(times) >= least and max(times) < longest,
+              f"{node}: against {how}, the administrator gets in {len(times)} of 10 times, {max(times, default=0):.2f} s at most")
+        check(session.returncode == 0 and int(slowest) < 200,
+              f"who was in already waits for an answer {slowest.strip()} ms at most{problem[-300:]}")
     for n in range(200, 220):
         on("a-pc", "ip", "addr", "del", f"10.1.0.{n}/32", "dev", dev, root=True)
     until("a-nas gets in when it is over", 10, lambda: admin("a-nas", lan, "status")[0])
@@ -669,6 +867,10 @@ def updates():
     check(not ok and "older" in out, f"an older version is refused: {out}")
     ok, out = flash(sign("2.0.0", "wrong"))
     check(not ok and "not signed" in out, f"one with a wrong signature is refused: {out}")
+    curl_key("curl", "laptop")
+    ended, code, out = curl("a-pc", lan, "-T", f"{OUT}/2.0.0-wrong.img", "/image")
+    check(code == 422 and "not signed" in out, f"the same with curl: {code}, {out.strip()}")
+    interrupted_upload(lan)
     began = time.monotonic()
     ok, out = flash(sign("2.0.0"))
     os.system(f"cp {OUT}/a.log {OUT}/a-flash.log")
@@ -679,6 +881,17 @@ def updates():
     status(r"2\.0\.0 in slot B\n", "last reset: power on")
     check(names() == "10.1.0.78", "the config is still there")
 
+    # With curl.
+    for what, *args in (("the image", "-T", sign("2.1.0"), "/image"), ("the restart", "-X", "POST", "/reboot")):
+        ended, code, out = curl("a-pc", lan, *args)
+        check(code == 200, f"{what}: {code} {out.strip()}")
+    until("version 2.1.0 is on trial", 30, lambda: "2.1.0 in slot A, ON TRIAL" in admin("a-pc", lan, "status")[1])
+    ended, code, out = curl("a-pc", lan, "-X", "POST", "/image/confirm")
+    check(code == 200, f"it is confirmed with curl: {code} {out.strip()}")
+    status(r"2\.1\.0 in slot A\n")
+    ok, out = flash(sign("2.2.0"))
+    check(ok, f"and followed by another: {out}")
+
     # An administrator who is gone after the restart.
     path = sign("3.0.0")
     with open(f"{OUT}/flash.log", "w") as out:
@@ -687,7 +900,7 @@ def updates():
         until("version 3.0.0 is on trial", 30, lambda: "3.0.0 in slot A, on trial" in open(f"{OUT}/a.log").read())
         sh("pkill", "-KILL", "-f", f"{OUT}/laptop flash")
         flashing.wait()
-    until("the old version is back", 40, lambda: "2.0.0 in slot B" in admin("a-pc", lan, "status")[1])
+    until("the old version is back", 40, lambda: "2.2.0 in slot B" in admin("a-pc", lan, "status")[1])
     status("last reset: a restart after 1[5-9] s: nobody has confirmed")
     check(names() == "10.1.0.78", "with the config")
     tunnels_up()
@@ -945,7 +1158,7 @@ def first_start():
             check(copy[:4] == b"OREC" and copy[512:577] == copies[0][512:577], f"{s}: a copy of the keys is on the disk")
         for name, key in (("tunnel", copies[0][513:545]), ("admin", copies[0][545:577])):
             base64 = binascii.b2a_base64(key, newline=False)
-            derived = sh("wg", "pubkey", input=base64.decode()).stdout.strip()
+            derived = identity.pin(base64) if name == "admin" else sh("wg", "pubkey", input=base64.decode()).stdout.strip()
             check(derived == public[s][name], f"{s}: it is the private {name} key")
             forms = (key, base64, key.hex().encode(), key.hex().upper().encode())
             for place in (image, f"{OUT}/every-router.elf"):
@@ -1117,7 +1330,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -1133,6 +1346,7 @@ GROUPS = (
     ("older_system",),
     ("config_cuts",),
     ("preshared_keys",),
+    ("https",),
 )
 
 
@@ -1170,8 +1384,6 @@ def main():
         sys.exit("hubd or omniactl does not build")
     if not args.case and not args.keep:
         return run_all()
-    if not os.path.exists(f"{OUT}/laptop"):
-        sh(OMNIACTL, "keygen", "admin", f"{OUT}/laptop")
     lab("down")
     lab("up", "--no-standin", "a", "--no-standin", "b")
     failed = []

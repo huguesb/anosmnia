@@ -1,7 +1,7 @@
 //! Answers to those who ask for a connection, without keeping anything about them
-//! (SYN cookies, RFC 4987, section 3.6). Our first sequence number is a hash of who
-//! asked, so whoever repeats it has received our answer, and has not invented his
-//! address.
+//! (SYN cookies, RFC 4987, section 3.6). Our first sequence number is his plus a hash
+//! of who he is, so whoever repeats it has received our answer, and has not invented
+//! his address. It also tells how much he has sent before.
 
 use core::net::SocketAddrV4;
 use sha2::{Digest, Sha256};
@@ -9,13 +9,15 @@ use sha2::{Digest, Sha256};
 /// How long a key makes numbers. They are valid for one more such time at most.
 const PERIOD_MS: u64 = 60_000;
 
+/// Nobody sends more before our first answer. It is the largest window.
+const LONGEST: u32 = 1 << 16;
+
 type Key = [u32; 4];
 
-/// The two ends, the first sequence number of the other one, and the tag.
+/// The two ends, and the tag.
 pub struct Request {
     pub local: SocketAddrV4,
     pub remote: SocketAddrV4,
-    pub seq: u32,
     pub tag: u8,
 }
 
@@ -45,13 +47,20 @@ impl Cookies {
         self.renew_ms = Some(now_ms.saturating_add(PERIOD_MS));
     }
 
-    pub fn make(&self, request: &Request) -> u32 {
+    /// The answer to someone whose first sequence number is `seq`.
+    pub fn make(&self, request: &Request, seq: u32) -> u32 {
         let [current, _] = &self.keys;
-        hash(current, request)
+        hash(current, request).wrapping_add(seq)
     }
 
-    pub fn is_valid(&self, request: &Request, cookie: u32) -> bool {
-        self.keys.iter().any(|key| hash(key, request) == cookie)
+    /// How many bytes came before the segment with this sequence number, if its sender
+    /// has received this answer and nothing else.
+    pub fn sent_before(&self, request: &Request, seq: u32, cookie: u32) -> Option<u32> {
+        let sent = |key| {
+            let first = cookie.wrapping_sub(hash(key, request));
+            seq.wrapping_sub(first.wrapping_add(1))
+        };
+        self.keys.iter().map(sent).find(|sent| *sent < LONGEST)
     }
 }
 
@@ -64,7 +73,6 @@ fn hash(key: &Key, r: &Request) -> u32 {
         hash.update(end.ip().octets());
         hash.update(end.port().to_be_bytes());
     }
-    hash.update(r.seq.to_be_bytes());
     hash.update([r.tag]);
     let [a, b, c, d, ..] = <[u8; 32]>::from(hash.finalize());
     u32::from_be_bytes([a, b, c, d])
@@ -81,27 +89,32 @@ mod tests {
             n += 1;
             n
         };
-        let request = |seq, tag, port| Request {
+        let request = |tag, port| Request {
             local: "10.1.0.1:4747".parse().unwrap(),
             remote: SocketAddrV4::new([10, 1, 0, 2].into(), port),
-            seq,
             tag,
         };
         let mut c = Cookies::NONE;
         c.renew(5, &mut random);
         // The key before the first one is not a known one.
         assert!(c.keys.iter().all(|k| *k != [0; 4]));
-        let cookie = c.make(&request(1, 0, 9));
-        assert!(c.is_valid(&request(1, 0, 9), cookie));
-        for other in [request(2, 0, 9), request(1, 1, 9), request(1, 0, 8)] {
-            assert!(!c.is_valid(&other, cookie));
+        for first in [1, u32::MAX] {
+            let cookie = c.make(&request(0, 9), first);
+            let sent = |c: &Cookies, r, seq| c.sent_before(&r, first.wrapping_add(seq), cookie);
+            assert_eq!(sent(&c, request(0, 9), 1), Some(0));
+            assert_eq!(sent(&c, request(0, 9), 1449), Some(1448));
+            assert_eq!(sent(&c, request(0, 9), 0), None);
+            assert_eq!(sent(&c, request(0, 9), 1 << 20), None);
+            assert_eq!(sent(&c, request(1, 9), 1), None);
+            assert_eq!(sent(&c, request(0, 8), 1), None);
         }
+        let cookie = c.make(&request(0, 9), 1);
         c.renew(PERIOD_MS + 5, &mut random);
-        assert!(c.is_valid(&request(1, 0, 9), cookie));
+        assert_eq!(c.sent_before(&request(0, 9), 2, cookie), Some(0));
         c.renew(2 * PERIOD_MS + 5, &mut random);
-        assert!(!c.is_valid(&request(1, 0, 9), cookie));
-        let cookie = c.make(&request(1, 0, 9));
+        assert_eq!(c.sent_before(&request(0, 9), 2, cookie), None);
+        let cookie = c.make(&request(0, 9), 1);
         c.renew(9 * PERIOD_MS, &mut random);
-        assert!(!c.is_valid(&request(1, 0, 9), cookie));
+        assert_eq!(c.sent_before(&request(0, 9), 2, cookie), None);
     }
 }

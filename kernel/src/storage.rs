@@ -271,20 +271,17 @@ impl Keeper {
         }
     }
 
-    /// Say on the console who this router is, once that is certain.
+    /// Say on the console who this router is to the other tunnels, once that is certain.
+    /// The admin service does the same with its key.
     fn announce_keys(&mut self) {
-        let public = |which| {
-            let key = SecretKey::from_bytes(*self.key(which).ok()?);
-            Some(key.public().0)
-        };
-        let (Some(admin), Some(tunnel)) = (public(Key::Admin), public(Key::Tunnel)) else {
+        let Ok(tunnel) = self.key(Key::Tunnel) else {
             return;
         };
+        let tunnel = SecretKey::from_bytes(*tunnel).public().0;
         let origin = match Key::Admin.in_image() {
             Some(_) => abi::Keys::Image,
             None => abi::Keys::Own,
         };
-        log!("public keys: admin {}", config::Key(admin));
         log!("public keys: tunnel {}", config::Key(tunnel));
         self.public = Some(PublicKeys { origin, tunnel });
     }
@@ -344,6 +341,7 @@ impl Keeper {
             last_start: last_start.0,
             keys: self.public.as_ref().map_or(abi::Keys::None, |k| k.origin),
             tunnel_key: self.public.as_ref().map_or([0; 32], |k| k.tunnel),
+            config_on_trial: false, // see `Store`
         }
     }
 

@@ -153,8 +153,9 @@
 //! stored; [`config`] reads the former. The admin service hands over a new one in
 //! parts with [`stage_config`] and has it run with [`change_config`], which
 //! changes the packet path and then starts the services that use the config
-//! again. Until it says to keep the new one, the kernel returns to the stored
-//! one if the admin service fails.
+//! again. It also says for how long the new one may run without being kept. The
+//! kernel returns to the stored one some seconds after that, or when the admin
+//! service fails again and again. After a single failure the trial goes on.
 //!
 //! # WireGuard
 //!
@@ -223,13 +224,24 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ConfigChange {
-    /// Run the staged document.
+    /// Run the staged document, for a limited time.
     Run = 0,
     /// Store the one that is running. That takes a while: repeat it as long as
     /// the answer is `Pending`. After any other error, use `Restore`.
     Keep = 1,
     /// Run the stored one.
     Restore = 2,
+}
+
+/// What the kernel must know about the admin service, whose crate it does not use.
+pub mod admin {
+    /// The TCP port it listens on.
+    pub const PORT: u16 = 4747;
+    /// Heap for its connections. The worst case is measured in a test of crate `admin`,
+    /// and is well below this, since memory that is free may be in pieces.
+    pub const HEAP: usize = 1280 << 10;
+    /// Bytes to keep for its next life.
+    pub const SAVED: usize = 48;
 }
 
 mod network;

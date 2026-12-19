@@ -1,78 +1,217 @@
-//! Key files: one line with the kind of key and the secret in base64.
+//! Keys: SSH keys that say who we are, and our own files with signing keys, which have one
+//! line with the kind of key and the secret in base64.
 
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::path::{Path, PathBuf};
 
-use base64ct::{Base64, Encoding};
-use clap::ValueEnum;
+use base64ct::{Base64, Encoding, LineEnding};
 use config::Key;
 use ed25519_dalek::SigningKey;
-use noise::SecretKey;
+use pkcs8::der::asn1::{AnyRef, OctetStringRef};
+use pkcs8::{
+    AlgorithmIdentifierRef, EncryptedPrivateKeyInfoRef, PrivateKeyInfoRef, SecretDocument,
+};
+use pkcs8::{ObjectIdentifier, der::pem::PemLabel};
+use ssh_key::private::{EcdsaKeypair, KeypairData};
+use tls::PrivateKey;
+use zeroize::Zeroizing;
 
 use crate::Result;
 
-#[derive(Clone, Copy, PartialEq, ValueEnum)]
-pub enum Kind {
-    /// Proves who you are to a router.
-    Admin,
-    /// Signs system images.
-    Signing,
-}
-
-impl Kind {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Admin => "omnia-admin-secret",
-            Self::Signing => "omnia-signing-secret",
-        }
-    }
-}
+const SIGNING: &str = "omnia-signing-secret";
 
 pub fn random(out: &mut [u8]) {
     getrandom::fill(out).expect("the system has no random numbers");
 }
 
-/// Creates a key file that only its owner can read. Never overwrites one.
-pub fn generate(kind: Kind, path: &Path) -> Result<Key> {
-    let mut secret = [0; 32];
-    random(&mut secret);
+/// Creates a file that only its owner can read. Never overwrites one.
+fn create(path: &Path, contents: &[u8]) -> Result<()> {
     let mut options = OpenOptions::new();
     let created = options.write(true).create_new(true).mode(0o600).open(path);
     let mut file = created.map_err(|e| format!("{}: {e}", path.display()))?;
-    writeln!(file, "{} {}", kind.label(), Base64::encode_string(&secret))?;
-    file.sync_all()?;
+    file.write_all(contents)?;
+    Ok(file.sync_all()?)
+}
+
+/// Makes a key to sign images with.
+pub fn generate(path: &Path) -> Result<Key> {
+    let mut secret = Zeroizing::new([0; 32]);
+    random(&mut *secret);
+    let text = Zeroizing::new(Base64::encode_string(&*secret));
+    let line = Zeroizing::new(format!("{SIGNING} {}\n", *text));
+    create(path, line.as_bytes())?;
     public(path)
 }
 
-fn read(kind: Kind, path: &Path) -> Result<[u8; 32]> {
-    let text = crate::files::read_text(path, "a key", 1024)?;
-    let secret = text.trim().strip_prefix(kind.label());
-    let secret = secret.ok_or_else(|| format!("{}: not an {}", path.display(), kind.label()))?;
-    Ok(secret.trim().parse::<Key>()?.0)
-}
-
-pub fn admin(path: &Path) -> Result<SecretKey> {
-    Ok(SecretKey::from_bytes(read(Kind::Admin, path)?))
-}
-
 pub fn signing(path: &Path) -> Result<SigningKey> {
-    Ok(SigningKey::from_bytes(&read(Kind::Signing, path)?))
+    let text = Zeroizing::new(crate::files::read_text(path, "a key", 1024)?);
+    let secret = text.trim().strip_prefix(SIGNING);
+    let secret = secret.ok_or_else(|| format!("{}: not an {SIGNING}", path.display()))?;
+    Ok(SigningKey::from_bytes(&secret.trim().parse::<Key>()?.0))
+}
+
+/// The public key that belongs to a signing key.
+pub fn public(path: &Path) -> Result<Key> {
+    Ok(Key(signing(path)?.verifying_key().to_bytes()))
 }
 
 /// A key as "wg genpsk" prints it.
-pub fn preshared(path: &Path) -> Result<[u8; 32]> {
-    let text = crate::files::read_text(path, "a key", 1024)?;
+pub fn preshared(path: &Path) -> Result<Zeroizing<String>> {
+    let text = Zeroizing::new(crate::files::read_text(path, "a key", 1024)?);
     let key = text.trim().parse::<Key>();
-    let key = key.map_err(|_| format!("{}: not a preshared key", path.display()))?;
-    Ok(key.0)
+    key.map_err(|_| format!("{}: not a preshared key", path.display()))?;
+    Ok(Zeroizing::new(text.trim().into()))
 }
 
-/// The public key that belongs to a key file of either kind.
-pub fn public(path: &Path) -> Result<Key> {
-    match admin(path) {
-        Ok(key) => Ok(Key(key.public().0)),
-        Err(_) => Ok(Key(signing(path)?.verifying_key().to_bytes())),
+/// An SSH key of a kind that the routers accept.
+pub struct Identity {
+    secret: Secret,
+    passphrase: Option<Zeroizing<String>>,
+}
+
+enum Secret {
+    Ed25519(Zeroizing<[u8; 32]>),
+    P256(Zeroizing<Vec<u8>>),
+}
+
+impl Identity {
+    /// Reads a private key as `ssh-keygen` makes it, and asks for its passphrase if it has
+    /// one.
+    pub fn read(path: &Path) -> Result<Self> {
+        let at = |what: &str| format!("{}: {what}", path.display());
+        let text = Zeroizing::new(crate::files::read_text(path, "a key", 64 << 10)?);
+        let mut key = ssh_key::PrivateKey::from_openssh(text.as_bytes())
+            .map_err(|_| at("not a private SSH key in OpenSSH's own format"))?;
+        let mut passphrase = None;
+        if key.is_encrypted() {
+            let asked = rpassword::prompt_password(at("passphrase: "));
+            let given =
+                Zeroizing::new(asked.map_err(|e| at(&format!("needs its passphrase: {e}")))?);
+            key = key
+                .decrypt(given.as_bytes())
+                .map_err(|_| at("wrong passphrase"))?;
+            passphrase = Some(given);
+        }
+        let secret = match key.key_data() {
+            KeypairData::Ed25519(pair) => Secret::Ed25519(Zeroizing::new(pair.private.to_bytes())),
+            KeypairData::Ecdsa(EcdsaKeypair::NistP256 { private, .. }) => {
+                Secret::P256(Zeroizing::new(private.as_slice().to_vec()))
+            }
+            KeypairData::SkEcdsaSha2NistP256(_) | KeypairData::SkEd25519(_) => {
+                return Err(at("a security key cannot sign for TLS; use another key").into());
+            }
+            _ => return Err(at("the routers accept Ed25519 and ECDSA P-256 only").into()),
+        };
+        Ok(Self { secret, passphrase })
+    }
+
+    pub fn key(&self) -> Result<PrivateKey> {
+        Ok(match &self.secret {
+            Secret::Ed25519(secret) => PrivateKey::ed25519(secret),
+            Secret::P256(secret) => PrivateKey::p256(secret).ok_or("not a P-256 key")?,
+        })
+    }
+
+    /// The private key in the form that OpenSSL and curl read, with the same passphrase.
+    fn to_pem(&self) -> Result<Zeroizing<String>> {
+        const ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+        const EC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
+        const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
+        let (oid, parameters, inner) = match &self.secret {
+            // An octet string of 32 bytes.
+            Secret::Ed25519(secret) => (ED25519, None, [&[4, 32], &secret[..]].concat()),
+            // A sequence of the version, 1, and the same.
+            Secret::P256(secret) => {
+                let inner = [&[0x30, 37, 2, 1, 1, 4, 32], &secret[..]].concat();
+                (EC_KEY, Some(AnyRef::from(&P256)), inner)
+            }
+        };
+        let inner = Zeroizing::new(inner);
+        let algorithm = AlgorithmIdentifierRef { oid, parameters };
+        let key = PrivateKeyInfoRef::new(algorithm, OctetStringRef::new(&inner)?);
+        let (label, key) = match &self.passphrase {
+            Some(passphrase) => {
+                let label = EncryptedPrivateKeyInfoRef::PEM_LABEL;
+                (label, key.encrypt(passphrase.as_bytes())?)
+            }
+            None => (
+                PrivateKeyInfoRef::PEM_LABEL,
+                SecretDocument::try_from(&key)?,
+            ),
+        };
+        Ok(key.to_pem(label, LineEnding::LF)?)
+    }
+}
+
+/// A certificate as text.
+pub fn certificate_pem(der: &[u8]) -> String {
+    let text = Base64::encode_string(der);
+    let lines = text.as_bytes().chunks(64).map(String::from_utf8_lossy);
+    let lines = lines.collect::<Vec<_>>().join("\n");
+    format!("-----BEGIN CERTIFICATE-----\n{lines}\n-----END CERTIFICATE-----\n")
+}
+
+/// Writes what curl needs from an SSH key into a folder that is ours alone. Returns the
+/// certificate and the key.
+pub fn for_curl(path: &Path, folder: &Path) -> Result<(PathBuf, PathBuf)> {
+    let at = |e: &dyn std::fmt::Display| format!("{}: {e}", folder.display());
+    let identity = Identity::read(path)?;
+    if !folder.exists() {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).create(folder).map_err(|e| at(&e))?;
+    }
+    let (certificate, key) = (folder.join("omnia.crt"), folder.join("omnia.key"));
+    let public = identity.key()?.certificate("omniactl", &[], &[]);
+    create(&certificate, certificate_pem(&public).as_bytes())?;
+    // Whoever else can write to the folder could replace the files.
+    let (ours, about) = (certificate.metadata()?.uid(), folder.metadata()?);
+    if about.uid() != ours || about.mode() & 0o022 != 0 {
+        std::fs::remove_file(&certificate)?;
+        return Err(at(&"others can write to this folder").into());
+    }
+    if let Err(e) = create(&key, identity.to_pem()?.as_bytes()) {
+        std::fs::remove_file(&certificate)?;
+        return Err(e);
+    }
+    Ok((certificate, key))
+}
+
+/// What is wrong with the curl that would run here, if anything.
+pub fn curl_problem(version: &str) -> Option<String> {
+    const NEEDED: &str = "the routers need a curl with OpenSSL 3.5 or later";
+    let library = version.lines().next().unwrap_or_default();
+    let Some(openssl) = library.split(' ').find_map(|w| w.strip_prefix("OpenSSL/")) else {
+        return Some(format!("{NEEDED}, but this one is: {library}"));
+    };
+    let mut numbers = openssl.split('.').map(|n| n.parse::<u32>().unwrap_or(0));
+    let version = (numbers.next().unwrap_or(0), numbers.next().unwrap_or(0));
+    (version < (3, 5)).then(|| format!("{NEEDED}, but this one has OpenSSL {openssl}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_old_curl_is_recognised() {
+        let curl = |tls: &str| {
+            curl_problem(&format!(
+                "curl 8.5.0 (x86_64) libcurl/8.5.0 {tls} zlib/1.3\n"
+            ))
+        };
+        for good in ["OpenSSL/3.5.0", "OpenSSL/3.10.1", "OpenSSL/4.1.1"] {
+            assert_eq!(curl(good), None);
+        }
+        for bad in [
+            "OpenSSL/3.0.13",
+            "OpenSSL/3.4.9",
+            "(SecureTransport) LibreSSL/3.3.6",
+            "GnuTLS/3.8.3",
+            "",
+        ] {
+            assert!(curl(bad).unwrap().contains("3.5 or later"), "{bad}");
+        }
     }
 }

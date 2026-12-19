@@ -7,12 +7,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use admin::secure::NoiseListener;
 use admin::*;
-use config::{Config, Document, Role};
+use config::{Config, Document};
 use image::{BootState, Check, Loader, Slot, Start, Trust, Update};
-use noise::SecretKey;
 use store::{BLOCK, Block, BlockDev, Record, Region};
+use tls::PrivateKey;
 
 const STATE: Region = Region {
     first: 0,
@@ -203,6 +202,8 @@ struct Kernel {
     last_reset: &'static str,
     born: Instant,
     config: Config,
+    document: Vec<u8>,
+    log: Vec<u8>,
     update: Option<Update>,
 }
 
@@ -275,45 +276,47 @@ impl Router for Kernel {
             site: false,
         }
     }
-    fn leases(&mut self, _: u32, _: &mut [u8]) -> Option<(u32, usize)> {
-        None
+    fn leases(&mut self, each: &mut dyn FnMut(&Lease)) {
+        each(&Lease {
+            address: "10.1.0.77".parse().unwrap(),
+            mac: "02:00:00:00:00:07".parse().unwrap(),
+            seconds_left: 1000,
+            name: "printer".try_into().unwrap(),
+        });
     }
-    fn logs(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
-        let text = "a line of log\n".repeat(700);
-        let rest = text.as_bytes().get(offset as usize..)?;
-        let n = rest.len().min(out.len());
-        out[..n].copy_from_slice(&rest[..n]);
-        Some((text.len() as u32, n))
+    fn logs(&mut self) -> &[u8] {
+        &self.log
     }
-    fn role(&mut self, key: &[u8; 32]) -> Option<Role> {
-        let keys = &self.config.admin.key;
-        keys.iter().find(|k| k.key.0 == *key).map(|k| k.role)
+    fn access(&mut self) -> Access {
+        Access::new(&self.config)
     }
     fn generation(&mut self) -> u32 {
         let document = self.shared().document();
         Document::parse(&document).unwrap().generation
     }
-    fn config(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
-        let document = self.shared().document();
-        let rest = document.get(offset as usize..)?;
-        let n = rest.len().min(out.len());
-        out[..n].copy_from_slice(&rest[..n]);
-        Some((document.len() as u32, n))
+    fn running(&mut self) -> &[u8] {
+        &self.document
     }
-    fn apply(&mut self, document: &Document<'_>, _bytes: &[u8]) -> Result<(), Failed> {
+    fn apply(&mut self, document: &Document<'_>, bytes: &[u8], _: u16) -> Result<(), Failed> {
         self.config = document.config.clone();
+        self.document = bytes.to_vec();
         self.shared().trials += 1;
         Ok(())
     }
-    fn store(&mut self, document: &[u8]) -> Result<(), Refusal> {
+    fn store(&mut self) -> Result<(), Refusal> {
         let disk = &mut self.shared().disk;
         Record::open(disk, CONFIG, config::MAX_DOCUMENT)
-            .write(disk, document)
+            .write(disk, &self.document)
             .map_err(|_| Refusal::Storage)
+    }
+    fn remember(&mut self, _: &[u8]) {}
+    fn remembered(&mut self) -> Option<heapless::Vec<u8, SAVED>> {
+        None
     }
     fn restore(&mut self) {
         let document = self.shared().document();
         self.config = Document::parse(&document).unwrap().config;
+        self.document = document;
     }
     fn preshared(&mut self) -> admin::Preshared {
         let shared = self.shared();
@@ -331,7 +334,7 @@ impl Router for Kernel {
                 if keys.iter().any(|(n, _)| n == name) {
                     return Err(Refusal::Preshared(PresharedRefusal::Exists));
                 }
-                keys.push((name.into(), key.0.try_into().unwrap()));
+                keys.push((name.into(), *key));
             }
             PresharedChange::Remove { name } => keys.retain(|(n, _)| n != name),
             PresharedChange::DiscardDamaged => {
@@ -411,6 +414,8 @@ fn run(listener: TcpListener, secret: [u8; 32], shared: Arc<Mutex<Shared>>) {
             last_reset,
             born: Instant::now(),
             config: Document::parse(&document).unwrap().config,
+            document,
+            log: "a line of log\n".repeat(700).into_bytes(),
             update: None,
         };
         last_reset = serve(&listener, secret, trial, kernel);
@@ -427,9 +432,10 @@ fn serve(
     let born = kernel.born;
     let shared = kernel.shared.clone();
     let clock = || (born.elapsed() * RATE + shared.lock().unwrap().skip).as_millis() as u64;
-    let random = |out: &mut [u8]| getrandom::fill(out).unwrap();
-    let secure = NoiseListener::new(SecretKey::from_bytes(secret), random);
-    let mut server: Box<Server<_, 4>> = Box::new(Server::new(clock(), secure, trial));
+    let random: fn(&mut [u8]) = |out| getrandom::fill(out).unwrap();
+    let key = PrivateKey::ed25519(&secret);
+    let server = Server::<4>::new(clock(), tls::provider(random), key, trial, &mut kernel);
+    let mut server = Box::new(server);
     let mut clients: Vec<(u32, TcpStream)> = Vec::new();
     loop {
         {
@@ -462,9 +468,9 @@ fn serve(
                 Err(_) => return false,
             };
             let mut rest = &input[..len];
-            while !rest.is_empty() {
-                let mut out = [0; MAX_FRAME];
-                let step = server.receive(*id, now, rest, &mut kernel, &mut out);
+            while !rest.is_empty() || server.has_output(*id) {
+                let mut out = [0; MAX_OUT];
+                let step = server.step(*id, now, rest, &mut kernel, &mut out);
                 rest = &rest[step.used..];
                 if !kernel.reachable() {
                     return false; // the change also loses this answer

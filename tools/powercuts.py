@@ -9,6 +9,7 @@ import subprocess
 import threading
 import time
 
+import identity
 import plug
 
 NS = "omlab-hw"  # as in tools/lab/hw.py
@@ -92,7 +93,7 @@ class PowerCuts:
         with open(f"{images.dir}/config.toml") as f:
             self.template = f.read()
         with open(f"{images.dir}/admin.key") as f:
-            self.key = subprocess.run(["wg", "pubkey"], stdin=f, capture_output=True, text=True, check=True).stdout.strip()
+            self.key = identity.pin(f.read())
         # What the router has confirmed, and what it may have instead if the
         # power fails before it says so.
         self.config, self.new_config = (1, self.template), None

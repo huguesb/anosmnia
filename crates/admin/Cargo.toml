@@ -7,17 +7,19 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
-aead = { package = "omnia-aead", path = "../aead" }
+abi = { path = "../abi" }
 config = { path = "../config" }
 heapless = { version = "0.9", features = ["serde"] }
 image = { path = "../image" }
-noise = { path = "../noise" }
 postcard = { version = "1", default-features = false }
-serde = { version = "1", default-features = false, features = ["derive"] }
+serde = { version = "1", default-features = false, features = ["alloc", "derive"] }
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
 store = { path = "../store" }
 tcp = { path = "../tcp" }
-zeroize = { version = "1.9", default-features = false }
+tls = { path = "../tls" }
+zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+tls = { path = "../tls", features = ["client"] }
 toml = "0.9"
 wire = { path = "../wire" }

@@ -7,6 +7,7 @@ use core::net::Ipv4Addr;
 use core::str::FromStr;
 
 use base64ct::{Base64, Encoding};
+use heapless::Vec;
 use serde::de::{Deserialize, Deserializer, Error, Visitor};
 use serde::ser::{Serialize, Serializer};
 
@@ -229,3 +230,107 @@ impl FromStr for Key {
 }
 
 text_and_binary!(Key, [u8; 32], |k| k.0, |k| Some(Key(k)));
+
+/// The public key of an SSH identity, written as in its `.pub` file. Another kind
+/// needs a place here, its fields in `split` and `Display`, and support in crate
+/// `tls`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SshKey {
+    Ed25519([u8; 32]),
+    /// ECDSA with P-256: the point, not compressed.
+    P256([u8; 65]),
+}
+
+const ED25519: &str = "ssh-ed25519";
+const P256: &str = "ecdsa-sha2-nistp256";
+const CURVE: &str = "nistp256";
+/// The largest key inside the base64, and the text of that.
+const SSH_MAX: usize = 104;
+const SSH_TEXT_MAX: usize = 140;
+
+impl SshKey {
+    /// The fields after the name of the kind. Each one follows its length.
+    fn fields(&self) -> (&'static str, [&[u8]; 2]) {
+        match self {
+            Self::Ed25519(key) => (ED25519, [key, &[]]),
+            Self::P256(point) => (P256, [CURVE.as_bytes(), point]),
+        }
+    }
+
+    fn from_fields(kind: &str, fields: [Option<&[u8]>; 2]) -> Option<Self> {
+        match (kind, fields) {
+            (ED25519, [Some(key), None]) => Some(Self::Ed25519(key.try_into().ok()?)),
+            (P256, [Some(curve), Some(point)]) if curve == CURVE.as_bytes() => {
+                Self::from_point(point)
+            }
+            _ => None,
+        }
+    }
+
+    fn from_point(point: &[u8]) -> Option<Self> {
+        let point: [u8; 65] = point.try_into().ok()?;
+        (point[0] == 4).then_some(Self::P256(point))
+    }
+}
+
+/// Takes one field with its length from the front.
+fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let (len, rest) = bytes.split_first_chunk()?;
+    let (field, rest) = rest.split_at_checked(u32::from_be_bytes(*len).try_into().ok()?)?;
+    *bytes = rest;
+    Some(field)
+}
+
+impl fmt::Display for SshKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (kind, fields) = self.fields();
+        let mut bytes = Vec::<u8, SSH_MAX>::new();
+        let fields = fields.into_iter().filter(|f| !f.is_empty());
+        for field in core::iter::once(kind.as_bytes()).chain(fields) {
+            let len = u32::try_from(field.len()).map_err(|_| fmt::Error)?;
+            let parts = bytes.extend_from_slice(&len.to_be_bytes());
+            parts
+                .and_then(|()| bytes.extend_from_slice(field))
+                .map_err(|_| fmt::Error)?;
+        }
+        let mut text = [0; SSH_TEXT_MAX];
+        let text = Base64::encode(&bytes, &mut text).map_err(|_| fmt::Error)?;
+        write!(f, "{kind} {text}")
+    }
+}
+
+impl FromStr for SshKey {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const WRONG: &str = "expected the line of a .pub file, such as \"ssh-ed25519 AAAA... me\"";
+        let mut words = text.split_ascii_whitespace();
+        let kind = words.next().ok_or(WRONG)?;
+        if kind.starts_with("sk-") {
+            return Err("a key on a security key cannot be used for TLS");
+        }
+        if kind == "ssh-rsa" {
+            return Err("RSA keys are not supported; use ssh-ed25519 or ecdsa-sha2-nistp256");
+        }
+        let mut bytes = [0; SSH_MAX];
+        let mut rest = Base64::decode(words.next().ok_or(WRONG)?, &mut bytes).map_err(|_| WRONG)?;
+        let named = field(&mut rest) == Some(kind.as_bytes());
+        let fields = [field(&mut rest), field(&mut rest)];
+        Self::from_fields(kind, fields)
+            .filter(|_| named && rest.is_empty())
+            .ok_or(WRONG)
+    }
+}
+
+text_and_binary!(
+    SshKey,
+    Vec<u8, 65>,
+    |k| match k {
+        SshKey::Ed25519(key) => key.iter().copied().collect(),
+        SshKey::P256(point) => point.iter().copied().collect(),
+    },
+    |bytes| match <[u8; 32]>::try_from(&bytes[..]) {
+        Ok(key) => Some(SshKey::Ed25519(key)),
+        Err(_) => SshKey::from_point(&bytes),
+    }
+);

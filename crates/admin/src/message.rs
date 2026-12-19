@@ -1,132 +1,118 @@
 use core::fmt;
 use core::net::{Ipv4Addr, SocketAddrV4};
+use core::str::FromStr;
 
 use heapless::{String, Vec};
 use image::{Reject, Slot, Version};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use config::{Hash, Key, Name, Net};
-
-/// A secret on its way to the router. It never appears in a log.
-#[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
-pub struct Secret<'a>(#[serde(borrow)] pub &'a [u8]);
-
-impl fmt::Debug for Secret<'_> {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("Secret")
-    }
-}
+use config::{Hash, Key, Label, Mac, Name, Net};
 
 /// A change of the preshared keys. It takes effect when a config names the key, or at
 /// once if the running one already does and the key was missing.
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
 pub enum PresharedChange<'a> {
-    /// Stores a key of 32 bytes. It never replaces another one.
-    Add {
-        name: &'a str,
-        #[serde(borrow)]
-        key: Secret<'a>,
-    },
+    /// Stores a key. It never replaces another one.
+    Add { name: &'a str, key: &'a [u8; 32] },
     /// Removes a key that neither the running nor the stored config names.
     Remove { name: &'a str },
     /// Gives up all of them. Only possible if they cannot be read.
     DiscardDamaged,
 }
 
-/// What a client may ask. Everything but the first four needs the role admin.
-#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
-pub enum Request<'a> {
-    Status,
-    /// The memory log from this byte on.
-    Logs {
-        offset: u32,
-    },
-    /// The running config document from this byte on.
-    ConfigRead {
-        offset: u32,
-    },
-    /// The leases of the LAN from this byte on, as lines of text.
-    Leases {
-        offset: u32,
-    },
+/// The hash of a config document, in hexadecimal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct HashText(pub Hash);
 
-    /// Announces a config document of this length, made to replace the config
-    /// with generation `base`.
-    ConfigBegin {
-        base: u32,
-        len: u32,
-    },
-    ConfigData(&'a [u8]),
-    /// Checks what was sent and runs it until it is confirmed, or until this
-    /// many seconds have passed (by default, as the new config says).
-    ConfigApply {
-        seconds: Option<u16>,
-    },
-    /// Keeps the running config. Must come over a connection made after it was
-    /// applied. `force` accepts that something stopped working.
-    ConfigConfirm {
-        hash: Hash,
-        force: bool,
-    },
-    /// Returns to the stored config at once.
-    ConfigRevert,
-
-    /// Begins an update with the header block of the new image.
-    FlashBegin {
-        header: &'a [u8],
-        allow_older: bool,
-    },
-    FlashData(&'a [u8]),
-    /// Checks the written image and marks it for one trial start.
-    FlashFinish,
-    /// Keeps the running system.
-    FlashConfirm,
-    Reboot,
-
-    Preshared(#[serde(borrow)] PresharedChange<'a>),
-}
-
-impl Request<'_> {
-    pub fn role(&self) -> config::Role {
-        match self {
-            Self::Status | Self::Logs { .. } | Self::ConfigRead { .. } | Self::Leases { .. } => {
-                config::Role::Read
-            }
-            _ => config::Role::Admin,
-        }
+impl fmt::Display for HashText {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.0.iter().try_for_each(|b| write!(f, "{b:02x}"))
     }
 }
 
-#[allow(clippy::large_enum_variant)] // there is only ever one, on the stack
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-pub enum Reply<'a> {
-    Done,
-    Status(Status),
-    /// Part of a text or document that is `total` bytes long.
-    Data {
-        total: u32,
-        bytes: &'a [u8],
-    },
-    /// The new config runs, and will be taken back after this many seconds.
-    Applied {
-        seconds: u16,
-    },
-    Refused(Refusal),
+impl FromStr for HashText {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const WRONG: &str = "expected 64 hexadecimal digits";
+        let mut hash = [0; 32];
+        let (pairs, rest) = text.as_bytes().as_chunks::<2>();
+        if pairs.len() != hash.len() || !rest.is_empty() {
+            return Err(WRONG);
+        }
+        for (out, pair) in hash.iter_mut().zip(pairs) {
+            let digit = |b: u8| {
+                char::from(b)
+                    .to_digit(16)
+                    .and_then(|d| u8::try_from(d).ok())
+            };
+            let [high, low] = pair.map(digit);
+            let byte = high.zip(low).map(|(high, low)| high << 4 | low);
+            *out = byte.ok_or(WRONG)?;
+        }
+        Ok(Self(hash))
+    }
 }
 
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+impl Serialize for HashText {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        as_text::serialize(self, s)
+    }
+}
+
+impl<'de> Deserialize<'de> for HashText {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        as_text::deserialize(d)
+    }
+}
+
+/// Serde for what has a text form.
+mod as_text {
+    use super::*;
+
+    pub fn serialize<T: fmt::Display, S: Serializer>(value: &T, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_str(value)
+    }
+
+    pub fn deserialize<'de, T: FromStr<Err = &'static str>, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<T, D::Error> {
+        let text = String::<80>::deserialize(d)?;
+        text.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+/// Why a request was refused. The client gets the text and a fitting status code.
+#[derive(Clone, PartialEq, Debug)]
 pub enum Refusal {
-    /// The message could not be read.
+    /// Not a request that we understand.
     Malformed,
+    /// The head is too long.
+    LongHead,
+    NotFound,
+    WrongMethod,
+    /// The body is not sent as it is.
+    Encoded,
+    /// A web page may be behind it.
+    Browser,
+    /// `Host` is not one of our names and addresses.
+    UnknownHost,
+    /// The length of the body is missing.
+    NoLength,
+    /// Confirming needs the hash of the config.
+    NoHash,
     /// The key does not have the role this needs.
     Denied,
     /// Another client is sending something, or a config is on trial.
     Busy,
+    /// Answers to others use the memory for them.
+    NoMemory,
     /// The system itself is on trial: confirm it first.
     SystemOnTrial,
     /// The config changed since; this is its generation now.
-    Outdated { generation: u32 },
-    /// Data without a beginning, or more or less than announced.
+    Outdated {
+        generation: u32,
+    },
+    /// The body is too long or too short for what it should be.
     WrongLength,
     /// The config breaks a rule.
     Invalid(String<96>),
@@ -157,7 +143,7 @@ pub enum Refusal {
     Preshared(PresharedRefusal),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PresharedRefusal {
     /// There is another key with this name.
     Exists,
@@ -181,7 +167,7 @@ impl PresharedRefusal {
             Self::Unknown => "there is no preshared key with this name",
             Self::Full => "there is no room for another preshared key: remove one that is not used",
             Self::BadName => {
-                "a preshared key is 32 bytes, and its name has up to 32 lower-case letters, digits and inner hyphens"
+                "a preshared key is 32 bytes in base64, and its name has up to 32 lower-case letters, digits and inner hyphens"
             }
             Self::NoKey => {
                 "this key is all zeros, which for WireGuard is the same as no preshared key: make one with \"wg genpsk\""
@@ -194,10 +180,58 @@ impl PresharedRefusal {
     }
 }
 
+impl Refusal {
+    /// The status code of HTTP. 412 means that the same request may succeed later.
+    pub fn code(&self) -> u16 {
+        match self {
+            Self::Malformed | Self::NoHash => 400,
+            Self::Browser | Self::Denied => 403,
+            Self::NotFound | Self::Preshared(PresharedRefusal::Unknown) => 404,
+            Self::WrongMethod => 405,
+            Self::Busy
+            | Self::SystemOnTrial
+            | Self::Outdated { .. }
+            | Self::NoTrial
+            | Self::OtherConfig
+            | Self::OldConnection
+            | Self::OlderImage
+            | Self::MissingKey(_) => 409,
+            Self::Preshared(PresharedRefusal::BadName) => 422,
+            Self::Preshared(PresharedRefusal::Damaged) => 500,
+            Self::Preshared(_) => 409,
+            Self::NoLength => 411,
+            Self::Unhealthy(_) => 412,
+            Self::WrongLength => 413,
+            Self::UnknownHost => 421,
+            Self::Invalid(_) | Self::Image(_) => 422,
+            Self::LongHead => 431,
+            Self::NotApplied | Self::Storage => 500,
+            Self::Encoded | Self::Unsupported => 501,
+            Self::NoMemory => 503,
+            Self::CannotStore => 507,
+        }
+    }
+}
+
+/// What the client gets with it.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Problem {
+    pub error: alloc::string::String,
+}
+
 impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Malformed => "the router could not read the request (different version?)",
+            Self::Malformed => "the router does not understand this request",
+            Self::LongHead => "the head of the request is too long",
+            Self::NotFound => "there is no such resource",
+            Self::WrongMethod => "this resource does not have that method",
+            Self::Encoded => "the body has to be sent as it is, with Content-Length",
+            Self::Browser => "not for browsers: a web page could send this",
+            Self::UnknownHost => "Host is not a name or address of this router",
+            Self::NoLength => "Content-Length is missing",
+            Self::NoHash => "say which config: ?hash=, as in the answer to PUT /config",
+            Self::NoMemory => "other answers are still being sent",
             Self::Denied => "this key may only read",
             Self::Busy => "the router is busy with another change",
             Self::SystemOnTrial => "the running system is on trial: confirm it first",
@@ -207,12 +241,12 @@ impl fmt::Display for Refusal {
                     "the config has changed since: it is at generation {generation}"
                 );
             }
-            Self::WrongLength => "the length is not what was announced",
+            Self::WrongLength => "the body does not have the right length",
             Self::Invalid(problem) => return write!(f, "invalid config: {problem}"),
             Self::NotApplied => "the config could not be applied; the old one is back",
             Self::NoTrial => "nothing is on trial",
             Self::OtherConfig => "a different config is on trial",
-            Self::OldConnection => "confirming needs a new connection",
+            Self::OldConnection => "confirming needs a connection made after the change",
             Self::Unhealthy(lost) => {
                 let names = [(lost.wan, " WAN"), (lost.hub, " hub"), (lost.site, " site")];
                 f.write_str("worked before the change but not now:")?;
@@ -263,6 +297,7 @@ impl Health {
 
 /// Whether the router can store something.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Disk {
     Good,
     /// The last operation failed.
@@ -273,7 +308,7 @@ pub enum Disk {
     ReadOnly,
 }
 
-/// The router's own tunnel key. Its admin key is known to whoever can ask.
+/// The router's own tunnel key. Whoever can ask knows its other one.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Keys {
     /// The public key, for the hub and the other site.
@@ -284,6 +319,7 @@ pub struct Keys {
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Status {
+    #[serde(with = "as_text")]
     pub version: Version,
     /// `None` if it was not started from the disk.
     pub slot: Option<Slot>,
@@ -323,7 +359,7 @@ pub struct ConfigStatus {
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct TrialStatus {
-    pub hash: Hash,
+    pub hash: HashText,
     pub seconds_left: u16,
     /// What worked before and does not now.
     pub lost: Health,
@@ -352,6 +388,23 @@ pub struct TunnelStatus {
     pub handshake_age: Option<u32>,
     pub received: u64,
     pub sent: u64,
+}
+
+/// The new config runs, and will be taken back after this many seconds.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Applied {
+    pub generation: u32,
+    pub hash: HashText,
+    pub seconds: u16,
+}
+
+/// An address given to a client of the LAN.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Lease {
+    pub address: Ipv4Addr,
+    pub mac: Mac,
+    pub seconds_left: u32,
+    pub name: Label,
 }
 
 /// One of the isolated programs that make up the router.

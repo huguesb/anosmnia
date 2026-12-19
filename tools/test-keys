@@ -12,7 +12,7 @@ for name in one two wrong; do
   [ -f "$dir/$name.pub" ] && continue
   rm -f "$dir/$name.key"
   # Without the caller's IMAGE_KEYS or SERVICE_DIR, which do not matter here.
-  cargo run -q -p omniactl -- keygen signing "$dir/$name.key" >"$dir/$name.new"
+  cargo run -q -p omniactl -- keygen "$dir/$name.key" >"$dir/$name.new"
   mv "$dir/$name.new" "$dir/$name.pub"
 done
 echo "$(cat "$dir/one.pub"),$(cat "$dir/two.pub")"

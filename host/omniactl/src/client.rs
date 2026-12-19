@@ -1,29 +1,43 @@
-//! The client's side of the admin protocol over TCP.
+//! The client's side of the admin interface: HTTP over TLS, one request after the other.
 
 use std::fmt;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
-use admin::secure::{MESSAGE2, NoiseCaller, NoiseChannel};
-use admin::{Channel, MAX_DATA, MAX_FRAME, Refusal, Reply, Request, Status};
-use config::Key;
-use noise::SecretKey;
+use admin::{Applied, HOST, HashText, Problem, Status};
+use serde_json::from_slice;
+use tls::client::rustls::{ClientConnection, Error as TlsError, StreamOwned};
+use tls::{Pin, PrivateKey};
 
 use crate::{Result, keys};
 
 const CONNECT: Duration = Duration::from_secs(3);
 /// Long enough for the router to read back and check a complete image.
 const ANSWER: Duration = Duration::from_secs(60);
+/// Data that is sent before looking for an answer.
+const PIECE: usize = 16 << 10;
+/// More than any answer has.
+const LONGEST: usize = 4 << 20;
 
 /// The router understood the request and said no. Any other error means that
 /// the outcome is unknown.
 #[derive(Debug)]
-pub struct Refused(pub Refusal);
+pub struct Refused {
+    pub code: u16,
+    why: String,
+}
+
+impl Refused {
+    /// Whether the same request may succeed later.
+    pub fn is_final(&self) -> bool {
+        !matches!(self.code, 412 | 503)
+    }
+}
 
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "refused: {}", self.0)
+        write!(f, "refused: {}", self.why)
     }
 }
 
@@ -32,14 +46,44 @@ impl std::error::Error for Refused {}
 /// Where a router is and how to prove who both sides are.
 pub struct Target {
     pub address: String,
-    pub router_key: Key,
-    pub secret: SecretKey,
+    pub router_key: Pin,
+    pub key: PrivateKey,
 }
 
 pub struct Client {
-    stream: TcpStream,
-    channel: NoiseChannel,
-    buffer: Box<[u8; MAX_FRAME]>,
+    stream: StreamOwned<ClientConnection, TcpStream>,
+    /// What came after the last answer.
+    rest: Vec<u8>,
+    /// How long to wait for an answer.
+    patience: Duration,
+}
+
+/// An answer with a good status code.
+pub struct Answer {
+    head: String,
+    pub body: Vec<u8>,
+}
+
+impl Answer {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header(&self.head, name)
+    }
+}
+
+fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
+    let mut fields = head.lines().filter_map(|line| line.split_once(':'));
+    let found = fields.find(|(n, _)| n.eq_ignore_ascii_case(name));
+    found.map(|(_, value)| value.trim())
+}
+
+/// Says what the reasons that matter mean.
+fn explain(e: std::io::Error) -> crate::Error {
+    let inner = e.get_ref().and_then(|e| e.downcast_ref::<TlsError>());
+    match inner {
+        Some(TlsError::InvalidCertificate(_)) => "the router does not have the expected key".into(),
+        Some(TlsError::AlertReceived(_)) => "the router does not know your key".into(),
+        _ => e.into(),
+    }
 }
 
 impl Client {
@@ -57,102 +101,133 @@ impl Client {
         stream.set_write_timeout(Some(CONNECT))?;
         stream.set_read_timeout(Some(CONNECT))?;
 
-        let random = &mut keys::random;
-        let (caller, message) = NoiseCaller::start(&target.secret, &target.router_key.0, random)
-            .ok_or("the router key is not a usable key")?;
-        send(&mut stream, &message)?;
-        let mut reply = [0; 2 + MESSAGE2];
-        stream.read_exact(&mut reply).map_err(|e| {
-            format!(
-                "{}: no answer; the router may not know this key ({e})",
-                target.address
-            )
-        })?;
-        let (length, reply) = reply.split_at(2);
-        let channel = (length == (MESSAGE2 as u16).to_le_bytes())
-            .then(|| caller.finish(reply))
-            .flatten()
-            .ok_or("the router does not have the expected key")?;
-        stream.set_read_timeout(Some(ANSWER))?;
+        let provider = tls::provider(keys::random);
+        let mut tls = tls::client::connect(&provider, &target.key, target.router_key)?;
+        while tls.is_handshaking() {
+            tls.complete_io(&mut stream)
+                .map_err(|e| format!("{}: {}", target.address, explain(e)))?;
+        }
         Ok(Self {
-            stream,
-            channel,
-            buffer: Box::new([0; MAX_FRAME]),
+            stream: StreamOwned::new(tls, stream),
+            rest: Vec::new(),
+            patience: ANSWER,
         })
     }
 
-    fn ask(&mut self, request: &Request) -> Result<Reply<'_>> {
-        let buffer = &mut self.buffer[..];
-        let len = postcard::to_slice(request, buffer)?.len();
-        let len = self.channel.seal(buffer, len).ok_or("request too long")?;
-        send(&mut self.stream, &buffer[..len])?;
+    /// The router's certificate, whose key is the expected one.
+    pub fn certificate(&self) -> Option<&[u8]> {
+        Some(self.stream.conn.peer_certificates()?.first()?)
+    }
 
-        let mut length = [0; 2];
-        self.stream.read_exact(&mut length)?;
-        let len = usize::from(u16::from_le_bytes(length));
-        let frame = buffer.get_mut(..len).ok_or("the answer is too long")?;
-        self.stream.read_exact(frame)?;
-        let plain = self.channel.open(frame).ok_or("the answer is damaged")?;
-        match postcard::from_bytes(plain) {
-            Ok(Reply::Refused(refusal)) => Err(Refused(refusal).into()),
-            Ok(reply) => Ok(reply),
-            Err(_) => Err("the answer makes no sense (different version?)".into()),
+    /// Reads the head of an answer. Returns it with the status code.
+    fn head(&mut self) -> Result<(u16, String)> {
+        let end = loop {
+            if let Some(end) = self.rest.windows(4).position(|w| w == b"\r\n\r\n") {
+                break end + 4;
+            }
+            if self.rest.len() > 8192 {
+                return Err("the answer makes no sense".into());
+            }
+            self.more()?;
+        };
+        let head = String::from_utf8(self.rest.drain(..end).collect())?;
+        let code = head.strip_prefix("HTTP/1.1 ").and_then(|h| h.get(..3));
+        let code = code.ok_or("the answer is not HTTP/1.1")?.parse()?;
+        Ok((code, head))
+    }
+
+    fn more(&mut self) -> Result<()> {
+        let mut part = [0; 16384];
+        let count = self.stream.read(&mut part).map_err(explain)?;
+        if count == 0 {
+            return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+        }
+        self.rest.extend(&part[..count]);
+        Ok(())
+    }
+
+    /// Whether something has arrived that was not read yet.
+    fn has_answer(&self) -> Result<bool> {
+        let socket = &self.stream.sock;
+        socket.set_nonblocking(true)?;
+        let arrived = socket.peek(&mut [0]);
+        socket.set_nonblocking(false)?;
+        match arrived {
+            Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
+            Err(e) => Err(e.into()),
+            Ok(_) => Ok(true),
         }
     }
 
-    /// Sends a request that is answered without data.
-    pub fn done(&mut self, request: &Request) -> Result<()> {
-        match self.ask(request)? {
-            Reply::Done => Ok(()),
-            _ => Err(UNEXPECTED.into()),
+    /// Sends a request and waits for the answer. What is not a success is an error.
+    pub fn ask(&mut self, method: &str, target: &str, body: &[u8]) -> Result<Answer> {
+        // Wait for the router to agree before sending what is long.
+        let waits = !body.is_empty();
+        let expect = if waits {
+            "Expect: 100-continue\r\n"
+        } else {
+            ""
+        };
+        let len = body.len();
+        let request = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {len}\r\n{expect}\r\n"
+        );
+        self.stream.write_all(request.as_bytes()).map_err(explain)?;
+        let (mut code, mut head) = self.head()?;
+        if code == 100 {
+            self.stream.sock.set_read_timeout(Some(self.patience))?;
+            for part in body.chunks(PIECE) {
+                // The router may refuse the rest at any time, and says why.
+                if self.has_answer()? {
+                    break;
+                }
+                self.stream.write_all(part).map_err(explain)?;
+            }
+            (code, head) = self.head()?;
         }
+        let len: usize = header(&head, "Content-Length").unwrap_or("0").parse()?;
+        if len > LONGEST {
+            return Err("the answer is too long".into());
+        }
+        while self.rest.len() < len {
+            self.more()?;
+        }
+        let body: Vec<u8> = self.rest.drain(..len).collect();
+        if code == 200 {
+            return Ok(Answer { head, body });
+        }
+        let why = from_slice(&body).map_or_else(|_| format!("code {code}"), |p: Problem| p.error);
+        Err(Refused { code, why }.into())
+    }
+
+    pub fn get(&mut self, target: &str) -> Result<Answer> {
+        self.ask("GET", target, &[])
+    }
+
+    pub fn post(&mut self, target: &str) -> Result<()> {
+        self.stream.sock.set_read_timeout(Some(self.patience))?;
+        self.ask("POST", target, &[]).map(|_| ())
     }
 
     pub fn status(&mut self) -> Result<Status> {
-        match self.ask(&Request::Status)? {
-            Reply::Status(status) => Ok(status),
-            _ => Err(UNEXPECTED.into()),
-        }
+        parse(&self.get("/status")?.body)
     }
 
-    /// Runs the config that was sent. Returns how long it may run.
-    pub fn apply(&mut self, seconds: Option<u16>) -> Result<Duration> {
+    /// Runs a config on trial. Returns for how long.
+    pub fn apply(&mut self, document: &[u8], seconds: Option<u16>) -> Result<Applied> {
         // The change may cut this connection, and the trial's time is running.
-        self.stream.set_read_timeout(Some(CONNECT))?;
-        match self.ask(&Request::ConfigApply { seconds })? {
-            Reply::Applied { seconds } => Ok(Duration::from_secs(seconds.into())),
-            _ => Err(UNEXPECTED.into()),
-        }
+        self.patience = CONNECT;
+        let query = seconds.map_or(String::new(), |s| format!("?seconds={s}"));
+        parse(&self.ask("PUT", &format!("/config{query}"), document)?.body)
     }
 
-    /// Reads something that arrives in parts.
-    pub fn read(&mut self, request: impl Fn(u32) -> Request<'static>) -> Result<Vec<u8>> {
-        let mut all = Vec::new();
-        loop {
-            let request = request(u32::try_from(all.len())?);
-            let Reply::Data { total, bytes } = self.ask(&request)? else {
-                return Err(UNEXPECTED.into());
-            };
-            all.extend(bytes);
-            if bytes.is_empty() || all.len() >= usize::try_from(total)? {
-                return Ok(all);
-            }
-        }
-    }
-
-    pub fn send_config(&mut self, base: u32, document: &[u8]) -> Result<()> {
-        let len = u32::try_from(document.len())?;
-        self.done(&Request::ConfigBegin { base, len })?;
-        for part in document.chunks(MAX_DATA) {
-            self.done(&Request::ConfigData(part))?;
-        }
-        Ok(())
+    pub fn confirm(&mut self, hash: HashText, force: bool) -> Result<()> {
+        let force = if force { "&force=1" } else { "" };
+        self.post(&format!("/config/confirm?hash={hash}{force}"))
     }
 }
 
-const UNEXPECTED: &str = "the router gave an unexpected answer";
-
-fn send(stream: &mut TcpStream, message: &[u8]) -> Result<()> {
-    let length = u16::try_from(message.len())?.to_le_bytes();
-    Ok(stream.write_all(&[&length, message].concat())?)
+pub fn parse<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T> {
+    from_slice(body)
+        .map_err(|e| format!("the answer makes no sense (different version?): {e}").into())
 }

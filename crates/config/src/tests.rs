@@ -464,8 +464,7 @@ fn sizes_stay_within_their_limits() {
     fill(
         &mut c.admin.key,
         AdminKey {
-            name: long(),
-            key: Key([255; 32]),
+            ssh: SshKey::P256([4; 65]),
             role: Role::Admin,
         },
     );
@@ -495,4 +494,44 @@ fn pools_have_a_limit() {
             .to_string()
             .contains("more than 1024")
     );
+}
+
+/// A line made by ssh-keygen for this test.
+const P256: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFCbe27Uiywn2YhVb3ttFJOVViNL50xWtNxbMcXZjNbNd17KnAOrw/q9dr1jZs0YfNJgXSKrcYc4J8v2y4/VBYE= someone@example";
+
+#[test]
+fn ssh_keys_are_read_as_in_their_files() {
+    let ed = SshKey::Ed25519([3; 32]);
+    assert!(EXAMPLE.contains(&format!("{ed} me@laptop")));
+    let read = |text: &str| text.parse::<SshKey>();
+    assert_eq!(read(&format!("  {ed}  a comment \n")), Ok(ed));
+    let SshKey::P256(point) = read(P256).unwrap() else {
+        panic!("another kind")
+    };
+    assert_eq!(point[0], 4);
+    assert!(P256.starts_with(&SshKey::P256(point).to_string()));
+    for key in [ed, SshKey::P256(point)] {
+        let binary = postcard::to_stdvec(&key).unwrap();
+        assert_eq!(postcard::from_bytes(&binary), Ok(key));
+        assert!(postcard::from_bytes::<SshKey>(&binary[..binary.len() - 1]).is_err());
+        let text = key.to_string();
+        for at in 0..text.len() {
+            let mut bytes = text.clone().into_bytes();
+            bytes[at] = b'Q';
+            let changed = String::from_utf8(bytes).unwrap();
+            // It may be another key, but never the same.
+            assert!(changed == text || read(&changed) != Ok(key), "{changed}");
+            assert!(read(&text[..at]).is_err(), "{at}");
+        }
+    }
+    let of = |kind: &str| ed.to_string().replace("ssh-ed25519", kind);
+    assert!(read(&of("ssh-rsa")).unwrap_err().contains("RSA"));
+    assert!(
+        read(&of("sk-ssh-ed25519@openssh.com"))
+            .unwrap_err()
+            .contains("security key")
+    );
+    assert!(read(&of("ecdsa-sha2-nistp256")).is_err());
+    assert!(read(&format!("restrict {ed}")).is_err());
+    assert!(postcard::from_bytes::<SshKey>(&postcard::to_stdvec(&vec![5u8; 65]).unwrap()).is_err());
 }

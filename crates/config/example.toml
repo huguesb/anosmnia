@@ -102,8 +102,7 @@ name = "bulk"
 guaranteed_kbit = 100000
 
 [[admin.key]]
-name = "laptop"
-key = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM="
+ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD me@laptop"
 role = "admin"
 
 # Nothing else with a private address can be reached on the WAN, so that traffic

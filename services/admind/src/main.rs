@@ -1,4 +1,4 @@
-//! The admin protocol over TCP; crate `admin` describes it. The kernel passes on
+//! The admin interface over HTTPS; crate `admin` describes it. The kernel passes on
 //! connections from the LAN and the tunnels only.
 #![no_std]
 #![no_main]
@@ -6,15 +6,19 @@
 mod gate;
 
 use abi::{Env, PACKET_HEADER, Port};
-use admin::secure::NoiseListener;
-use admin::{Connections, DIRECTIONS, Restart};
+use admin::{Connections, DIRECTIONS, HEAP, Restart};
 use common::lease::Lease;
 use config::MAX_DOCUMENT;
 use gate::Gate;
-use noise::SecretKey;
+use linked_list_allocator::LockedHeap;
+use tls::PrivateKey;
 use zeroize::Zeroizing;
 
 abi::entry!(main);
+
+/// For the connections. If it is ever full, this service starts again.
+#[global_allocator]
+static ALLOCATOR: LockedHeap = LockedHeap::empty();
 
 /// Each direction has queues of its own, so that a flood in one does not reach the
 /// others: the LAN, the hub and the other site.
@@ -49,29 +53,30 @@ impl tcp::Io for Segments {
     }
 }
 
-type Listener = NoiseListener<fn(&mut [u8])>;
-
 struct Admin {
-    connections: Connections<Listener, CLIENTS>,
+    connections: Connections<CLIENTS>,
     gate: Gate,
 }
 
 fn main(env: Env) -> ! {
-    let (document, log) = env.heap.split_at_mut(MAX_DOCUMENT);
-    let Some(gate) = Gate::new(document, log) else {
-        common::idle("no config");
-    };
+    let (heap, rest) = env.heap.split_at_mut(HEAP);
+    // SAFETY: nobody else has this memory, now or later, and this happens once.
+    unsafe { ALLOCATOR.lock().init(heap.as_mut_ptr(), heap.len()) };
     common::random(&mut [0]);
     let mut key = Zeroizing::new([0; 32]);
     if !common::key(&mut key) {
         common::idle("no key");
     }
-    let listener = NoiseListener::new(SecretKey::from_bytes(*key), common::random as fn(&mut [u8]));
-    drop(key);
-    let mut admin = Admin {
-        connections: Connections::new(abi::now_ms(), listener, abi::system().on_trial),
-        gate,
+    let key = PrivateKey::ed25519(&key);
+    abi::log!("public keys: admin {}", key.pin());
+    let (document, log) = rest.split_at_mut(MAX_DOCUMENT);
+    let Some(mut gate) = Gate::new(document, log) else {
+        common::idle("no config");
     };
+    let provider = tls::provider(common::random);
+    let on_trial = abi::system().on_trial;
+    let connections = Connections::new(abi::now_ms(), provider, key, on_trial, &mut gate);
+    let mut admin = Admin { connections, gate };
     let mut reboot_at: Option<u64> = None;
     let ports = SEGMENTS_IN.iter().fold(LEASES.mask(), |m, p| m | p.mask());
     let _ = abi::send(LEASES_WANTED, &[1]);

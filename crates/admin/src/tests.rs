@@ -1,169 +1,31 @@
-use config::{Document, Role};
-use image::{Reject, Slot};
-use noise::SecretKey;
-use store::Block;
+use std::io::{Read, Write};
+
+use config::Document;
+use tls::client::rustls::ClientConnection;
 
 use super::*;
+use crate::http::{Head, Method, Request, head_len, parse, route};
 
-use crate::secure::{MESSAGE1, MESSAGE2, NoiseCaller, NoiseChannel, NoiseListener};
+#[path = "../tests/fake/mod.rs"]
+mod fake;
 
-const EXAMPLE: &str = include_str!("../../config/example.toml");
-
-pub fn random(seed: u8) -> impl FnMut(&mut [u8]) {
-    let mut n = seed;
-    move |out: &mut [u8]| {
-        for byte in out {
-            n = n.wrapping_mul(29).wrapping_add(113);
-            *byte = n;
-        }
-    }
-}
-
-pub fn secret(n: u8) -> SecretKey {
-    SecretKey::from_bytes([n; 32])
-}
-
-pub const ROUTER: u8 = 9;
-pub const ADMIN: u8 = 1;
-pub const READER: u8 = 2;
-const STRANGER: u8 = 3;
-
-/// Records what the server asks for.
-#[derive(Default)]
-pub struct Fake {
-    stored: Vec<u8>,
-    generation: u32,
-    running: Option<u32>,
-    health: Health,
-    refuse_apply: bool,
-    refuse_store: bool,
-    restored: u32,
-    flash: Vec<String>,
-    preshared: Preshared,
-}
-
-impl Router for Fake {
-    fn status(&mut self) -> Status {
-        Status {
-            version: "1.0.0".parse().unwrap(),
-            slot: Some(Slot::A),
-            disk: Disk::Good,
-            system_on_trial: false,
-            uptime_secs: 5,
-            last_reset: "power".try_into().unwrap(),
-            keys: Keys {
-                tunnel: None,
-                in_image: false,
-            },
-            config: ConfigStatus {
-                generation: 0,
-                trial: None,
-            },
-            health: self.health,
-            wan: None,
-            links: heapless::Vec::new(),
-            lan_leases: 0,
-            hub: None,
-            site: None,
-            preshared: self.preshared.clone(),
-            dns_uses_hub: true,
-            services: heapless::Vec::new(),
-            counters: heapless::Vec::new(),
-        }
-    }
-    fn health(&mut self) -> Health {
-        self.health
-    }
-    fn logs(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
-        let rest = b"log text".get(offset as usize..)?;
-        out[..rest.len()].copy_from_slice(rest);
-        Some((8, rest.len()))
-    }
-    fn leases(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
-        self.logs(offset, out)
-    }
-    fn role(&mut self, key: &[u8; 32]) -> Option<Role> {
-        if *key == secret(ADMIN).public().0 {
-            Some(Role::Admin)
-        } else {
-            (*key == secret(READER).public().0).then_some(Role::Read)
-        }
-    }
-    fn generation(&mut self) -> u32 {
-        self.generation
-    }
-    fn config(&mut self, offset: u32, out: &mut [u8]) -> Option<(u32, usize)> {
-        let rest = self.stored.get(offset as usize..)?;
-        let n = rest.len().min(out.len());
-        out[..n].copy_from_slice(&rest[..n]);
-        Some((self.stored.len() as u32, n))
-    }
-    fn apply(&mut self, document: &Document<'_>, _bytes: &[u8]) -> Result<(), Failed> {
-        if self.refuse_apply {
-            return Err(Failed);
-        }
-        self.running = Some(document.generation);
-        Ok(())
-    }
-    fn store(&mut self, document: &[u8]) -> Result<(), Refusal> {
-        if self.refuse_store {
-            return Err(Refusal::Storage);
-        }
-        self.stored = document.to_vec();
-        self.generation += 1;
-        Ok(())
-    }
-    fn restore(&mut self) {
-        self.restored += 1;
-        self.running = Some(self.generation);
-    }
-    fn preshared(&mut self) -> Preshared {
-        self.preshared.clone()
-    }
-    fn change_preshared(&mut self, change: PresharedChange) -> Result<(), Refusal> {
-        let PresharedChange::Add { name, key } = change else {
-            return Err(Refusal::Preshared(PresharedRefusal::Unknown));
-        };
-        assert_eq!(key.0, [7; 32]);
-        self.preshared
-            .stored
-            .push(name.try_into().unwrap())
-            .unwrap();
-        Ok(())
-    }
-    fn flash_begin(&mut self, _: &Block, allow_older: bool) -> Result<(), Refusal> {
-        self.flash.push(format!("begin {allow_older}"));
-        Ok(())
-    }
-    fn flash_data(&mut self, data: &[u8]) -> Result<(), Refusal> {
-        if data == b"bad" {
-            return Err(Refusal::Image(Reject::WrongPayload));
-        }
-        self.flash.push(format!("data {}", data.len()));
-        Ok(())
-    }
-    fn flash_finish(&mut self) -> Result<(), Refusal> {
-        self.flash.push("finish".into());
-        Ok(())
-    }
-    fn flash_confirm(&mut self) -> Result<(), Refusal> {
-        self.flash.push("confirm".into());
-        Ok(())
-    }
-}
-
-type TestServer = Server<NoiseListener<Box<dyn FnMut(&mut [u8])>>, 3>;
+pub use fake::*;
 
 struct Bench {
-    server: Box<TestServer>,
+    server: Box<Server<3>>,
     router: Fake,
     now: u64,
 }
 
 struct Client {
     id: u32,
-    channel: NoiseChannel,
+    tls: ClientConnection,
+    text: Vec<u8>,
+    reboot: bool,
 }
+
+/// What a request says after its first line, for our router.
+const HOST: &str = "Host: 10.1.0.1:4747\r\n";
 
 impl Bench {
     fn new() -> Self {
@@ -171,23 +33,19 @@ impl Bench {
     }
 
     fn start(system_on_trial: bool) -> Self {
-        let listener = NoiseListener::new(secret(ROUTER), Box::new(random(7)) as Box<_>);
+        let mut router = Fake::default();
+        let server = Server::new(0, provider(), secret(ROUTER), system_on_trial, &mut router);
         Self {
-            server: Box::new(Server::new(0, listener, system_on_trial)),
-            router: Fake {
-                health: Health {
-                    wan: true,
-                    hub: true,
-                    site: false,
-                },
-                preshared: Preshared {
-                    stored: ["hub-1", "site-1"].map(|n| n.try_into().unwrap()).into(),
-                    damaged: false,
-                },
-                ..Fake::default()
-            },
+            server: Box::new(server),
+            router,
             now: 0,
         }
+    }
+
+    /// The service fails and starts again.
+    fn crash(&mut self) {
+        let router = &mut self.router;
+        *self.server = Server::new(self.now, provider(), secret(ROUTER), false, router);
     }
 
     fn poll(&mut self, now: u64) -> bool {
@@ -195,106 +53,216 @@ impl Bench {
         self.server.poll(now, &mut self.router)
     }
 
-    fn send(&mut self, id: u32, bytes: &[u8]) -> (Step, Vec<u8>) {
-        let mut out = [0; MAX_FRAME];
-        let step = self
-            .server
-            .receive(id, self.now, bytes, &mut self.router, &mut out);
-        (step, out[..step.reply].to_vec())
+    /// Passes on bytes. Returns whether the connection goes on, and the answer.
+    fn send(&mut self, id: u32, mut bytes: &[u8]) -> (bool, Vec<u8>, bool) {
+        let (mut all, mut reboot) = (vec![], false);
+        loop {
+            let mut out = [0; MAX_OUT];
+            let step = self
+                .server
+                .step(id, self.now, bytes, &mut self.router, &mut out);
+            all.extend(&out[..step.reply]);
+            bytes = &bytes[step.used..];
+            reboot |= step.reboot;
+            if step.close || (step.used == 0 && step.reply == 0) {
+                assert_eq!(step.close, !self.server.is_open(id));
+                return (!step.close, all, reboot);
+            }
+        }
+    }
+
+    fn exchange(&mut self, c: &mut Client) -> bool {
+        loop {
+            let out = output(&mut c.tls);
+            if out.is_empty() {
+                return true;
+            }
+            let (open, answer, reboot) = self.send(c.id, &out);
+            c.reboot |= reboot;
+            let mut rest = &answer[..];
+            while !rest.is_empty() {
+                c.tls.read_tls(&mut rest).unwrap();
+                if c.tls.process_new_packets().is_err() {
+                    return false;
+                }
+                let _ = c.tls.reader().read_to_end(&mut c.text);
+            }
+            if !open {
+                return false;
+            }
+        }
     }
 
     fn connect(&mut self, who: u8) -> Option<Client> {
         self.now += 1000; // stay below the handshake limit
         let id = self.server.connect(self.now)?;
-        let own = secret(who);
-        let router = secret(ROUTER).public().0;
-        let (caller, message) = NoiseCaller::start(&own, &router, &mut random(who)).unwrap();
-        let (step, reply) = self.send(id, &frame(&message));
-        assert_eq!(step.close, reply.is_empty());
-        let channel = caller.finish(reply.get(2..)?)?;
-        Some(Client { id, channel })
+        let mut c = Client {
+            id,
+            tls: client(who),
+            text: vec![],
+            reboot: false,
+        };
+        self.exchange(&mut c).then_some(c)
     }
 
-    /// The reply, as debug text.
-    fn ask(&mut self, client: &mut Client, request: Request) -> String {
-        let bytes = client.seal(request);
-        let (step, mut reply) = self.send(client.id, &bytes);
-        assert_eq!((step.used, step.close), (bytes.len(), false), "{request:?}");
-        let plain = client.channel.open(&mut reply[2..]).unwrap();
-        format!("{:?}", postcard::from_bytes::<Reply>(plain).unwrap())
+    /// Sends bytes and returns the answer as text.
+    fn say(&mut self, c: &mut Client, bytes: &[u8]) -> String {
+        c.tls.writer().write_all(bytes).unwrap();
+        self.exchange(c);
+        String::from_utf8(std::mem::take(&mut c.text)).unwrap()
     }
 
-    fn upload(&mut self, client: &mut Client, base: u32, document: &[u8]) {
-        let len = document.len() as u32;
-        assert_eq!(self.ask(client, Request::ConfigBegin { base, len }), "Done");
-        for part in document.chunks(MAX_DATA) {
-            assert_eq!(self.ask(client, Request::ConfigData(part)), "Done");
-        }
+    /// The status code and the body.
+    fn ask(&mut self, c: &mut Client, what: &str, body: &[u8]) -> (u16, String) {
+        let request = [
+            format!(
+                "{what} HTTP/1.1\r\n{HOST}Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .as_bytes(),
+            body,
+        ]
+        .concat();
+        let answer = self.say(c, &request);
+        let (head, body) = answer.split_once("\r\n\r\n").expect(what);
+        assert!(
+            head.contains(&format!("Content-Length: {}\r\n", body.len())),
+            "{head}"
+        );
+        (head[9..12].parse().unwrap(), body.trim_end().into())
     }
 
-    fn apply(&mut self, client: &mut Client, seconds: Option<u16>) -> String {
-        let generation = self.router.generation;
-        self.upload(client, generation, &document(generation + 1).0);
-        self.ask(client, Request::ConfigApply { seconds })
+    /// The same for a request that is refused. Returns why.
+    fn fails(&mut self, c: &mut Client, what: &str, body: &[u8]) -> (u16, String) {
+        let (code, text) = self.ask(c, what, body);
+        let problem: Problem = serde_json::from_str(&text).unwrap();
+        (code, problem.error)
+    }
+
+    fn apply(&mut self, c: &mut Client, query: &str) -> u16 {
+        let next = self.router.generation() + 1;
+        let (code, text) = self.ask(c, &format!("PUT /config{query}"), &document(next).0);
+        assert_eq!(code, 200, "{text}");
+        let applied: Applied = serde_json::from_str(&text).unwrap();
+        assert_eq!((applied.generation, applied.hash), (next, document(next).1));
+        applied.seconds
+    }
+
+    fn trial(&mut self, c: &mut Client) -> Option<TrialStatus> {
+        let (_, text) = self.ask(c, "GET /status", b"");
+        serde_json::from_str::<Status>(&text).unwrap().config.trial
     }
 }
 
-impl Client {
-    fn seal(&mut self, request: Request) -> Vec<u8> {
-        let mut out = [0; MAX_FRAME];
-        let len = postcard::to_slice(&request, &mut out).unwrap().len();
-        let len = self.channel.seal(&mut out, len).unwrap();
-        frame(&out[..len])
-    }
-}
-
-pub fn frame(message: &[u8]) -> Vec<u8> {
-    [&(message.len() as u16).to_le_bytes()[..], message].concat()
-}
-
-fn document(generation: u32) -> (Vec<u8>, [u8; 32]) {
-    let config = toml::from_str(EXAMPLE).unwrap();
-    let mut out = vec![0; config::MAX_DOCUMENT];
-    let len = Document::write(generation, &config, EXAMPLE, &mut out).unwrap();
-    out.truncate(len);
-    let hash = *out.last_chunk().unwrap();
-    (out, hash)
-}
-
-fn confirm(generation: u32) -> Request<'static> {
-    let hash = document(generation).1;
-    Request::ConfigConfirm { hash, force: false }
+fn confirm(generation: u32) -> String {
+    format!("POST /config/confirm?hash={}", document(generation).1)
 }
 
 #[test]
-fn roles_are_enforced_and_strangers_ignored() {
+fn roles_are_enforced_and_strangers_refused() {
     let mut b = Bench::new();
     assert!(b.connect(STRANGER).is_none());
     let mut reader = b.connect(READER).unwrap();
+    let (code, text) = b.ask(&mut reader, "GET /status", b"");
     assert!(
-        b.ask(&mut reader, Request::Status)
-            .starts_with("Status(Status { version: Version")
+        code == 200 && text.contains("\"version\": \"1.0.0\""),
+        "{text}"
     );
-    let logs = b.ask(&mut reader, Request::Logs { offset: 4 });
-    assert_eq!(logs, format!("Data {{ total: 8, bytes: {:?} }}", b"text"));
-    let header = &[0; 512];
-    for request in [
-        Request::ConfigBegin { base: 0, len: 1 },
-        Request::ConfigData(&[]),
-        Request::ConfigApply { seconds: None },
-        confirm(1),
-        Request::ConfigRevert,
-        Request::FlashBegin {
-            header,
-            allow_older: false,
-        },
-        Request::FlashData(&[]),
-        Request::FlashFinish,
-        Request::FlashConfirm,
-        Request::Reboot,
+    assert_eq!(
+        b.ask(&mut reader, "GET /logs", b""),
+        (200, "log text".into())
+    );
+    let (_, leases) = b.ask(&mut reader, "GET /leases", b"");
+    assert_eq!(
+        serde_json::from_str::<Vec<Lease>>(&leases).unwrap().len(),
+        2
+    );
+    let (_, keys) = b.ask(&mut reader, "GET /keys", b"");
+    assert!(!serde_json::from_str::<Keys>(&keys).unwrap().in_image);
+    for what in [
+        "PUT /config",
+        &confirm(1),
+        "POST /config/revert",
+        "PUT /image?older=1",
+        "POST /image/confirm",
+        "POST /reboot",
+        "PUT /psk/hub-2",
+        "DELETE /psk/hub-1",
+        "POST /psk/discard-damaged",
     ] {
-        assert_eq!(b.ask(&mut reader, request), "Refused(Denied)");
+        let mut reader = b.connect(READER).unwrap();
+        let body: &[u8] = if what.starts_with("PUT") {
+            &[7; 600]
+        } else {
+            b""
+        };
+        assert_eq!(
+            b.fails(&mut reader, what, body),
+            (403, "this key may only read".into())
+        );
+        assert!(!reader.reboot);
     }
+    assert!(b.router.flash.is_empty() && b.router.restored == 0);
+    assert_eq!(b.router.preshared.len(), 2);
+}
+
+#[test]
+fn preshared_keys_are_stored_under_a_name_that_the_config_may_use() {
+    let mut b = Bench::new();
+    let mut c = b.connect(ADMIN).unwrap();
+    let key = config::Key([7; 32]).to_string();
+    for (name, body) in [
+        ("hub_2", &key[..]),
+        ("", &key),
+        ("a/b", &key),
+        ("hub-2", "short"),
+        ("hub-2", &"x".repeat(44)),
+        ("hub-2", &format!("{key}xx")),
+        ("hub-2", &"x".repeat(5000)),
+    ] {
+        let (code, why) = b.fails(&mut c, &format!("PUT /psk/{name}"), body.as_bytes());
+        assert!(
+            code == 422 && why.contains("in base64"),
+            "{name}, {body}: {why}"
+        );
+        if !b.server.is_open(c.id) {
+            c = b.connect(ADMIN).unwrap();
+        }
+    }
+    let line = format!("{key}\n");
+    assert_eq!(b.ask(&mut c, "PUT /psk/hub-2", line.as_bytes()).0, 200);
+    assert_eq!(b.router.preshared[2].1, [7; 32]);
+    assert_eq!(b.ask(&mut c, "DELETE /psk/hub-1", b"").0, 200);
+    let (code, why) = b.fails(&mut c, "PUT /config", &document(2).0);
+    assert!(
+        code == 409 && why.contains("preshared key hub-1, which"),
+        "{why}"
+    );
+    assert_eq!((b.router.runs(), b.router.restored), (1, 0));
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.fails(&mut c, "POST /psk/discard-damaged", b"").0, 409);
+    assert_eq!(b.fails(&mut c, "POST /psk/hub-2", b"").0, 405);
+}
+
+#[test]
+fn the_config_is_text_with_its_generation() {
+    let mut b = Bench::new();
+    let mut c = b.connect(READER).unwrap();
+    let answer = b.say(
+        &mut c,
+        format!("GET /config HTTP/1.1\r\n{HOST}\r\n").as_bytes(),
+    );
+    let (head, body) = answer.split_once("\r\n\r\n").unwrap();
+    assert_eq!(body, example());
+    assert!(head.contains("Config-Generation: 1\r\n"), "{head}");
+    assert!(
+        head.contains(&format!("Config-Hash: {}", document(1).1)),
+        "{head}"
+    );
+    assert!(
+        head.contains("no-store") && head.contains("nosniff"),
+        "{head}"
+    );
 }
 
 #[test]
@@ -302,101 +270,121 @@ fn a_config_is_stored_only_after_a_confirm_on_a_new_connection() {
     let mut b = Bench::new();
     let mut idle = b.connect(ADMIN).unwrap();
     let mut old = b.connect(ADMIN).unwrap();
-    assert_eq!(b.ask(&mut old, confirm(1)), "Refused(NoTrial)");
-    assert_eq!(b.apply(&mut old, None), "Applied { seconds: 120 }");
-    assert_eq!((b.router.running, b.router.generation), (Some(1), 0));
-    for client in [&mut old, &mut idle] {
-        assert_eq!(b.ask(client, confirm(1)), "Refused(OldConnection)");
+    let refused = (409, "nothing is on trial".to_string());
+    assert_eq!(b.fails(&mut old, &confirm(2), b""), refused);
+    assert_eq!(b.apply(&mut old, ""), 120);
+    assert_eq!((b.router.runs(), b.router.generation()), (2, 1));
+    for c in [&mut old, &mut idle] {
+        let (code, why) = b.fails(c, &confirm(2), b"");
+        assert!(
+            code == 409 && why.contains("connection made after"),
+            "{why}"
+        );
     }
-    assert_eq!(
-        b.ask(&mut old, Request::ConfigBegin { base: 0, len: 9 }),
-        "Refused(Busy)"
-    );
+    assert!(b.fails(&mut old, "PUT /config", b"x").1.contains("busy"));
 
     b.server.disconnect(idle.id);
     let mut new = b.connect(ADMIN).unwrap();
-    assert!(
-        b.ask(&mut new, Request::Status)
-            .contains("trial: Some(TrialStatus")
-    );
-    assert_eq!(b.ask(&mut new, confirm(2)), "Refused(OtherConfig)");
-    assert!(b.router.stored.is_empty());
-    assert_eq!(b.ask(&mut new, confirm(1)), "Done");
-    assert_eq!(b.router.stored, document(1).0);
+    assert_eq!(b.trial(&mut new).unwrap().hash, document(2).1);
+    let (code, why) = b.fails(&mut new, &confirm(3), b"");
+    assert!(code == 409 && why.contains("different config"), "{why}");
+    assert_eq!(b.fails(&mut new, "POST /config/confirm", b"").0, 400);
+    assert_eq!(b.router.generation(), 1);
+    assert_eq!(b.ask(&mut new, &confirm(2), b""), (200, "{}".into()));
+    assert_eq!(b.router.stored, document(2).0);
+    assert!(b.router.remembered.is_empty());
     assert!(!b.poll(b.now + 50_000));
     assert_eq!(b.router.restored, 0);
 
-    let read = b.ask(&mut new, Request::ConfigRead { offset: 0 });
-    assert!(read.starts_with(&format!(
-        "Data {{ total: {}, bytes: [79, 77",
-        document(1).0.len()
-    )));
-    let late = Request::ConfigBegin { base: 0, len: 9 };
-    assert_eq!(b.ask(&mut new, late), "Refused(Outdated { generation: 1 })");
+    let (code, why) = b.fails(&mut new, "PUT /config", &document(2).0);
+    assert!(code == 409 && why.contains("generation 2"), "{why}");
 }
 
 #[test]
 fn without_a_confirm_the_old_config_returns() {
     let mut b = Bench::new();
     let mut c = b.connect(ADMIN).unwrap();
-    assert_eq!(b.apply(&mut c, Some(30)), "Applied { seconds: 30 }");
+    assert_eq!(b.apply(&mut c, "?seconds=30"), 30);
     let start = b.now;
     b.poll(start + 29_999);
     assert_eq!(b.router.restored, 0);
     b.poll(start + 30_000);
-    assert_eq!((b.router.restored, b.router.running), (1, Some(0)));
+    assert_eq!((b.router.restored, b.router.runs()), (1, 1));
     b.poll(start + 40_000);
     assert_eq!(b.router.restored, 1);
     let mut new = b.connect(ADMIN).unwrap();
-    assert_eq!(b.ask(&mut new, confirm(1)), "Refused(NoTrial)");
+    assert_eq!(b.fails(&mut new, &confirm(2), b"").0, 409);
     // The time can be neither tiny nor endless.
-    assert_eq!(b.apply(&mut new, Some(0)), "Applied { seconds: 10 }");
-    assert_eq!(b.ask(&mut new, Request::ConfigRevert), "Done");
-    assert_eq!(b.apply(&mut new, Some(9999)), "Applied { seconds: 600 }");
+    assert_eq!(b.apply(&mut new, "?seconds=0"), 10);
+    assert_eq!(b.ask(&mut new, "POST /config/revert", b"").0, 200);
+    assert_eq!(b.apply(&mut new, "?seconds=9999"), 600);
     assert_eq!(b.router.restored, 2);
+}
+
+#[test]
+fn a_trial_survives_a_failure_of_the_service_and_is_not_confirmed_by_it() {
+    let mut b = Bench::new();
+    let mut c = b.connect(ADMIN).unwrap();
+    b.apply(&mut c, "?seconds=30");
+    let start = b.now;
+    b.router.health.hub = false;
+    b.now += 5000;
+    b.crash();
+    assert_eq!((b.router.runs(), b.router.generation()), (2, 1));
+    let mut c = b.connect(ADMIN).unwrap();
+    let trial = b.trial(&mut c).unwrap();
+    assert_eq!((trial.hash, trial.seconds_left), (document(2).1, 24));
+    // It still knows what worked before.
+    assert!(trial.lost.hub);
+    assert_eq!(b.fails(&mut c, &confirm(2), b"").0, 412);
+    b.now += 5000;
+    b.crash();
+    b.poll(start + 29_999);
+    assert_eq!(b.router.runs(), 2);
+    b.poll(start + 30_000);
+    assert_eq!((b.router.runs(), b.router.generation()), (1, 1));
+
+    // Whoever gets in after the failure may confirm.
+    b.router.health.hub = true;
+    let mut c = b.connect(ADMIN).unwrap();
+    b.apply(&mut c, "?seconds=30");
+    b.crash();
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut c, &confirm(2), b"").0, 200);
+    assert_eq!(b.router.generation(), 2);
+
+    // Without what it remembered, nobody would end the trial.
+    let mut c = b.connect(ADMIN).unwrap();
+    b.apply(&mut c, "");
+    let kept = b.router.remembered.clone();
+    for remembered in [vec![], kept[..20].to_vec(), vec![0; 45]] {
+        b.router.running = document(3).0;
+        b.router.remembered = remembered;
+        b.crash();
+        assert_eq!(b.router.runs(), 2);
+    }
+    // What it remembers of a trial that is over does not matter.
+    b.router.remembered = kept;
+    b.crash();
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.trial(&mut c), None);
 }
 
 #[test]
 fn a_loss_of_health_blocks_the_confirm_unless_forced() {
     let mut b = Bench::new();
     let mut c = b.connect(ADMIN).unwrap();
-    b.apply(&mut c, None);
+    b.apply(&mut c, "");
     b.router.health = Health {
         wan: true,
         hub: false,
         site: true,
     };
     let mut new = b.connect(ADMIN).unwrap();
-    let lost = "Refused(Unhealthy(Health { wan: false, hub: true, site: false }))";
-    assert_eq!(b.ask(&mut new, confirm(1)), lost);
-    let hash = document(1).1;
-    assert_eq!(
-        b.ask(&mut new, Request::ConfigConfirm { hash, force: true }),
-        "Done"
-    );
-}
-
-#[test]
-fn a_config_cannot_run_without_its_preshared_key() {
-    let mut b = Bench::new();
-    let mut c = b.connect(ADMIN).unwrap();
-    let mut config: config::Config = toml::from_str(EXAMPLE).unwrap();
-    config.tunnel.as_mut().unwrap().hub.preshared_key = Some("hub-2".try_into().unwrap());
-    let mut document = vec![0; config::MAX_DOCUMENT];
-    let len = Document::write(1, &config, "", &mut document).unwrap();
-    b.upload(&mut c, 0, &document[..len]);
-    let apply = Request::ConfigApply { seconds: None };
-    assert_eq!(b.ask(&mut c, apply), "Refused(MissingKey(\"hub-2\"))");
-    assert_eq!((b.router.running, b.router.restored), (None, 0));
-
-    let (name, key) = ("hub-2", Secret(&[7; 32]));
-    let add = Request::Preshared(PresharedChange::Add { name, key });
-    assert!(!format!("{add:?}").contains('7'));
-    let mut reader = b.connect(READER).unwrap();
-    assert_eq!(b.ask(&mut reader, add), "Refused(Denied)");
-    assert_eq!(b.ask(&mut c, add), "Done");
-    b.upload(&mut c, 0, &document[..len]);
-    assert_eq!(b.ask(&mut c, apply), "Applied { seconds: 120 }");
+    let lost = "worked before the change but not now: hub".to_string();
+    assert_eq!(b.fails(&mut new, &confirm(2), b""), (412, lost));
+    let force = format!("{}&force=1", confirm(2));
+    assert_eq!(b.ask(&mut new, &force, b"").0, 200);
 }
 
 #[test]
@@ -404,207 +392,408 @@ fn failures_bring_the_old_config_back() {
     let mut b = Bench::new();
     let mut c = b.connect(ADMIN).unwrap();
     b.router.refuse_apply = true;
-    assert_eq!(b.apply(&mut c, None), "Refused(NotApplied)");
+    assert_eq!(b.fails(&mut c, "PUT /config", &document(2).0).0, 500);
     assert_eq!(b.router.restored, 1);
+    assert!(b.router.remembered.is_empty());
     b.router.refuse_apply = false;
     b.router.refuse_store = true;
-    assert_eq!(b.apply(&mut c, None), "Applied { seconds: 120 }");
+    let mut c = b.connect(ADMIN).unwrap();
+    b.apply(&mut c, "");
     let mut new = b.connect(ADMIN).unwrap();
-    assert_eq!(b.ask(&mut new, confirm(1)), "Refused(Storage)");
-    assert_eq!((b.router.restored, b.router.running), (2, Some(0)));
+    assert_eq!(b.fails(&mut new, &confirm(2), b"").0, 500);
+    assert_eq!((b.router.restored, b.router.runs()), (2, 1));
 }
 
 #[test]
 fn only_a_complete_valid_document_is_applied() {
     let mut b = Bench::new();
-    let mut c = b.connect(ADMIN).unwrap();
-    let apply = Request::ConfigApply { seconds: None };
-    assert_eq!(b.ask(&mut c, apply), "Refused(WrongLength)");
-    assert_eq!(
-        b.ask(&mut c, Request::ConfigData(b"x")),
-        "Refused(WrongLength)"
-    );
-    let huge = Request::ConfigBegin {
-        base: 0,
-        len: u32::MAX,
+    let mut refused = |what: &str, body: &[u8]| {
+        let mut c = b.connect(ADMIN).unwrap();
+        b.fails(&mut c, what, body)
     };
-    assert_eq!(b.ask(&mut c, huge), "Refused(WrongLength)");
-    assert_eq!(
-        b.ask(&mut c, Request::ConfigBegin { base: 0, len: 4 }),
-        "Done"
+    assert!(
+        refused("PUT /config", b"")
+            .1
+            .contains("not a valid config document")
     );
+    assert_eq!(refused("PUT /config", b"1234").0, 422);
     assert_eq!(
-        b.ask(&mut c, Request::ConfigData(b"12345")),
-        "Refused(WrongLength)"
+        refused("PUT /config", &vec![0; config::MAX_DOCUMENT + 1]).0,
+        413
     );
-    assert_eq!(b.ask(&mut c, Request::ConfigData(b"123")), "Done");
-    assert_eq!(b.ask(&mut c, apply), "Refused(WrongLength)");
-    assert_eq!(b.ask(&mut c, Request::ConfigData(b"4")), "Done");
-    assert_eq!(
-        b.ask(&mut c, apply),
-        "Refused(Invalid(\"not a valid config document\"))"
+    let (code, why) = refused("PUT /config", &document(5).0);
+    assert!(code == 409 && why.contains("generation 1"), "{why}");
+    assert_eq!(refused("PUT /config?seconds=x", &document(2).0).0, 400);
+    assert_eq!(refused("PUT /config?second=9", &document(2).0).0, 400);
+    assert_eq!(b.router.runs(), 1);
+
+    // It may arrive in any pieces, but all of it has to.
+    let bytes = document(2).0;
+    let head = format!(
+        "PUT /config HTTP/1.1\r\n{HOST}Content-Length: {}\r\n\r\n",
+        bytes.len()
     );
-    b.upload(&mut c, 0, &document(5).0);
-    assert_eq!(b.ask(&mut c, apply), "Refused(Outdated { generation: 0 })");
-    assert_eq!(b.router.running, None);
+    let mut c = b.connect(ADMIN).unwrap();
+    for part in [head.as_bytes(), &bytes[..bytes.len() - 1]]
+        .concat()
+        .chunks(77)
+    {
+        assert_eq!(b.say(&mut c, part), "");
+    }
+    assert_eq!(b.router.runs(), 1);
+    assert!(
+        b.say(&mut c, &bytes[bytes.len() - 1..])
+            .starts_with("HTTP/1.1 200 OK")
+    );
+    assert_eq!(b.router.runs(), 2);
 }
 
 #[test]
 fn an_upload_belongs_to_one_connection() {
     let mut b = Bench::new();
     let mut first = b.connect(ADMIN).unwrap();
+    let begin = format!("PUT /config HTTP/1.1\r\n{HOST}Content-Length: 9\r\n\r\nabc");
+    assert_eq!(b.say(&mut first, begin.as_bytes()), "");
     let mut second = b.connect(ADMIN).unwrap();
-    let begin = Request::ConfigBegin { base: 0, len: 4 };
-    assert_eq!(b.ask(&mut first, begin), "Done");
-    assert_eq!(b.ask(&mut second, begin), "Refused(Busy)");
-    assert_eq!(
-        b.ask(&mut second, Request::ConfigData(b"abcd")),
-        "Refused(WrongLength)"
+    assert!(
+        b.fails(&mut second, "PUT /image", &[7; 600])
+            .1
+            .contains("busy")
     );
+    assert!(!b.server.is_open(second.id)); // the rest of the body would follow
     b.server.disconnect(first.id);
-    assert_eq!(b.ask(&mut second, begin), "Done");
+    let mut second = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut second, "PUT /image", &[7; 600]).0, 200);
 }
 
 #[test]
-fn an_image_is_sent_in_order() {
+fn an_image_is_checked_in_order() {
     let mut b = Bench::new();
     let mut c = b.connect(ADMIN).unwrap();
-    let header = &[0; 512];
-    assert_eq!(
-        b.ask(&mut c, Request::FlashData(b"x")),
-        "Refused(WrongLength)"
-    );
-    assert_eq!(b.ask(&mut c, Request::FlashFinish), "Refused(WrongLength)");
-    let short = Request::FlashBegin {
-        header: &[0; 5],
-        allow_older: true,
-    };
-    assert_eq!(b.ask(&mut c, short), "Refused(Malformed)");
-    let begin = Request::FlashBegin {
-        header,
-        allow_older: true,
-    };
-    assert_eq!(b.ask(&mut c, begin), "Done");
-    assert_eq!(
-        b.ask(&mut c, Request::FlashData(b"bad")),
-        "Refused(Image(WrongPayload))"
-    );
-    assert_eq!(b.ask(&mut c, Request::FlashFinish), "Refused(WrongLength)");
-    b.ask(&mut c, begin);
-    assert_eq!(b.ask(&mut c, Request::FlashData(&[1; MAX_DATA])), "Done");
-    assert_eq!(b.ask(&mut c, Request::FlashFinish), "Done");
-    assert_eq!(b.ask(&mut c, Request::FlashConfirm), "Refused(NoTrial)");
-    assert_eq!(
-        b.router.flash,
-        ["begin true", "begin true", "data 4096", "finish"]
-    );
+    assert_eq!(b.fails(&mut c, "PUT /image", &[7; 512]).0, 413);
+    let bad = [&[7; 512][..], b"bad", &[0; 9000]].concat();
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.fails(&mut c, "PUT /image?older=1", &bad).0, 422);
+    assert!(!b.server.is_open(c.id));
+    let mut c = b.connect(ADMIN).unwrap();
+    let image = [&[7; 512][..], &[1; 40_000]].concat();
+    assert_eq!(b.ask(&mut c, "PUT /image", &image).0, 200);
+    let sent = b
+        .router
+        .flash
+        .iter()
+        .filter_map(|f| f.strip_prefix("data "));
+    let sent: usize = sent.map(|n| n.parse::<usize>().unwrap()).sum();
+    assert_eq!(sent, 40_000);
+    b.router.flash.retain(|f| !f.starts_with("data"));
+    assert_eq!(b.router.flash, ["begin true", "begin false", "finish"]);
+    assert_eq!(b.fails(&mut c, "POST /image/confirm", b"").0, 409);
+    assert_eq!(b.ask(&mut c, "POST /reboot", b"").0, 200);
+    assert!(c.reboot);
+}
 
-    let bytes = c.seal(Request::Reboot);
-    assert!(b.send(c.id, &bytes).0.reboot);
+#[test]
+fn a_client_that_waits_is_told_to_go_on_or_why_not() {
+    let mut b = Bench::new();
+    let head =
+        format!("PUT /image HTTP/1.1\r\n{HOST}Content-Length: 600\r\nExpect: 100-continue\r\n\r\n");
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(
+        b.say(&mut c, head.as_bytes()),
+        "HTTP/1.1 100 Continue\r\n\r\n"
+    );
+    let mut other = b.connect(ADMIN).unwrap();
+    let busy = b.say(&mut other, head.as_bytes());
+    assert!(
+        busy.starts_with("HTTP/1.1 409 ") && busy.contains("Connection: close"),
+        "{busy}"
+    );
+    assert!(b.say(&mut c, &[7; 600]).starts_with("HTTP/1.1 200 OK"));
 }
 
 #[test]
 fn a_new_system_restarts_unless_confirmed_and_refuses_changes() {
     let mut b = Bench::start(true);
     let mut c = b.connect(ADMIN).unwrap();
-    let begin = Request::ConfigBegin { base: 0, len: 4 };
-    assert_eq!(b.ask(&mut c, begin), "Refused(SystemOnTrial)");
     assert!(
-        b.ask(&mut c, Request::Status)
-            .contains("system_on_trial: true")
+        b.fails(&mut c, "PUT /config", b"1234")
+            .1
+            .contains("system is on trial")
+    );
+    let mut c = b.connect(ADMIN).unwrap();
+    assert!(
+        b.ask(&mut c, "GET /status", b"")
+            .1
+            .contains("\"system_on_trial\": true")
     );
     assert!(!b.poll(599_999));
     assert!(b.poll(600_000));
 
     let mut b = Bench::start(true);
     let mut c = b.connect(ADMIN).unwrap();
-    assert_eq!(b.ask(&mut c, Request::FlashConfirm), "Done");
+    assert_eq!(b.ask(&mut c, "POST /image/confirm", b"").0, 200);
     assert!(!b.poll(700_000));
 }
 
+/// Whatever a web page can make a browser send that has the certificate.
 #[test]
-fn frames_may_arrive_in_any_pieces() {
+fn browsers_and_unknown_hosts_are_refused() {
     let mut b = Bench::new();
-    let mut c = b.connect(ADMIN).unwrap();
-    let mut two = c.seal(Request::Logs { offset: 0 });
-    let first = two.len();
-    two.extend(c.seal(Request::Logs { offset: 8 }));
-    let (step, _) = b.send(c.id, &two);
-    assert_eq!(step.used, first); // one reply at a time
-    for (i, byte) in two[first..].iter().enumerate() {
-        let (step, reply) = b.send(c.id, &[*byte]);
-        assert_eq!((step.used, step.close), (1, false));
-        assert_eq!(reply.is_empty(), first + i + 1 < two.len());
+    for (header, code) in [
+        ("Origin: https://evil.example", 403),
+        ("Referer: https://10.1.0.1:4747/", 403),
+        ("cookie: a=b", 403),
+        ("Sec-Fetch-Site: none", 403),
+        ("SEC-CH-UA: x", 403),
+        ("Host: 10.1.0.1", 400),
+        ("Transfer-Encoding: chunked", 501),
+        ("Accept: */*", 200),
+    ] {
+        let mut c = b.connect(ADMIN).unwrap();
+        let request = format!("GET /status HTTP/1.1\r\n{HOST}{header}\r\n\r\n");
+        let answer = b.say(&mut c, request.as_bytes());
+        assert_eq!(answer[9..12], code.to_string(), "{header}");
     }
+    let mut c = b.connect(ADMIN).unwrap();
+    for (host, code) in [
+        ("10.1.0.1", 200),
+        ("10.99.0.2:4747", 200),
+        ("Router", 200),
+        ("router.a.home.arpa:443", 200),
+        ("evil.example", 421),
+        ("10.1.0.10", 421),
+        ("router:x", 421),
+        ("router.", 421),
+        ("[::1]:4747", 421),
+    ] {
+        let request = format!("GET /status HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        let answer = b.say(&mut c, request.as_bytes());
+        assert_eq!(answer[9..12], code.to_string(), "{host}");
+    }
+    let options = b.say(
+        &mut c,
+        format!("OPTIONS /status HTTP/1.1\r\n{HOST}\r\n").as_bytes(),
+    );
+    assert!(options.starts_with("HTTP/1.1 405"), "{options}");
 }
 
 #[test]
-fn a_replayed_or_changed_frame_ends_the_session() {
+fn a_removed_key_loses_its_connection() {
     let mut b = Bench::new();
-    let mut c = b.connect(ADMIN).unwrap();
-    let bytes = c.seal(Request::Status);
-    assert!(!b.send(c.id, &bytes).0.close);
-    let (step, reply) = b.send(c.id, &bytes);
-    assert!(step.close && reply.is_empty() && !b.server.is_open(c.id));
-
-    for at in 0..bytes.len() {
-        let mut c = b.connect(ADMIN).unwrap();
-        let mut bytes = c.seal(Request::Status);
-        bytes[at] ^= 1;
-        let (step, reply) = b.send(c.id, &bytes);
-        assert!(reply.is_empty() && (step.close || at < 2), "byte {at}");
-        b.server.disconnect(c.id);
-    }
+    let mut c = b.connect(READER).unwrap();
+    assert_eq!(b.ask(&mut c, "GET /logs", b"").0, 200);
+    let text = example();
+    let start = text.rfind("[[admin.key]]").unwrap();
+    let end = text.find("# Nothing else with a private").unwrap();
+    let text = [&text[..start], &text[end..]].concat();
+    let config = toml::from_str(&text).unwrap();
+    let mut out = vec![0; config::MAX_DOCUMENT];
+    let len = Document::write(2, &config, &text, &mut out).unwrap();
+    let mut admin = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut admin, "PUT /config", &out[..len]).0, 200);
+    let request = format!("GET /logs HTTP/1.1\r\n{HOST}\r\n");
+    assert_eq!(b.say(&mut c, request.as_bytes()), "");
+    assert!(!b.server.is_open(c.id));
+    assert!(b.connect(READER).is_none());
 }
 
 #[test]
 fn unproven_connections_make_room_and_time_out() {
     let mut b = Bench::new();
     let mut good = b.connect(ADMIN).unwrap();
-    b.ask(&mut good, Request::Status);
-    // A recorded handshake is answered, but proves nothing.
-    let own = secret(ADMIN);
-    let to = secret(ROUTER).public().0;
-    let (_, message) = NoiseCaller::start(&own, &to, &mut random(4)).unwrap();
-    assert_eq!(message.len(), MESSAGE1);
+    // The beginning of a handshake is answered, but proves nothing.
+    let hello = output(&mut client(ADMIN));
     for _ in 0..20 {
         b.now += 1000;
         let id = b.server.connect(b.now).unwrap();
-        assert_eq!(b.send(id, &frame(&message)).1.len(), 2 + MESSAGE2);
+        assert!(b.send(id, &hello).1.len() > 1000);
     }
-    b.ask(&mut good, Request::Status);
+    b.ask(&mut good, "GET /logs", b"");
     b.poll(b.now + 5_000);
-    let mut others = [ADMIN, READER].map(|who| b.connect(who).unwrap());
-    others
-        .iter_mut()
-        .for_each(|c| drop(b.ask(c, Request::Status)));
+    let _others = [ADMIN, READER].map(|who| b.connect(who).unwrap());
     // All three are in real use. Whoever may only read makes room.
-    let mut third = b.connect(ADMIN).unwrap();
-    b.ask(&mut third, Request::Status);
+    b.connect(ADMIN).unwrap();
     assert!(b.connect(ADMIN).is_none());
     b.poll(b.now + 60_000);
     assert!(!b.server.is_open(good.id));
 }
 
 #[test]
-fn garbage_never_panics() {
+fn large_answers_share_their_memory() {
     let mut b = Bench::new();
-    let mut fill = random(3);
-    for len in (0..600).chain([MAX_FRAME - 1, MAX_FRAME, 9000]) {
-        b.now += 1000;
-        let mut bytes = vec![0; len];
-        fill(&mut bytes);
-        let id = b.server.connect(b.now).unwrap();
-        assert!(b.send(id, &bytes).1.is_empty());
-        // The same inside an authenticated session.
-        let mut c = b.connect(ADMIN).unwrap();
-        bytes.truncate(MAX_MESSAGE);
-        let size = bytes.len();
-        bytes.extend([0; OVERHEAD]);
-        let sealed = c.channel.seal(&mut bytes, size).unwrap();
-        let (step, _) = b.send(c.id, &frame(&bytes[..sealed]));
-        assert!(!step.close, "length {len}");
-        b.server.disconnect(c.id);
-        b.server.disconnect(id);
+    b.router.leases = 1024;
+    let mut c = b.connect(READER).unwrap();
+    let (code, text) = b.ask(&mut c, "GET /leases", b"");
+    let all: Vec<Lease> = serde_json::from_str(&text).unwrap();
+    assert!(code == 200 && all.len() == 1024, "{code}, {}", all.len());
+
+    // One who takes nothing keeps others from having as much, but not the administrator.
+    let mut slow = b.connect(ADMIN).unwrap();
+    let request = format!("GET /leases HTTP/1.1\r\n{HOST}\r\n");
+    slow.tls.writer().write_all(request.as_bytes()).unwrap();
+    let mut out = [0; MAX_OUT];
+    b.server.step(
+        slow.id,
+        b.now,
+        &output(&mut slow.tls),
+        &mut b.router,
+        &mut out,
+    );
+    assert!(b.server.has_output(slow.id));
+    assert_eq!(b.fails(&mut c, "GET /leases", b"").0, 503);
+    assert_eq!(b.ask(&mut c, "GET /status", b"").0, 200);
+    b.server.disconnect(c.id);
+    let mut admin = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut admin, "GET /leases", b"").0, 200);
+}
+
+fn read(text: &str) -> Result<Head<'_>, Refusal> {
+    assert_eq!(head_len(text.as_bytes()), Some(text.len()));
+    parse(text.as_bytes())
+}
+
+#[test]
+fn heads_are_read_strictly() {
+    let good = "PUT /config?seconds=9 HTTP/1.1\r\nhost:  router \r\nUser-Agent: curl/8 (x; y)\r\n\
+                Content-Length: 007\r\nEXPECT: 100-Continue\r\nconnection: Close\r\nEmpty:\r\n\r\n";
+    let head = read(good).unwrap();
+    assert_eq!(
+        (head.method, head.path, head.query),
+        (Method::Put, "/config", "seconds=9")
+    );
+    assert_eq!((head.host, head.length), ("router", Some(7)));
+    assert!(head.waits && head.close);
+    assert_eq!(route(&head), Ok(Request::Apply { seconds: Some(9) }));
+    let with = |line: &str| format!("GET / HTTP/1.1\r\nHost: a\r\n{line}\r\n\r\n");
+    read(&with("a: b")).unwrap();
+    for bad in [
+        "Content-Length: 1\r\nContent-Length: 1",
+        "Content-Length: +1",
+        "Content-Length: 1, 1",
+        "Content-Length: -1",
+        "Content-Length: 9999999999",
+        "Content-Length: 1 1",
+        "Content-Length:",
+        "Content-Length : 1",
+        "Host: b",
+        "a: b\r\n folded",
+        " a: b",
+        ": b",
+        "no colon",
+        "a: \tb",
+        "a: b\rc: d",
+        "a: b\nc: d",
+        "a: \u{e9}",
+        "a: \0",
+        "Expect: something",
+        "Content-Encoding: gzip",
+        &["a: b"; 32].join("\r\n"),
+    ] {
+        assert!(read(&with(bad)).is_err(), "{bad:?}");
     }
+    for bad in [
+        "GET / HTTP/1.0\r\nHost: a\r\n\r\n",
+        "GET / HTTP/1.1 \r\nHost: a\r\n\r\n",
+        "GET  / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET http://a/ HTTP/1.1\r\nHost: a\r\n\r\n",
+        "get / HTTP/1.1\r\nHost: a\r\n\r\n",
+        " GET / HTTP/1.1\r\nHost: a\r\n\r\n",
+        "GET / HTTP/1.1\r\n\r\n",
+        "GET / HTTP/1.1\r\nHost:\r\n\r\n",
+        "\r\n\r\n",
+    ] {
+        assert!(parse(bad.as_bytes()).is_err(), "{bad:?}");
+    }
+    let routes = |target: &str| {
+        let text = format!("POST {target} HTTP/1.1\r\nHost: a\r\n\r\n");
+        route(&read(&text).unwrap())
+    };
+    assert_eq!(routes("/reboot"), Ok(Request::Reboot));
+    for (target, refusal) in [
+        ("/reboot/", Refusal::NotFound),
+        ("//reboot", Refusal::NotFound),
+        ("/Reboot", Refusal::NotFound),
+        ("/%72eboot", Refusal::NotFound),
+        ("/reboot?x=1", Refusal::Malformed),
+        ("/reboot?x", Refusal::Malformed),
+        ("/status", Refusal::WrongMethod),
+        ("/config/confirm?hash=12", Refusal::NoHash),
+    ] {
+        assert_eq!(routes(target), Err(refusal), "{target}");
+    }
+}
+
+/// Changed requests are refused or mean the same, and never do harm.
+#[test]
+fn hostile_heads_never_panic() {
+    let hash = document(2).1;
+    let seeds = [
+        format!(
+            "PUT /config?seconds=9 HTTP/1.1\r\n{HOST}Content-Length: 9\r\nExpect: 100-continue\r\n\r\n"
+        ),
+        format!(
+            "POST /config/confirm?hash={hash}&force=1 HTTP/1.1\r\n{HOST}Connection: close\r\n\r\n"
+        ),
+        format!("GET /status HTTP/1.1\r\n{HOST}Accept: */*\r\nOrigin: null\r\n\r\n"),
+    ];
+    let interesting = b"\r\n :?&=/%\0\xff,;0A-";
+    let mut good = 0;
+    for round in 0..200_000 {
+        let mut n = [0; 8];
+        random(&mut n);
+        let mut bytes = seeds[round % seeds.len()].clone().into_bytes();
+        let [a, b] = [n[0], n[1]].map(usize::from);
+        let at = (a << 8 | b) % bytes.len();
+        match n[2] % 5 {
+            0 => bytes[at] = n[3],
+            1 => bytes[at] = interesting[usize::from(n[3]) % interesting.len()],
+            2 => drop(bytes.remove(at)),
+            3 => bytes.insert(at, interesting[usize::from(n[3]) % interesting.len()]),
+            _ => {
+                let end = (at + usize::from(n[4] % 40)).min(bytes.len());
+                let part = bytes[at..end].to_vec();
+                let to = usize::from(n[5]) % bytes.len();
+                bytes.splice(to..to, part);
+            }
+        }
+        if let Some(len) = head_len(&bytes)
+            && let Ok(head) = parse(&bytes[..len])
+        {
+            assert!(!head.host.is_empty() && !head.host.contains(['\r', '\n']));
+            good += u32::from(route(&head).is_ok());
+        }
+    }
+    println!("{good} of 200000 still made sense");
+}
+
+/// The same for a whole server, in connections that are proven.
+#[test]
+fn hostile_requests_never_panic() {
+    let mut b = Bench::new();
+    for round in 0..1500u32 {
+        let mut n = [0; 8];
+        random(&mut n);
+        let body = [&[7; 512][..], &[1; 300]].concat();
+        let mut bytes = [
+            format!("PUT /image HTTP/1.1\r\n{HOST}Content-Length: 812\r\n\r\n").as_bytes(),
+            &body,
+        ]
+        .concat();
+        let at = usize::from(n[0]) % 90;
+        bytes[at] = n[1];
+        let len = usize::from(n[2]) * 4;
+        bytes.truncate(if round % 2 == 0 { bytes.len() } else { len });
+        let mut c = b.connect(ADMIN).unwrap();
+        for part in bytes.chunks(1 + usize::from(n[3]) * 2) {
+            c.tls.writer().write_all(part).unwrap();
+            if !b.exchange(&mut c) {
+                break;
+            }
+        }
+        b.server.disconnect(c.id);
+    }
+    assert_eq!(b.router.restored, 0);
+    // Records that make sense, with anything inside.
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.fails(&mut c, "GET /nothing", b"").0, 404);
 }

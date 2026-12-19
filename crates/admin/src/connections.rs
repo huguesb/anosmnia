@@ -1,9 +1,14 @@
 use tcp::{Id, Io, Rank, Stack};
+use tls::{PrivateKey, Provider};
 
-use crate::MAX_FRAME;
-use crate::limits::{Limits, Origin};
-use crate::secure::Listener;
-use crate::server::{Router, Server};
+use crate::limits::{DIRECTIONS, Limits, Origin};
+use crate::server::{MAX_OUT, Server};
+use crate::work::Router;
+
+/// Buffers for each connection: what arrives while we are busy, so that an image does
+/// not take long, and two of our records.
+const RX: usize = 8192;
+const TX: usize = 2 * MAX_OUT;
 
 /// Why the router must restart.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -14,34 +19,62 @@ pub enum Restart {
     Requested,
 }
 
-/// The protocol over TCP, for up to `N` connections. It is large.
+/// The admin interface over TCP, for up to `N` connections. It is large.
 ///
 /// Whoever can reach the port can open connections, so one is worth something only
 /// after its client has proven who it is. See [`Stack::ranked`] for which one makes
 /// room when there are too many.
-pub struct Connections<L: Listener, const N: usize> {
-    tcp: Stack<N, MAX_FRAME, MAX_FRAME>,
-    server: Server<L, N>,
+///
+/// The handshake with a stranger takes milliseconds. So each [`Connections::poll`]
+/// works for one of them at most, and for all known clients before that. The
+/// directions take turns.
+pub struct Connections<const N: usize> {
+    tcp: Stack<N, RX, TX>,
+    server: Server<N>,
     limits: Limits,
-    /// The number that the server gave to the connection in each place.
-    clients: [Option<(Id, u32)>; N],
+    clients: [Option<Client>; N],
+    /// Counts the turns of strangers, and who had the last one.
+    turns: u64,
+    served: [u64; DIRECTIONS],
+    /// A stranger still waits for his turn.
+    waiting: bool,
 }
 
-impl<L: Listener, const N: usize> Connections<L, N> {
+/// What we know about the connection in one place.
+#[derive(Clone, Copy)]
+struct Client {
+    connection: Id,
+    /// The server's number for it.
+    number: u32,
+    /// The stranger's last turn, or how many there had been when he came.
+    turn: u64,
+}
+
+impl<const N: usize> Connections<N> {
     /// See [`Server::new`].
-    pub fn new(now_ms: u64, listener: L, system_on_trial: bool) -> Self {
+    pub fn new(
+        now_ms: u64,
+        provider: Provider,
+        key: PrivateKey,
+        system_on_trial: bool,
+        router: &mut impl Router,
+    ) -> Self {
         Self {
             tcp: Stack::ranked(),
-            server: Server::new(now_ms, listener, system_on_trial),
+            server: Server::new(now_ms, provider, key, system_on_trial, router),
             limits: Limits::new(),
             clients: [None; N],
+            turns: 0,
+            served: [0; DIRECTIONS],
+            waiting: false,
         }
     }
 
     /// When `poll` has something to do, if nothing arrives.
     pub fn next_poll(&self) -> Option<u64> {
         let server = self.server.next_poll();
-        server.into_iter().chain(self.tcp.deadline()).min()
+        let next = server.into_iter().chain(self.tcp.deadline());
+        next.chain(self.waiting.then_some(0)).min()
     }
 
     /// Takes a packet. New connections are accepted if it comes from a direction
@@ -77,67 +110,118 @@ impl<L: Listener, const N: usize> Connections<L, N> {
         // a place for a new one, and only the stack decides who makes room.
         for (place, slot) in self.clients.iter_mut().enumerate() {
             let now = self.tcp.at(place);
-            if let Some((_, client)) = slot.take_if(|(id, _)| Some(*id) != now) {
-                self.server.disconnect(client);
+            if let Some(gone) = slot.take_if(|c| Some(c.connection) != now) {
+                self.server.disconnect(gone.number);
             }
         }
-        (0..N).fold(None, |restart, place| {
-            self.serve(place, now_ms, router, io).or(restart)
+        let mut restart = false;
+        for place in 0..N {
+            if let Some(client) = self.client_at(place, now_ms, io)
+                && self.server.rank(client.number) > Some(Rank::New)
+            {
+                while self.step(client, now_ms, router, io, &mut restart) {}
+            }
+        }
+        if let Some((place, client)) = self.next_stranger() {
+            self.turns = self.turns.saturating_add(1);
+            if let Some(slot) = self.clients.get_mut(place).and_then(Option::as_mut) {
+                slot.turn = self.turns;
+            }
+            if let Some(direction) = self.direction(client).and_then(|d| self.served.get_mut(d)) {
+                *direction = self.turns;
+            }
+            self.step(client, now_ms, router, io, &mut restart);
+        }
+        for client in self.clients.iter().flatten().copied() {
+            let id = client.connection;
+            let finished = self.tcp.is_finished(id)
+                && self.tcp.received(id).is_empty()
+                && !self.server.has_output(client.number);
+            if finished || !self.server.is_open(client.number) {
+                self.server.disconnect(client.number);
+                // A stranger must not keep the place while we wait for him to agree.
+                if self.tcp.rank(id) >= Some(Rank::Useful) {
+                    self.tcp.close(id, now_ms, io);
+                } else {
+                    self.tcp.abort(id, io);
+                }
+            }
+        }
+        self.waiting = self.next_stranger().is_some();
+        restart.then_some(Restart::Requested)
+    }
+
+    /// The client in a place. Introduces him to the server if he is new.
+    fn client_at(&mut self, place: usize, now_ms: u64, io: &mut impl Io) -> Option<Client> {
+        let id = self.tcp.at(place).filter(|id| !self.tcp.is_closing(*id))?;
+        let slot = self.clients.get_mut(place)?;
+        if slot.is_none() {
+            let Some(number) = self.server.connect(now_ms) else {
+                self.tcp.abort(id, io);
+                return None;
+            };
+            *slot = Some(Client {
+                connection: id,
+                number,
+                turn: self.turns,
+            });
+        }
+        *slot
+    }
+
+    fn direction(&self, client: Client) -> Option<usize> {
+        self.tcp.tag(client.connection).map(usize::from)
+    }
+
+    /// Whose turn it is: of those from the direction that has waited for the longest
+    /// time, the one who has.
+    fn next_stranger(&self) -> Option<(usize, Client)> {
+        let clients = self.clients.iter().enumerate();
+        let clients = clients.filter_map(|(place, c)| Some((place, (*c)?)));
+        let ready = clients.filter(|(_, c)| {
+            let known = self.server.rank(c.number) != Some(Rank::New);
+            !known && !self.tcp.is_closing(c.connection) && self.has_work(*c)
+        });
+        ready.min_by_key(|(_, c)| {
+            let direction = self.direction(*c).and_then(|d| self.served.get(d));
+            (direction.copied(), c.turn)
         })
     }
 
-    fn serve(
+    /// Whether there is something to do for a client now.
+    fn has_work(&self, client: Client) -> bool {
+        let id = client.connection;
+        // An answer has to fit before anything is handled.
+        self.tcp.room(id) >= MAX_OUT
+            && (self.server.has_output(client.number) || !self.tcp.received(id).is_empty())
+    }
+
+    /// Does one step for a client. Returns whether there may be another one.
+    fn step(
         &mut self,
-        place: usize,
+        client: Client,
         now_ms: u64,
         router: &mut impl Router,
         io: &mut impl Io,
-    ) -> Option<Restart> {
-        let id = self.tcp.at(place).filter(|id| !self.tcp.is_closing(*id))?;
-        let slot = self.clients.get_mut(place)?;
-        let client = match slot {
-            Some((_, client)) => *client,
-            None => {
-                let Some(client) = self.server.connect(now_ms) else {
-                    self.tcp.abort(id, io);
-                    return None;
-                };
-                *slot = Some((id, client));
-                client
-            }
-        };
-        let mut restart = None;
-        // The answer to a request has to fit before it is handled.
-        while self.tcp.room(id) >= MAX_FRAME && self.server.is_open(client) {
-            let input = self.tcp.received(id);
-            if input.is_empty() {
-                break;
-            }
-            let mut out = [0; MAX_FRAME];
-            let step = self.server.receive(client, now_ms, input, router, &mut out);
-            self.tcp.consume(id, step.used, io);
-            self.tcp
-                .send(id, now_ms, out.get(..step.reply).unwrap_or_default(), io);
-            if let Some(rank) = self.server.rank(client) {
-                self.tcp.set_rank(id, rank);
-            }
-            if step.reboot {
-                restart = Some(Restart::Requested);
-            }
-            if step.used == 0 {
-                break;
-            }
+        restart: &mut bool,
+    ) -> bool {
+        let id = client.connection;
+        if !self.server.is_open(client.number) || !self.has_work(client) {
+            return false;
         }
-        let finished = self.tcp.is_finished(id) && self.tcp.received(id).is_empty();
-        if finished || !self.server.is_open(client) {
-            self.server.disconnect(client);
-            // A stranger must not keep the place while we wait for him to agree.
-            if self.tcp.rank(id) >= Some(Rank::Useful) {
-                self.tcp.close(id, now_ms, io);
-            } else {
-                self.tcp.abort(id, io);
-            }
+        let mut out = [0; MAX_OUT];
+        let input = self.tcp.received(id);
+        let step = self
+            .server
+            .step(client.number, now_ms, input, router, &mut out);
+        // The rank decides how a connection ends, so it comes first.
+        if let Some(rank) = self.server.rank(client.number) {
+            self.tcp.set_rank(id, rank);
         }
-        restart
+        self.tcp.consume(id, step.used, io);
+        self.tcp
+            .send(id, now_ms, out.get(..step.reply).unwrap_or_default(), io);
+        *restart |= step.reboot;
+        step.used > 0 || step.reply > 0
     }
 }

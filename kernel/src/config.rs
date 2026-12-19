@@ -19,6 +19,12 @@ use storage::Area;
 /// The document in the image, for a router that has none stored. May be empty.
 pub static IN_IMAGE: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"));
 
+/// The admin service allows no more.
+const LONGEST_TRIAL_SECS: u32 = 600;
+/// More than it waits for the disk, so that we never interrupt it when it confirms a
+/// config in the last moment.
+const GRACE_SECS: u32 = 15;
+
 type Documents = [[u8; MAX_DOCUMENT]; 4];
 
 #[unsafe(link_section = ".noinit")]
@@ -38,6 +44,8 @@ pub struct Store {
     lengths: [usize; 3],
     running: usize,
     stored: usize,
+    /// When to give up a document that is only running, in microseconds.
+    until: u64,
     /// Which document that copy was made from, and its length.
     older: Option<(usize, usize)>,
     /// Whether the disk may contain something else than `stored`.
@@ -61,6 +69,7 @@ impl Store {
             lengths: [0; 3],
             running: 0,
             stored: 0,
+            until: 0,
             older: None,
             replacing: false,
             changed: false,
@@ -141,6 +150,11 @@ impl Store {
         self.running != self.stored
     }
 
+    /// Whether the time for the document on trial is over.
+    pub fn is_overdue(&self, now: u64) -> bool {
+        self.is_on_trial() && now >= self.until
+    }
+
     /// Whether another document runs since the last call.
     pub fn take_changed(&mut self) -> bool {
         core::mem::take(&mut self.changed)
@@ -163,19 +177,24 @@ impl Store {
         Ok(())
     }
 
-    /// Run the staged document. If that fails, the old one keeps running.
-    pub fn run(&mut self, len: usize, net: &mut Host) -> Result<(), Error> {
+    /// Run the staged document for so many seconds. The admin service ends that, and we
+    /// do so a little later if it does not. If this fails, the old one keeps running.
+    pub fn run(&mut self, len: usize, secs: u32, now: u64, net: &mut Host) -> Result<(), Error> {
         let spare = self.spare();
-        if len > MAX_DOCUMENT {
+        if len > MAX_DOCUMENT || secs > LONGEST_TRIAL_SECS {
             return Err(Error::Refused);
         }
         self.lengths[spare] = len;
+        self.until = now + u64::from(secs + GRACE_SECS) * 1_000_000;
         self.switch(spare, net)
     }
 
     /// Store the document that is running. It stays on trial until this returns
     /// `Ok`, and then it would survive losing power.
     pub fn keep(&mut self, keeper: &mut Keeper) -> Result<(), Error> {
+        if !self.is_on_trial() {
+            return Err(Error::Refused);
+        }
         self.replacing = true;
         // This one first; see above.
         keeper.keep_config(Area::OlderConfig, self.in_previous_schema(self.running)?)?;

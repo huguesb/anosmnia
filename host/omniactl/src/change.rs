@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use admin::{Health, MAX_DATA, Refusal, Request, Status};
+use admin::{HashText, Health, Refusal, Status};
 use config::{Config, Document, MAX_DOCUMENT};
 use image::{Header, Trust, Version};
 use store::BLOCK;
@@ -25,7 +25,7 @@ impl std::error::Error for Final {}
 
 fn is_final(error: &crate::Error) -> bool {
     match error.downcast_ref::<Refused>() {
-        Some(Refused(refusal)) => !matches!(refusal, Refusal::Unhealthy(_)),
+        Some(refused) => refused.is_final(),
         None => error.is::<Final>(),
     }
 }
@@ -44,6 +44,14 @@ pub fn read_config(path: &std::path::Path) -> Result<(Config, String)> {
     Ok((config, text))
 }
 
+/// The document that the router takes.
+pub fn pack(generation: u32, config: &Config, text: &str) -> Result<Vec<u8>> {
+    let mut document = vec![0; MAX_DOCUMENT];
+    let len = Document::write(generation, config, text, &mut document)?;
+    document.truncate(len);
+    Ok(document)
+}
+
 /// Applies a config, then confirms it over new connections to `target.address`
 /// or, if the change moves the router, to `new_address`.
 pub fn apply(
@@ -55,15 +63,12 @@ pub fn apply(
 ) -> Result<()> {
     let mut client = Client::connect(target)?;
     let base = client.status()?.config.generation;
-    let mut document = vec![0; MAX_DOCUMENT];
-    let len = Document::write(base + 1, config, text, &mut document)?;
-    let document = &document[..len];
-    let hash = *document.last_chunk().ok_or("empty document")?;
-    client.send_config(base, document)?;
+    let document = pack(base + 1, config, text)?;
+    let hash = HashText(*document.last_chunk().ok_or("empty document")?);
 
     let started = Stopwatch::start();
-    let limit = match client.apply(seconds) {
-        Ok(limit) => limit,
+    let limit = match client.apply(&document, seconds) {
+        Ok(applied) => Duration::from_secs(applied.seconds.into()),
         Err(e) if e.is::<Refused>() => return Err(e),
         Err(_) => {
             // The change may have cut this very connection.
@@ -83,7 +88,7 @@ pub fn apply(
 
     let mut last = String::from("never reached");
     while started.elapsed() < limit {
-        match confirm(target, base, &hash, allow_loss) {
+        match confirm(target, base, hash, allow_loss) {
             Ok(None) => {
                 println!("confirmed: generation {} is stored", base + 1);
                 return Ok(());
@@ -102,12 +107,7 @@ pub fn apply(
 }
 
 /// One attempt. `Ok(Some(_))` says what is still missing.
-fn confirm(
-    target: &Target,
-    base: u32,
-    hash: &config::Hash,
-    allow_loss: bool,
-) -> Result<Option<String>> {
+fn confirm(target: &Target, base: u32, hash: HashText, allow_loss: bool) -> Result<Option<String>> {
     let mut client = Client::connect(target)?;
     let status = client.status()?;
     let Some(trial) = status.config.trial else {
@@ -121,27 +121,19 @@ fn confirm(
     if trial.lost != Health::default() && !allow_loss {
         return Ok(Some(Refusal::Unhealthy(trial.lost).to_string()));
     }
-    let (hash, force) = (*hash, allow_loss);
-    client.done(&Request::ConfigConfirm { hash, force })?;
+    client.confirm(hash, allow_loss)?;
     Ok(None)
 }
 
 /// Installs an image, restarts the router, and confirms the new system once it
 /// is as healthy as the old one was.
 pub fn flash(target: &Target, image: &[u8], allow_older: bool, limit: Duration) -> Result<()> {
-    let (header, payload) = image.split_first_chunk::<BLOCK>().ok_or("not an image")?;
     let mut client = Client::connect(target)?;
     let before = client.status()?;
-    client.done(&Request::FlashBegin {
-        header,
-        allow_older,
-    })?;
-    for part in payload.chunks(MAX_DATA) {
-        client.done(&Request::FlashData(part))?;
-    }
-    client.done(&Request::FlashFinish)?;
+    let older = if allow_older { "?older=1" } else { "" };
+    client.ask("PUT", &format!("/image{older}"), image)?;
     println!("written and checked; restarting");
-    let _ = client.done(&Request::Reboot); // the answer may get lost
+    let _ = client.post("/reboot"); // the answer may get lost
     drop(client);
 
     let started = Stopwatch::start();
@@ -178,7 +170,7 @@ fn confirm_system(target: &Target, before: &Status, since: Stopwatch) -> Result<
         return Ok(Some(Refusal::Unhealthy(lost).to_string()));
     }
     if status.system_on_trial {
-        client.done(&Request::FlashConfirm)?;
+        client.post("/image/confirm")?;
     }
     let slot = status.slot.ok_or("not started from a slot")?;
     println!(
@@ -207,7 +199,7 @@ pub fn check(image: &[u8], platform: &str, key: config::Key) -> Result<Header> {
         keys: [key.0; 2],
     };
     let (header, payload) = image.split_first_chunk::<BLOCK>().ok_or("not an image")?;
-    let header = Header::check(header, &trust).map_err(|e| Refused(Refusal::Image(e)))?;
+    let header = Header::check(header, &trust).map_err(|e| Refusal::Image(e).to_string())?;
     if !header.matches(payload) {
         return Err("the payload is damaged".into());
     }

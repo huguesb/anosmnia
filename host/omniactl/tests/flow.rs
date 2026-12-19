@@ -30,12 +30,21 @@ fn good(arguments: &[&str]) -> String {
     text.trim().to_string()
 }
 
+/// Makes an SSH key without a passphrase. Returns its public line.
+fn ssh_key(kind: &str, path: &str) -> String {
+    let command = ["-q", "-N", "", "-C", "me@laptop", "-t", kind, "-f", path];
+    let done = Command::new("ssh-keygen").args(command).status().unwrap();
+    assert!(done.success());
+    let line = std::fs::read_to_string(format!("{path}.pub")).unwrap();
+    line.trim().into()
+}
+
 impl Bench {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = |name: &str| dir.path().join(name).to_str().unwrap().to_string();
-        let admin = good(&["keygen", "admin", &path("admin")]);
-        let signing = good(&["keygen", "signing", &path("signing")]);
+        let admin = ssh_key("ed25519", &path("admin"));
+        let signing = good(&["keygen", &path("signing")]);
         assert_eq!(good(&["pubkey", &path("signing")]), signing);
 
         let toml = config_text(&admin);
@@ -54,10 +63,10 @@ impl Bench {
         let image = std::fs::read(bench_dir.image("good", "1.0.0")).unwrap();
         let secret = [77; 32];
         let router = Simulator::start(secret, trust, &document[..len], &image);
-        let router_key = noise::SecretKey::from_bytes(secret).public().0;
+        let router_key = tls::PrivateKey::ed25519(&secret).pin();
         let environment = vec![
             ("OMNIA_ROUTER", router.address.to_string()),
-            ("OMNIA_ROUTER_KEY", config::Key(router_key).to_string()),
+            ("OMNIA_ROUTER_KEY", router_key.to_string()),
             ("OMNIA_KEY", path("admin")),
             ("OMNIACTL_TEST_RATE", RATE.to_string()),
         ];
@@ -138,7 +147,7 @@ impl Files {
 
 /// The example with our own key as its admin.
 fn config_text(admin: &str) -> String {
-    let old = config::Key([3; 32]).to_string();
+    let old = config::SshKey::Ed25519([3; 32]).to_string() + " me@laptop";
     assert!(EXAMPLE.contains(&old));
     EXAMPLE.replace(&old, admin)
 }
@@ -158,6 +167,11 @@ fn a_config_is_applied_confirmed_and_read_back() {
         "{text}"
     );
     assert_eq!(b.good(&["logs"]).lines().count(), 700);
+    let leases = b.good(&["leases"]);
+    assert!(
+        leases.contains("10.1.0.77       02:00:00:00:00:07   1000 s printer"),
+        "{leases}"
+    );
 }
 
 #[test]
@@ -249,10 +263,10 @@ fn mistakes_are_found_before_anything_is_sent() {
     let text = b.good(&["config", "check", &missing]);
     assert!(text.contains("warning: private.wan is missing"), "{text}");
 
-    let path = b.dir.path().join("admin");
+    let path = b.dir.path().join("signing");
     let mode = std::os::unix::fs::PermissionsExt::mode(&path.metadata().unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
-    b.fails(&["keygen", "admin", path.to_str().unwrap()], "exists");
+    b.fails(&["keygen", path.to_str().unwrap()], "exists");
 }
 
 #[test]
@@ -304,19 +318,18 @@ fn files_that_cannot_be_right_are_not_read() {
 }
 
 #[test]
-fn strangers_get_no_answer_and_readers_cannot_write() {
+fn strangers_get_nothing_and_readers_cannot_write() {
     let b = Bench::new();
     let key = b.dir.path().join("second").to_str().unwrap().to_string();
-    let public = good(&["keygen", "admin", &key]);
-    b.fails(&["--key", &key, "status"], "no answer");
-    let wrong = config::Key([5; 32]).to_string();
-    b.fails(&["--router-key", &wrong, "status"], "no answer");
+    let public = ssh_key("ecdsa", &key);
+    b.fails(&["--key", &key, "status"], "does not know your key");
+    let wrong = tls::PrivateKey::ed25519(&[5; 32]).pin().to_string();
+    let unexpected = "does not have the expected key";
+    b.fails(&["--router-key", &wrong, "status"], unexpected);
     let tunnel = config::Key([7; 32]).to_string();
     assert!(b.good(&["keys"]).contains(&tunnel));
 
-    let reader = format!(
-        "[[admin.key]]\nname = \"reader\"\nrole = \"read\"\nkey = \"{public}\"\n\n[[admin.key]]"
-    );
+    let reader = format!("[[admin.key]]\nrole = \"read\"\nssh = \"{public}\"\n\n[[admin.key]]");
     let new = b.config("[[admin.key]]", &reader);
     b.good(&["config", "apply", &new]);
     b.good(&["--key", &key, "status"]);
@@ -403,4 +416,65 @@ fn only_images_with_a_good_signature_are_accepted() {
     b.fails(&["flash", &path], "damaged");
     b.router.power_cut();
     b.status_has("1.0.0 in slot A\n");
+}
+
+/// With the real curl, if it can do this.
+#[test]
+fn curl_works_with_a_copy_of_the_key() {
+    let b = Bench::new();
+    let path = |name: &str| b.dir.path().join(name).to_str().unwrap().to_string();
+    let folder = path("curl");
+    let text = b.good(&["curl-key", &folder]);
+    assert!(text.contains("second copy of your SSH key"), "{text}");
+    for file in ["", "/omnia.key", "/omnia.crt"] {
+        let about = std::fs::metadata(folder.clone() + file).unwrap();
+        let mode = std::os::unix::fs::PermissionsExt::mode(&about.permissions());
+        assert_eq!(mode & 0o077, 0, "{file}");
+    }
+    b.fails(&["curl-key", &folder], "exists");
+    let open = path("open");
+    std::fs::create_dir(&open).unwrap();
+    let permissions = std::os::unix::fs::PermissionsExt::from_mode(0o777);
+    std::fs::set_permissions(&open, permissions).unwrap();
+    b.fails(&["curl-key", &open], "others can write");
+    assert_eq!(std::fs::read_dir(&open).unwrap().count(), 0);
+    if text.contains("will not work here") {
+        return;
+    }
+
+    let command = text.lines().find(|l| l.starts_with("curl ")).unwrap();
+    let (command, url) = command.rsplit_once(' ').unwrap();
+    let url = url.strip_suffix("/status").unwrap();
+    let curl = |more: &str| {
+        let command = format!("{command} -sS -H 'Host: router' {more}");
+        let output = Command::new("sh").args(["-c", &command]).output().unwrap();
+        String::from_utf8([output.stdout, output.stderr].concat()).unwrap()
+    };
+    let status = curl(&format!("{url}/status"));
+    assert!(status.contains("\"generation\": 1"), "{status}");
+    // The document that is made for it is the one that the router takes.
+    let new = b.config("lease_secs = 43200", "lease_secs = 3600");
+    let packed = path("packed");
+    let pack = format!(
+        "{} config pack --generation 2 {new} > {packed}",
+        env!("CARGO_BIN_EXE_omniactl")
+    );
+    assert!(
+        Command::new("sh")
+            .args(["-c", &pack])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let answer = curl(&format!("-T {packed} {url}/config"));
+    let hash = answer.split("\"hash\": \"").nth(1).expect(&answer);
+    let confirm = format!("{url}/config/confirm?hash={}", &hash[..64]);
+    assert_eq!(curl(&format!("-X POST '{confirm}'")), "{}\n");
+    b.status_has("generation 2\n");
+
+    let certificate = b.good(&["certificate"]);
+    assert!(
+        certificate.starts_with("-----BEGIN CERTIFICATE-----\nMII"),
+        "{certificate}"
+    );
 }

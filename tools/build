@@ -12,7 +12,7 @@
 # Such an image is secret, so RELEASE=1 refuses the keys:
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
-#   ADMIN_KEY=FILE      the same for the admin protocol
+#   ADMIN_KEY=FILE      32 random bytes in base64, the secret of the admin interface
 # NEXT_SCHEMA=1 pretends that there is a newer config schema, to test the way back from one.
 # BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
@@ -41,7 +41,7 @@ case "$p" in
     export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ;;
   omnia) [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;
 esac
-packages=(admind dhcpc dhcpd dnsd tunnel) # add the packages of real services here
+packages=(dhcpc dhcpd dnsd tunnel admind) # add the packages of real services here
 case "${2:-}" in
   "") ;;
   selftest)
@@ -73,15 +73,25 @@ if [ -n "${CONFIG:-}" ]; then
 fi
 for f in config.bin tunnel.key admin.key; do put $f; done
 export CARGO_TARGET_DIR="$dir"
-# One cargo run for all: it builds them at the same time.
-cargo build --release "${packages[@]/#/-p}" --target "$target"
+# One cargo run for all: it builds them at the same time. Only the admin service has a
+# heap, and cargo would give the crates that it shares with the others the features that
+# need one. So it has its own run, with one folder for all variants: it is the same in all.
+others=("${packages[@]}"); admind=
+if [ "${packages[-1]}" = admind ]; then
+  unset 'others[-1]'
+  CARGO_TARGET_DIR=target/admind CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
+    cargo build --release -p admind --target "$target" & admind=$!
+fi
+cargo build --release "${others[@]/#/-p}" --target "$target"
+[ -z "$admind" ] || wait "$admind"
 for package in "${packages[@]}"; do
   # A package has one program (src/main.rs) or several (src/bin/NAME.rs).
   for source in "services/$package"/src/{main,bin/*}.rs; do
     [ -f "$source" ] || continue
     bin=$(basename "$source" .rs)
     [ "$bin" != main ] || bin=$package
-    "$objcopy" -O binary "$dir/$target/release/$bin" "$new/$bin.bin"
+    from=$dir; [ "$bin" != admind ] || from=target/admind
+    "$objcopy" -O binary "$from/$target/release/$bin" "$new/$bin.bin"
     put "$bin.bin"
   done
 done

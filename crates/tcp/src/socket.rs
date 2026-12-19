@@ -264,6 +264,7 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
             self.rank = Rank::New;
             self.linger_ms = Some(now.saturating_add(LINGER_MS));
             self.transmit(now, io);
+            self.consume(self.rx_len, io);
         }
     }
 
@@ -520,9 +521,16 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
         let Some(new) = new.filter(|_| !self.peer_closed) else {
             return needs_answer;
         };
-        let count = new.len().min(RX.saturating_sub(self.rx_len));
+        let mut count = new.len().min(RX.saturating_sub(self.rx_len));
         let rx_end = self.rx_len.saturating_add(count);
-        if let (Some(to), Some(from)) = (self.rx.get_mut(self.rx_len..rx_end), new.get(..count)) {
+        if self.closed {
+            // Nobody reads it any more. But a peer that cannot send may not look at
+            // our last words either.
+            count = new.len();
+            self.expected = self.expected.wrapping_add(size(count));
+        } else if let (Some(to), Some(from)) =
+            (self.rx.get_mut(self.rx_len..rx_end), new.get(..count))
+        {
             to.copy_from_slice(from);
             self.rx_len = rx_end;
             self.expected = self.expected.wrapping_add(size(count));

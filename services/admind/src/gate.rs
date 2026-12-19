@@ -1,13 +1,12 @@
-//! What the admin protocol may ask of the router.
+//! What the admin interface may ask of the router.
 
 use abi::{ConfigChange, Error, Network, PresharedAnswer, ServiceState, UpdateAnswer, UpdateStep};
 use admin::{
-    ConfigStatus, Disk, Failed, Health, Keys, Link, Preshared, PresharedChange, PresharedRefusal,
-    Refusal, Router, Service, Status, TunnelStatus, WanLease,
+    Access, ConfigStatus, Disk, Failed, Health, Keys, Link, Preshared, PresharedChange,
+    PresharedRefusal, Refusal, Router, SAVED, Service, Status, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
-use config::{AdminKey, Document, Key, MAX_POOL, Name, Net, Role};
-use core::fmt::Write;
+use config::{Document, Key, MAX_POOL, Mac, Name, Net};
 use core::net::Ipv4Addr;
 use heapless::Vec;
 use image::{Reject, Slot, Version};
@@ -24,12 +23,9 @@ const STORE_LIMIT_MS: u64 = 10_000;
 /// Reading back the largest image takes some 15 seconds.
 const CHECK_LIMIT_MS: u64 = 50_000;
 
-/// Part of something longer: its total length, and how much was copied.
-type Part = Option<(u32, usize)>;
-
 pub struct Gate {
     /// Who may do what, from the config that is running.
-    keys: Vec<AdminKey, 8>,
+    access: Access,
     pub from_site: bool,
     /// The preshared keys that the tunnels need, by peer.
     preshared: [Option<Name>; 2],
@@ -37,9 +33,8 @@ pub struct Gate {
     generation: u32,
     /// Room for a document.
     document: &'static mut [u8],
-    /// The log as it was when a client began to read it.
+    /// Room for the log.
     log: &'static mut [u8],
-    log_len: usize,
     leases: [Option<Entry>; MAX_POOL],
 }
 
@@ -53,44 +48,21 @@ struct Entry {
     name_len: usize,
 }
 
-/// Formats text but keeps only the part that is asked for.
-struct Window<'a> {
-    skip: usize,
-    out: &'a mut [u8],
-    len: usize,
-    total: usize,
-}
-
-impl Write for Window<'_> {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.total += s.len();
-        let skipped = self.skip.min(s.len());
-        self.skip -= skipped;
-        for b in s.bytes().skip(skipped) {
-            if let Some(place) = self.out.get_mut(self.len) {
-                *place = b;
-                self.len += 1;
-            }
-        }
-        Ok(())
-    }
-}
-
 impl Gate {
     /// `None` if there is no config.
     pub fn new(document: &'static mut [u8], log: &'static mut [u8]) -> Option<Self> {
         let mut gate = Self {
-            keys: Vec::new(),
+            access: Access::default(),
             from_site: false,
             preshared: [None, None],
             generation: 0,
             document,
             log,
-            log_len: 0,
             leases: [None; MAX_POOL],
         };
-        // The kernel goes back to the stored config when this service fails.
-        gate.generation = gate.load()?;
+        // We may have failed while a new one was on trial.
+        let on_trial = abi::system().config_on_trial;
+        gate.generation = gate.load()? - u32::from(on_trial);
         Some(gate)
     }
 
@@ -98,7 +70,7 @@ impl Gate {
     fn load(&mut self) -> Option<u32> {
         let len = abi::config(self.document)?;
         let document = Document::parse(&self.document[..len]).ok()?;
-        self.keys.clone_from(&document.config.admin.key);
+        self.access = Access::new(&document.config);
         self.from_site = document.config.admin.from_site;
         let tunnel = document.config.tunnel.as_ref();
         self.preshared = tunnel.map_or([None, None], |t| t.preshared_keys().map(|n| n.cloned()));
@@ -159,13 +131,6 @@ fn is_alive(peer: u8) -> bool {
         let ages = [r.last_receive, r.session_age];
         ages.into_iter().flatten().any(|age| age < ALIVE_MS)
     })
-}
-
-fn copy(from: &[u8], offset: u32, out: &mut [u8]) -> Part {
-    let rest = from.get(offset as usize..)?;
-    let count = rest.len().min(out.len());
-    out[..count].copy_from_slice(&rest[..count]);
-    Some((from.len() as u32, count))
 }
 
 /// Ask the kernel until it has a result. The other clients wait too.
@@ -294,61 +259,48 @@ impl Router for Gate {
         }
     }
 
-    fn logs(&mut self, offset: u32, out: &mut [u8]) -> Part {
-        if offset == 0 {
-            self.log_len = abi::read_log(self.log).len();
-        }
-        copy(&self.log[..self.log_len], offset, out)
+    fn logs(&mut self) -> &[u8] {
+        abi::read_log(self.log)
     }
 
-    fn leases(&mut self, offset: u32, out: &mut [u8]) -> Part {
-        let mut window = Window {
-            skip: offset as usize,
-            out,
-            len: 0,
-            total: 0,
-        };
+    fn leases(&mut self, each: &mut dyn FnMut(&admin::Lease)) {
         let now = (abi::now_ms() / 1000) as u32;
         for e in self.leases.iter().flatten().filter(|e| e.expiry_secs > now) {
-            let [a, b, c, d, f, g] = e.hwaddr;
-            let name = text(&e.name[..e.name_len]);
-            let left = e.expiry_secs - now;
-            let _ = writeln!(
-                window,
-                "{:15} {a:02x}:{b:02x}:{c:02x}:{d:02x}:{f:02x}:{g:02x} {left:6} s {name}",
-                e.address,
-            );
+            each(&admin::Lease {
+                address: e.address,
+                mac: Mac(e.hwaddr),
+                seconds_left: e.expiry_secs - now,
+                name: text(&e.name[..e.name_len]).try_into().unwrap_or_default(),
+            });
         }
-        Some((window.total as u32, window.len))
     }
 
-    fn role(&mut self, key: &[u8; 32]) -> Option<Role> {
-        let known = self.keys.iter().find(|k| k.key.0 == *key);
-        known.map(|k| k.role)
+    fn access(&mut self) -> Access {
+        self.access.clone()
     }
 
     fn generation(&mut self) -> u32 {
         self.generation
     }
 
-    fn config(&mut self, offset: u32, out: &mut [u8]) -> Part {
-        let len = abi::config(self.document)?;
-        copy(&self.document[..len], offset, out)
+    fn running(&mut self) -> &[u8] {
+        let len = abi::config(self.document).unwrap_or(0);
+        &self.document[..len]
     }
 
-    fn apply(&mut self, _document: &Document<'_>, bytes: &[u8]) -> Result<(), Failed> {
+    fn apply(&mut self, _: &Document<'_>, bytes: &[u8], seconds: u16) -> Result<(), Failed> {
         abi::stage_config(0, bytes).map_err(|_| Failed)?;
-        abi::change_config(ConfigChange::Run, bytes.len()).map_err(|_| Failed)?;
+        abi::run_config(bytes.len(), seconds).map_err(|_| Failed)?;
         self.load().ok_or(Failed)?;
         Ok(())
     }
 
-    fn store(&mut self, _document: &[u8]) -> Result<(), Refusal> {
+    fn store(&mut self) -> Result<(), Refusal> {
         if matches!(abi::system().disk, abi::Disk::Missing | abi::Disk::ReadOnly) {
             return Err(Refusal::CannotStore);
         }
         let kept = wait_for(STORE_LIMIT_MS, || {
-            let result = abi::change_config(ConfigChange::Keep, 0);
+            let result = abi::change_config(ConfigChange::Keep);
             (result != Err(Error::Pending)).then_some(result)
         });
         kept.and_then(Result::ok).ok_or(Refusal::Storage)?;
@@ -357,9 +309,18 @@ impl Router for Gate {
         Ok(())
     }
 
+    fn remember(&mut self, trial: &[u8]) {
+        abi::save(trial);
+    }
+
+    fn remembered(&mut self) -> Option<Vec<u8, SAVED>> {
+        let on_trial = abi::system().config_on_trial;
+        on_trial.then(|| Vec::from_slice(abi::saved(&mut [0; SAVED])).unwrap_or_default())
+    }
+
     fn restore(&mut self) {
         // The kernel sees to it that this works, if need be with a restart.
-        let _ = abi::change_config(ConfigChange::Restore, 0);
+        let _ = abi::change_config(ConfigChange::Restore);
         let _ = self.load();
     }
 
@@ -377,18 +338,11 @@ impl Router for Gate {
 
     fn change_preshared(&mut self, change: PresharedChange<'_>) -> Result<(), Refusal> {
         let (step, name, key) = match change {
-            PresharedChange::Add { name, key } => (abi::PresharedChange::Add, name, key.0),
-            PresharedChange::Remove { name } => (abi::PresharedChange::Remove, name, &[0; 32][..]),
-            PresharedChange::DiscardDamaged => {
-                (abi::PresharedChange::DiscardDamaged, "", &[0; 32][..])
-            }
+            PresharedChange::Add { name, key } => (abi::PresharedChange::Add, name, key),
+            PresharedChange::Remove { name } => (abi::PresharedChange::Remove, name, &[0; 32]),
+            PresharedChange::DiscardDamaged => (abi::PresharedChange::DiscardDamaged, "", &[0; 32]),
         };
-        let bad = Refusal::Preshared(PresharedRefusal::BadName);
-        let known = name.len() <= abi::PRESHARED_NAME && config::is_label(name);
-        if !known && step != abi::PresharedChange::DiscardDamaged {
-            return Err(bad);
-        }
-        let mut answer = abi::change_preshared(step, name, key.try_into().map_err(|_| bad)?);
+        let mut answer = abi::change_preshared(step, name, key);
         if answer == PresharedAnswer::Wait {
             let finished = wait_for(STORE_LIMIT_MS, || {
                 let answer = abi::change_preshared(abi::PresharedChange::Finish, "", &[0; 32]);

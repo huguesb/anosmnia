@@ -1,0 +1,453 @@
+//! What the requests do.
+
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use abi::admin::SAVED;
+use config::{Document, Key, MAX_DOCUMENT, Name};
+use heapless::String;
+use store::{BLOCK, Block};
+use zeroize::Zeroize;
+
+use crate::access::Access;
+use crate::http::{Answer, Request};
+use crate::message::{
+    Applied, HashText, Health, Lease, Preshared, PresharedChange, PresharedRefusal, Refusal, Status,
+};
+use crate::trial::Trial;
+
+/// A new system resets itself after this long without being confirmed.
+const SYSTEM_TRIAL_MS: u64 = 600_000;
+/// Limits for the time a config runs without being confirmed, in seconds.
+const TRIAL_SECONDS: core::ops::RangeInclusive<u16> = 10..=600;
+/// Room for one lease as JSON.
+const LEASE_MAX: usize = 176;
+
+/// The rest of the router reports why in its log.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Failed;
+
+/// What the admin interface needs from the rest of the router.
+pub trait Router {
+    /// Who may do what in the running config.
+    fn access(&mut self) -> Access;
+    /// `Status::config` and `system_on_trial` are filled in by the server.
+    fn status(&mut self) -> Status;
+    fn health(&mut self) -> Health;
+    /// Recent entries of the log.
+    fn logs(&mut self) -> &[u8];
+    /// Calls this for each lease of the LAN.
+    fn leases(&mut self, each: &mut dyn FnMut(&Lease));
+
+    /// The generation of the stored config; 0 if there is none.
+    fn generation(&mut self) -> u32;
+    /// The config document that is running.
+    fn running(&mut self) -> &[u8];
+    /// Runs a config without storing it, and goes back by itself some time after this
+    /// many seconds if neither `store` nor `restore` is called, even if we have failed.
+    /// `bytes` is the whole document. After an error, `restore` follows.
+    fn apply(&mut self, document: &Document<'_>, bytes: &[u8], seconds: u16) -> Result<(), Failed>;
+    /// Stores the document that is running now.
+    fn store(&mut self) -> Result<(), Refusal>;
+    /// Runs the config that is stored.
+    fn restore(&mut self);
+    /// Keeps these bytes in case we fail.
+    fn remember(&mut self, trial: &[u8]);
+    /// Returns them if the config that is running is on trial.
+    fn remembered(&mut self) -> Option<heapless::Vec<u8, SAVED>>;
+
+    /// Which preshared keys are stored.
+    fn preshared(&mut self) -> Preshared;
+    /// Afterwards it is stored for good.
+    fn change_preshared(&mut self, change: PresharedChange<'_>) -> Result<(), Refusal>;
+
+    /// These follow `image::BootState` and `image::Update`.
+    fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal>;
+    fn flash_data(&mut self, data: &[u8]) -> Result<(), Refusal>;
+    fn flash_finish(&mut self) -> Result<(), Refusal>;
+    fn flash_confirm(&mut self) -> Result<(), Refusal>;
+}
+
+/// Who asks, and when.
+#[derive(Clone, Copy)]
+pub struct Context {
+    pub now_ms: u64,
+    /// Number of the connection, and of the newest one.
+    pub client: u32,
+    pub newest: u32,
+    /// Memory left for the answer.
+    pub room: usize,
+}
+
+pub struct Work {
+    upload: Option<(u32, Upload)>,
+    /// The document being sent, or the first block of an image.
+    buffer: [u8; MAX_DOCUMENT],
+    trial: Option<Trial>,
+    /// When the running system gives up waiting to be confirmed.
+    system_deadline_ms: Option<u64>,
+    /// Another config runs since somebody last looked.
+    pub changed: bool,
+}
+
+/// A body on its way. It ends with the client's connection.
+enum Upload {
+    Config {
+        seconds: Option<u16>,
+        len: usize,
+        received: usize,
+    },
+    Image {
+        allow_older: bool,
+        /// How much of the first block is there. It says what the rest is.
+        filled: usize,
+        left: usize,
+    },
+    Preshared {
+        name: Name,
+        len: usize,
+        received: usize,
+    },
+}
+
+/// A preshared key in base64, and the end of its line.
+const PRESHARED_TEXT: core::ops::RangeInclusive<usize> = 44..=46;
+
+impl Work {
+    pub fn new(now_ms: u64, system_on_trial: bool) -> Self {
+        Self {
+            upload: None,
+            buffer: [0; MAX_DOCUMENT],
+            trial: None,
+            system_deadline_ms: system_on_trial.then_some(now_ms.saturating_add(SYSTEM_TRIAL_MS)),
+            changed: false,
+        }
+    }
+
+    /// Goes on with a trial that began before we failed.
+    pub fn resume(&mut self, router: &mut impl Router) {
+        if let Some(remembered) = router.remembered() {
+            let running = router.running().last_chunk();
+            self.trial = running.and_then(|hash| Trial::resume(&remembered, hash));
+            if self.trial.is_none() {
+                // Nobody knows until when it may run.
+                self.restore(router);
+            }
+        }
+    }
+
+    pub fn disconnect(&mut self, client: u32) {
+        self.upload.take_if(|(sender, _)| *sender == client);
+    }
+
+    /// When `poll` has something to do next.
+    pub fn next_poll(&self) -> Option<u64> {
+        let trial = self.trial.as_ref().map(Trial::deadline_ms);
+        trial.into_iter().chain(self.system_deadline_ms).min()
+    }
+
+    /// Ends what has run out of time. Returns true if the router must restart.
+    pub fn poll(&mut self, now_ms: u64, router: &mut impl Router) -> bool {
+        if self.trial.as_ref().is_some_and(|t| t.expired(now_ms)) {
+            self.restore(router);
+        }
+        self.system_deadline_ms.is_some_and(|at| now_ms >= at)
+    }
+
+    fn restore(&mut self, router: &mut impl Router) {
+        self.trial = None;
+        router.restore();
+        router.remember(&[]);
+        self.changed = true;
+    }
+
+    /// Answers a request without a body.
+    pub fn handle(
+        &mut self,
+        context: Context,
+        request: &Request,
+        router: &mut impl Router,
+    ) -> Result<Answer, Refusal> {
+        match request {
+            Request::Status => {
+                let mut status = router.status();
+                status.system_on_trial = self.system_deadline_ms.is_some();
+                status.config.generation = router.generation();
+                let trial = self.trial.as_ref();
+                status.config.trial = trial.map(|t| t.status(context.now_ms, &status.health));
+                return Ok(Answer::json(200, &status));
+            }
+            Request::Keys => return Ok(Answer::json(200, &router.status().keys)),
+            Request::Leases => return leases(context.room, router),
+            Request::Logs => {
+                let log = router.logs();
+                fits(log.len(), context.room)?;
+                return Ok(Answer::text(log.to_vec()));
+            }
+            Request::Config => {
+                let document = router.running();
+                fits(document.len(), context.room)?;
+                let document = Document::parse(document).map_err(|_| Refusal::NotFound)?;
+                let mut answer = Answer::text(document.text.as_bytes().to_vec());
+                answer.config = Some((document.generation, document.hash));
+                return Ok(answer);
+            }
+            Request::Confirm { hash, force } => {
+                let trial = self.trial.as_ref().ok_or(Refusal::NoTrial)?;
+                let Context { now_ms, client, .. } = context;
+                trial.confirm(now_ms, client, hash, &router.health(), *force)?;
+                if let Err(refusal) = router.store() {
+                    // Run whatever can be read back, so that a restart changes
+                    // nothing.
+                    self.restore(router);
+                    return Err(refusal);
+                }
+                self.trial = None;
+                router.remember(&[]);
+            }
+            Request::Revert => {
+                self.trial.as_ref().ok_or(Refusal::NoTrial)?;
+                self.restore(router);
+            }
+            Request::ConfirmSystem => {
+                self.system_deadline_ms.ok_or(Refusal::NoTrial)?;
+                router.flash_confirm()?;
+                self.system_deadline_ms = None;
+            }
+            Request::Reboot => {}
+            Request::RemovePreshared(name) => {
+                router.change_preshared(PresharedChange::Remove { name })?;
+            }
+            Request::DiscardPreshared => {
+                router.change_preshared(PresharedChange::DiscardDamaged)?
+            }
+            Request::Apply { .. } | Request::Install { .. } | Request::AddPreshared(_) => {
+                return Err(Refusal::Malformed);
+            }
+        }
+        Ok(Answer::json(200, &Done {}))
+    }
+
+    /// Whether a client may send this body, which is `len` bytes long. One client
+    /// cannot interrupt another.
+    pub fn begin(&mut self, client: u32, request: &Request, len: usize) -> Result<(), Refusal> {
+        // A preshared key may be what is missing while something is on trial.
+        let is_key = matches!(request, Request::AddPreshared(_));
+        if !is_key && self.system_deadline_ms.is_some() {
+            return Err(Refusal::SystemOnTrial);
+        }
+        if !is_key && self.trial.is_some() || self.upload.is_some() {
+            return Err(Refusal::Busy);
+        }
+        let upload = match request {
+            Request::AddPreshared(name) if PRESHARED_TEXT.contains(&len) => Upload::Preshared {
+                name: name.clone(),
+                len,
+                received: 0,
+            },
+            Request::AddPreshared(_) => {
+                return Err(Refusal::Preshared(PresharedRefusal::BadName));
+            }
+            Request::Apply { seconds } if len <= MAX_DOCUMENT => Upload::Config {
+                seconds: *seconds,
+                len,
+                received: 0,
+            },
+            Request::Install { allow_older } if len > BLOCK => Upload::Image {
+                allow_older: *allow_older,
+                filled: 0,
+                left: len,
+            },
+            _ => return Err(Refusal::WrongLength),
+        };
+        self.upload = Some((client, upload));
+        Ok(())
+    }
+
+    /// Takes the next part of a body. Returns the answer when that was the last one.
+    pub fn receive(
+        &mut self,
+        context: Context,
+        data: &[u8],
+        router: &mut impl Router,
+    ) -> Result<Option<Answer>, Refusal> {
+        let ours = self.upload.as_ref();
+        ours.filter(|(sender, _)| *sender == context.client)
+            .ok_or(Refusal::WrongLength)?;
+        let result = self.part(context, data, router);
+        if !matches!(result, Ok(None)) {
+            self.upload = None;
+        }
+        result
+    }
+
+    fn part(
+        &mut self,
+        context: Context,
+        mut data: &[u8],
+        router: &mut impl Router,
+    ) -> Result<Option<Answer>, Refusal> {
+        match &mut self.upload {
+            Some((
+                _,
+                Upload::Config {
+                    seconds,
+                    len,
+                    received,
+                },
+            )) => {
+                if !collect(&mut self.buffer, received, *len, data)? {
+                    return Ok(None);
+                }
+                let (seconds, len) = (*seconds, *len);
+                self.apply(context, seconds, len, router).map(Some)
+            }
+            Some((
+                _,
+                Upload::Preshared {
+                    name,
+                    len,
+                    received,
+                },
+            )) => {
+                if !collect(&mut self.buffer, received, *len, data)? {
+                    return Ok(None);
+                }
+                let place = self.buffer.get_mut(..*len).unwrap_or_default();
+                let key = core::str::from_utf8(place);
+                let key = key.ok().and_then(|k| k.trim_end().parse::<Key>().ok());
+                place.zeroize();
+                let mut key = key.ok_or(Refusal::Preshared(PresharedRefusal::BadName))?;
+                let result = router.change_preshared(PresharedChange::Add { name, key: &key.0 });
+                key.0.zeroize();
+                result.map(|()| Some(Answer::json(200, &Done {})))
+            }
+            Some((
+                _,
+                Upload::Image {
+                    allow_older,
+                    filled,
+                    left,
+                },
+            )) => {
+                let header: &mut Block = self.buffer.first_chunk_mut().ok_or(Refusal::Storage)?;
+                *left = left.checked_sub(data.len()).ok_or(Refusal::WrongLength)?;
+                if *filled < BLOCK {
+                    let place = header.get_mut(*filled..).unwrap_or_default();
+                    let count = place.len().min(data.len());
+                    place.iter_mut().zip(data).for_each(|(o, b)| *o = *b);
+                    *filled = filled.saturating_add(count);
+                    data = data.get(count..).unwrap_or_default();
+                    if *filled < BLOCK {
+                        return Ok(None);
+                    }
+                    router.flash_begin(header, *allow_older)?;
+                }
+                if !data.is_empty() {
+                    router.flash_data(data)?;
+                }
+                if *left > 0 {
+                    return Ok(None);
+                }
+                router.flash_finish()?;
+                Ok(Some(Answer::json(200, &Done {})))
+            }
+            None => Err(Refusal::WrongLength),
+        }
+    }
+
+    fn apply(
+        &mut self,
+        context: Context,
+        seconds: Option<u16>,
+        len: usize,
+        router: &mut impl Router,
+    ) -> Result<Answer, Refusal> {
+        let bytes = self.buffer.get(..len).ok_or(Refusal::WrongLength)?;
+        let document = Document::parse(bytes).map_err(|error| {
+            let mut text = String::new();
+            let _ = write!(text, "{error}"); // cut off if it is too long
+            Refusal::Invalid(text)
+        })?;
+        let generation = router.generation();
+        if Some(document.generation) != generation.checked_add(1) {
+            return Err(Refusal::Outdated { generation });
+        }
+        let seconds = seconds
+            .unwrap_or(document.config.admin.confirm_secs)
+            .clamp(*TRIAL_SECONDS.start(), *TRIAL_SECONDS.end());
+        let tunnel = document.config.tunnel.as_ref();
+        let mut needed = tunnel.into_iter().flat_map(|t| t.preshared_keys());
+        let stored = router.preshared().stored;
+        if let Some(name) = needed.find_map(|n| n.filter(|n| !stored.contains(n))) {
+            return Err(Refusal::MissingKey(name.clone()));
+        }
+        let baseline = router.health();
+        let trial = Trial::new(
+            context.now_ms,
+            seconds,
+            document.hash,
+            baseline,
+            context.newest,
+        );
+        // First this: if we fail in between, somebody has to know that there is a trial.
+        router.remember(trial.remember(&mut [0; SAVED]));
+        let applied = router.apply(&document, bytes, seconds);
+        let answer = Applied {
+            generation: document.generation,
+            hash: HashText(document.hash),
+            seconds,
+        };
+        if applied.is_err() {
+            self.restore(router);
+            return Err(Refusal::NotApplied);
+        }
+        self.trial = Some(trial);
+        self.changed = true;
+        Ok(Answer::json(200, &answer))
+    }
+}
+
+/// Adds a part of a body to those before it. Returns whether that was the last one.
+fn collect(
+    buffer: &mut [u8],
+    received: &mut usize,
+    len: usize,
+    data: &[u8],
+) -> Result<bool, Refusal> {
+    let end = received.checked_add(data.len()).filter(|end| *end <= len);
+    let place = end.and_then(|end| buffer.get_mut(*received..end));
+    place.ok_or(Refusal::WrongLength)?.copy_from_slice(data);
+    *received = end.unwrap_or(len);
+    Ok(*received == len)
+}
+
+/// An empty object, as every answer is JSON.
+#[derive(serde::Serialize)]
+struct Done {}
+
+fn fits(len: usize, room: usize) -> Result<(), Refusal> {
+    (len <= room).then_some(()).ok_or(Refusal::NoMemory)
+}
+
+/// All leases, one in a line. The memory is taken at once, or it would be moved again
+/// and again.
+fn leases(room: usize, router: &mut impl Router) -> Result<Answer, Refusal> {
+    let mut count = 0usize;
+    router.leases(&mut |_| count = count.saturating_add(1));
+    let len = count.saturating_add(1).saturating_mul(LEASE_MAX);
+    fits(len, room)?;
+    let mut body = Vec::with_capacity(len);
+    router.leases(&mut |lease| {
+        let text = serde_json::to_vec(lease).unwrap_or_default();
+        let before: &[u8] = if body.is_empty() { b"[\n" } else { b",\n" };
+        if body.len().saturating_add(text.len()).saturating_add(8) < len {
+            body.extend_from_slice(before);
+            body.extend_from_slice(&text);
+        }
+    });
+    body.extend_from_slice(if body.is_empty() { b"[]\n" } else { b"\n]\n" });
+    let mut answer = Answer::text(body);
+    answer.json = true;
+    Ok(answer)
+}

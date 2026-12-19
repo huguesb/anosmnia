@@ -5,7 +5,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use heapless::{String, Vec};
 use serde::{Deserialize, Serialize};
 
-use crate::value::{Key, Mac, Net, Ports};
+use crate::value::{Key, Mac, Net, Ports, SshKey};
 
 /// Most addresses that the DHCP server can hand out: those of a /22.
 pub const MAX_POOL: usize = 1024;
@@ -357,8 +357,8 @@ pub struct Admin {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AdminKey {
-    pub name: Name,
-    pub key: Key,
+    /// The line in the `.pub` file of an SSH identity.
+    pub ssh: SshKey,
     pub role: Role,
 }
 

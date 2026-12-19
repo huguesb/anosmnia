@@ -262,11 +262,19 @@ pub fn stage_config(offset: usize, part: &[u8]) -> Result<(), Error> {
     result(unsafe { call(sys::STAGE_CONFIG, args) }.0).map(|_| ())
 }
 
-/// Change the configuration; `len` is that of the whole document, for
-/// [`ConfigChange::Run`]. Only for the admin service.
-pub fn change_config(change: ConfigChange, len: usize) -> Result<(), Error> {
+/// Run the document that was handed over, which has `len` bytes, for so many seconds.
+/// Only for the admin service.
+pub fn run_config(len: usize, seconds: u16) -> Result<(), Error> {
+    let args = [ConfigChange::Run as u32, len as u32, seconds.into(), 0];
     // SAFETY: no pointers involved.
-    result(unsafe { call(sys::CHANGE_CONFIG, [change as u32, len as u32, 0, 0]) }.0).map(|_| ())
+    result(unsafe { call(sys::CHANGE_CONFIG, args) }.0).map(|_| ())
+}
+
+/// End the time that a config runs on trial, with [`ConfigChange::Keep`] or
+/// [`ConfigChange::Restore`]. Only for the admin service.
+pub fn change_config(change: ConfigChange) -> Result<(), Error> {
+    // SAFETY: no pointers involved.
+    result(unsafe { call(sys::CHANGE_CONFIG, [change as u32, 0, 0, 0]) }.0).map(|_| ())
 }
 
 /// The running system and its storage.

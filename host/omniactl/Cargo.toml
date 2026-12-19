@@ -13,12 +13,17 @@ clap = { version = "4", features = ["derive", "env"] }
 config = { path = "../../crates/config" }
 ed25519-dalek = "3"
 getrandom = "0.3"
+serde = "1"
+pkcs8 = { version = "0.11", features = ["encryption", "getrandom", "pem"] }
+rpassword = "7"
 image = { path = "../../crates/image" }
 layout = { path = "../../crates/layout" }
-noise = { path = "../../crates/noise" }
-postcard = { version = "1", features = ["use-std"] }
+serde_json = "1"
+ssh-key = { version = "0.7", default-features = false, features = ["ecdsa", "encryption", "std"] }
 store = { path = "../../crates/store" }
+tls = { path = "../../crates/tls", features = ["client"] }
 toml = "0.9"
+zeroize = "1.9"
 
 [dev-dependencies]
 heapless = "0.9"

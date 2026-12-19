@@ -58,8 +58,6 @@ pub struct Id(u32);
 pub enum Rank {
     /// Nobody knows who that is. Also one that is about to end.
     New,
-    /// It has said something that not everyone could, perhaps a recording.
-    Answered,
     /// In use, but only kept while there is room.
     Useful,
     /// Never makes room.
@@ -187,7 +185,7 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
         self.get_mut(id).is_some_and(|s| s.send(now_ms, data, io))
     }
 
-    /// Ends a connection once everything is sent.
+    /// Ends a connection once everything is sent. What still arrives is dropped.
     pub fn close(&mut self, id: Id, now_ms: u64, io: &mut impl Io) {
         if let Some(s) = self.get_mut(id) {
             s.close(now_ms, io);
@@ -242,20 +240,22 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
             return None;
         }
         self.cookies.renew(now_ms, || io.random());
-        self.completes(local, remote, &tcp, tag).then_some(remote)
+        (self.sent_before(local, remote, &tcp, tag) == Some(0)).then_some(remote)
     }
 
-    /// Whether this is the first segment of someone who has received our answer.
-    fn completes(&self, local: SocketAddrV4, remote: SocketAddrV4, tcp: &Tcp, tag: u8) -> bool {
-        let seq = tcp.seq().wrapping_sub(1);
-        let request = Request {
-            local,
-            remote,
-            seq,
-            tag,
-        };
+    /// How much someone who has received our answer, but none to this, has sent before it.
+    fn sent_before(
+        &self,
+        local: SocketAddrV4,
+        remote: SocketAddrV4,
+        tcp: &Tcp,
+        tag: u8,
+    ) -> Option<u32> {
         let kind = tcp.flags() & (flags::SYN | flags::ACK | flags::RST);
-        kind == flags::ACK && self.cookies.is_valid(&request, tcp.ack().wrapping_sub(1))
+        (kind == flags::ACK).then_some(())?;
+        let request = Request { local, remote, tag };
+        let cookie = tcp.ack().wrapping_sub(1);
+        self.cookies.sent_before(&request, tcp.seq(), cookie)
     }
 
     /// Handles an IPv4 packet with a TCP segment. New connections are accepted
@@ -319,18 +319,12 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
     ) -> Option<()> {
         self.cookies.renew(now_ms, || io.random());
         if begins(tcp) {
-            let seq = tcp.seq();
-            let request = Request {
-                local,
-                remote,
-                seq,
-                tag,
-            };
+            let request = Request { local, remote, tag };
             let answer = Segment {
                 local,
                 remote,
-                seq: self.cookies.make(&request),
-                ack: seq.wrapping_add(1),
+                seq: self.cookies.make(&request, tcp.seq()),
+                ack: tcp.seq().wrapping_add(1),
                 kind: flags::SYN | flags::ACK,
                 window: RX,
                 data: &[],
@@ -338,7 +332,10 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
             io.send_for(tag, answer.write(&mut [0; MAX_PACKET])?);
             return Some(());
         }
-        self.completes(local, remote, tcp, tag).then_some(())?;
+        if self.sent_before(local, remote, tcp, tag)? > 0 {
+            // What he sent first was lost or dropped, and he sends it again.
+            return Some(());
+        }
         let place = self.ranked_place_for(*remote.ip(), tag)?;
         let id = self.next_id()?;
         let slot = self.sockets.get_mut(place)?;
@@ -395,12 +392,19 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
         let weak = sockets().filter(|(_, s)| {
             s.rank < Rank::Essential && (!full || s.tag == tag) && (!greedy || same(s, remote, tag))
         });
+        // Someone who is there already in his own right must not look greedy for that.
+        let weak_at = |s: &Socket<RX, TX>| {
+            let others = sockets().filter(|(_, o)| o.rank < Rank::Essential);
+            let others = others.filter(|(_, o)| same(o, *s.remote.ip(), s.tag));
+            let new = *s.remote.ip() == remote && s.tag == tag;
+            others.count().saturating_add(new.into())
+        };
         let place = weak.min_by_key(|(_, s)| {
             (
                 s.rank >= Rank::Useful,
                 Reverse(from(s.tag)),
                 s.rank,
-                Reverse(at(*s.remote.ip(), s.tag)),
+                Reverse(weak_at(s)),
                 s.id,
             )
         });

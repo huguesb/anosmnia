@@ -13,9 +13,9 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use admin::{PresharedChange, Request, Secret};
+use admin::{HashText, Lease};
 use clap::{Args, Parser, Subcommand};
-use config::{Document, Key};
+use config::{Config, Key};
 use image::Version;
 
 use client::{Client, Target};
@@ -38,10 +38,10 @@ struct TargetArgs {
     /// Address of the router, with a port if it is not the usual one.
     #[arg(long, global = true, env = "OMNIA_ROUTER")]
     router: Option<String>,
-    /// Public key of the router.
+    /// The router's key, as on its console: sha256//...
     #[arg(long, global = true, env = "OMNIA_ROUTER_KEY")]
     router_key: Option<String>,
-    /// File with your admin key.
+    /// Your private SSH key: Ed25519 or ECDSA P-256.
     #[arg(long, global = true, env = "OMNIA_KEY")]
     key: Option<PathBuf>,
 }
@@ -50,12 +50,16 @@ impl TargetArgs {
     fn target(&self) -> Result<Target> {
         let router = self.router.as_deref().ok_or("say which router: --router")?;
         let router_key = self.router_key.as_deref().ok_or("missing --router-key")?;
-        let key = self.key.as_deref().ok_or("missing --key")?;
+        let key = self.ssh_key()?;
         Ok(Target {
             address: with_port(router),
             router_key: router_key.parse()?,
-            secret: keys::admin(key)?,
+            key: keys::Identity::read(key)?.key()?,
         })
+    }
+
+    fn ssh_key(&self) -> Result<&Path> {
+        Ok(self.key.as_deref().ok_or("missing --key")?)
     }
 
     fn connect(&self) -> Result<Client> {
@@ -73,10 +77,15 @@ fn with_port(address: &str) -> String {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a key file and print its public key.
-    Keygen { kind: keys::Kind, file: PathBuf },
-    /// Print the public key of a key file.
+    /// Create a key to sign images with, and print its public key.
+    Keygen { file: PathBuf },
+    /// Print the public key of a signing key.
     Pubkey { file: PathBuf },
+    /// Put a copy of your SSH key into FOLDER in the form that curl needs. Whoever gets
+    /// that copy can use it like the key itself, so consider a separate SSH key for this.
+    CurlKey { folder: PathBuf },
+    /// Print the router's certificate after checking its key, for "curl --cacert".
+    Certificate,
     /// Sign and check system images.
     #[command(subcommand)]
     Image(ImageCommand),
@@ -154,6 +163,13 @@ enum ConfigCommand {
     Check { file: PathBuf },
     /// Print the running config as it was written.
     Get,
+    /// Print what a router takes, for "curl -T - .../config".
+    Pack {
+        file: PathBuf,
+        /// One more than that of the stored config.
+        #[arg(long)]
+        generation: u32,
+    },
     /// Run a config, and keep it once everything works again.
     Apply {
         file: PathBuf,
@@ -171,21 +187,54 @@ enum ConfigCommand {
     Revert,
 }
 
+/// Where a router has a preshared key.
+fn preshared(name: &str) -> Result<String> {
+    if !config::is_label(name) {
+        return Err("a name has lower-case letters, digits and inner hyphens".into());
+    }
+    Ok(format!("/psk/{name}"))
+}
+
 fn read_image(path: &Path) -> Result<Vec<u8>> {
     files::read(path, "an image", layout::SLOT_SIZE)
 }
 
 fn get_config(mut client: Client) -> Result<()> {
-    let bytes = client.read(|offset| Request::ConfigRead { offset })?;
-    if bytes.is_empty() {
-        return Err("the router has no config yet".into());
-    }
-    let document = Document::parse(&bytes)?;
-    eprintln!("# generation {}", document.generation);
-    std::io::stdout().write_all(document.text.as_bytes())?;
+    let answer = client.get("/config")?;
+    let header = |name| answer.header(name).ok_or("an incomplete answer");
+    let generation: u32 = header("Config-Generation")?.parse()?;
+    let hash: HashText = header("Config-Hash")?.parse()?;
+    let text = std::str::from_utf8(&answer.body)?;
+    eprintln!("# generation {generation}");
+    std::io::stdout().write_all(text.as_bytes())?;
     // The router runs the binary form, whatever the text says.
-    if toml::from_str(document.text).ok() != Some(document.config) {
+    let config: Option<Config> = toml::from_str(text).ok();
+    let packed = config.and_then(|c| change::pack(generation, &c, text).ok());
+    if packed.is_none_or(|p| !p.ends_with(&hash.0)) {
         return Err("this text does not match what the router really runs".into());
+    }
+    Ok(())
+}
+
+/// Makes a key and a certificate for curl, and says how to use them.
+fn curl_key(target: &TargetArgs, folder: &Path) -> Result<()> {
+    let (certificate, key) = keys::for_curl(target.ssh_key()?, folder)?;
+    let router = with_port(target.router.as_deref().unwrap_or("ROUTER"));
+    let pin = target.router_key.as_deref().unwrap_or("sha256//ROUTER-KEY");
+    println!(
+        "curl -k --pinnedpubkey '{pin}' --cert '{}' --key '{}' https://{router}/status",
+        certificate.display(),
+        key.display()
+    );
+    eprintln!(
+        "{} is a second copy of your SSH key: protect it as well, and remove it when it is \
+         not needed. A separate key for the routers avoids that.",
+        key.display()
+    );
+    let curl = std::process::Command::new("curl").arg("--version").output();
+    let version = curl.map(|c| String::from_utf8_lossy(&c.stdout).into_owned());
+    if let Some(problem) = keys::curl_problem(&version.unwrap_or_default()) {
+        eprintln!("this will not work here: {problem}");
     }
     Ok(())
 }
@@ -193,8 +242,14 @@ fn get_config(mut client: Client) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let target = &cli.target;
     match cli.command {
-        Command::Keygen { kind, file } => println!("{}", keys::generate(kind, &file)?),
+        Command::Keygen { file } => println!("{}", keys::generate(&file)?),
         Command::Pubkey { file } => println!("{}", keys::public(&file)?),
+        Command::CurlKey { folder } => curl_key(target, &folder)?,
+        Command::Certificate => {
+            let client = target.connect()?;
+            let certificate = client.certificate().ok_or("the router has none")?;
+            print!("{}", keys::certificate_pem(certificate));
+        }
 
         Command::Image(ImageCommand::Sign {
             platform,
@@ -229,6 +284,10 @@ fn run(cli: Cli) -> Result<()> {
             println!("{}: good", file.display());
         }
         Command::Config(ConfigCommand::Get) => get_config(target.connect()?)?,
+        Command::Config(ConfigCommand::Pack { file, generation }) => {
+            let (config, text) = change::read_config(&file)?;
+            std::io::stdout().write_all(&change::pack(generation, &config, &text)?)?;
+        }
         Command::Config(ConfigCommand::Apply {
             file,
             seconds,
@@ -246,37 +305,34 @@ fn run(cli: Cli) -> Result<()> {
             )?;
         }
         Command::Config(ConfigCommand::Revert) => {
-            target.connect()?.done(&Request::ConfigRevert)?;
+            target.connect()?.post("/config/revert")?;
             println!("the stored config runs again");
         }
 
-        Command::Psk(command) => {
-            let (key, text);
-            let change = match &command {
-                PskCommand::Add { name, file } => {
-                    key = keys::preshared(file)?;
-                    text = format!("{name} is stored");
-                    let key = Secret(&key);
-                    PresharedChange::Add { name, key }
-                }
-                PskCommand::Remove { name } => {
-                    text = format!("{name} is gone");
-                    PresharedChange::Remove { name }
-                }
-                PskCommand::DiscardDamaged => {
-                    text = "the router has no preshared keys now".into();
-                    PresharedChange::DiscardDamaged
-                }
-            };
-            target.connect()?.done(&Request::Preshared(change))?;
-            println!("{text}");
+        Command::Psk(PskCommand::Add { name, file }) => {
+            let key = keys::preshared(&file)?;
+            let resource = preshared(&name)?;
+            target.connect()?.ask("PUT", &resource, key.as_bytes())?;
+            println!("{name} is stored");
+        }
+        Command::Psk(PskCommand::Remove { name }) => {
+            let resource = preshared(&name)?;
+            target.connect()?.ask("DELETE", &resource, &[])?;
+            println!("{name} is gone");
+        }
+        Command::Psk(PskCommand::DiscardDamaged) => {
+            target.connect()?.post("/psk/discard-damaged")?;
+            println!("the router has no preshared keys now");
         }
 
         Command::Status => print!("{}", show::status(&target.connect()?.status()?)),
         Command::Keys => {
             let keys = target.connect()?.status()?.keys;
             // The connection is the proof that the router has this one.
-            println!("admin   {}", target.target()?.router_key);
+            println!(
+                "admin   {}",
+                target.router_key.as_deref().unwrap_or_default()
+            );
             match keys.tunnel {
                 Some(key) => println!("tunnel  {key}"),
                 None => println!("tunnel  none"),
@@ -286,13 +342,14 @@ fn run(cli: Cli) -> Result<()> {
             }
         }
         Command::Leases => {
-            let leases = target
-                .connect()?
-                .read(|offset| Request::Leases { offset })?;
-            print!("{}", String::from_utf8_lossy(&leases));
+            let answer = target.connect()?.get("/leases")?;
+            for lease in client::parse::<Vec<Lease>>(&answer.body)? {
+                let (ip, mac, left) = (lease.address, lease.mac, lease.seconds_left);
+                println!("{ip:15} {mac} {left:6} s {}", lease.name);
+            }
         }
         Command::Logs => {
-            let log = target.connect()?.read(|offset| Request::Logs { offset })?;
+            let log = target.connect()?.get("/logs")?.body;
             print!("{}", String::from_utf8_lossy(&log).replace('\x1b', "?"));
         }
         Command::Flash {
@@ -304,10 +361,10 @@ fn run(cli: Cli) -> Result<()> {
             change::flash(&target.target()?, &read_image(&image)?, allow_older, limit)?;
         }
         Command::FlashConfirm => {
-            target.connect()?.done(&Request::FlashConfirm)?;
+            target.connect()?.post("/image/confirm")?;
             println!("the running system is kept");
         }
-        Command::Reboot => target.connect()?.done(&Request::Reboot)?,
+        Command::Reboot => target.connect()?.post("/reboot")?,
     }
     Ok(())
 }

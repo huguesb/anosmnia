@@ -1,0 +1,160 @@
+//! How much memory the connections need at most. On the router it is limited.
+
+mod fake;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::io::{Read, Write};
+
+use admin::*;
+use fake::*;
+use tls::client::rustls::ClientConnection;
+
+std::thread_local! {
+    static USED: Cell<usize> = const { Cell::new(0) };
+    static PEAK: Cell<usize> = const { Cell::new(0) };
+    static COUNTING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Counting;
+
+// SAFETY: all of it is done by the system's allocator.
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if COUNTING.get() {
+            USED.set(USED.get().wrapping_add(layout.size()));
+            PEAK.set(PEAK.get().max(USED.get()));
+        }
+        // SAFETY: as promised by the caller.
+        unsafe { System.alloc(layout) }
+    }
+    unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
+        if COUNTING.get() {
+            USED.set(USED.get().wrapping_sub(layout.size()));
+        }
+        // SAFETY: as promised by the caller.
+        unsafe { System.dealloc(at, layout) }
+    }
+}
+
+#[global_allocator]
+static ALLOCATOR: Counting = Counting;
+
+/// What the router's side uses, without that of the clients in the same thread.
+fn counted<T>(act: impl FnOnce() -> T) -> T {
+    COUNTING.set(true);
+    let result = act();
+    COUNTING.set(false);
+    result
+}
+
+const CLIENTS: usize = 8;
+
+struct Bench {
+    server: Box<Server<CLIENTS>>,
+    router: Fake,
+}
+
+impl Bench {
+    fn pass(&mut self, id: u32, client: &mut ClientConnection) {
+        while client.wants_write() {
+            let sent = output(client);
+            let mut rest = &sent[..];
+            loop {
+                let mut out = [0; MAX_OUT];
+                let step = counted(|| self.server.step(id, 0, rest, &mut self.router, &mut out));
+                rest = &rest[step.used..];
+                let mut answer = &out[..step.reply];
+                while !answer.is_empty() {
+                    client.read_tls(&mut answer).unwrap();
+                }
+                let _ = client.process_new_packets();
+                let _ = client.reader().read_to_end(&mut vec![]);
+                if step.used == 0 && step.reply == 0 {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Asks for something and takes only the first part of the answer.
+    fn stall(&mut self, id: u32, client: &mut ClientConnection, path: &str) {
+        let request = format!("GET {path} HTTP/1.1\r\nHost: router\r\n\r\n");
+        client.writer().write_all(request.as_bytes()).unwrap();
+        let sent = output(client);
+        counted(|| {
+            self.server
+                .step(id, 0, &sent, &mut self.router, &mut [0; MAX_OUT])
+        });
+    }
+}
+
+#[test]
+fn eight_clients_fit() {
+    let mut router = Fake {
+        leases: 1024,
+        log: vec![b'x'; 64 << 10],
+        ..Fake::default()
+    };
+    let (provider, key) = (provider(), secret(ROUTER));
+    let server = counted(|| Server::new(0, provider, key, false, &mut router));
+    let mut b = Bench {
+        server: Box::new(server),
+        router,
+    };
+    let report = |what: &str| {
+        println!("{what}: {} now, {} at most", USED.get(), PEAK.get());
+        PEAK.set(USED.get());
+    };
+    report("idle");
+    let mut clients: Vec<_> = (0..CLIENTS)
+        .map(|_| (counted(|| b.server.connect(0)).unwrap(), client(ADMIN)))
+        .collect();
+    // All of them stop in the middle of the handshake.
+    for (id, client) in &mut clients {
+        let hello = output(client);
+        counted(|| {
+            b.server
+                .step(*id, 0, &hello, &mut b.router, &mut [0; MAX_OUT])
+        });
+    }
+    report("strangers");
+    let mut clients: Vec<_> = (0..CLIENTS)
+        .map(|_| {
+            b.server.disconnect(clients.remove(0).0);
+            let (id, mut client) = (counted(|| b.server.connect(0)).unwrap(), client(ADMIN));
+            b.pass(id, &mut client);
+            assert_eq!(b.server.rank(id), Some(tcp::Rank::Essential));
+            (id, client)
+        })
+        .collect();
+    report("known");
+    // Each has sent most of the largest record.
+    for (id, client) in &mut clients {
+        client.writer().write_all(&[b'x'; 16384]).unwrap();
+        let record = output(client);
+        counted(|| {
+            b.server
+                .step(*id, 0, &record[..16000], &mut b.router, &mut [0; MAX_OUT])
+        });
+    }
+    report("known, with long records");
+    for (id, _) in clients.drain(..) {
+        counted(|| b.server.disconnect(id));
+    }
+    // Answers that nobody takes.
+    for path in [
+        "/leases", "/leases", "/logs", "/logs", "/logs", "/logs", "/logs", "/logs",
+    ] {
+        let (id, mut client) = (counted(|| b.server.connect(0)).unwrap(), client(ADMIN));
+        b.pass(id, &mut client);
+        b.stall(id, &mut client, path);
+        clients.push((id, client));
+    }
+    let answers = PEAK.get();
+    report("answers");
+    // Both at once is more than anybody can do.
+    let worst = answers + CLIENTS * (tls::MAX_INPUT + 1024) + 2 * tls::MAX_INPUT;
+    println!("{worst} of {HEAP}");
+    assert!(worst < HEAP * 7 / 10);
+}

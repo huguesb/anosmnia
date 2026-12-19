@@ -189,7 +189,7 @@ def main():
         env = {"RUSTFLAGS": "--cfg loom", "CARGO_TARGET_DIR": f"{ROOT}/target/loom"}
         return f"all orders of the cores, {test}", ["cargo", "test", "--release", "-p", "hal", "--lib", f"model::{test}"], env
 
-    programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}")]
+    programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}") and s != "admind"]
     # Each lane that builds has a folder of its own in target/, or they would wait for each other.
     lanes = [
         [("format", ["cargo", "fmt", "--all", "--", "--check"]),
@@ -208,6 +208,7 @@ def main():
          ("kernel omnia cannot write", ["tools/check", "--cannot-write"])],
         [build("virt"),
          [[lint("kernel virt", "virt", "-p", "kernel", "--features", "virt,disk-write,dev", **keys)],
+          [lint("admin service", "admind", "-padmind")],  # alone, as in tools/build
           [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]]],
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],

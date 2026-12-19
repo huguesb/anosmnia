@@ -25,7 +25,7 @@ use sha2::{Digest, Sha256};
 
 pub use check::{Invalid, is_label};
 pub use schema::*;
-pub use value::{Key, Mac, Net, Ports};
+pub use value::{Key, Mac, Net, Ports, SshKey};
 
 /// The schema this code writes. It also reads the previous one, and can write it for
 /// an older system in the other slot. Schema 1 is the first one.
