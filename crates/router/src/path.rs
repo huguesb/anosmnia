@@ -412,6 +412,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             return;
         }
         let (own, protocol) = (ip.dst(), ip.proto());
+        // Our inside addresses are nobody's business on the WAN, whatever the
+        // rules say about the router itself.
+        if from == WAN && self.lease.is_none_or(|l| l.address != own) {
+            return;
+        }
         if protocol == proto::ICMP {
             if answer_ping(&mut packet).is_some() {
                 self.send_own(io, packet, now);

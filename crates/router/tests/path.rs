@@ -52,7 +52,7 @@ fn host_mac(a: Ipv4Addr) -> Mac {
 }
 
 struct World {
-    pool: &'static Pool<256>,
+    pool: &'static Pool<128>,
     /// What left through the WAN and the LAN, without ARP.
     sent: Vec<(Iface, Buf)>,
     requests: Vec<(Iface, Arp)>,
@@ -100,7 +100,7 @@ impl Io for World {
 type Tunnel = Tunnels<aead::Portable>;
 
 struct Site {
-    router: Router<'static, aead::Portable, 1024, 512>,
+    router: Box<Router<'static, aead::Portable, 1024, 512>>,
     tunnels: &'static Tunnel,
     io: World,
     now: u64,
@@ -114,7 +114,15 @@ fn site(n: u8) -> Site {
     site_with(n, &config(n))
 }
 
+/// Building the large parts takes more stack than a test has.
 fn site_with(n: u8, config: &Config) -> Site {
+    let config = config.clone();
+    let builder = std::thread::Builder::new().stack_size(64 << 20);
+    let build = builder.spawn(move || build(n, &config));
+    build.unwrap().join().unwrap()
+}
+
+fn build(n: u8, config: &Config) -> Site {
     config.check().unwrap();
     let mut settings = Settings::NONE;
     settings.translate(config).unwrap();
@@ -129,7 +137,7 @@ fn site_with(n: u8, config: &Config) -> Site {
     let table = Box::leak(Box::<Table<1024, 512>>::default());
     let fw = Firewall::new(table, [1, n.into()]);
     let macs = [mac(n, WAN).0, mac(n, LAN).0];
-    let mut router = Router::new(fw, macs, &settings, Some(tunnels)).unwrap();
+    let mut router = Box::new(Router::new(fw, macs, &settings, Some(tunnels)).unwrap());
     let address = ip([WAN_A, WAN_B][usize::from(n) - 1]);
     let [a, b, c, _] = address.octets();
     router.set_lease(Some(Lease {
@@ -140,7 +148,7 @@ fn site_with(n: u8, config: &Config) -> Site {
     let memory = Box::leak(Box::new(PoolMemory::new()));
     // SAFETY: fresh memory, filled once.
     let pool = unsafe {
-        let pool: &'static Pool<256> = Box::leak(Box::new(Pool::new(memory)));
+        let pool: &'static Pool<128> = Box::leak(Box::new(Pool::new(memory)));
         pool.fill();
         pool
     };
@@ -431,6 +439,111 @@ fn sites_reach_each_other() {
     a.silent();
 }
 
+/// Passes a packet from the far end of a tunnel to the router, and returns
+/// what the router sends back through it.
+fn through_tunnel(site: &mut Site, far: &Tunnel, peer: u8, packet: &[u8]) -> Option<Vec<u8>> {
+    let mut buf = vec![0; 16];
+    buf.extend(packet);
+    buf.resize(packet.len() + 64, 0);
+    let sealed = far.seal(site.now, peer, &mut buf, packet.len()).unwrap();
+    let own = format!("{WAN_A}:51900");
+    site.input(WAN, &udp("203.0.113.10:51900", &own, &buf[..sealed.len]));
+    if site.io.sent.is_empty() {
+        return None;
+    }
+    let mut answer = site.output(WAN)[28..].to_vec();
+    let from = addr("198.51.100.10:51900");
+    let opened = far.open(site.now, from, &mut answer).unwrap();
+    Some(answer[opened.packet].to_vec())
+}
+
+/// The hub and the machines at the other site watch the router: they ping it
+/// and look up names in its domain, over UDP and TCP.
+#[test]
+fn answers_pings_and_dns_from_both_tunnels() {
+    for (peer, from) in [(HUB_PEER, HUB_SERVER), (SITE_PEER, REMOTE)] {
+        let mut a = site(1);
+        a.io.ports.extend([(proto::UDP, 53), (proto::TCP, 53)]);
+        a.install(peer, Role::Responder, [1, 2], "203.0.113.10:51900");
+        // The far end holds the other half of the session.
+        let everything = [Cidr::new(ip("0.0.0.0"), 0)];
+        let far_peer = |allowed| PeerRoutes {
+            allowed,
+            endpoint: None,
+            persistent_keepalive: 0,
+        };
+        let peers = [far_peer(&everything[..]), far_peer(&[])];
+        let peers = if peer == HUB_PEER {
+            peers
+        } else {
+            [peers[1], peers[0]]
+        };
+        let far = Tunnel::new(aead::Portable, 1420, &peers).unwrap();
+        let command = Command::Install(NewSession {
+            peer,
+            role: Role::Initiator,
+            local_index: 16 + u32::from(peer),
+            remote_index: 16 + u32::from(peer),
+            send: Secret::from_bytes([2; 32]),
+            receive: Secret::from_bytes([1; 32]),
+            endpoint: addr("198.51.100.10:51900"),
+            timestamp: [1; 12],
+        });
+        far.apply(a.now, &command).unwrap();
+        // Its LAN address, and the one inside the tunnel.
+        for own in ["10.1.0.1", "10.99.0.2"] {
+            let ping = echo(from, own, icmp::kind::ECHO_REQUEST, 7);
+            let answer = through_tunnel(&mut a, &far, peer, &ping).expect("no answer");
+            assert_eq!(
+                answer[12..],
+                echo(own, from, icmp::kind::ECHO_REPLY, 7)[12..]
+            );
+
+            let query = udp(&format!("{from}:5000"), &format!("{own}:53"), b"query");
+            assert_eq!(through_tunnel(&mut a, &far, peer, &query), None);
+            assert_eq!(a.io.delivered.pop().unwrap().1, query);
+            a.send(&udp(
+                &format!("{own}:53"),
+                &format!("{from}:5000"),
+                b"answer",
+            ));
+            let mut sealed = a.output(WAN)[28..].to_vec();
+            let opened = far
+                .open(a.now, addr("198.51.100.10:51900"), &mut sealed)
+                .unwrap();
+            let inside = describe(&sealed[opened.packet]);
+            assert_eq!(inside, format!("{own}:53 > {from}:5000"));
+
+            let connect = syn(from, own, 53);
+            assert_eq!(through_tunnel(&mut a, &far, peer, &connect), None);
+            // The segment size is clamped, so compare the rest.
+            let got = a.io.delivered.pop().unwrap().1;
+            assert_eq!(describe(&got), describe(&connect));
+        }
+    }
+}
+
+/// The same from the internet gets no answer, whatever source it claims.
+#[test]
+fn monitoring_is_closed_to_the_wan() {
+    let mut a = site(1);
+    a.io.ports.extend([(proto::UDP, 53), (proto::TCP, 53)]);
+    for from in [INTERNET, HUB_SERVER, REMOTE] {
+        for own in [WAN_A, "10.1.0.1", "10.99.0.2"] {
+            a.input(
+                WAN,
+                &udp(&format!("{from}:5000"), &format!("{own}:53"), b"query"),
+            );
+            a.input(WAN, &syn(from, own, 53));
+            // The config allows pings from the internet to the WAN address.
+            if (from, own) != (INTERNET, WAN_A) {
+                a.input(WAN, &echo(from, own, icmp::kind::ECHO_REQUEST, 7));
+            }
+            a.silent();
+        }
+    }
+}
+
 #[test]
 fn large_packets_cross_the_tunnel_in_pieces() {
     let [mut a, mut b] = two_sites();
@@ -662,7 +775,7 @@ fn survives_damaged_frames() {
     }
     drop(a.router);
     // Every buffer came back.
-    assert_eq!(a.io.pool.available(), 256);
+    assert_eq!(a.io.pool.available(), 128);
 }
 
 #[test]
