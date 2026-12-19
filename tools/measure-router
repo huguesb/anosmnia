@@ -25,6 +25,7 @@ import time
 
 sys.dont_write_bytecode = True
 import limit
+import reserved
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = f"{ROOT}/target/measure-router"
@@ -245,6 +246,7 @@ def main():
     p.add_argument("--admin", action="store_true")
     p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
+    reserved.refuse(args.router)
     if args.inside is not None:
         return inside(args.router, args.inside, args.seconds, args.admin)
     os.makedirs(OUT, exist_ok=True)

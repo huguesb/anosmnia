@@ -20,6 +20,8 @@ use a router: the lock is held until this tool, or COMMAND, ends.
                    running: put the image in DIR and load it from there
   --lock-wait SEC  wait for a busy router instead of failing at once
   --reset-only     reboot into the installed system instead of booting an image
+  --start-installed-system  allow --reset-only on router a, whose storage must not
+                   be written. Images are refused there: see tools/reserved.py
   --unit-file FILE  go on only if U-Boot's serial# is the one in FILE; for images
                    that write, which must not start on the wrong router
   --quiet          do not copy the kernel's console output to stdout
@@ -29,7 +31,8 @@ the lock stays held meanwhile and its exit code becomes ours.
 
 Exit codes: 0 success, 2 usage or bad image, 3 router busy, 4 console not
 running, 5 no U-Boot prompt, 6 load or CRC failure, 7 --wait timed out,
-8 --fail matched, 9 image did not start, 10 wrong router.
+8 --fail matched, 9 image did not start, 10 wrong router,
+11 this router must not be reset.
 
 A test kernel can make the next run quick by resetting the board when it reads
 the line "reboot" on its console. Otherwise the watchdog that U-Boot started
@@ -44,6 +47,10 @@ import subprocess
 import sys
 import time
 import zlib
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+import reserved
 
 LOAD_ADDR = 0x01000000
 MAX_IMAGE = 32 << 20
@@ -162,8 +169,10 @@ def srecords(image, base):
     return b"".join(out) + record(7, base, b"")
 
 
-def reboot(con):
+def reboot(con, installed_system=False):
     """Get the board to restart, whatever it is running now."""
+    if con.router in reserved.INSTALLED_SYSTEM_STAYS_OFF and not installed_system:
+        raise Failure(11, reserved.WHY.format(con.router))
     con.mark()
     con.keys("C-c")
     con.keys("Enter")
@@ -338,11 +347,16 @@ def main():
     p.add_argument("--tftp-dir")
     p.add_argument("--lock-wait", type=float, default=0)
     p.add_argument("--reset-only", action="store_true")
+    p.add_argument("--start-installed-system", action="store_true")
     p.add_argument("--unit-file")
     p.add_argument("--quiet", action="store_true")
     args = p.parse_args(argv)
     if bool(args.image) == args.reset_only:
         p.error("give an image, or --reset-only")
+    if args.start_installed_system and not args.reset_only:
+        p.error("--start-installed-system goes with --reset-only")
+    if args.router in reserved.INSTALLED_SYSTEM_STAYS_OFF and not args.start_installed_system:
+        raise Failure(11, reserved.WHY.format(args.router))
     for pattern in (args.wait, args.fail):
         try:
             re.compile(pattern or "")
@@ -354,7 +368,7 @@ def main():
     try:
         con = Console(args.router)
         say(f"restarting router {args.router}")
-        reboot(con)
+        reboot(con, args.start_installed_system)
         if image:
             stop_autoboot(con)
             say("at the U-Boot prompt")

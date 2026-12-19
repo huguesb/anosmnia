@@ -24,6 +24,7 @@ import time
 
 sys.dont_write_bytecode = True
 import limit
+import reserved
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = f"{ROOT}/target/check"
@@ -155,6 +156,7 @@ def main():
     parser.add_argument("--host-tests", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--cannot-write", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    reserved.refuse(args.router)
     if args.cannot_write:
         sys.exit(not cannot_write())
     if args.host_tests:
