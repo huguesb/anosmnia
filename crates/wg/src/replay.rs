@@ -107,7 +107,7 @@ mod tests {
 
     #[test]
     fn threads_accept_each_counter_once() {
-        const N: u64 = 200_000;
+        const N: u64 = if cfg!(miri) { 300 } else { 200_000 };
         let w = Window::new();
         let seen: Vec<AtomicU32> = (0..N).map(|_| AtomicU32::new(0)).collect();
         std::thread::scope(|s| {

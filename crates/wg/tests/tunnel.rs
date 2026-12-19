@@ -697,7 +697,7 @@ fn a_session_may_end_between_the_parts() {
 /// Every packet is offered twice. Returns packets sealed and delivered, and the
 /// number of replacements.
 fn share_one_tunnel(pace: u64) -> (usize, usize, u32) {
-    const EACH: u64 = 60_000;
+    const EACH: u64 = if cfg!(miri) { 100 } else { 60_000 };
     let mut net = Net::new(16, Setup::default());
     net.connect();
     let now = net.time;
@@ -817,5 +817,9 @@ fn frantic_replacement_breaks_no_promise() {
     // How many packets survive depends on the speed of the machine. That none
     // is delivered twice and no nonce repeats does not.
     let (sealed, got, rounds) = share_one_tunnel(0);
-    assert!(rounds > 50 && got > 0, "{got} of {sealed}, {rounds} rounds");
+    let enough = if cfg!(miri) { 1 } else { 50 };
+    assert!(
+        rounds > enough && got > 0,
+        "{got} of {sealed}, {rounds} rounds"
+    );
 }

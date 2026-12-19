@@ -666,7 +666,7 @@ fn content(id: u32) -> Vec<u8> {
 /// and the messages between the routers get damaged, repeated and swapped.
 #[test]
 fn helpers_change_neither_order_nor_content() {
-    const ROUNDS: u32 = 3000;
+    const ROUNDS: u32 = if cfg!(miri) { 4 } else { 3000 };
     const BATCH: u32 = 24;
     let [mut a, mut b] = two_sites();
     let renew = |a: &Site, b: &Site, n: u32| {

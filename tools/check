@@ -175,9 +175,12 @@ def main():
     parser.add_argument("--times", action="store_true")
     parser.add_argument("--host-tests", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--cannot-write", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--host-packages", action="store_true", help=argparse.SUPPRESS)  # for tools/sanitize
     args = parser.parse_args()
     if args.cannot_write:
         sys.exit(not cannot_write())
+    if args.host_packages:
+        return print(*host_packages())
     if args.host_tests:
         sys.exit(not host_tests(host_packages()))
     usual = history()

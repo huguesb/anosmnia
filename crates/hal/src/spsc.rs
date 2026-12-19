@@ -93,17 +93,18 @@ mod tests {
 
     #[test]
     fn keeps_order_across_threads() {
+        const ITEMS: u32 = if cfg!(miri) { 500 } else { 100_000 };
         let mut q = Spsc::<u32, 8>::new();
         let (mut tx, mut rx) = q.split();
         std::thread::scope(|s| {
             s.spawn(move || {
-                for i in 0..100_000 {
+                for i in 0..ITEMS {
                     while tx.push(i).is_err() {
                         std::hint::spin_loop();
                     }
                 }
             });
-            for i in 0..100_000 {
+            for i in 0..ITEMS {
                 let got = loop {
                     if let Some(v) = rx.pop() {
                         break v;

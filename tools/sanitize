@@ -1,0 +1,122 @@
+#!/usr/bin/env python3
+"""Look for errors that ordinary tests do not notice, with a nightly compiler.
+
+  tools/sanitize            all of the below
+  tools/sanitize miri       run the unsafe code and the threads in an interpreter
+                            that knows the rules of the language
+  tools/sanitize asan       all host tests with AddressSanitizer
+  tools/sanitize tsan       the tests with threads, with ThreadSanitizer
+  tools/sanitize --seeds N  let Miri try N orders of the threads (default 4)
+
+Install the compiler once, for this user only:
+
+  rustup toolchain install NIGHTLY --profile minimal -c miri,rust-src,llvm-tools
+
+where NIGHTLY is the version below. The product and tools/check do not need it.
+
+None of these reaches the code for the router's CPU, which is most of the unsafe
+code: page tables, caches, exceptions, system calls (crates/arch-armv7, kernel,
+loader, crates/abi) and assembly (crates/aead has a test of its own for that,
+crates/aead/test-arm). Of the drivers, only the Ethernet controller of the Turris
+Omnia runs here, against the made-up one in crates/plat-omnia/src/model.rs.
+"""
+import argparse
+import os
+import re
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+import limit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NIGHTLY = "nightly-2026-12-10"
+OUT = f"{ROOT}/target/sanitize"
+HOST = "x86_64-unknown-linux-gnu"
+# The router has 32-bit addresses, and Miri can run code for such a CPU.
+ARM = "armv7-unknown-linux-gnueabihf"
+# At most two thirds of the machine.
+CORES = max(1, (os.cpu_count() or 1) * 2 // 3)
+
+# What to interpret: arguments for "cargo miri test", and whether the order of
+# the threads matters. It is about 1000 times slower than the CPU, so the long
+# tests ask for less work there or are left out. Crates without unsafe code and
+# without threads are only here for what they use.
+MIRI = [
+    (["-p", "hal"], True),
+    (["-p", "hal", "--target", ARM], True),
+    (["-p", "plat-omnia", "--lib", "mvneta"], True),
+    (["-p", "wg", "--lib"], True),
+    (["-p", "wg", "--test", "tunnel", "frantic"], True),
+    (["-p", "router", "helpers"], True),
+    (["-p", "omnia-aead"], False),
+    (["-p", "dhcp"], False),
+    (["-p", "fdt"], False),
+    (["-p", "layout"], False),
+]
+THREADS = ["hal", "wg", "router"]
+
+
+def cargo(name, *arguments, folder, **env):
+    """Run one step, with its output in a file. Returns whether it went well."""
+    log = f"{OUT}/{re.sub('[^a-z0-9]+', '-', name)}.log"
+    os.makedirs(OUT, exist_ok=True)
+    start = time.monotonic()
+    env = {"CARGO_TARGET_DIR": f"{OUT}/{folder}", "CARGO_BUILD_JOBS": str(CORES), **env}
+    with open(log, "w") as f:
+        good = subprocess.run(["rustup", "run", NIGHTLY, "cargo", *arguments], cwd=ROOT, stdout=f, stderr=f,
+                              env={**os.environ, **env}).returncode == 0
+    print(f"{'ok    ' if good else 'FAILED'} {time.monotonic() - start:6.1f} s  {name}", flush=True)
+    if not good:
+        with open(log, errors="replace") as f:
+            print("".join(f.readlines()[-40:]), f"\n(all of it: {log})", sep="", flush=True)
+    return good
+
+
+def miri(seeds):
+    good = True
+    for arguments, threads in MIRI:
+        # The tests give away memory for ever, as the kernel does.
+        flags = "-Zmiri-strict-provenance -Zmiri-ignore-leaks -Zmiri-disable-isolation"
+        if threads:
+            flags += f" -Zmiri-many-seeds=0..{seeds}"
+        name = " ".join(a for a in arguments if not a.startswith("-"))
+        good &= cargo(f"miri {name}", "miri", "test", *arguments, folder="miri", MIRIFLAGS=flags)
+    return good
+
+
+def sanitizer(kind, packages, **env):
+    # With a standard library that is checked as well. Tests need to unwind.
+    return cargo(f"{kind} sanitizer", "test", "--tests", "--no-fail-fast", "-Zbuild-std", "--config", 'profile.dev.panic="unwind"', "--target", HOST, *packages,
+                 # It limits the addresses of a program, and the sanitizer needs all of them.
+                 "--", "--skip", "files_that_cannot_be_right_are_not_read", folder=kind,
+                 RUSTFLAGS=f"-Zsanitizer={kind}", **env)
+
+
+def host_packages():
+    listing = subprocess.run([f"{ROOT}/tools/check", "--host-packages"], check=True, capture_output=True, text=True)
+    return listing.stdout.split()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("what", nargs="*", choices=["miri", "asan", "tsan", []])
+    parser.add_argument("--seeds", type=int, default=4)
+    args = parser.parse_args()
+    what = args.what or ["miri", "asan", "tsan"]
+    os.nice(10)
+    good = True
+    if "miri" in what:
+        good &= miri(args.seeds)
+    if "asan" in what:
+        # Memory that is given away on purpose is not an error.
+        good &= sanitizer("address", host_packages(), ASAN_OPTIONS="detect_leaks=0:detect_stack_use_after_return=1")
+    if "tsan" in what:
+        good &= sanitizer("thread", [a for p in THREADS for a in ("-p", p)])
+    sys.exit(not good)
+
+
+if __name__ == "__main__":
+    limit.memory()
+    main()

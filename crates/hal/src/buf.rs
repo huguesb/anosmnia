@@ -271,7 +271,7 @@ mod tests {
         std::thread::scope(|s| {
             for id in 0..4u8 {
                 s.spawn(move || {
-                    for _ in 0..20_000 {
+                    for _ in 0..if cfg!(miri) { 200 } else { 20_000 } {
                         let Some(mut b) = p.alloc(0) else { continue };
                         b.set_len(64).unwrap();
                         b.fill(id);

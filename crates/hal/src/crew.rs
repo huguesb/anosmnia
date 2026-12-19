@@ -282,7 +282,7 @@ mod tests {
 
     #[test]
     fn many_jobs_on_three_threads() {
-        const JOBS: u32 = 300_000;
+        const JOBS: u32 = if cfg!(miri) { 500 } else { 300_000 };
         let mut crew = Crew::<(u32, Vec<u8>), 64>::new();
         let (mut owner, worker) = crew.split();
         let work = |job: &mut (u32, Vec<u8>)| job.1.iter_mut().for_each(|b| *b ^= job.0 as u8);
