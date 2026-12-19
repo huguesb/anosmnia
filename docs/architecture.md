@@ -248,6 +248,46 @@ Recommendation: bring the driver up with descriptors and buffers in non-cacheabl
 
 Rules are written as typed config, not in nftables syntax. A converter is worth considering only if the sample configs are large.
 
+### 5.6 Hosts on the LAN, and blocking
+
+Who is on the LAN, what each host transfers, and how to shut one out. `crates/hosts` has the logic; no part of it is in the config.
+
+**What is a host.** A MAC address that was the source of a frame on the LAN port. Its address is the one it used last. The name and the kind of lease come from the DHCP service and the config. A router or access point with NAT of its own is one host, whatever is behind it.
+
+**Counting.** Core 1 owns a fixed table of 320 places, found through a hash with a secret key, so nobody can choose addresses that collide. For each host it counts the bytes that the firewall let through, up and down, by where they go: internet, other site (the direct NAS path included), hub, and the router itself. The counters are 32-bit numbers that wrap and that only core 1 writes. Core 0 looks once a second, adds the differences to 64-bit totals, and gets the rate from them. So there are no locks and no atomic additions. Only when a place gets a new owner does a sequence number tell core 0 that a reading is void.
+
+**When the table is full.** Any device can invent MAC addresses. So the places have three parts:
+
+| Part | Places | Who gets one | Who loses it |
+|---|---|---|---|
+| Newcomers | 64 | Any new address, 100 a second at most | The one not heard for the longest time, if another needs the place |
+| Known hosts | 192 | A newcomer that is still there after 10 seconds and got an answer through the router or from it | The one not heard for the longest time, but only after an hour of silence |
+| Blocked | 64 | Whoever an administrator blocks | Nobody, until unblocked |
+
+Invented addresses thus push out each other, but neither known nor blocked hosts. A device that keeps 192 invented addresses in real use for an hour can keep a new host out of the list of known ones; that costs the new host its totals, nothing else. Traffic of addresses without a place is counted in one line, "others". Nobody loses service because the table is full, and the search takes the same time.
+
+**What is not seen.** Traffic between two devices in the LAN goes through the switch and never reaches the CPU. It is not counted, and blocking does not stop it. The help of `omniactl hosts` says so too.
+
+**Blocking** is by MAC address, on the LAN port, before everything else including DHCP. All frames from that address are dropped, whatever IP address they use, and so is all that the router would send to it. This ends open connections at once, and there is no lease, no DNS and no way to the router. Giving a lease and dropping by IP address would be weaker: the device could take another address, or somebody else's.
+
+The blocked host stays in the list, with who blocked it, how long ago, the time left, the number of frames dropped and where its last one was going.
+
+**Where blocks are kept.** In an area of their own on the disk, and nowhere else. The config cannot block anyone and says nothing about it; applying, reverting or restoring a config changes no block. `omniactl hosts` and the count in `status` are the only truth. They survive restarts and updates. An older system in the other slot that does not know the area ignores it. The answer to a command comes when the change is on the disk. If the disk fails, it takes effect all the same, and the answer says that it will not survive a restart.
+
+**Blocks for a time.** The router does not know the time of day, so it counts the time that it runs. The time left is stored with each change, every 10 minutes, and before a planned restart. So:
+
+- A block never ends early.
+- Time without power does not count, and a power cut repeats 10 minutes at most. By the clock on the wall, a block may thus last longer, by that much.
+- It ends in any case once the router has run for that time, 10 minutes without a break at least.
+
+"How long ago" is counted in the same way.
+
+**Mistakes.** The router refuses to block itself, broadcast and multicast addresses, and the device from which the administrator is connected, if that is in the LAN. A host with a fixed address in the config, such as a NAS, needs a second word (`--yes`, `force=1`), and so does a block if the router cannot tell which device the administrator uses. An administrator who comes through the hub can always undo a block, as blocks concern the LAN port only.
+
+**What it cannot do.** A device can take another MAC address, as phones do by themselves for privacy, and is then a new host. A blocked one still reaches the other devices at the same switch or access point. To keep somebody out for good, change the key of the Wi-Fi.
+
+**The switch could help** (not done). The 88E6176 can hold a static entry for a MAC address without any port, which drops frames to it, and a setting of each port ("drop on unlock") drops frames from such an address ([port.h](https://github.com/torvalds/linux/blob/v6.12/drivers/net/dsa/mv88e6xxx/port.h) names it; what it does exactly is from memory of the data sheet **[assumption]**). That would also stop a blocked device from reaching the others at the router's own sockets, but not behind another switch or an access point, which is where most are. It takes about four register writes for each block and one for each port. The filter on the CPU would stay, so an error there could only drop too much. We propose to try it on a router when one is free, and to add it if a wrong entry can be ruled out.
+
 ## 6. Tunnels
 
 ### 6.1 Shape

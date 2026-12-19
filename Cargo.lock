@@ -583,6 +583,7 @@ dependencies = [
  "config",
  "dhcp",
  "heapless 0.9.4",
+ "hosts",
 ]
 
 [[package]]
@@ -893,6 +894,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hosts"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.4",
+]
+
+[[package]]
 name = "hubd"
 version = "0.1.0"
 dependencies = [
@@ -991,6 +999,7 @@ dependencies = [
  "fw",
  "hal",
  "heapless 0.9.4",
+ "hosts",
  "image",
  "noise",
  "omnia-aead",
@@ -1514,6 +1523,7 @@ dependencies = [
  "fw",
  "hal",
  "heapless 0.9.4",
+ "hosts",
  "omnia-aead",
  "route",
  "toml",
