@@ -688,7 +688,11 @@ fn probes_continue_when_all_slots_are_taken() {
             );
         }
     }
-    assert_eq!(b.upstream().len(), dns::MAX_PENDING - 5);
+    // Each is passed on, at the cost of an older one.
+    assert_eq!(b.upstream().len(), 320);
+    let given_up = b.replies();
+    assert_eq!(given_up.len(), 320 - (dns::MAX_PENDING - 5));
+    assert!(given_up.iter().all(|r| r.1.rcode() == SERVFAIL));
     b.wait(2000);
     assert!(b.upstream().iter().any(is_probe));
     b.server.resolve_hub(b.now, &mut b.io);
@@ -771,4 +775,74 @@ fn unusual_queries() {
     m.extend(opt);
     m[11] = 2;
     assert_eq!(send(&m).unwrap()[3] & 0xf, 1);
+}
+
+/// One host on the LAN can send with many addresses, as nobody has to answer.
+#[test]
+fn queries_without_answers_do_not_block_others() {
+    let mut b = Bench::new();
+    let (mut asked, mut served, mut sent) = (0, 0, 0);
+    for round in 0..600u32 {
+        // 20 per second, for names whose server never answers.
+        for i in 0..2 {
+            let n = round * 2 + i;
+            let from = lan(100 + (n % 100) as u8, 1000 + n as u16);
+            b.query(from, &Msg::query(1, &format!("n{n}.slow.example"), A));
+            sent += 1;
+        }
+        // The hub is fine and answers everything else.
+        for up in b.upstream() {
+            if is_probe(&up) {
+                b.answer(&up, &up.msg.answer(OK, &[record("", NS, 60, &[0])]));
+            }
+        }
+        b.replies();
+        if round > 200 && round % 10 == 5 {
+            asked += 1;
+            let name = format!("w{round}.example.com");
+            b.query(lan(2, 9), &Msg::query(7, &name, A));
+            served += usize::from(b.upstream().iter().any(|u| u.msg.name == name));
+        }
+        b.wait(100);
+    }
+    assert!(
+        served * 2 > asked,
+        "{served} of {asked} passed on, against {sent} queries in a minute"
+    );
+}
+
+/// Whoever has the most waiting loses its oldest query, and only that one.
+#[test]
+fn a_full_table_takes_from_those_who_have_the_most() {
+    let mut b = Bench::new();
+    let ask = |b: &mut Bench, client: u8, i: u16| {
+        let name = format!("n{client}-{i}.example");
+        b.query(lan(client, 1), &Msg::query(i, &name, A));
+    };
+    let full = dns::MAX_PENDING as u16 - 5;
+    for i in 0..32 {
+        ask(&mut b, 1, i);
+    }
+    for i in 32..full {
+        ask(&mut b, 10 + (i % 60) as u8, i);
+    }
+    assert!(b.replies().is_empty());
+    for i in 0..5 {
+        ask(&mut b, 200 + i as u8, 0);
+        let replies = b.replies();
+        assert_eq!(replies.len(), 1);
+        let (to, reply) = &replies[0];
+        assert_eq!((to.address, reply.id), (lan(1, 1).address, i));
+    }
+    // One name that all want takes one place there, but many here.
+    for i in 0..250 {
+        b.query(lan(i, 2), &Msg::query(999, "popular.example", A));
+    }
+    b.replies();
+    ask(&mut b, 251, 0);
+    let up = b.upstream();
+    assert_eq!(up.last().unwrap().msg.name, "n251-0.example");
+    b.wait(20_000);
+    let left = b.replies();
+    assert!(left.iter().any(|r| r.0.address == lan(251, 1).address));
 }

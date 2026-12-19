@@ -132,6 +132,8 @@ struct Pending {
 /// A client waiting for a pending query.
 struct Waiter {
     pending: usize,
+    /// Its place in the order in which all of them came.
+    number: u64,
     client: Client,
     asker: Asker,
 }
@@ -147,6 +149,8 @@ pub struct Server<'a> {
     health: Health,
     pending: [Option<Pending>; MAX_PENDING],
     waiters: [Option<Waiter>; MAX_WAITERS],
+    /// Clients that have waited so far.
+    arrivals: u64,
     /// Which public resolver to use.
     public: usize,
 }
@@ -161,6 +165,7 @@ impl<'a> Server<'a> {
             health: Health::new(now_ms, config.hub.is_some()),
             pending: [const { None }; MAX_PENDING],
             waiters: [const { None }; MAX_WAITERS],
+            arrivals: 0,
             public: 0,
         }
     }
@@ -299,25 +304,76 @@ impl<'a> Server<'a> {
             return Err(rcode::REFUSED);
         }
         let server = self.server_for(purpose).ok_or(rcode::SERVER_FAILURE)?;
-        let waiter = self
-            .waiters
-            .iter_mut()
-            .find(|w| w.is_none())
-            .ok_or(rcode::SERVER_FAILURE)?;
-        let shared = MAX_PENDING.saturating_sub(RESERVED);
-        let i = same
-            .or_else(|| self.pending.iter().take(shared).position(Option::is_none))
-            .ok_or(rcode::SERVER_FAILURE)?;
-        *waiter = Some(Waiter {
-            pending: i,
-            client,
-            asker,
-        });
+        let (i, place) = self.make_room(same, io).ok_or(rcode::SERVER_FAILURE)?;
+        if let Some(place) = self.waiters.get_mut(place) {
+            *place = Some(Waiter {
+                pending: i,
+                number: self.arrivals,
+                client,
+                asker,
+            });
+            self.arrivals = self.arrivals.wrapping_add(1);
+        }
         if same.is_none() {
             self.start(i, *question, variant, purpose, server);
             self.transmit(i, now_ms, io);
         }
         Ok(())
+    }
+
+    /// Finds a place in `pending`, which is `same` if that is given, and one in
+    /// `waiters`. If all are taken, clients that wait already have to give up.
+    fn make_room(&mut self, same: Option<usize>, io: &mut impl Io) -> Option<(usize, usize)> {
+        let shared = MAX_PENDING.saturating_sub(RESERVED);
+        for _ in 0..=MAX_WAITERS {
+            let slot = same.or_else(|| self.pending.iter().take(shared).position(Option::is_none));
+            let place = self.waiters.iter().position(Option::is_none);
+            if let (Some(slot), Some(place)) = (slot, place) {
+                return Some((slot, place));
+            }
+            self.give_up_oldest(same, io)?;
+        }
+        None
+    }
+
+    /// Ends the wait of one client: the oldest of the address that has the most
+    /// waiting. So an address that asks for much loses its own queries, and one
+    /// that has none waiting always gets a place. The query is dropped too if
+    /// nobody else waits for it, unless it is `keep`.
+    fn give_up_oldest(&mut self, keep: Option<usize>, io: &mut impl Io) -> Option<()> {
+        // Sorted, so that those of one address are together, oldest first.
+        let mut all = [(Ipv4Addr::UNSPECIFIED, 0, 0); MAX_WAITERS];
+        let waiting = self.waiters.iter().enumerate();
+        let waiting = waiting.filter_map(|(i, w)| Some((i, w.as_ref()?)));
+        let mut len = 0usize;
+        for (to, (i, w)) in all.iter_mut().zip(waiting) {
+            *to = (w.client.address, w.number, i);
+            len = len.saturating_add(1);
+        }
+        let all = all.get_mut(..len)?;
+        all.sort_unstable();
+        let (_, _, &(_, _, victim)) = all
+            .chunk_by(|a, b| a.0 == b.0)
+            .filter_map(|group| {
+                let oldest = group.first()?;
+                Some((group.len(), core::cmp::Reverse(oldest.1), oldest))
+            })
+            .max()?;
+        let w = self.waiters.get_mut(victim)?.take()?;
+        let question = &self.pending.get(w.pending)?.as_ref()?.question;
+        let mut response = Response::new();
+        response.set_empty(question, rcode::SERVER_FAILURE);
+        let to = Destination::Client(w.client);
+        response.send(question, &w.asker, |m| io.send(to, m));
+        let wanted = self
+            .waiters
+            .iter()
+            .flatten()
+            .any(|o| o.pending == w.pending);
+        if !wanted && keep != Some(w.pending) {
+            self.release(w.pending);
+        }
+        Some(())
     }
 
     /// Handles a message that arrived on `local_port` from port 53 of
