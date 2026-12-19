@@ -698,7 +698,7 @@ server = "10.1.0.40:8428"
 labels = [{ name = "site", value = "a" }]
 ```
 
-**A failure domain of its own.** The service has fixed memory, no heap, and 5 ms of CPU time in each 100 ms, which is what is left of the 90 ms that may be promised. It can read numbers and send TCP packets from its own ports to one port of one address, and nothing else: no keys, no log, no changes. Nobody waits for it, and nobody receives messages from it. If it hangs or panics, only the numbers are missing.
+**A failure domain of its own.** The service has fixed memory, no heap, and 2 ms of CPU time promised in each 100 ms. It is in no hurry: a sample may take a second. It can read numbers and send TCP packets from its own ports to one port of one address, and nothing else: no keys, no log, no changes. Nobody waits for it, and nobody receives messages from it. If it hangs or panics, only the numbers are missing.
 
 **Sending.** One connection for each sample, which is closed afterwards. A sample is made when it is sent. If the server does not answer within 10 seconds, or before the next sample is due, the connection is dropped and the sample with it. Nothing is queued, so an absent server costs a few packets per interval. Counters go on counting meanwhile, so rates over a gap are still right; only the detail is lost. The log says when sending begins to fail and when it works again, not each time. Of the answer, only the status in the first line is read.
 
@@ -721,18 +721,19 @@ labels = [{ name = "site", value = "a" }]
 | WAN | Whether there is an address, how often it has changed, end of the lease |
 | DNS | Queries by result, questions asked of each kind of server, whether the hub is used |
 | LAN | Leases, blocked hosts |
-| System | Uptime, version and slot, config generation, trials, restarts of each service, temperature |
+| System | Uptime, version and slot, config generation, trials, restarts of each service |
 | Itself | Samples that arrived, and that did not |
 
 - **Cost.** Nothing is counted for each packet that was not counted before. The Ethernet controllers count by themselves. CPU time is measured where a core goes to sleep and wakes up, not at each packet; so the cipher's share of core 1 is not known, only that of core 0.
 - **One source.** The kernel's numbers are `abi::COUNTERS`, which the status shows too. One function in the crate `telemetry` turns them into text, for the service and for `GET /metrics`.
 - **After a restart** counters begin at zero, which Prometheus's functions expect. Those of a service do so when only that service restarts.
 - **Dropped as "no address".** Packets that arrive on the WAN before the ISP has given an address used to count as spoofed, since no route led back to anyone. This was the case for some two seconds after each start, while the other site kept sending. They are still dropped, but have the reason that applies.
-- **Temperature.** The chip has a sensor, which U-Boot starts when it sets up the memory. The kernel only reads its register, and leaves the series out if the sensor does not say that its value is valid. **[assumption]**: to be compared on a router; QEMU has none.
+- **No temperature yet.** The chip has a sensor, which U-Boot starts when it sets up the memory, so the kernel would only have to read a register (0xe4078, with a bit that says whether the value is valid). It is left out until the value has been compared on a router; QEMU has no such sensor.
+- **Not tested with VictoriaMetrics itself.** The tests use a small server of our own, which checks the form of the text. Whether the real one accepts it is still to be shown.
 
 **LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Fixed hosts come first, then those with the most traffic, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
 
-**Config schema.** This section is the first new field since schema 1, so it makes schema 2. Without it a router sends nothing, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out.
+**Config schema.** This section is the first new field since schema 1, so it makes schema 2. Without it a router sends nothing, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out. That system finds a config that it can use, with everything else in it.
 
 ## 10. Storage, boot and rollback
 

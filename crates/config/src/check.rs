@@ -95,6 +95,24 @@ fn is_private(address: Ipv4Addr) -> bool {
     address.is_private() || address.is_link_local() || (a == 100 && b & 0xc0 == 64)
 }
 
+/// The labels that the crate `telemetry` gives to its numbers.
+pub const METRIC_LABELS: [&str; 14] = [
+    "instance",
+    "service",
+    "core",
+    "use",
+    "port",
+    "socket",
+    "reason",
+    "tunnel",
+    "direction",
+    "result",
+    "server",
+    "version",
+    "slot",
+    "mac",
+];
+
 const LABEL: &str = "use only lower-case letters, digits and inner hyphens";
 const DOMAIN: &str = "not a valid lower-case DNS name";
 const NOT_IN_LAN: &str = "the address is not a usable address in the LAN";
@@ -117,6 +135,9 @@ impl Config {
         self.check_masquerades()?;
         if let Some(shaping) = &self.shaping {
             check_shaping(shaping)?;
+        }
+        if let Some(telemetry) = &self.telemetry {
+            self.check_telemetry(telemetry)?;
         }
         self.check_admin()
     }
@@ -483,6 +504,73 @@ impl Config {
             .into_iter()
             .flatten()
             .any(|p| ports.contains(p))
+    }
+
+    /// The numbers must never leave through the WAN.
+    fn check_telemetry(&self, telemetry: &Telemetry) -> Check {
+        let server = *telemetry.server.ip();
+        let tunnel = self.tunnel.as_ref();
+        let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+        let site = tunnel.and_then(|t| t.site.as_ref());
+        let site = site.map_or(&[][..], |s| &s.networks);
+        let behind_tunnel = hub.iter().chain(site).any(|n| n.contains(server))
+            && tunnel.is_none_or(|t| t.address != server);
+        let field = "telemetry.server";
+        need(
+            self.is_device(server) || behind_tunnel,
+            field,
+            "must be in the LAN or in a network of a tunnel, and not the router itself",
+        )?;
+        need(
+            telemetry.server.port() != 0,
+            field,
+            "the port must not be 0",
+        )?;
+        // It goes into the request as it is.
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._~-".contains(&b);
+        let path = &telemetry.path;
+        need(
+            path.starts_with('/') && path.bytes().all(plain),
+            "telemetry.path",
+            "must begin with / and have only letters, digits and ._~-",
+        )?;
+        let interval_ok = (5..=3600).contains(&telemetry.interval_secs);
+        need(
+            interval_ok,
+            "telemetry.interval_secs",
+            "must be from 5 to 3600",
+        )?;
+        need(
+            telemetry.hosts <= 64,
+            "telemetry.hosts",
+            "must be 64 at most",
+        )?;
+        let field = "telemetry.labels";
+        for (i, label) in telemetry.labels.iter().enumerate() {
+            let inner = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+            let name = &label.name;
+            need_at(
+                name.starts_with(|c: char| c.is_ascii_lowercase()) && name.bytes().all(inner),
+                field,
+                i,
+                "a name has only lower-case letters, digits and _, and begins with a letter",
+            )?;
+            need_at(
+                !METRIC_LABELS.contains(&&**name),
+                field,
+                i,
+                "the router uses this name itself",
+            )?;
+            let plain = |b: u8| b.is_ascii_alphanumeric() || b"._-".contains(&b);
+            need_at(
+                !label.value.is_empty() && label.value.bytes().all(plain),
+                field,
+                i,
+                "a value has only letters, digits and ._-",
+            )?;
+        }
+        let names = telemetry.labels.iter().map(|l| &l.name);
+        unique(names, field, "the name is already used")
     }
 
     fn check_admin(&self) -> Check {

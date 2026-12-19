@@ -148,10 +148,93 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     let len = new.write_previous(&mut out).unwrap();
     let old = Document::parse(&out[..len]).unwrap();
     assert_eq!((old.generation, old.text), (new.generation, new.text));
-    assert_eq!(old.config, new.config);
     // A new schema needs its own case here for each field that is not in the one
     // before: what the older system allows without it must be allowed with it too.
-    assert_eq!(SCHEMA, 1, "add these cases for the new schema");
+    assert_eq!(SCHEMA, 2, "add these cases for the new schema");
+    // Without this section, nothing is sent.
+    let telemetry = new.config.telemetry.clone();
+    assert!(telemetry.is_some() && old.config.telemetry.is_none());
+    let old = Config {
+        telemetry,
+        ..old.config
+    };
+    assert_eq!(old, new.config);
+}
+
+/// A document that the last system with schema 1 has made from the example. That one
+/// must be able to read what we write for it, so that has to be the same.
+#[test]
+fn schema_1_is_read_and_written_as_it_was() {
+    const SCHEMA_1: &[u8] = include_bytes!("tests/schema1.bin");
+    let old = Document::parse(SCHEMA_1).unwrap();
+    assert_eq!(old.config.telemetry, None);
+    let mut new = old.config.clone();
+    for telemetry in [None, example().telemetry] {
+        new.telemetry = telemetry;
+        let (mut current, mut previous) = (vec![0; MAX_DOCUMENT], vec![0; MAX_DOCUMENT]);
+        let len = Document::write(old.generation, &new, old.text, &mut current).unwrap();
+        let current = Document::parse(&current[..len]).unwrap();
+        assert_eq!(current.config, new);
+        let len = current.write_previous(&mut previous).unwrap();
+        assert!(previous[..len] == *SCHEMA_1);
+    }
+}
+
+#[test]
+fn numbers_never_leave_through_the_wan() {
+    let server = "server = \"10.1.0.10:8428\"";
+    let at = |address: &str| problem(server, &format!("server = \"{address}\""));
+    // The LAN, the other site, and a network of the hub.
+    for good in ["10.1.0.10:8428", "10.2.0.7:80", "10.99.0.1:8428"] {
+        assert_eq!(at(good), "no problem");
+    }
+    for bad in [
+        "192.0.2.1:8428",
+        "10.3.0.1:8428",
+        "192.168.100.1:8428", // on the WAN, as private.wan allows
+        "10.1.0.1:8428",      // the router
+        "10.99.0.2:8428",     // the router
+        "10.1.0.255:8428",
+        "0.0.0.0:8428",
+    ] {
+        assert!(at(bad).starts_with("telemetry.server: must be in"), "{bad}");
+    }
+    assert!(at("10.1.0.10:0").contains("port"));
+}
+
+#[test]
+fn nothing_strange_gets_into_a_request() {
+    let (interval, hosts) = ("interval_secs = 15", "hosts = 0");
+    for path in ["", "x", "/a b", "/a\\r\\nHost: x", "/a?b=c", "/ä"] {
+        let line = format!("{interval}\npath = \"{path}\"");
+        assert!(problem(interval, &line).starts_with("telemetry.path"));
+    }
+    let line = format!("{interval}\npath = \"/insert/0/prometheus\"");
+    assert_eq!(problem(interval, &line), "no problem");
+    assert!(problem(interval, "interval_secs = 4").contains("from 5"));
+    assert!(problem(interval, "interval_secs = 3601").contains("from 5"));
+    assert!(problem(hosts, "hosts = 65").contains("64"));
+    let label = |name: &str, value: &str| {
+        let new = format!("{{ name = \"{name}\", value = \"{value}\" }}");
+        problem("{ name = \"site\", value = \"a\" }", &new)
+    };
+    assert_eq!(label("rack_1", "a.B-c_9"), "no problem");
+    for (name, value) in [
+        ("instance", "a"),
+        ("mac", "a"),
+        ("Site", "a"),
+        ("1a", "a"),
+        ("__name__", "a"),
+        ("", "a"),
+        ("site", ""),
+        ("site", "a b"),
+        ("site", "a\\\"} 1"),
+    ] {
+        assert!(label(name, value).starts_with("telemetry.labels"), "{name}");
+    }
+    let twice = "{ name = \"x\", value = \"a\" }, { name = \"x\", value = \"b\" }";
+    let text = problem("{ name = \"site\", value = \"a\" }", twice);
+    assert!(text.contains("already used"));
 }
 
 #[test]
@@ -470,6 +553,11 @@ fn sizes_stay_within_their_limits() {
             role: Role::Admin,
         },
     );
+
+    let telemetry = c.telemetry.as_mut().unwrap();
+    telemetry.path = long();
+    let (name, value) = (long(), long());
+    fill(&mut telemetry.labels, MetricLabel { name, value });
 
     fill(&mut c.private.names, long());
     fill(c.private.wan.insert(heapless::Vec::new()), net);

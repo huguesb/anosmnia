@@ -106,6 +106,15 @@ name = "laptop"
 ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMD me@laptop"
 role = "admin"
 
+# Sends numbers about the router to a VictoriaMetrics server, over plain HTTP. It must
+# be in the LAN or behind a tunnel.
+[telemetry]
+server = "10.1.0.10:8428"
+interval_secs = 15
+# Up to so many LAN hosts get numbers of their own, which shows who is at home.
+hosts = 0
+labels = [{ name = "site", value = "a" }]
+
 # Nothing else with a private address can be reached on the WAN, so that traffic
 # for the other site never leaves there. This one is the provider's modem.
 [private]

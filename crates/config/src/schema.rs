@@ -29,6 +29,15 @@ fn confirm_secs() -> u16 {
     120
 }
 
+fn telemetry_path() -> String<128> {
+    // It fits.
+    String::try_from("/api/v1/import/prometheus").unwrap_or_default()
+}
+
+fn interval_secs() -> u16 {
+    15
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -51,6 +60,35 @@ pub struct Config {
     pub admin: Admin,
     #[serde(default)]
     pub private: Private,
+    // New in schema 2. It has to stay behind everything that schema 1 has.
+    #[serde(default)]
+    pub telemetry: Option<Telemetry>,
+}
+
+/// Sends numbers about the router to a server (docs/architecture.md, section 9.6).
+/// Nothing is sent without this.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Telemetry {
+    /// In the LAN, or behind a tunnel. It speaks plain HTTP.
+    pub server: SocketAddrV4,
+    #[serde(default = "telemetry_path")]
+    pub path: String<128>,
+    #[serde(default = "interval_secs")]
+    pub interval_secs: u16,
+    /// How many hosts on the LAN get numbers of their own, with their MAC and name.
+    #[serde(default)]
+    pub hosts: u8,
+    /// Added to every number, besides the host name of the router as `instance`.
+    #[serde(default)]
+    pub labels: Vec<MetricLabel, 4>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MetricLabel {
+    pub name: Name,
+    pub value: Name,
 }
 
 /// Exceptions to the rules about private addresses.

@@ -21,16 +21,23 @@ mod check;
 mod schema;
 mod value;
 
+use postcard::de_flavors::Flavor;
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
-pub use check::{Invalid, is_label};
+pub use check::{Invalid, METRIC_LABELS, is_label};
 pub use schema::*;
 pub use value::{Key, Mac, Net, Ports, SshKey, public_key};
 
 /// The schema this code writes. It also reads the previous one, and can write it for
-/// an older system in the other slot. Schema 1 is the first one.
-pub const SCHEMA: u16 = if NEXT { 2 } else { 1 };
-const PREVIOUS: u16 = if SCHEMA > 1 { SCHEMA - 1 } else { SCHEMA };
+/// an older system in the other slot.
+///
+/// | Schema | New |
+/// |---|---|
+/// | 1 | |
+/// | 2 | `telemetry` |
+pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
+const PREVIOUS: u16 = SCHEMA - 1;
 /// Builds for a test pretend that there is a newer schema. It has the same contents.
 const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
 /// Upper limit for a whole document. The binary part alone cannot exceed
@@ -139,11 +146,11 @@ impl<'a> Document<'a> {
         if text.len() != size([t0, t1, t2, t3])? || !whole {
             return Err(Error::Malformed);
         }
-        let (config, extra) =
-            postcard::take_from_bytes::<Config>(body).map_err(|_| Error::Malformed)?;
-        if !extra.is_empty() {
-            return Err(Error::Malformed);
-        }
+        // What is new is at the end, and a zero there says that it is absent.
+        let absent = if schema < 2 { &[0][..] } else { &[] };
+        let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
+        let config = Config::deserialize(&mut reader).map_err(|_| Error::Malformed)?;
+        reader.finalize().map_err(|_| Error::Malformed)?;
         config.check()?;
         Ok(Self {
             generation: u32::from_le_bytes([g0, g1, g2, g3]),
@@ -168,7 +175,7 @@ impl<'a> Document<'a> {
     /// Writes the same for a system that knows only the previous schema, which does
     /// without what is new. If that would allow more than this config does, put
     /// something stricter in its place. Every field that is left out needs a test
-    /// that shows this. While there is no previous schema, this is a plain copy.
+    /// that shows this.
     pub fn write_previous(&self, out: &mut [u8]) -> Result<usize, Error> {
         Self::write_as(PREVIOUS, self.generation, &self.config, self.text, out)
     }
@@ -185,9 +192,17 @@ impl<'a> Document<'a> {
         let (header, rest) = out
             .split_first_chunk_mut::<HEADER>()
             .ok_or(Error::TooLarge)?;
+        // What schema 1 does not know is at the end.
+        let new = match schema {
+            ..2 => postcard::to_slice(&config.telemetry, rest)
+                .map_err(|_| Error::TooLarge)?
+                .len(),
+            _ => 0,
+        };
         let body = postcard::to_slice(config, rest)
             .map_err(|_| Error::TooLarge)?
-            .len();
+            .len()
+            .saturating_sub(new);
         let used = body.checked_add(text.len()).ok_or(Error::TooLarge)?;
         rest.get_mut(body..used)
             .ok_or(Error::TooLarge)?
@@ -209,6 +224,50 @@ impl<'a> Document<'a> {
         let hash = rest.first_chunk_mut::<HASH>().ok_or(Error::TooLarge)?;
         hash.copy_from_slice(&Sha256::digest(signed));
         start.checked_add(HASH).ok_or(Error::TooLarge)
+    }
+}
+
+/// Reads one piece of memory after the other. No text may be in both.
+struct Chain<'a> {
+    body: &'a [u8],
+    absent: &'a [u8],
+}
+
+impl<'a> Flavor<'a> for Chain<'a> {
+    type Remainder = ();
+    type Source = &'a [u8];
+
+    fn pop(&mut self) -> postcard::Result<u8> {
+        let from = match self.body.is_empty() {
+            true => &mut self.absent,
+            false => &mut self.body,
+        };
+        let (first, rest) = from
+            .split_first()
+            .ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
+        *from = rest;
+        Ok(*first)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+        Some(self.body.len())
+    }
+
+    fn try_take_n(&mut self, count: usize) -> postcard::Result<&'a [u8]> {
+        let (taken, rest) = self
+            .body
+            .split_at_checked(count)
+            .ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
+        self.body = rest;
+        Ok(taken)
+    }
+
+    /// Everything must have been used.
+    fn finalize(self) -> postcard::Result<()> {
+        match self.body.is_empty() && self.absent.is_empty() {
+            true => Ok(()),
+            false => Err(postcard::Error::DeserializeBadEncoding),
+        }
     }
 }
 
