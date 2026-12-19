@@ -1,5 +1,7 @@
 # Omnia router OS: architecture
 
+New here? Read [overview.md](overview.md) first.
+
 Status: accepted as the working design. The firewall section is provisional until sample configs arrive.
 
 Claims about hardware and U-Boot link to source or documentation, or come from the hardware inventory and boot experiments. Anything else is marked **[assumption]** and is assigned to a milestone that checks it.
@@ -11,7 +13,7 @@ Claims about hardware and U-Boot link to source or documentation, or come from t
 | Structure | One signed image: a small kernel plus a fixed set of processes. Protocols are pure `no_std` crates tested on the host; platform code is small and separate |
 | Failure domains | Each service is an isolated user-mode process, restarted on its own. The kernel holds only drivers and the packet path |
 | Hardening | `unsafe` confined to a few crates, W^X, restricted DMA windows, default deny |
-| Cores | Core 1 forwards packets. Core 0 runs control protocols and WireGuard. Fixed-size queues between them |
+| Cores | Core 1 forwards packets. Core 0 runs the services and WireGuard handshakes. Both encrypt and decrypt. Fixed-size queues between them |
 | Memory | All pools sized at boot; no heap, except a fixed one inside the admin service |
 | WireGuard | One identity and one UDP port per router, two peers (hub and other site) |
 | Peer lookup | Each router registers its own WAN endpoint with an unprivileged responder on the hub, inside the hub tunnel |
@@ -57,9 +59,19 @@ Owner requirement: trouble in one service must not take down another. A panic, a
 | `tunnel` | WireGuard handshakes, peer lookup | Established sessions keep passing traffic until they expire; restarted |
 | `admin` | Status, config, updates | Routing unaffected; restarted |
 
+```mermaid
+flowchart TB
+    s["A service panics, hangs or breaks a rule"] --> r["The kernel restarts it alone, after 0.1 to 30 s"]
+    r --> on["Everything else goes on"]
+    h["A core hangs"] --> w["Nobody serves the watchdog"]
+    w -->|"60 s"| reset["Reset"]
+    p["The kernel panics"] --> reset
+    reset --> l["Loader: other slot after 3 bad starts"]
+```
+
 - The process set is fixed at build time. There is no dynamic loading.
 - Each process has a fixed memory budget, fixed-size message queues and a CPU budget enforced by a timer interrupt. A full queue drops messages from its sender only.
-- A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` sees WireGuard keys, apart from the session keys it hands to the kernel.
+- A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` can read WireGuard keys, and hands session keys to the kernel. `admin` passes new preshared keys on, but cannot read stored ones.
 - The kernel restarts a failed process with increasing delays and never gives up. A process that keeps failing does **not** reset the router.
 - Services must rebuild their state from storage or the kernel after a restart.
 - Messages to a failed process are lost. Messages it sent before are still delivered, so receivers treat every message as untrusted and complete in itself.
@@ -85,7 +97,7 @@ Overflow checks stay on in release builds, as in the current `Cargo.toml`.
 
 ### 2.6 Default deny
 
-With no valid config, the router offers only LAN addressing and the admin port. WAN accepts only replies to our own traffic, DHCP client packets and the WireGuard port. All IPv6 is dropped, so that it cannot bypass IPv4 rules.
+Without a valid config the router does nothing for the network: it forwards no packets, gives out no addresses and has no admin port. That is why a disk gets a first config when it is made (section 7). With one, WAN accepts only replies to our own traffic, DHCP client packets, the WireGuard port and what the config's rules allow. All IPv6 is dropped, so that it cannot bypass IPv4 rules.
 
 ### 2.7 Secrets and randomness
 
@@ -95,13 +107,13 @@ With no valid config, the router offers only LAN addressing and the admin port. 
 - So one image fits every router. Only builds for tests, and for a router that must not store anything, may contain keys; `RELEASE=1` refuses that.
 - Secrets live in a separate store on eMMC, in plain text. Encrypting them would need a key held on the same board, which gives little against the only attacker it concerns.
 - Key types erase themselves on drop (`zeroize`) and compare in constant time (`subtle`).
-- Randomness comes from the board microcontroller's hardware generator, which both routers expose and Linux reads over I2C ([driver](https://github.com/torvalds/linux/blob/v6.12/drivers/platform/cznic/turris-omnia-mcu-trng.c)). It seeds a ChaCha generator, mixed with a seed file rewritten at each boot. Key generation and handshakes wait until the generator is seeded.
+- Randomness comes from the board microcontroller's hardware generator, which both routers expose and Linux reads over I2C ([driver](https://github.com/torvalds/linux/blob/v6.12/drivers/platform/cznic/turris-omnia-mcu-trng.c)). It seeds a ChaCha generator, once after each start. Key generation and handshakes wait until the generator is seeded.
 
 ## 3. Execution and concurrency
 
 | | Core 0 | Core 1 |
 |---|---|---|
-| Runs | DHCP, DNS, admin, WireGuard handshakes and encryption, storage, supervisor | Receive, filter, NAT, route, transmit |
+| Runs | DHCP, DNS, admin, WireGuard handshakes, storage, supervisor; encryption when idle | Receive, filter, NAT, route, encryption, transmit |
 | Style | One loop over fixed tasks, each with a work limit | Run to completion on batches of packets |
 | Interrupts | Timer, services' calls | Ethernet: interrupt when idle, polling under load |
 
@@ -133,14 +145,14 @@ Starting the second core means writing its entry address to the power management
                              |
               shared: wire, config, image, store, tls
                              |
-                       hal (traits only)
+                       hal (buffers, rings, NetDev)
                              ^
                  implements  |
             +----------------+----------------+
             |                                 |
        plat-omnia                         plat-virt
-       mvneta, mv88e6xxx, sdhci,          virtio-net, virtio-blk,
-       mcu, rtc, wdt, pl310               pl011, generic timer
+       mvneta, mv88e6xxx, sdhci,          virtio-blk,
+       mcu, wdt                           PCI, watchdog, timer
             |                                 |
             +------- arch-armv7 (MMU, GIC, caches, SMP)
 ```
@@ -155,28 +167,48 @@ The kernel and loader each choose one platform crate at build time, as the curre
 | `tcp`, `tls` | TCP for the router itself; rustls with our one set of algorithms | forbidden |
 | `fw`, `route` | Rules, connection tracking, NAT, shaping, route lookup | forbidden |
 | `config`, `image`, `store` | Schema and validation; image format and slot logic; power-safe records | forbidden |
-| `hal` | Traits and the packet buffer handle | small, reviewed |
+| `hal` | The trait `NetDev`, packet buffers, the rings between the cores | small, reviewed |
 | `arch-armv7`, `plat-*` | Registers, page tables, DMA rings | allowed, documented |
 
-The traits stay small: `NetDev` (receive batch, transmit batch, link state), `BlockDev` (read, write, flush), `Clock` (monotonic), `WallClock`, `Watchdog`, `Entropy`, `Console` and `Reset`. A new platform supplies these, a memory map and start-up code. The existing `kernel/src/platform` modules become the `plat-*` crates.
+There are few traits: `NetDev` in `hal` (receive batch, transmit batch, link state), and `BlockDev` and `StepDev` in `store` (read, write, flush; waiting or in steps). The rest has no traits: each module in `kernel/src/platform` exports the same small set of functions, for time, watchdog, randomness, console and reset, and connects the kernel to its `plat-*` crate. A new platform supplies these, a memory map and start-up code.
 
 **Device tree.** Hardware addresses are compiled into the platform crate. From the device tree we take only the memory size and the MAC addresses, checked as untrusted input. This avoids a general driver-binding layer that two platforms do not justify.
 
-**Dependencies.** RustCrypto (`chacha20poly1305`, `blake2`, `sha2`), dalek (`x25519`, `ed25519`), `subtle`, `zeroize`, `heapless`, `postcard`, and [`smoltcp`](https://github.com/smoltcp-rs/smoltcp) for one job: terminating TCP on the router itself, for DNS over TCP and admin sessions. Forwarded traffic never enters it. Versions are pinned and reviewed on update.
+**Dependencies.** RustCrypto (`chacha20poly1305`, `blake2`, `sha2`), dalek (`x25519`, `ed25519`), `subtle`, `zeroize`, `heapless`, `postcard`, `rustls` and `ml-kem`. TCP on the router itself, for DNS and admin sessions, is our own crate `tcp`. Forwarded traffic never enters it. Versions are pinned and reviewed on update.
 
 ## 5. Packet path
 
 ### 5.1 Flow
 
-```text
- rx ring -> parse -> conntrack lookup -> hit:  apply stored verdict and NAT -> tx
-                                      -> miss: rules -> route -> create entry -> tx
- to router itself      -> queue to core 0
- to a tunnel           -> queue of jobs -> encrypt on either core -> tx, in order
- from a tunnel         -> queue of jobs -> decrypt on either core -> parse as above, in order
+```mermaid
+flowchart TB
+    rx["Frame arrives on WAN or LAN"] --> fw["Firewall: known connection or rules, NAT, route"]
+    rx -->|"DHCP"| services["Services, on core 0"]
+    fw -->|"to WAN or LAN"| out["Find the Ethernet address, shape on the WAN, send"]
+    fw <-->|"for the router, or from it"| services
+    fw -->|"into a tunnel, or data out of one"| ring["Ring of 256 cipher jobs"]
+    ring --> c1["Core 1 encrypts or decrypts"]
+    ring --> c0["Core 0 helps when idle"]
+    c1 --> order["Core 1 takes finished jobs in the order they came"]
+    c0 --> order
+    order -->|"second pass"| fw
 ```
 
-Decrypted packets go through the same rules as any others, with the tunnel peer as their incoming zone. A gigabit link carries about 81,000 full-size (1500-byte) packets per second in each direction, so one 1.6 GHz core has roughly 9,800 cycles per packet with both directions full. Small packets are far tighter: 1.49 million per second per direction is the theoretical maximum. The design goal is full-size gigabit; the small-packet rate will be measured and reported.
+Only core 1 touches the ring's ends, the devices, the firewall and the routes. Section 6.2.1 explains the ring.
+
+| From and to | Way |
+|---|---|
+| LAN to WAN | One pass. A new connection needs a rule and gets an entry; NAT sets the router's WAN address as the source |
+| WAN to LAN | One pass. The entry of the connection restores the address of the device. Without an entry, only a port forward or a rule lets a packet in |
+| LAN to a tunnel | First pass for the packet itself, then the ring encrypts it. Second pass for the WireGuard message, as a packet of the router itself, which leaves on the WAN |
+| A tunnel to LAN | First pass for the WireGuard message, which is for the router, then the ring decrypts it. After the replay check comes the second pass, with the tunnel as the incoming zone |
+| NAS to NAS, directly | One pass, with the addresses changed (section 6.1.1). It never enters the ring, since the NAS boxes encrypt it |
+
+**Order.** The two cores may finish jobs in any order. Core 1 takes them out of the ring only from the front, so packets go on in the order in which they entered it.
+
+A packet that must go into a tunnel without a session waits, up to 16 for each tunnel and at most 5 seconds. DHCP, with its checks for addresses in use, bypasses the firewall in both directions, between the ports and the two DHCP services; only a request to renew the WAN lease is sent like any other packet of the router.
+
+A gigabit link carries about 81,000 full-size (1500-byte) packets per second in each direction, so one 1.6 GHz core has roughly 9,800 cycles per packet with both directions full. Small packets are far tighter: 1.49 million per second per direction is the theoretical maximum. The design goal is full-size gigabit; the small-packet rate will be measured and reported.
 
 ### 5.2 Buffer ownership
 
@@ -285,7 +317,7 @@ So a longer line costs up to 8%, though NAT also loses 8% there. That was the te
 - **Order.** Packets leave the ring as they entered. The send counter is assigned in step 1, so counters are also in order on the wire. If the job at the front is unfinished, core 1 does other work meanwhile. It waits at most for one packet, 11 us, because a claimed job is never interrupted.
 - **Replay check.** Step 1 makes the cheap test for old counters. The window changes only in step 3, on core 1, after authentication and in order. A forged packet therefore still cannot move it, and a repeat is still accepted once at most. Timers, endpoint changes and the switch to a new session also move to step 3.
 - **Sessions.** A job names its session, and the worker checks that the slot still holds it when copying the key, as now. If the session was replaced meanwhile, core 1 encrypts that packet again with the new one. Before new settings are acknowledged, core 1 empties the ring, which takes less than 1 ms.
-- **Services on core 0.** They come first. Core 0 takes a job only where it would otherwise sleep, when no service can run and no housekeeping is due, and looks for interrupts after each packet. A service thus starts at most one packet, 11 us, later. The time is not charged to any budget. If services use all of their budgets, 90% of core 0, the tunnel falls back towards today's speed, not below it.
+- **Services on core 0.** They come first. Core 0 takes a job only where it would otherwise sleep, when no service can run and no housekeeping is due, and looks for interrupts after each packet. A service thus starts at most one packet, 11 us, later. The time is not charged to any budget. If services use all of their budgets, 85% of core 0, the tunnel falls back towards today's speed, not below it.
 - **Failure domains.** Core 0 runs no new code on network data except the cipher, which has no branches on contents. If the second core does not start, core 0 forwards alone as now, without the ring.
 - **Other traffic.** NAT never enters the ring. A single packet is done by core 1 at once, so small traffic pays no extra delay and does not wake core 0. The ring adds no new place for loss: beyond 64 jobs core 1 encrypts instead of receiving, and the rest of the ring has room for all that one batch can become.
 - **A hang of core 0 in a job.** The job never ends, so the ring fills up and core 1 stops all forwarding, NAT included, until the watchdog resets the board about a minute later. We accept that: the cipher has no loops that depend on data, so this takes a hardware fault. `tools/test-tunnel hang` shows the reset.
@@ -328,9 +360,11 @@ WireGuard updates a peer's endpoint when an authenticated packet arrives from a 
 | Both change at about the same time | Each learns the new address from the hub | Site tunnel stays down until the hub returns |
 | Hub address changes | Resolve its name again (section 8.2) | Not applicable |
 
-The hub matters only for the double change and for first contact. In the failing case the routers keep retrying the last known endpoint, stored on eMMC, and report the state in `status`. Internet access, local DNS and DHCP are unaffected. This assumes WAN addresses are public; the router warns if its lease is in a private or carrier-NAT range.
+The hub matters only for the double change and for first contact. The routers know the last endpoint only in memory. In the failing case they keep retrying it, and `status` shows that the site tunnel is down. After a restart a router waits for the hub's answer or for a packet from the other site. Internet access, local DNS and DHCP are unaffected. This assumes WAN addresses are public; the router warns if its lease is in a private or carrier-NAT range.
 
 ### 6.4 Hub responder
+
+[overview.md](overview.md), section 1, shows the exchange as a diagram.
 
 `hubd` is a small Rust daemon on the hub, listening on UDP on the hub's tunnel address only.
 
@@ -348,6 +382,17 @@ Because routers report their own address, `hubd` does not read WireGuard's state
 **Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. Firmware reads its own schema version and the previous one.
 
 **Apply, then confirm or revert:**
+
+```mermaid
+flowchart TB
+    send["omniactl checks the file and sends it"]
+    send -->|"router finds a mistake"| refused["Refused, nothing has changed"]
+    send -->|"router accepts it"| trial["On trial: the new config runs, only from memory"]
+    trial -->|"confirmed, and what worked still works"| store["Stored: first in the previous schema, then as it is"]
+    trial -->|"no confirm in time, or a reset"| back["The old config runs again"]
+    store -->|"the card fails"| back
+    store -->|"both are on the card"| done["Confirmed: it survives a loss of power"]
+```
 
 1. Upload and validate. Any error stops here with nothing changed.
 2. Record a health baseline: WAN lease, hub tunnel, site tunnel.
@@ -389,7 +434,7 @@ Queries are routed by the most specific matching suffix:
 | Suffixes marked hub-only | Hub DNS, over the hub tunnel | Server failure, never forwarded elsewhere |
 | Everything else | Hub DNS, over the hub tunnel | Public resolvers, only while the hub is down |
 
-The peer answers forwarded queries only for its own names, which prevents forwarding loops. The server listens on LAN and the site tunnel, never on WAN. It supports TCP as well as UDP, which [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) requires. The cache has a fixed size, and queries use random ports and IDs. The number of queries that wait for another server is limited too, in all and for each client address. When all places are taken, the address with the most waiting loses its oldest one, so that a client which asks for names that nobody answers does not stop the others. A host can forge its address on the LAN, and its Ethernet address just as well, so it can still push out the queries of others by sending more than about 120 queries in the time that a server needs to answer: a few thousand per second for most names. DNSSEC data is passed through but not validated in v1.
+The peer answers forwarded queries only for its own names, which prevents forwarding loops. The server listens on LAN and both tunnels, never on WAN. The hub, like the other site, is only told our own names. It supports TCP as well as UDP, which [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) requires. The cache has a fixed size, and queries use random ports and IDs. The number of queries that wait for another server is limited too, in all and for each client address. When all places are taken, the address with the most waiting loses its oldest one, so that a client which asks for names that nobody answers does not stop the others. A host can forge its address on the LAN, and its Ethernet address just as well, so it can still push out the queries of others by sending more than about 120 queries in the time that a server needs to answer: a few thousand per second for most names. DNSSEC data is passed through but not validated in v1.
 
 **Private addresses in answers.** A web page can let a name of its own point to a device in the LAN and then read from that device as if it were its own server (DNS rebinding). An answer for a name of the last row is therefore replaced by an empty one if any record has an address that no internet host can have: private, shared, loopback, link-local or unspecified, also as IPv6 and in the hints of HTTPS records. The config can name exceptions in `private.names`. Zones that the hub itself answers for belong in `dns.hub_only`, which also keeps them from the public resolvers.
 
@@ -417,7 +462,7 @@ WireGuard rejects a handshake whose timestamp is not greater than the last one f
 
 The hardware clock is not used for this. If it once jumped far ahead, the other end would remember that timestamp and reject every later, correct one. The two routers' clocks appeared to differ by about two hours in the inventory, and the chip has a documented fault where register writes can fail ([rtc-armada38x.c](https://github.com/torvalds/linux/blob/v6.12/drivers/rtc/rtc-armada38x.c)). Whether it keeps time without power is unverified **[assumption]**.
 
-Readable time for logs comes from SNTP through the hub tunnel. It is kept separate and never affects WireGuard. If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
+The log counts seconds since the start; the router does not know the time of day. SNTP through the hub tunnel could give it readable time later, kept separate from WireGuard. (Not done yet.) If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
 
 ## 9. Admin interface
 
@@ -571,7 +616,7 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Time mark | 0.5 MB | Two alternating records, section 8.3 |
 | Leases | 0.5 MB | Two alternating records |
 | Older config | 4 MB | Two alternating records: the config in the previous schema, section 7 |
-| Free | 11 MB | Endpoints, random seed |
+| Free | 11 MB | Not used |
 | Slot A, slot B | 32 MB each | Signed images |
 
 Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).
@@ -589,6 +634,8 @@ It moves itself out of the way, then loads the image to the address where U-Boot
 An image is a header (platform, version, length, hash) with an Ed25519 signature, then the kernel. The signing key stays on the admin's machine. The loader and kernel contain two public keys, so one can be replaced. The signature is checked twice: before anything is written, and by the loader on every boot. The hash of the payload is checked after reading the slot back, before it is marked bootable. Installing an older version needs an explicit flag, and so does any version if that of the running system could not be read.
 
 ### 10.4 Boot sequence
+
+[overview.md](overview.md), section 3, shows this and an update as diagrams.
 
 1. U-Boot starts the watchdog with a 60-second limit and runs `boot.scr`.
 2. `boot.scr` looks for a request for rescue in memory, where the loader leaves it before a reset. If there is one, it clears it and starts the rescue system. Otherwise it loads and starts the loader. The script writes nothing to the eMMC: writes from this U-Boot sometimes fail, because it does not apply the workaround for erratum FE-2946959 of the eMMC controller.
