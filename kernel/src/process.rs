@@ -9,15 +9,16 @@ use crate::mem::Space;
 use crate::net::Host;
 use crate::platform;
 use crate::queue::Queue;
-use crate::services::{Port, QUEUES, SERVICES, Service};
+use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
 use abi::image::STACK_TOP;
 use abi::{Error, MAX_LOG, MAX_RUN_MS, sys};
 use arch_armv7::{cpu, mmu};
 
 /// Budgets are granted anew at this interval.
 const PERIOD_US: u64 = 100_000;
-/// Longest time a process runs before the scheduler looks again.
-const SLICE_US: u64 = 2_000;
+/// Most that a system call costs its caller for the housekeeping it leads to.
+/// The rest is work that happened to be due, such as a batch of frames.
+const CALL_US: u64 = 20;
 const FIRST_RESTART_MS: u64 = 100;
 const LAST_RESTART_MS: u64 = 30_000;
 /// Running this long makes earlier failures irrelevant.
@@ -95,6 +96,10 @@ struct Process {
     used: u32,
     /// CPU time used since the last `wait`.
     run: u32,
+    /// Place in the line of ready processes; the lowest number is first.
+    ticket: u64,
+    /// CPU time used since it got its ticket.
+    turn: u32,
     last_ran: u64,
     started: u64,
     /// Failures since it last ran stably.
@@ -122,12 +127,21 @@ impl Process {
             frame: Frame::default(),
             used: 0,
             run: 0,
+            ticket: 0,
+            turn: 0,
             last_ran: 0,
             started: 0,
             failures: 0,
             log_credit: LOG_BURST,
             log_dropped: 0,
         }
+    }
+
+    /// Go to the end of the line.
+    fn queue_up(&mut self, tickets: &mut u64) {
+        *tickets += 1;
+        self.ticket = *tickets;
+        self.turn = 0;
     }
 
     /// Clear the next part of the memory, and become ready after the last.
@@ -249,10 +263,14 @@ pub struct Kernel {
     net: Host,
     /// The process whose registers are in the CPU.
     current: Option<usize>,
+    /// Whether that process entered the kernel by a system call.
+    called: bool,
     /// Since when CPU time has not been charged.
     uncharged: u64,
     period_end: u64,
     next_check: u64,
+    /// Number of the last ticket handed out.
+    tickets: u64,
 }
 
 impl Kernel {
@@ -271,15 +289,18 @@ impl Kernel {
             queues,
             net,
             current: None,
+            called: false,
             uncharged: now,
             period_end: now + PERIOD_US,
             next_check: now,
+            tickets: 0,
         }
     }
 
     /// Handle an entry from user mode. On return, `frame` holds the registers
     /// of whoever runs next.
     pub fn trap(&mut self, frame: &mut Frame, trap: Trap) {
+        self.called = matches!(trap, Trap::Call);
         let current = self.current.expect("trap without a process");
         self.processes[current].frame = *frame;
         match trap {
@@ -312,18 +333,25 @@ impl Kernel {
     /// Choose the next process, sleeping while there is none.
     pub fn schedule(&mut self, frame: &mut Frame) {
         loop {
+            let start = platform::now_us();
+            self.charge(start - self.uncharged);
+            let event = self.housekeeping(start);
+            // Housekeeping is the kernel's own time, except for what a system
+            // call causes. Else calls would be a way around the budget.
             let now = platform::now_us();
-            self.charge(now);
-            let event = self.housekeeping(now);
+            if core::mem::take(&mut self.called) {
+                self.charge((now - start).min(CALL_US));
+            }
+            self.uncharged = now;
             if let Some(next) = self.pick() {
                 let p = &mut self.processes[next];
-                let left = u64::from(p.service.cpu_us.saturating_sub(p.used));
-                let slice = if left > 0 {
-                    left.min(SLICE_US)
-                } else {
-                    SLICE_US
+                let turn = TURN_US.saturating_sub(p.turn);
+                let left = match p.service.cpu_us.saturating_sub(p.used) {
+                    0 => turn,
+                    budget => budget.min(turn),
                 };
-                platform::timer_start(event.min(now + slice).saturating_sub(now));
+                let end = event.min(now + u64::from(left));
+                platform::timer_start(end.saturating_sub(now));
                 p.last_ran = now;
                 *frame = p.frame;
                 if self.current != Some(next)
@@ -347,18 +375,17 @@ impl Kernel {
         }
     }
 
-    /// Add the time since the last call to the account of the current process.
-    /// That includes the kernel's work on its behalf.
-    fn charge(&mut self, now: u64) {
-        let spent = (now - self.uncharged) as u32;
-        self.uncharged = now;
+    /// Add CPU time to the account of the current process.
+    fn charge(&mut self, spent: u64) {
         let Some(p) = self.current.map(|i| &mut self.processes[i]) else {
             return;
         };
+        let spent = u32::try_from(spent).unwrap_or(u32::MAX);
         p.used = p.used.saturating_add(spent);
         p.run = p.run.saturating_add(spent);
-        if matches!(p.state, State::Ready) && p.run > MAX_RUN_MS * 1000 {
-            p.fail(Failure::Hung, now);
+        p.turn = p.turn.saturating_add(spent);
+        if p.turn >= TURN_US {
+            p.queue_up(&mut self.tickets);
         }
     }
 
@@ -391,6 +418,7 @@ impl Kernel {
                         }
                     }
                     p.start_step(done, now);
+                    p.queue_up(&mut self.tickets);
                     // Leave time for others in between.
                     event = event.min(now + 50);
                 }
@@ -400,6 +428,7 @@ impl Kernel {
                         p.frame.r[0] = ready;
                         p.state = State::Ready;
                         p.last_ran = now;
+                        p.queue_up(&mut self.tickets);
                     } else {
                         event = event.min(deadline);
                     }
@@ -409,6 +438,10 @@ impl Kernel {
                     event = now;
                 }
                 State::Failed(until) => event = event.min(until),
+                State::Ready if p.run > MAX_RUN_MS * 1000 => {
+                    p.fail(Failure::Hung, now);
+                    event = now;
+                }
                 State::Ready | State::Unusable => {}
             }
         }
@@ -457,15 +490,17 @@ impl Kernel {
         }
     }
 
-    /// The ready process that has used the least CPU time in this period, those
-    /// within their budget first. A process that wakes up rarely thus runs
-    /// before one that is always busy.
+    /// The ready process that is first in line, those within their budget before
+    /// all others. A process keeps its place until it has had its turn or waits,
+    /// so when one wakes up, each of the others runs for at most one turn before
+    /// it. Being interrupted does not cost a process its place, or others could
+    /// cut its turns short by waking up often.
     fn pick(&self) -> Option<usize> {
         self.processes
             .iter()
             .enumerate()
             .filter(|(_, p)| matches!(p.state, State::Ready))
-            .min_by_key(|(_, p)| (p.used >= p.service.cpu_us, p.used))
+            .min_by_key(|(_, p)| (p.used >= p.service.cpu_us, p.ticket))
             .map(|(i, _)| i)
     }
 

@@ -51,7 +51,7 @@ FAILURES = {
     "write-const": "permission denied, writing 0x0001",
 }
 # These misbehave within their rights and must simply keep running.
-HEALTHY = ["ticker", "echo", "noise", "call-spam"]
+HEALTHY = ["ticker", "echo", "noise", "call-spam", "burst", "rival"]
 
 # Fault provoked in the kernel: what it must report.
 KERNEL_FAULTS = {
@@ -191,7 +191,13 @@ def check_isolation(log, late_limit_us, min_failures):
         check(int(wakes) == 100 * (i + 1), f"ticker: missed wakes at {wakes}")
     worst = max(int(late) for _, _, late in reports)
     check(worst <= late_limit_us, f"ticker: {worst} us late")
-    return f"{uptime(log):.0f} s, ticker at most {worst} us late"
+
+    # So did a service that had used much of its budget.
+    reports = re.findall(r"\] burst: worst_late_us=(\d+)", log)
+    check(len(reports) >= uptime(log) // 2, f"burst: {len(reports)} reports")
+    burst = max(map(int, reports))
+    check(burst <= late_limit_us, f"burst: {burst} us late")
+    return f"{uptime(log):.0f} s, ticker at most {worst} us late, burst {burst} us"
 
 
 def isolation(name, cores):

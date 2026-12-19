@@ -57,7 +57,7 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         ram: 16 << 10,
         stack: 16 << 10,
-        cpu_us: 10_000,
+        cpu_us: 5_000,
         reboot: false,
         ports: &[],
     },
@@ -67,7 +67,7 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         ram: 64 << 10,
         stack: 16 << 10,
-        cpu_us: 20_000,
+        cpu_us: 10_000,
         reboot: false,
         ports: &[Port::Recv(NET_IN), Port::Send(NET_OUT)],
     },
@@ -93,4 +93,12 @@ pub const SERVICES: &[Service] = &[
     faulty("call-spam", 19, &[Port::Send(LOOPED), Port::Recv(LOOPED)]),
     faulty("thumbee", 20, &[]),
     faulty("debug-channel", 21, &[]),
+    Service {
+        cpu_us: 15_000,
+        ..faulty("burst", 22, &[])
+    },
+    Service {
+        cpu_us: 15_000,
+        ..faulty("rival", 23, &[])
+    },
 ];

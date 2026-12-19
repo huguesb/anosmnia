@@ -130,6 +130,10 @@ pub const QUEUE_STORAGE: usize = {
     sum
 };
 
+/// CPU time a process gets before it is the turn of the next, in microseconds.
+/// Short enough for everyone to have a turn within `abi::MAX_DELAY_MS`.
+pub const TURN_US: u32 = 200;
+
 const _: () = check();
 
 const fn check() {
@@ -143,11 +147,16 @@ const fn check() {
             "stack: whole pages"
         );
         assert!(s.ports.len() <= 32, "too many ports");
+        assert!(s.cpu_us >= TURN_US, "CPU budget below one turn");
         cpu += s.cpu_us;
         i += 1;
     }
     // Leaves time for the kernel's own work, so every budget can be honoured.
     assert!(cpu <= 90_000, "CPU budgets exceed 90%");
+    assert!(
+        (SERVICES.len() as u32 - 1) * TURN_US <= abi::MAX_DELAY_MS * 1000,
+        "too many services to run each in time"
+    );
 
     let mut q = 0;
     while q < QUEUES.len() {

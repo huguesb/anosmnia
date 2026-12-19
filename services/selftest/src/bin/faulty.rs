@@ -43,6 +43,24 @@ fn recurse(n: u32) -> u32 {
     recurse(n + 1) + frame[0]
 }
 
+/// Use much of the CPU budget at once, then wake up often and report how late
+/// that was. Having used more than others must not mean waiting for them.
+fn burst() -> ! {
+    loop {
+        let mut worst = 0;
+        for _ in 0..10 {
+            let end = abi::now_ms() + 10;
+            while abi::now_ms() < end {}
+            for _ in 0..45 {
+                let due = abi::now_ms() + 2;
+                abi::wait(0, due);
+                worst = worst.max(abi::now_us().saturating_sub(due * 1000));
+            }
+        }
+        abi::log!("worst_late_us={worst}");
+    }
+}
+
 fn main(env: Env) -> ! {
     // Let the first failure happen after everyone has started.
     abi::sleep_ms(50);
@@ -102,6 +120,15 @@ fn main(env: Env) -> ! {
         20 => unsafe { asm!("mcr p14, 6, {}, c1, c0, 0", in(reg) 1) },
         // SAFETY: none, as above. The debug channel's status.
         21 => unsafe { asm!("mrc p14, 0, {}, c0, c1, 0", out(reg) _) },
+        22 => burst(),
+        // Save up CPU time, then compete with `burst`.
+        23 => loop {
+            abi::sleep_ms(37);
+            let end = abi::now_ms() + 15;
+            while abi::now_ms() < end {
+                abi::wait(0, 0);
+            }
+        },
         n => panic!("unknown mode {n}"),
     }
     panic!("mode {} was not stopped", env.arg)

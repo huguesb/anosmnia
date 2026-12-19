@@ -47,9 +47,12 @@
 //!   handed over as one slice in [`Env`], and a separate stack with unmapped
 //!   pages on both sides. Address zero is unmapped, text and constants are
 //!   read-only, and nothing writable is executable.
-//! - **CPU time** has a budget per 100 ms. Within it, a service that wakes up
-//!   runs within a few milliseconds whatever the others do. Beyond it, the
-//!   service only gets time that nobody else wants.
+//! - **CPU time** has a budget per 100 ms. Within it, services take turns of
+//!   0.2 ms, so one that wakes up waits for at most one turn of each other
+//!   service. The build fails if that can exceed [`MAX_DELAY_MS`]. The kernel's
+//!   own work comes on top: moving frames, and clearing the memory of services
+//!   that restart. Beyond its budget, a service only gets time that nobody
+//!   within theirs wants. System calls count as the caller's time.
 //! - **Queues** have a fixed number of slots and one sender each. A full queue
 //!   refuses the message, so a flood only hurts its sender.
 //!
@@ -115,6 +118,10 @@ pub enum Error {
 pub const MAX_LOG: usize = 200;
 /// CPU time a service may use without calling `wait`, in milliseconds.
 pub const MAX_RUN_MS: u32 = 1000;
+
+/// Longest time other services can keep one that wakes up within its budget from
+/// running, in milliseconds.
+pub const MAX_DELAY_MS: u32 = 5;
 
 /// Layout of a service in memory and in the kernel image; see `user.ld`.
 pub mod image {
