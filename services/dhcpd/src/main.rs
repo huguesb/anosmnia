@@ -61,6 +61,7 @@ fn main(mut env: Env) -> ! {
     };
     let saved = env.heap;
     server.restore(abi::now_ms(), abi::saved(saved));
+    abi::publish(server.leases().count() as u32);
 
     let pool = config.pool_first.to_bits()..=config.pool_last.to_bits();
     let mut left = [pool.clone(), pool.clone()];
