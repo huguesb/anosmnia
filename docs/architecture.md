@@ -68,7 +68,7 @@ Owner requirement: trouble in one service must not take down another. A panic, a
 - **W^X.** Text is read-only and executable, rodata read-only, everything else non-executable. Mappings are fixed at boot and the kernel has no path to change them afterwards.
 - **Limits of the CPU.** The Cortex-A9 has no privileged-execute-never bit: Linux enables it only when `ID_MMFR0` reports 4 or more ([mmu.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mm/mmu.c)), and QEMU's A9 model reports 3 ([cpu32.c](https://github.com/qemu/qemu/blob/v9.2.0/target/arm/tcg/cpu32.c)). This matters only once user mode exists. Ordinary execute-never is available.
 - **Guard pages** below each stack, and address zero left unmapped.
-- **DMA.** There is no general IOMMU **[assumption]**, but each Ethernet controller has its own address windows with base, size and access protection ([mvneta.c](https://github.com/torvalds/linux/blob/v6.12/drivers/net/ethernet/marvell/mvneta.c)), as does the eMMC controller ([sdhci-pxav3.c](https://github.com/torvalds/linux/blob/v6.12/drivers/mmc/host/sdhci-pxav3.c)). Linux opens them to all of RAM. We open them only to the packet pool and the storage buffers, in 64 KiB units, so a wrong descriptor cannot overwrite the kernel.
+- **DMA.** There is no general IOMMU **[assumption]**, but each Ethernet controller has its own address windows with base, size and access protection ([mvneta.c](https://github.com/torvalds/linux/blob/v6.12/drivers/net/ethernet/marvell/mvneta.c)), as does the eMMC controller ([sdhci-pxav3.c](https://github.com/torvalds/linux/blob/v6.12/drivers/mmc/host/sdhci-pxav3.c)). Linux opens them to all of RAM. We open those of Ethernet only to the packet pool, in 64 KiB units, so a wrong descriptor cannot overwrite the kernel. Those of the eMMC controller stay closed: its driver copies data with the CPU.
 - **Devices.** Only the registers of drivers we use are mapped. PCIe and USB stay unconfigured.
 
 ### 2.5 Parser safety
@@ -354,11 +354,15 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Runtime state | 16 MB | Leases, endpoints, time mark, random seed, last panic |
 | Slot A, slot B | 32 MB each | Signed images |
 
+Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).
+
 Records carry a sequence number and checksum. The highest valid one wins, so an interrupted write leaves the previous record intact. SPI NOR is not written after the one environment change in section 2.2.
 
 ### 10.2 Why a loader
 
 U-Boot could choose the slot in a script, but this build has neither signature checking nor boot counting enabled ([defconfig](https://github.com/u-boot/u-boot/blob/v2026.10/configs/turris_omnia_defconfig)). Shell logic for either would be fragile and hard to test. We recommend a small loader in Rust that shares the `image`, `store` and eMMC code with the kernel. U-Boot starts it with `bootz`, as it started our test kernel. It has no network code and should rarely change.
+
+It moves itself out of the way, then loads the image to the address where U-Boot would have put it. The MMU and data cache stay off, which leaves nothing to clean up before the kernel starts. The price is hashing at about 1 MB/s. It passes the slot, and whether it is on trial, to the kernel in register r1 (`image::Started`).
 
 ### 10.3 Images
 
