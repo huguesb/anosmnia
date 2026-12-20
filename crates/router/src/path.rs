@@ -897,7 +897,10 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         for link in &mut self.links {
             while let Some(timer) = link.neighbours.poll(now) {
                 // An unreachable packet is dropped.
-                if let Timer::Request(request, to) = timer {
+                // Nothing goes to a blocked host, not even the question if it is there.
+                if let Timer::Request(request, to) = timer
+                    && (link.iface != LAN || self.hosts.receives(to.0, Side::Router, 0))
+                {
                     send_arp(io, link.iface, &request, to);
                 }
             }

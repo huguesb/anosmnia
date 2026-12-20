@@ -1161,6 +1161,29 @@ fn counts_the_traffic_of_hosts() {
 }
 
 #[test]
+fn a_blocked_host_is_not_asked_for_its_address() {
+    for blocked in [false, true] {
+        let mut a = site(1);
+        a.input(LAN, &syn(HOST, INTERNET, 80));
+        a.output(WAN);
+        let from = format!("{INTERNET}:80");
+        let answer = tcp(&from, &format!("{WAN_A}:4000"), flags::SYN | flags::ACK);
+        for _ in 0..2 {
+            a.input(WAN, &answer);
+            a.output(LAN);
+        }
+        if blocked {
+            a.router.set_blocked(&[host_mac(ip(HOST)).0]);
+        }
+        // One that was in use is checked after a minute.
+        a.now += 61_000;
+        a.router.poll(&mut a.io, a.now);
+        let asked = a.io.requests.iter().any(|(_, q)| q.target == ip(HOST));
+        assert_eq!(asked, !blocked);
+    }
+}
+
+#[test]
 fn a_blocked_host_is_cut_off() {
     let mut a = site(1);
     a.input(LAN, &syn(HOST, INTERNET, 80));
