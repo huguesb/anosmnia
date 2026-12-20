@@ -2,12 +2,14 @@
 //!
 //! Arguments: a scenario; the number of packets.
 
+use aead::{Aead, Forged, Key, Nonce, Tag};
 use config::Config;
 use fw::{Firewall, Table};
 use hal::{Buf, Pool, PoolMemory};
 use route::Iface;
-use router::{Io, Jobs, LAN, Lease, Router, Settings, Tunnels, WAN};
-use std::net::Ipv4Addr;
+use router::{Io, Jobs, LAN, Lease, Router, SITE_PEER, Settings, Tunnels, WAN};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use wg::{Command, NewSession, PeerRoutes, Role, Secret};
 use wire::Mac;
 use wire::arp::{Arp, Op};
 use wire::eth::{self, ethertype};
@@ -30,29 +32,64 @@ impl Io for Ports {
 }
 
 const HOST: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 20);
+const REMOTE: Ipv4Addr = Ipv4Addr::new(10, 2, 0, 20);
 const SERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 80);
 const WAN_ADDRESS: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 10);
 const GATEWAY: Ipv4Addr = Ipv4Addr::new(198, 51, 100, 1);
 const OWN: [Mac; 2] = [Mac([2, 0, 0, 0, 0, 1]), Mac([2, 0, 0, 0, 0, 2])];
 const HOST_MAC: Mac = Mac([2, 0, 0, 0, 1, 20]);
 
-type Tunnel = Tunnels<aead::Portable>;
-type Site = Router<'static, aead::Portable, 1024, 512>;
+/// Without a cipher, so that the rest can be seen.
+struct Plain;
+
+impl Aead for Plain {
+    fn seal(&self, _: &Key, _: &Nonce, _: &[u8], _: &mut [u8]) -> Tag {
+        [0; 16]
+    }
+    fn open(&self, _: &Key, _: &Nonce, _: &[u8], _: &mut [u8], _: &Tag) -> Result<(), Forged> {
+        Ok(())
+    }
+}
+
+type Tunnel = Tunnels<Plain>;
+type Site = Router<'static, Plain, 1024, 512>;
 
 fn leak<T>(value: Box<T>) -> &'static mut T {
     Box::leak(value)
 }
 
-fn make() -> (Box<Site>, Ports) {
-    let config: Config = toml::from_str(include_str!("../../config/ingress.toml")).unwrap();
+fn make(shaped: bool) -> (Box<Site>, Ports) {
+    let mut config: Config = toml::from_str(include_str!("../../config/ingress.toml")).unwrap();
+    if shaped {
+        let shaping = "rate_kbit = 10000000\ndefault = 'all'\n[[class]]\nname = 'all'\nguaranteed_kbit = 1000000\n";
+        config.shaping = Some(toml::from_str(shaping).unwrap());
+    }
     let mut settings = Box::new(Settings::NONE);
     settings.translate(&config).unwrap();
     let fw = Firewall::new(leak(Box::<Table<1024, 512>>::default()), [1, 2]);
-    let jobs = leak(Box::<Jobs<aead::Portable>>::default());
+    let jobs = leak(Box::<Jobs<Plain>>::default());
     let watch = hosts::Watch::new(leak(Box::<hosts::Table>::default()), [1, 2]);
     let macs = OWN.map(|m| m.0);
-    let mut router =
-        Box::new(Site::new(fw, macs, &settings, None::<&Tunnel>, jobs, watch).unwrap());
+    let t = settings.tunnel.as_ref().unwrap();
+    let peer = |allowed| PeerRoutes {
+        allowed,
+        endpoint: None,
+        persistent_keepalive: 0,
+    };
+    let tunnels = Tunnel::new(Plain, t.mtu, &[peer(&t.hub), peer(&t.site)]).unwrap();
+    let session = Command::Install(NewSession {
+        peer: SITE_PEER,
+        role: Role::Initiator,
+        local_index: 16,
+        remote_index: 16,
+        send: Secret::from_bytes([1; 32]),
+        receive: Secret::from_bytes([2; 32]),
+        endpoint: SocketAddrV4::new(SERVER, 51900),
+        timestamp: [1; 12],
+    });
+    tunnels.apply(0, &session).unwrap();
+    let tunnels: &'static Tunnel = leak(Box::new(tunnels));
+    let mut router = Box::new(Site::new(fw, macs, &settings, Some(tunnels), jobs, watch).unwrap());
     router.set_lease(Some(Lease {
         address: WAN_ADDRESS,
         prefix: 24,
@@ -89,7 +126,7 @@ fn make() -> (Box<Site>, Ports) {
 }
 
 fn packet(from: Iface, src: Mac, a: (Ipv4Addr, u16), b: (Ipv4Addr, u16)) -> Vec<u8> {
-    const DATA: usize = 1400;
+    const DATA: usize = 1380;
     let mut frame = vec![0; eth::HEADER_LEN + ipv4::HEADER_LEN + udp::HEADER_LEN + DATA];
     eth::write(&mut frame, OWN[usize::from(from.0)], src, ethertype::IPV4).unwrap();
     let ip = &mut frame[eth::HEADER_LEN..];
@@ -109,7 +146,8 @@ fn main() {
     let count: u32 = args.next().and_then(|n| n.parse().ok()).expect("a number");
     // The large parts need more stack than a program has.
     let run = move || {
-        let (mut router, mut io) = make();
+        let (mut router, mut io) = make(scenario.ends_with("-shaped"));
+        let to_site = packet(LAN, HOST_MAC, (HOST, 4000), (REMOTE, 443));
         let up = packet(LAN, HOST_MAC, (HOST, 4000), (SERVER, 443));
         let gateway = Mac([2, 0, 0, 0, 2, 1]);
         let down = packet(WAN, gateway, (SERVER, 443), (WAN_ADDRESS, 4000));
@@ -118,12 +156,14 @@ fn main() {
             buf.set_len(frame.len()).unwrap();
             buf.copy_from_slice(frame);
             router.receive(&mut io, from, buf, 5);
+            assert!(!router.work(&mut io, 5));
         };
         give(LAN, &up);
         for i in 0..count {
             match &*scenario {
                 "up" => give(LAN, &up),
                 "down" => give(WAN, &down),
+                "to-site" | "to-site-shaped" => give(LAN, &to_site),
                 // Each from another address.
                 "flood" => {
                     let mut frame = up[..64].to_vec();
