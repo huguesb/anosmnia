@@ -6,7 +6,7 @@ use fw::shape::{CLASSES, Shape, Shaper};
 
 use crate::input::{Input, random};
 
-const FLOWS: usize = 4;
+const QUEUES: usize = 9;
 const SLOTS: usize = 12;
 /// Class, flow, number and length.
 type Packet = (u8, u32, u32, u16);
@@ -21,32 +21,32 @@ fn shape(i: &mut Input) -> Shape {
 }
 
 struct Model {
-    queues: HashMap<(u8, usize), VecDeque<Packet>>,
+    flows: HashMap<(u8, u32), VecDeque<Packet>>,
 }
 
 impl Model {
-    /// Taken out at the front of its queue, for whatever reason.
+    /// Taken out as the first of its flow, for whatever reason.
     fn gone(&mut self, p: Packet) {
-        let queue = (p.0.min(CLASSES as u8 - 1), p.1 as usize % FLOWS);
-        let first = self.queues.get_mut(&queue).and_then(VecDeque::pop_front);
+        let flow = (p.0.min(CLASSES as u8 - 1), p.1);
+        let first = self.flows.get_mut(&flow).and_then(VecDeque::pop_front);
         assert_eq!(first, Some(p), "not the oldest of its flow");
     }
 
     fn bytes(&self) -> u64 {
-        self.queues.values().flatten().map(|p| u64::from(p.3)).sum()
+        self.flows.values().flatten().map(|p| u64::from(p.3)).sum()
     }
 
     fn len(&self) -> usize {
-        self.queues.values().map(VecDeque::len).sum()
+        self.flows.values().map(VecDeque::len).sum()
     }
 }
 
 pub fn run(data: &[u8]) {
     let mut i = Input(data);
     let mut config = shape(&mut i);
-    let mut s = Shaper::<Packet, SLOTS, FLOWS>::new(config);
+    let mut s = Shaper::<Packet, SLOTS, QUEUES>::new(config);
     let mut m = Model {
-        queues: HashMap::new(),
+        flows: HashMap::new(),
     };
     let (mut now, mut count) = (0u64, 0);
     // What was sent at this rate, and when.
@@ -58,12 +58,12 @@ pub fn run(data: &[u8]) {
                 count += 1;
                 let p = (
                     op >> 3 & 7,
-                    i.u8().into(),
+                    (i.u8() & 31).into(),
                     count,
                     i.pick(&[20, 40, 1514, 1514, u16::MAX]),
                 );
-                let queue = (p.0.min(CLASSES as u8 - 1), p.1 as usize % FLOWS);
-                m.queues.entry(queue).or_default().push_back(p);
+                let flow = (p.0.min(CLASSES as u8 - 1), p.1);
+                m.flows.entry(flow).or_default().push_back(p);
                 let mut dropped = s.enqueue(p, p.3, p.0, p.1);
                 while let Some(p) = dropped {
                     m.gone(p);

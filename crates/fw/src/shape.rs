@@ -34,6 +34,10 @@ pub struct Shape {
 
 const NONE: u16 = u16::MAX;
 
+/// Queues next to each other among which a flow has one of its own if it can. If all were
+/// chosen by the hash alone, one packet in 64 would wait behind one of four uploads.
+const WAYS: usize = 8;
+
 struct Slot<P> {
     packet: Option<P>,
     len: u16,
@@ -52,6 +56,9 @@ struct Queue {
     /// Next queue in the list this one is on.
     next: u16,
     active: bool,
+    /// Whose it is while it is active, and whether others are in it too.
+    flow: u32,
+    is_shared: bool,
 }
 
 /// A list of queues, linked through `Queue::next`.
@@ -102,6 +109,8 @@ impl<P, const SLOTS: usize, const QUEUES: usize> Shaper<P, SLOTS, QUEUES> {
             deficit: 0,
             next: NONE,
             active: false,
+            flow: 0,
+            is_shared: false,
         };
         let class = Class {
             new: EMPTY,
@@ -171,7 +180,7 @@ impl<P, const SLOTS: usize, const QUEUES: usize> Shaper<P, SLOTS, QUEUES> {
             None
         };
         let c = usize::from(class).min(CLASSES.wrapping_sub(1));
-        let q = (flow as usize).checked_rem(QUEUES).unwrap_or(0);
+        let q = self.place(c, flow);
         let i = self.free;
         let Some(slot) = self.slots.get_mut(usize::from(i)) else {
             return Some(packet);
@@ -191,7 +200,11 @@ impl<P, const SLOTS: usize, const QUEUES: usize> Shaper<P, SLOTS, QUEUES> {
         if !queue.active {
             queue.active = true;
             queue.deficit = QUANTUM;
+            queue.flow = flow;
+            queue.is_shared = false;
             self.append(c, q as u16, true);
+        } else if queue.flow != flow {
+            queue.is_shared = true;
         }
         if let Some(t) = self.slots.get_mut(usize::from(tail)) {
             t.next = i;
@@ -202,6 +215,31 @@ impl<P, const SLOTS: usize, const QUEUES: usize> Shaper<P, SLOTS, QUEUES> {
             class.len = class.len.saturating_add(1);
         }
         dropped.or_else(|| self.trim())
+    }
+
+    /// The queue for a packet of this flow: the one that it has, or else one that nobody
+    /// uses. If there is none, the flow shares the one that its hash names. Then it stays
+    /// there until that is empty, or its packets would overtake each other.
+    #[inline]
+    fn place(&self, c: usize, flow: u32) -> usize {
+        let home = (flow as usize).checked_rem(QUEUES).unwrap_or(0);
+        let Some(queues) = self.queues.get(c) else {
+            return home;
+        };
+        let (group, offset) = (home & !(WAYS - 1), home & (WAYS - 1));
+        let mut unused = None;
+        for way in 0..WAYS {
+            let q = group | (offset.wrapping_add(way) & (WAYS - 1));
+            match queues.get(q) {
+                Some(queue) if !queue.active => unused = unused.or(Some(q)),
+                Some(queue) if queue.flow == flow => return q,
+                _ => {}
+            }
+        }
+        match queues.get(home) {
+            Some(queue) if queue.active && queue.is_shared => home,
+            _ => unused.unwrap_or(home),
+        }
     }
 
     /// Returns a packet to drop if more bytes are queued than allowed.

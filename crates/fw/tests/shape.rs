@@ -69,6 +69,40 @@ fn a_new_flow_goes_first() {
     assert!((0..2).any(|_| s.dequeue(0).unwrap().1 == 3));
 }
 
+/// Whatever the hash says: eight flows have a queue each, although all have the same place.
+/// More share one, and each still gets its packets in order.
+#[test]
+fn flows_with_the_same_place_do_not_wait_for_each_other() {
+    let mut s = Queue::new(UNLIMITED);
+    for n in 0..7 {
+        fill(&mut s, 0, 5 + 64 * n, 1500, 50);
+    }
+    for _ in 0..70 {
+        s.dequeue(0);
+    }
+    fill(&mut s, 0, 5 + 64 * 7, 100, 1);
+    assert!((0..2).any(|_| s.dequeue(0).unwrap().1 == 5 + 64 * 7));
+
+    let mut s = Queue::new(UNLIMITED);
+    let mut next = BTreeMap::<_, u32>::new();
+    for round in 0..200 {
+        for n in 0..12 {
+            // Some come later, and some end before.
+            if round >= 5 * n && round < 100 + 8 * n {
+                let sent = round - 5 * n;
+                s.enqueue((0, 64 * n, sent, 300), 300, 0, 64 * n);
+            }
+        }
+        for _ in 0..10 {
+            let Some(p) = s.dequeue(0) else { break };
+            let n = next.entry(p.1).or_default();
+            assert_eq!(p.2, *n);
+            *n += 1;
+        }
+    }
+    assert_eq!(next.len(), 12);
+}
+
 #[test]
 fn classes_share_by_weight() {
     let mut s = Queue::new(UNLIMITED);
