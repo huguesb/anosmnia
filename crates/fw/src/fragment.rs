@@ -13,7 +13,8 @@ struct Slot {
     dst: u32,
     id_proto: u32,
     expires: u64,
-    flow: (usize, usize),
+    /// Its place in the table, the direction, and its hash.
+    flow: (usize, usize, u32),
 }
 
 pub struct Fragments([Slot; SLOTS]);
@@ -25,7 +26,7 @@ impl Fragments {
             dst: 0,
             id_proto: 0,
             expires: 0,
-            flow: (0, 0),
+            flow: (0, 0, 0),
         };
         Self([EMPTY; SLOTS])
     }
@@ -44,7 +45,7 @@ impl Fragments {
         key: &Key,
         proto: u8,
         id: u16,
-        flow: (usize, usize),
+        flow: (usize, usize, u32),
         now: u64,
     ) {
         if let Some((slot, id_proto)) = self.slot(h, key, proto, id) {
@@ -65,7 +66,7 @@ impl Fragments {
         proto: u8,
         id: u16,
         now: u64,
-    ) -> Option<(usize, usize)> {
+    ) -> Option<(usize, usize, u32)> {
         let (s, id_proto) = self.slot(h, key, proto, id)?;
         let hit = (s.src, s.dst, s.id_proto) == (key.src, key.dst, id_proto) && now < s.expires;
         hit.then_some(s.flow)

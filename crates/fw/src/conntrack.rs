@@ -114,6 +114,13 @@ pub enum State {
     Refused,
 }
 
+/// After this time, 3 to 4 s, a question or SYN has been repeated, or is not going to be
+/// answered.
+const PATIENCE: u32 = 4;
+
+/// UDP packets each way that a question and its answer have at most, also if repeated.
+const QUESTION: u32 = 2;
+
 /// Longest silence before a flow is forgotten.
 fn timeout(proto: u8, state: State) -> u32 {
     match (proto, state) {
@@ -158,7 +165,8 @@ pub struct Flow {
     /// Next hop address of each direction.
     pub hops: [u32; 2],
     /// Latest TCP acknowledgement number of each direction: what the other side
-    /// sends next, as far as we know.
+    /// sends next, as far as we know. UDP: how many packets each has sent, up to one more
+    /// than `QUESTION`.
     pub acks: [u32; 2],
     /// Largest packet that the outgoing link of each direction can carry.
     pub mtu: [u16; 2],
@@ -232,8 +240,14 @@ impl Flow {
             if flags & flags::FIN != 0 || self.fins != 0 {
                 self.finish(dir, flags, seq, len);
             }
-        } else if dir == 1 {
-            self.state = State::Established;
+        } else {
+            if dir == 1 {
+                self.state = State::Established;
+            }
+            let sent = self.acks(dir).0;
+            if *sent <= QUESTION {
+                *sent = sent.wrapping_add(1);
+            }
         }
         let p = self.dirs[0].proto;
         self.expires = now.saturating_add(timeout(p, self.state));
@@ -344,6 +358,32 @@ impl Flow {
             _ => return,
         };
         self.expires = self.expires.min(now.saturating_add(limit));
+    }
+
+    /// Whether nothing more will come, so that its place is free for others.
+    fn is_over(&self, now: u32) -> bool {
+        matches!(self.state, State::Closed | State::Refused)
+            || self.expires < now
+            || self.dirs[0].proto == proto::UDP && self.is_past_question(now)
+    }
+
+    /// UDP has no end of a connection, but a question to a DNS server is over with its
+    /// answer. The router uses each port for one question. Others may ask more with the
+    /// same one, or have a tunnel there.
+    fn is_past_question(&self, now: u32) -> bool {
+        let [first, _] = &self.dirs;
+        let (sport, dport, own) = (first.ports >> 16, first.ports as u16, first.from == SELF.0);
+        let wait = if own { 0 } else { PATIENCE };
+        let few = self.acks.iter().all(|n| *n <= QUESTION);
+        dport == 53 && few && self.assured() && self.silent(now) >= wait
+            // An answer of the router to a question that had to go before.
+            || own && sport == 53
+    }
+
+    /// For how long nothing has come.
+    fn silent(&self, now: u32) -> u32 {
+        let left = self.expires.saturating_sub(now);
+        timeout(self.dirs[0].proto, self.state).saturating_sub(left)
     }
 
     /// Worth keeping when the table is full.
@@ -646,13 +686,12 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
     /// Best is one that has expired or is closed, then the one of those not yet answered
     /// that was silent for the longest time. The last resort are answered ones of a host
     /// with very many, at least twice as many as the newcomer. Nobody else loses a
-    /// connection that is in use. (Hosts can share both of their counters by chance, so
+    /// connection that is in use, except to the router itself: it has to work even if
+    /// somebody fills the table under many addresses. (Hosts can share both of their counters by chance, so
     /// that one with few seems to have many. With ten such hosts, that is one in 40,000.)
     pub(crate) fn make_room(&mut self, new: &Newcomer, among: Among, now: u32) -> bool {
         /// So many are enough if one of them was not answered. In a flood most are not.
         const ENOUGH: u32 = 8;
-        /// After this time a SYN has been repeated, or is not going to be answered.
-        const PATIENCE: u32 = seconds(3);
         // Whoever is at his limit gets there again with the next packet of a flood.
         let look_at = if among == Among::Source { 16 } else { 32 };
         let few = self.source_flows(new.src);
@@ -670,26 +709,23 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
             if !counts {
                 continue;
             }
-            let ended = matches!(f.state, State::Closed | State::Refused);
-            let silent =
-                timeout(f.dirs[0].proto, f.state).saturating_sub(f.expires.saturating_sub(now));
+            let (over, silent) = (f.is_over(now), f.silent(now));
+            // Everybody needs the answers to the router's own questions, and strangers cannot
+            // end what somebody inside has begun.
+            let spared = zone == Zone::SELF || new.zone == Zone::WAN && zone != Zone::WAN;
             let assured = f.assured();
-            if ended || f.expires < now || !assured && silent >= PATIENCE {
+            if over || !assured && !spared && silent >= PATIENCE {
                 self.remove(i);
                 return true;
             }
-            if among == Among::Source {
+            if spared || among == Among::Source {
                 continue;
             }
             if !assured {
                 unanswered = unanswered.max(Some((silent, i)));
-            } else if unanswered.is_none()
-                && zone != Zone::SELF
-                // Strangers cannot end what somebody inside has begun.
-                && (new.zone != Zone::WAN || zone == Zone::WAN)
-            {
+            } else if unanswered.is_none() {
                 let flows = self.source_flows(src);
-                if flows > Self::MANY && flows / 2 >= few {
+                if flows > Self::MANY && flows / 2 >= few || new.zone == Zone::SELF {
                     answered = answered.max(Some((flows, silent, i)));
                 }
             }
@@ -1150,6 +1186,30 @@ mod tests {
         }
         assert!(!t.room(99, Among::All));
         assert_eq!(t.0.len(), 640);
+    }
+
+    /// Those of the router are questions of its DNS and time services and handshakes of the
+    /// tunnels. They wait for an answer as long as they do when there is room.
+    #[test]
+    fn unanswered_ones_of_the_router_and_for_strangers_those_from_inside_stay() {
+        let mut t = Full640::new();
+        t.add(0, 320, Opening, 4);
+        t.add(1, 320, Opening, 0);
+        for _ in 0..200 {
+            assert!(t.room(9, Among::All));
+        }
+        assert_eq!(t.count(0, Opening), 320);
+        t.add(1, 180, Opening, 4);
+        // From the WAN, neither these nor those of the LAN.
+        for _ in 0..100 {
+            assert!(!t.room(1001, Among::All));
+        }
+        assert_eq!(t.0.len(), 620);
+        // Its own, and what has ended, may go.
+        t.add(1002, 10, Opening, 0);
+        t.add(0, 10, Opening, timeout(proto::TCP, Opening) + 1);
+        let gone = (0..200).filter(|_| t.room(1001, Among::All)).count();
+        assert_eq!((gone, t.0.len()), (20, 620));
     }
 
     #[test]

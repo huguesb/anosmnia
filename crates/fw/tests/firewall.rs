@@ -700,6 +700,155 @@ fn short_connections_at_the_limit() {
     assert_eq!(f.flows(), 10);
 }
 
+/// Somebody on the LAN asks for thousands of names, and the router asks the hub for each,
+/// always from another port. The questions end with the answer.
+#[test]
+fn questions_to_dns_servers_do_not_fill_the_table() {
+    let mut f = router(1);
+    let mut p = policy(1);
+    p.source_limit = 500;
+    f.set_policy(&p).unwrap();
+    for n in 0..3000_u16 {
+        // One in 20 ms, of which the source limit holds those of the last 3 s.
+        let now = u64::from(n) * 20;
+        let client = format!("192.168.1.20:{}", 10_000 + n);
+        receive(&mut f, LAN, &udp(&client, "192.168.1.1:53", b"q"), now).local();
+        let port = 20_000 + n;
+        let question = udp(&format!("10.9.0.1:{port}"), "10.9.0.2:53", b"q");
+        send(&mut f, &question, now).on(HUB);
+        let answer = udp("10.9.0.2:53", &format!("10.9.0.1:{port}"), b"a");
+        receive(&mut f, HUB, &answer, now).local();
+        send(&mut f, &udp("192.168.1.1:53", &client, b"a"), now).on(LAN);
+    }
+    assert!(f.flows() > 900);
+    let syn = tcp("192.168.1.21:5000", "9.9.9.9:443", SYN);
+    receive(&mut f, LAN, &syn, 60_000).on(WAN);
+}
+
+/// Somebody asks the router and at once fills the table, so that his questions are gone
+/// when the answers come. Those begin flows of the router, which must not stay.
+#[test]
+fn late_answers_of_the_router_do_not_fill_the_table() {
+    let mut f = router(1);
+    let mut port = 0;
+    for round in 0..40_u16 {
+        let now = u64::from(round) * 500;
+        let asking = |n: u16| format!("192.168.1.66:{}", 10_000 + 50 * round + n);
+        for n in 0..50 {
+            receive(&mut f, LAN, &udp(&asking(n), "192.168.1.1:53", b"q"), now);
+        }
+        for n in 0..1100 {
+            port += 1;
+            let from = format!("192.168.1.{}:{}", 100 + n % 100, 1024 + port % 60_000);
+            receive(&mut f, LAN, &udp(&from, "9.9.9.9:9999", b""), now);
+        }
+        for n in 0..50 {
+            send(&mut f, &udp("192.168.1.1:53", &asking(n), b"a"), now);
+            // With another question it looks answered.
+            receive(&mut f, LAN, &udp(&asking(n), "192.168.1.1:53", b"q"), now);
+        }
+    }
+    for n in 0..100 {
+        let syn = tcp(&format!("192.168.1.21:{}", 5000 + n), "9.9.9.9:443", SYN);
+        receive(&mut f, LAN, &syn, 20_000).on(WAN);
+    }
+}
+
+/// Fills the table with answered flows of 200 addresses, so that none has many.
+fn fill(f: &mut Fw, now: u64) {
+    for n in 0..1100 {
+        let from = format!("192.168.1.{}:{}", 40 + n % 200, 2000 + n);
+        if let Out::Sent(..) = receive(f, LAN, &udp(&from, "9.9.9.9:3478", b"q"), now) {
+            let to = format!("100.64.0.11:{}", 2000 + n);
+            receive(f, WAN, &udp("9.9.9.9:3478", &to, b"a"), now).on(LAN);
+        }
+    }
+}
+
+/// Nobody can take the router's own way out, not even with the addresses of all others.
+#[test]
+fn the_router_always_finds_a_place() {
+    let mut f = router(1);
+    fill(&mut f, 0);
+    // The places of the services too.
+    for n in 0..100 {
+        let from = format!("192.168.1.{}:{}", 40 + n, 9000);
+        if let Out::Local(_) = receive(&mut f, LAN, &udp(&from, "192.168.1.1:5000", b"q"), 0) {
+            send(&mut f, &udp("192.168.1.1:5000", &from, b"a"), 0).on(LAN);
+        }
+    }
+    assert_eq!(f.flows(), 1024);
+    let syn = tcp("192.168.1.21:5000", "9.9.9.9:443", SYN);
+    assert_eq!(
+        receive(&mut f, LAN, &syn, 0),
+        Out::Dropped(Reason::TableFull)
+    );
+    for n in 0..100 {
+        let question = udp(&format!("10.9.0.1:{}", 20_000 + n), "10.9.0.2:53", b"q");
+        send(&mut f, &question, 0).on(HUB);
+    }
+}
+
+/// A place in the table gets another flow while the rest of a packet is on its way.
+#[test]
+fn the_rest_of_a_packet_reaches_nobody_else() {
+    let mut f = router(1);
+    let mut rests = Vec::new();
+    for port in 2000..3008 {
+        receive(
+            &mut f,
+            LAN,
+            &udp(&format!("192.168.1.20:{port}"), "8.8.8.8:3478", b"q"),
+            0,
+        )
+        .on(WAN);
+        let to = format!("100.64.0.11:{port}");
+        let whole = udp_with("8.8.8.8:3478", &to, &[7; 2000], |h| {
+            (h.dont_fragment, h.id) = (false, port);
+        });
+        let mut parts = Fragments::new(Ipv4::parse(&whole).unwrap(), 1500).unwrap();
+        let mut part = [0; 1500];
+        let len = parts.write_next(&mut part).unwrap();
+        receive(&mut f, WAN, &part[..len], 0).on(LAN);
+        let len = parts.write_next(&mut part).unwrap();
+        rests.push(part[..len].to_vec());
+    }
+    for n in 0..400 {
+        let from = format!("192.168.1.{}:{}", 30 + n % 100, 9000 + n);
+        receive(&mut f, LAN, &udp(&from, "8.8.8.8:3478", b"x"), 5).on(WAN);
+    }
+    let mut arrived = 0;
+    for rest in rests {
+        if let Out::Sent(_, to, _) = receive(&mut f, WAN, &rest, 6) {
+            assert_eq!(to, ip("192.168.1.20"));
+            arrived += 1;
+        }
+    }
+    assert!(arrived > 10, "{arrived}");
+}
+
+/// Some tunnels use the port of DNS, and are silent for longer than an answer takes.
+#[test]
+fn a_tunnel_on_the_port_of_dns_keeps_its_place() {
+    let mut f = router(1);
+    for _ in 0..3 {
+        for (from, to, out) in [
+            ("192.168.1.20:4000", "7.7.7.7:53", (LAN, WAN)),
+            ("7.7.7.7:53", "100.64.0.11:4000", (WAN, LAN)),
+        ] {
+            receive(&mut f, out.0, &udp(from, to, b"t"), 0).on(out.1);
+        }
+    }
+    fill(&mut f, 60_000);
+    receive(
+        &mut f,
+        WAN,
+        &udp("7.7.7.7:53", "100.64.0.11:4000", b"t"),
+        60_000,
+    )
+    .on(LAN);
+}
+
 /// Five hosts have as many connections as fit, all in use.
 #[test]
 fn a_full_table_leaves_room_for_the_others() {

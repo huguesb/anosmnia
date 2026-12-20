@@ -545,9 +545,11 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         if let Some(r) = self.rules.get_mut(usize::from(flow.rule)) {
             r.traffic.add(len);
         }
+        let hash = flow.hash;
         if let Some((proto, id)) = first_fragment {
             let h = self.table.hasher();
-            self.fragments.note(h, &key, proto, id, found, now);
+            let flow = (found.0, found.1, hash);
+            self.fragments.note(h, &key, proto, id, flow, now);
         }
         Ok(done)
     }
@@ -701,7 +703,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     ) -> Result<Done, Stop> {
         const DROP: Stop = Stop::Drop(Reason::Fragment);
         let (h, view) = (self.table.hasher(), ip.view());
-        let (i, dir) = self
+        let (i, dir, hash) = self
             .fragments
             .find(h, &key, view.proto(), view.id(), now)
             .ok_or(DROP)?;
@@ -711,7 +713,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             .dirs
             .get(dir)
             .is_some_and(|d| (d.src, d.dst) == (key.src, key.dst));
-        if !same || flow.epoch != self.epoch {
+        // Another flow may have the place now.
+        if !same || flow.hash != hash || flow.epoch != self.epoch {
             return Err(DROP);
         }
         forward(flow, dir, from, ip, &Kind::LaterFragment)
