@@ -6,6 +6,7 @@ use nts::{Authority, Exchange, Problem, Reading, Session, provider};
 use rustls::NamedGroup;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
+use webtls::Untrusted;
 
 const BUILT: u64 = 1_790_000_000;
 const NOW: f64 = 1_797_724_731.25;
@@ -239,20 +240,20 @@ fn real_certificates_and_only_their_own_authority() {
         assert_eq!(authority.check(host, &chain, now), Ok(()), "{host}");
         assert_eq!(
             authority.check("a.example", &chain, now),
-            Err(Problem::OtherName)
+            Err(Untrusted::OtherName)
         );
         let years = 3 * 366 * 86_400;
         assert_eq!(
             authority.check(host, &chain, now + years),
-            Err(Problem::Expired)
+            Err(Untrusted::Expired)
         );
         assert_eq!(
             authority.check(host, &chain, now - years),
-            Err(Problem::NotValidYet)
+            Err(Untrusted::NotValidYet)
         );
         for other in Authority::ALL.iter().filter(|a| **a != authority) {
             let result = other.check(host, &chain, now);
-            assert_eq!(result, Err(Problem::OtherAuthority), "{host} and {other}");
+            assert_eq!(result, Err(Untrusted::OtherAuthority), "{host} and {other}");
         }
         for certificate in 0..chain.len() - 1 {
             let mut bad = chain.clone();

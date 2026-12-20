@@ -4,51 +4,36 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
-use core::time::Duration;
 
 use hmac::{Hmac, KeyInit, Mac};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{ClientConnectionData, Resumption, UnbufferedClientConnection};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
-use rustls::time_provider::TimeProvider;
-use rustls::unbuffered::{
-    ConnectionState, EncodeError, EncodeTlsData, EncryptError, UnbufferedStatus, WriteTraffic,
-};
-use rustls::{ClientConfig, DigitallySignedStruct, Error, KeyLog, SignatureScheme, version};
+use rustls::{DigitallySignedStruct, Error, KeyLog, SignatureScheme};
 use sha2::{Digest, Sha256};
-use tls::Provider;
+use webtls::{ALGORITHMS, Authority, Connection, Limits, MAX_OTHERS, Provider};
 use zeroize::Zeroizing;
 
-use crate::authority::Authority;
 use crate::problem::Problem;
-use crate::provider::ALGORITHMS;
 use crate::session::Session;
 use crate::{record, siv};
 
 pub const PROTOCOL: &[u8] = b"ntske/1";
-/// Memory for what has arrived and cannot be used yet. The longest chain of certificates
-/// from the servers in the defaults has 5.3 KB.
-const MAX_INPUT: usize = 8_000;
-const PIECE: usize = 1024;
-/// Certificates besides the server's own. Real servers have up to three, and each takes
-/// memory, however short it is.
-const MAX_OTHERS: usize = 9;
-/// All that a server may send in one connection.
-const MAX_TOTAL: usize = 60_000;
-/// All that it may say. Eight cookies have less than 1 KB.
-const MAX_DATA: usize = 4096;
+const LIMITS: Limits = Limits {
+    // The longest chain of certificates from the servers in the defaults has 5.3 KB.
+    input: 8_000,
+    total: 60_000,
+    // Eight cookies have less than 1 KB.
+    data: 4096,
+};
 
 /// One connection.
 pub struct Exchange {
-    tls: UnbufferedClientConnection,
+    connection: Connection,
     name: String,
     authority: Authority,
     secret: Arc<Secret>,
-    input: Vec<u8>,
-    data: Vec<u8>,
-    total: usize,
     asked: bool,
-    /// rustls may not be asked again.
+    /// The connection may not be used again.
     failed: bool,
 }
 
@@ -62,170 +47,67 @@ impl Exchange {
     ) -> Result<Self, Problem> {
         let host = ServerName::try_from(name).map_err(|_| Problem::NoName)?;
         let secret = Arc::new(Secret::default());
-        let config = ClientConfig::builder_with_details(provider.clone(), Arc::new(NoClock))
-            .with_protocol_versions(&[&version::TLS13])
-            .map_err(|_| Problem::NoHandshake)?;
-        let mut config = config
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(Later))
-            .with_no_client_auth();
-        config.alpn_protocols = [PROTOCOL.to_vec()].to_vec();
-        config.resumption = Resumption::disabled();
-        config.key_log = secret.clone();
-        let tls = UnbufferedClientConnection::new(Arc::new(config), host.to_owned());
-        let mut exchange = Self {
-            tls: tls.map_err(|_| Problem::NoHandshake)?,
+        let connection = Connection::new(
+            provider,
+            host.to_owned(),
+            PROTOCOL,
+            Arc::new(Later),
+            Some(secret.clone()),
+            LIMITS,
+            out,
+        )?;
+        Ok(Self {
+            connection,
             name: name.into(),
             authority,
             secret,
-            input: Vec::new(),
-            data: Vec::new(),
-            total: 0,
             asked: false,
             failed: false,
-        };
-        exchange.work(out)?;
-        Ok(exchange)
+        })
     }
 
     /// Takes bytes from the server. What to answer is added to `out`, also after a
     /// failure. The session is there when the server has said everything; then this
     /// connection has no more use.
     pub fn receive(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<Option<Session>, Problem> {
-        // In pieces, so that the limit is for one unfinished message, however much arrives
-        // at once.
-        for piece in bytes.chunks(PIECE) {
-            let done = self.receive_piece(piece, out);
-            self.failed |= done.is_err();
-            if let Some(session) = done? {
-                return Ok(Some(session));
-            }
-        }
-        Ok(None)
-    }
-
-    fn receive_piece(
-        &mut self,
-        bytes: &[u8],
-        out: &mut Vec<u8>,
-    ) -> Result<Option<Session>, Problem> {
-        self.total = self.total.saturating_add(bytes.len());
-        let waiting = self.input.len().saturating_add(bytes.len());
-        if self.failed || waiting > MAX_INPUT || self.total > MAX_TOTAL {
+        if self.failed {
             return Err(Problem::NoHandshake);
         }
-        self.input.extend_from_slice(bytes);
-        self.work(out)?;
-        self.finish(out)
-    }
-
-    fn work(&mut self, out: &mut Vec<u8>) -> Result<(), Problem> {
-        let mut used = 0usize;
-        let mut result = Ok(());
-        while result.is_ok() {
-            let input = self.input.get_mut(used..).unwrap_or_default();
-            let UnbufferedStatus { discard, state } = self.tls.process_tls_records(input);
-            used = used.saturating_add(discard);
-            match state {
-                Ok(ConnectionState::EncodeTlsData(mut message)) => {
-                    result = encode(&mut message, out)
-                }
-                Ok(ConnectionState::TransmitTlsData(message)) => message.done(),
-                Ok(ConnectionState::ReadTraffic(mut records)) => {
-                    while let Some(Ok(record)) = records.next_record() {
-                        if self.data.len().saturating_add(record.payload.len()) > MAX_DATA {
-                            result = Err(Problem::BadExchange);
-                            break;
-                        }
-                        self.data.extend_from_slice(record.payload);
-                    }
-                }
-                Ok(ConnectionState::WriteTraffic(mut traffic)) if !self.asked => {
-                    self.asked = true;
-                    result = encrypt(&mut traffic, &record::request(), out);
-                }
-                Ok(
-                    ConnectionState::PeerClosed
-                    | ConnectionState::BlockedHandshake
-                    | ConnectionState::WriteTraffic(_)
-                    | ConnectionState::Closed,
-                ) => break,
-                Ok(_) => result = Err(Problem::NoHandshake),
-                Err(e) => {
-                    result = Err(match e {
-                        Error::InvalidCertificate(_) => Problem::BadCertificate,
-                        _ => Problem::NoHandshake,
-                    });
-                    // The message that says why.
-                    let input = self.input.get_mut(used..).unwrap_or_default();
-                    let state = self.tls.process_tls_records(input).state;
-                    if let Ok(ConnectionState::EncodeTlsData(mut message)) = state {
-                        let _ = encode(&mut message, out);
-                    }
+        let Self {
+            connection,
+            name,
+            authority,
+            secret,
+            asked,
+            ..
+        } = self;
+        let done = connection.receive(bytes, out, |connection, out| {
+            if connection.is_ready() && !*asked {
+                *asked = true;
+                if let Err(e) = connection.send(&record::request(), out) {
+                    return Some(Err(e.into()));
                 }
             }
-        }
-        self.input.drain(..used.min(self.input.len()));
+            let answer = record::answer(connection.data()).transpose()?;
+            let session = answer.and_then(|answer| {
+                if connection.protocol() != Some(PROTOCOL) {
+                    return Err(Problem::BadExchange);
+                }
+                connection.close(out);
+                Ok(Session::new(
+                    name.clone(),
+                    *authority,
+                    connection.certificates().to_vec(),
+                    keys(&secret.get()),
+                    answer,
+                ))
+            });
+            Some(session)
+        });
+        let result = done.map_err(Problem::from).and_then(Option::transpose);
+        self.failed = result.is_err();
         result
     }
-
-    fn finish(&mut self, out: &mut Vec<u8>) -> Result<Option<Session>, Problem> {
-        let Some(answer) = record::answer(&self.data)? else {
-            return Ok(None);
-        };
-        if self.tls.alpn_protocol() != Some(PROTOCOL) {
-            return Err(Problem::BadExchange);
-        }
-        if let Ok(ConnectionState::WriteTraffic(mut traffic)) =
-            self.tls.process_tls_records(&mut self.input).state
-        {
-            // Polite, but not needed.
-            let mut end = [0; 64];
-            let len = traffic.queue_close_notify(&mut end).unwrap_or(0);
-            out.extend_from_slice(end.get(..len).unwrap_or_default());
-        }
-        let chain = self.tls.peer_certificates().unwrap_or_default();
-        let exporter = self.secret.get();
-        Ok(Some(Session::new(
-            self.name.clone(),
-            self.authority,
-            chain.iter().map(|c| c.clone().into_owned()).collect(),
-            keys(&exporter),
-            answer,
-        )))
-    }
-}
-
-/// The first attempt only asks for the length.
-fn encode(
-    message: &mut EncodeTlsData<ClientConnectionData>,
-    out: &mut Vec<u8>,
-) -> Result<(), Problem> {
-    if let Err(EncodeError::InsufficientSize(e)) = message.encode(&mut []) {
-        let place = more(out, e.required_size);
-        message.encode(place).map_err(|_| Problem::NoHandshake)?;
-    }
-    Ok(())
-}
-
-fn encrypt(
-    traffic: &mut WriteTraffic<ClientConnectionData>,
-    data: &[u8],
-    out: &mut Vec<u8>,
-) -> Result<(), Problem> {
-    if let Err(EncryptError::InsufficientSize(e)) = traffic.encrypt(data, &mut []) {
-        let place = more(out, e.required_size);
-        traffic
-            .encrypt(data, place)
-            .map_err(|_| Problem::NoHandshake)?;
-    }
-    Ok(())
-}
-
-fn more(out: &mut Vec<u8>, len: usize) -> &mut [u8] {
-    let start = out.len();
-    out.resize(start.saturating_add(len), 0);
-    out.get_mut(start..).unwrap_or_default()
 }
 
 /// Keys of the session, for what the server gets and for what it sends.
@@ -289,16 +171,6 @@ impl Drop for Secret {
         self.0
             .iter()
             .for_each(|word| word.store(0, Ordering::Relaxed));
-    }
-}
-
-/// The certificates are checked when there is a time to check them with.
-#[derive(Debug)]
-struct NoClock;
-
-impl TimeProvider for NoClock {
-    fn current_time(&self) -> Option<UnixTime> {
-        Some(UnixTime::since_unix_epoch(Duration::ZERO))
     }
 }
 

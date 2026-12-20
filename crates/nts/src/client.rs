@@ -12,11 +12,11 @@ use tls::{Provider, Random};
 
 use crate::PORT;
 use crate::agree::Sample;
-use crate::authority::Authority;
 use crate::exchange::Exchange;
 use crate::problem::Problem;
 use crate::servers::Servers;
 use crate::session::{Question, Session};
+use webtls::Authority;
 
 /// Where servers say what time it is, over UDP. We do not go to other ports, which the
 /// first part could name, so that the kernel can limit us to this one.

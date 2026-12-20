@@ -6,10 +6,10 @@ use core::time::Duration;
 
 use alloc::vec::Vec;
 
+use rustls::CertificateError;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
-use crate::problem::Problem;
 use crate::provider::ALGORITHMS;
 
 macro_rules! authorities {
@@ -36,7 +36,8 @@ macro_rules! authorities {
                 }
             }
 
-            fn roots(self) -> Vec<&'static [u8]> {
+            /// Its roots, each a certificate in DER.
+            pub fn roots(self) -> Vec<&'static [u8]> {
                 #[cfg(feature = "lab")]
                 if let Some(root) = LAB_ROOT {
                     return [root].to_vec();
@@ -58,9 +59,11 @@ macro_rules! authorities {
 #[cfg(feature = "lab")]
 const LAB_ROOT: Option<&[u8]> = Some(include_bytes!(env!("TIME_ROOT")));
 
-// The files are certificates as Mozilla's list has them.
+// The files are certificates as Mozilla's list has them, except for the last two of ISRG:
+// those are from letsencrypt.org, have signatures of the first two, and the same
+// fingerprints in the CCADB. docs/architecture.md, section 9.6, says when they end.
 authorities! {
-    Isrg "isrg" ["isrg-x1" "isrg-x2"];
+    Isrg "isrg" ["isrg-x1" "isrg-x2" "isrg-ye" "isrg-yr"];
     SslCom "ssl.com" ["sslcom-ecc" "sslcom-rsa" "sslcom-ecc-2022" "sslcom-rsa-2022"];
     Harica "harica" ["harica-rsa-2015" "harica-ecc-2015" "harica-rsa-2021" "harica-ecc-2021"];
     DigiCert "digicert" ["digicert-g2" "digicert-g3" "digicert-ecc-g5" "digicert-rsa-g5"];
@@ -91,6 +94,58 @@ impl FromStr for Authority {
 /// How many certificates we look at. Usual are two to four.
 const MAX_CHAIN: usize = 8;
 
+/// Why a certificate proves nothing.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Untrusted {
+    /// It is broken, or not for a server, or its signature is wrong.
+    Bad,
+    OtherName,
+    OtherAuthority,
+    /// Not the one that we know.
+    OtherKey,
+    Expired,
+    NotValidYet,
+}
+
+impl From<webpki::Error> for Untrusted {
+    fn from(e: webpki::Error) -> Self {
+        match e {
+            webpki::Error::CertExpired { .. } => Self::Expired,
+            webpki::Error::CertNotValidYet { .. } => Self::NotValidYet,
+            webpki::Error::CertNotValidForName(_) => Self::OtherName,
+            webpki::Error::UnknownIssuer => Self::OtherAuthority,
+            _ => Self::Bad,
+        }
+    }
+}
+
+// On its way through rustls it has this form.
+impl From<Untrusted> for CertificateError {
+    fn from(why: Untrusted) -> Self {
+        match why {
+            Untrusted::Bad => Self::BadEncoding,
+            Untrusted::OtherName => Self::NotValidForName,
+            Untrusted::OtherAuthority => Self::UnknownIssuer,
+            Untrusted::OtherKey => Self::ApplicationVerificationFailure,
+            Untrusted::Expired => Self::Expired,
+            Untrusted::NotValidYet => Self::NotValidYet,
+        }
+    }
+}
+
+impl From<CertificateError> for Untrusted {
+    fn from(why: CertificateError) -> Self {
+        match why {
+            CertificateError::NotValidForName => Self::OtherName,
+            CertificateError::UnknownIssuer => Self::OtherAuthority,
+            CertificateError::ApplicationVerificationFailure => Self::OtherKey,
+            CertificateError::Expired => Self::Expired,
+            CertificateError::NotValidYet => Self::NotValidYet,
+            _ => Self::Bad,
+        }
+    }
+}
+
 impl Authority {
     /// Checks that this authority vouches for a server at a time, in seconds since 1970.
     /// The server's own certificate comes first.
@@ -99,44 +154,40 @@ impl Authority {
         name: &str,
         chain: &[CertificateDer<'_>],
         time_s: u64,
-    ) -> Result<(), Problem> {
-        let (own, others) = chain.split_first().ok_or(Problem::BadCertificate)?;
-        if others.len() >= MAX_CHAIN {
-            return Err(Problem::BadCertificate);
-        }
-        let roots: Vec<_> = self.roots().into_iter().map(CertificateDer::from).collect();
-        let roots: Vec<_> = roots
-            .iter()
-            .filter_map(|root| anchor_from_trusted_cert(root).ok())
-            .collect();
-        let certificate = EndEntityCert::try_from(own).map_err(problem)?;
-        let name = ServerName::try_from(name).map_err(|_| Problem::OtherName)?;
-        certificate
-            .verify_is_valid_for_subject_name(&name)
-            .map_err(problem)?;
-        certificate
-            .verify_for_usage(
-                ALGORITHMS.all,
-                &roots,
-                others,
-                UnixTime::since_unix_epoch(Duration::from_secs(time_s)),
-                KeyUsage::server_auth(),
-                None,
-                None,
-            )
-            .map_err(problem)?;
-        Ok(())
+    ) -> Result<(), Untrusted> {
+        check(&self.roots(), name, chain, time_s)
     }
 }
 
-fn problem(e: webpki::Error) -> Problem {
-    match e {
-        webpki::Error::CertExpired { .. } => Problem::Expired,
-        webpki::Error::CertNotValidYet { .. } => Problem::NotValidYet,
-        webpki::Error::CertNotValidForName(_) => Problem::OtherName,
-        webpki::Error::UnknownIssuer => Problem::OtherAuthority,
-        _ => Problem::BadCertificate,
+/// The same for these roots, each a certificate in DER.
+pub fn check(
+    roots: &[&[u8]],
+    name: &str,
+    chain: &[CertificateDer<'_>],
+    time_s: u64,
+) -> Result<(), Untrusted> {
+    let (own, others) = chain.split_first().ok_or(Untrusted::Bad)?;
+    if others.len() >= MAX_CHAIN {
+        return Err(Untrusted::Bad);
     }
+    let roots: Vec<_> = roots.iter().map(|r| CertificateDer::from(*r)).collect();
+    let roots: Vec<_> = roots
+        .iter()
+        .filter_map(|root| anchor_from_trusted_cert(root).ok())
+        .collect();
+    let certificate = EndEntityCert::try_from(own)?;
+    let name = ServerName::try_from(name).map_err(|_| Untrusted::OtherName)?;
+    certificate.verify_is_valid_for_subject_name(&name)?;
+    certificate.verify_for_usage(
+        ALGORITHMS.all,
+        &roots,
+        others,
+        UnixTime::since_unix_epoch(Duration::from_secs(time_s)),
+        KeyUsage::server_auth(),
+        None,
+        None,
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

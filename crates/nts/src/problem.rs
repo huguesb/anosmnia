@@ -2,6 +2,8 @@
 
 use core::fmt;
 
+use webtls::{Failure, Untrusted};
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Problem {
     /// Its name was not found.
@@ -58,6 +60,29 @@ impl Problem {
         Self::Disagrees,
         Self::NoPlace,
     ];
+}
+
+impl From<Untrusted> for Problem {
+    fn from(why: Untrusted) -> Self {
+        match why {
+            // We know no keys of servers for the time.
+            Untrusted::Bad | Untrusted::OtherKey => Self::BadCertificate,
+            Untrusted::OtherName => Self::OtherName,
+            Untrusted::OtherAuthority => Self::OtherAuthority,
+            Untrusted::Expired => Self::Expired,
+            Untrusted::NotValidYet => Self::NotValidYet,
+        }
+    }
+}
+
+impl From<Failure> for Problem {
+    fn from(why: Failure) -> Self {
+        match why {
+            Failure::Handshake => Self::NoHandshake,
+            Failure::Untrusted(why) => why.into(),
+            Failure::TooMuch => Self::BadExchange,
+        }
+    }
 }
 
 impl fmt::Display for Problem {

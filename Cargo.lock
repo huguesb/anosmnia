@@ -1199,16 +1199,12 @@ dependencies = [
  "config",
  "hmac",
  "nts",
- "p256",
- "p384",
- "rsa",
  "rustls",
- "rustls-webpki",
  "sha2",
  "tcp",
  "tls",
+ "webtls",
  "wire",
- "x25519-dalek",
  "zeroize",
 ]
 
@@ -2281,6 +2277,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
 dependencies = [
  "wit-bindgen",
+]
+
+[[package]]
+name = "webtls"
+version = "0.1.0"
+dependencies = [
+ "p256",
+ "p384",
+ "rsa",
+ "rustls",
+ "rustls-webpki",
+ "sha2",
+ "tls",
+ "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]

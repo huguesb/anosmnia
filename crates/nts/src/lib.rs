@@ -11,8 +11,8 @@
 //! 4. [`Servers`] says when to ask whom, and believes only what most of them say.
 //! 5. [`Client`] does all of this, one server at a time.
 //!
-//! Nothing here does input or output. Everything needs an allocator. The algorithms for
-//! certificates are only here: the admin interface (crate `tls`) does not accept them.
+//! Nothing here does input or output. Everything needs an allocator. TLS and the roots of
+//! the authorities are in crate `webtls`.
 //! Feature `server` adds the other side.
 #![cfg_attr(not(any(test, feature = "server")), no_std)]
 #![forbid(unsafe_code)]
@@ -30,12 +30,10 @@
 extern crate alloc;
 
 mod agree;
-mod authority;
 mod client;
 mod exchange;
 mod packet;
 mod problem;
-mod provider;
 mod record;
 #[cfg(feature = "server")]
 #[allow(
@@ -49,14 +47,12 @@ mod session;
 mod siv;
 
 pub use agree::{Agreement, Sample, agree};
-pub use authority::Authority;
 pub use client::{Client, Io, TIME_PORT};
 pub use exchange::Exchange;
 pub use problem::Problem;
-pub use provider::provider;
 pub use servers::{Servers, Status};
 pub use session::{Question, Reading, Session};
-pub use tls::{Provider, Random};
+pub use webtls::{Authority, Provider, Random, provider};
 
 /// Where servers do the first part, over TCP.
 pub const PORT: u16 = 4460;

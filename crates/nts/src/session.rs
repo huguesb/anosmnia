@@ -7,11 +7,11 @@ use rustls::pki_types::CertificateDer;
 use tls::Random;
 
 use crate::agree::Sample;
-use crate::authority::Authority;
 use crate::exchange::Keys;
 use crate::packet::{self, Mark};
 use crate::problem::Problem;
 use crate::record;
+use webtls::Authority;
 
 /// Seconds from 1900, where NTP begins to count, to 1970.
 pub const TO_1970: u32 = 2_208_988_800;
