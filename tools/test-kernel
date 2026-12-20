@@ -360,6 +360,17 @@ def check_isolation(log, late_limit_us, min_failures):
     return f"{uptime(log):.0f} s, ticker at most {worst} us late, burst {burst} us"
 
 
+def simulated_limit(cores):
+    """How late a service may be in simulated time beside traffic, in microseconds.
+
+    There QEMU lets two cores take turns. A core that is busy with traffic goes on until the
+    next timer of QEMU is due, or half of that time. So an interrupt for the other may wait,
+    mostly for up to 3 ms, and at most for half of the 100 ms after which QEMU always looks.
+    The kernel has no part in that. One core shows what the kernel does, and so do
+    `timing`, which is without traffic, and a router."""
+    return 5_000 if cores == 1 else 55_000
+
+
 def isolation(attempt, cores):
     """With traffic, including a flood."""
     with Machine(attempt, cores=cores, net=True) as m:
@@ -397,7 +408,7 @@ def isolation(attempt, cores):
         # for each, and tools/check waits for that; "timing" sees eight.
         m.wait_failures(3, 40)
         # Generous in real time, because the host may delay QEMU itself.
-        result = check_isolation(m.log(), 5_000 if attempt.simulated else 50_000, 3)
+        result = check_isolation(m.log(), simulated_limit(cores) if attempt.simulated else 50_000, 3)
         return f"{result}; flood of {sent}, then echo in {rtt:.0f} us"
 
 
@@ -422,7 +433,7 @@ def stuck_line(attempt, cores):
     """An interrupt that a device never takes back must not stop the rest."""
     # In simulated time QEMU lets two cores take turns, so that each delays the other. One
     # core is busy with the line until it notices.
-    late = (250_000 if cores == 2 else 5_000) if attempt.simulated else 50_000
+    late = (250_000 if cores == 2 else simulated_limit(1)) if attempt.simulated else 50_000
     with Machine(attempt, "-append", "fault=stuck-line", cores=cores, net=True) as m:
         m.other.settimeout(0.1)
         while "breaking net1" not in m.log():
