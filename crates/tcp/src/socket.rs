@@ -337,6 +337,10 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
             self.segment(self.next, flags::FIN | flags::ACK, &[], io);
             self.advance(1, now);
         }
+        // The window is closed. The news that it is open again may get lost, so ask.
+        if self.tx_len > 0 && self.retry_ms.is_none() {
+            self.retry_ms = Some(now.saturating_add(self.wait()));
+        }
     }
 
     /// Sends the next segment of data if it fits into `window`.
@@ -522,9 +526,6 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
         }
         if !after(self.acked, tcp.ack()) {
             self.window = window;
-        }
-        if self.window == 0 && self.tx_len > 0 && self.retry_ms.is_none() {
-            self.retry_ms = Some(now.saturating_add(self.wait()));
         }
     }
 

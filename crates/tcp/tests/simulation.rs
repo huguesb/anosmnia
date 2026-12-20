@@ -256,6 +256,40 @@ fn two_ends_that_disagree_do_not_answer_for_ever() {
     assert_eq!(io.out.len(), 2);
 }
 
+/// The window is closed, and the segment that says that it is open again gets lost.
+#[test]
+fn a_window_that_opens_is_noticed() {
+    let mut io = wire(7);
+    let (mut a, mut b) = (Box::new(End::new()), Box::new(End::new()));
+    let client = a.connect(0, 1000, server(), &mut io).unwrap();
+    let exchange = |now, a: &mut End, b: &mut End, io: &mut Wire| {
+        while !io.out.is_empty() {
+            for p in std::mem::take(&mut io.out).into_iter().map(with_source) {
+                match p[16..20] == CLIENT {
+                    true => a.receive(now, &p, None, io),
+                    false => b.receive(now, &p, Some(0), io),
+                }
+            }
+        }
+    };
+    exchange(0, &mut a, &mut b, &mut io);
+    for _ in 0..2 {
+        assert!(a.send(client, 0, &[7; 2048], &mut io));
+        exchange(0, &mut a, &mut b, &mut io);
+    }
+    let id = b.at(0).unwrap();
+    assert_eq!((b.received(id).len(), a.room(client)), (4096, 3000));
+    // Nothing is under way when this begins to wait.
+    assert!(a.send(client, 0, b"more", &mut io));
+    b.consume(id, 4096, &mut io);
+    assert_eq!(io.out.len(), 1);
+    io.out.clear();
+    let now = a.deadline().expect("it asks again");
+    a.poll(now, &mut io);
+    exchange(now, &mut a, &mut b, &mut io);
+    assert_eq!(b.received(id), b"more");
+}
+
 #[test]
 fn silence_ends_a_connection() {
     let mut io = wire(4);
