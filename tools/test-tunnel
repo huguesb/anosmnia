@@ -96,7 +96,10 @@ class Bench:
         """Returns where the console was before."""
         before = os.path.getsize(self.path)
         if self.real:
-            subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{self.router}", line, "Enter"], check=True)
+            # The serial port keeps 16 characters until the kernel looks.
+            for keys in (*(("-l", line[n:n + 8]) for n in range(0, len(line), 8)), ("Enter",)):
+                subprocess.run(["tmux", "send-keys", "-t", f"=omnia:{self.router}", *keys], check=True)
+                time.sleep(0.1)
         else:
             with socket.socket(socket.AF_UNIX) as s:
                 s.connect(f"{OUT}/qemu.sock")

@@ -97,7 +97,7 @@ impl FromStr for Authority {
 }
 
 /// So many signatures are checked for one chain. Real ones need two or three. One takes a
-/// core of the router some 14 ms, and webpki would allow 100: enough for somebody who sends
+/// core of the router up to 18 ms, and webpki would allow 100: enough for somebody who sends
 /// certificates that all have the name of a root.
 const MAX_CHECKS: u32 = 6;
 
