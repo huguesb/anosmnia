@@ -17,12 +17,61 @@ const FIRST: usize = 512;
 enum Cut {
     Kept,
     Lost,
+    /// Keeps those whose bit is set, counted from the first and again after six.
+    Some(u8),
+}
+
+impl Cut {
+    /// All that can remain of up to six writes. With more, some of it.
+    fn all() -> impl Iterator<Item = Self> {
+        (0..64).map(Self::Some)
+    }
+
+    fn keeps(self, n: usize) -> bool {
+        match self {
+            Self::Kept => true,
+            Self::Lost => false,
+            Self::Some(bits) => bits >> (n % 6) & 1 != 0,
+        }
+    }
+}
+
+/// The contents of a disk, of which few blocks are ever written.
+#[derive(Clone, Default)]
+struct Blocks {
+    written: HashMap<usize, Block>,
+    len: usize,
+}
+
+const NEVER_WRITTEN: Block = [0x77; BLOCK];
+
+impl Blocks {
+    fn get(&self, at: usize) -> Option<&Block> {
+        (at < self.len).then(|| self.written.get(&at).unwrap_or(&NEVER_WRITTEN))
+    }
+
+    fn get_mut(&mut self, at: usize) -> Option<&mut Block> {
+        (at < self.len).then(|| self.written.entry(at).or_insert(NEVER_WRITTEN))
+    }
+}
+
+impl std::ops::Index<usize> for Blocks {
+    type Output = Block;
+    fn index(&self, at: usize) -> &Block {
+        self.get(at).unwrap()
+    }
+}
+
+impl std::ops::IndexMut<usize> for Blocks {
+    fn index_mut(&mut self, at: usize) -> &mut Block {
+        self.get_mut(at).unwrap()
+    }
 }
 
 /// A disk that takes some polls for every request.
 #[derive(Default)]
 struct Model {
-    blocks: Vec<Block>,
+    blocks: Blocks,
     unflushed: Vec<(usize, Block)>,
     request: Option<(Request, u32)>,
     /// Requests until the power fails.
@@ -55,6 +104,29 @@ impl Model {
         }
         Ok(())
     }
+
+    /// Whether the power is still there for one more request.
+    fn has_power(&mut self) -> bool {
+        match &mut self.power {
+            Some(0) => return false,
+            Some(n) => *n -= 1,
+            None => {}
+        }
+        true
+    }
+
+    /// What is written last counts, also before it is safe.
+    fn latest(&self, at: usize) -> Result<Block, ()> {
+        let late = self.unflushed.iter().rfind(|(n, _)| *n == at);
+        late.map_or_else(|| self.read(at), |(_, block)| Ok(*block))
+    }
+
+    fn flush(&mut self) -> Result<(), ()> {
+        let unflushed = core::mem::take(&mut self.unflushed);
+        unflushed
+            .into_iter()
+            .try_for_each(|(at, b)| self.change(at, b))
+    }
 }
 
 #[derive(Clone)]
@@ -62,7 +134,10 @@ struct Disk(Rc<RefCell<Model>>);
 
 impl Disk {
     fn new() -> Self {
-        let mut blocks = vec![[0x77; BLOCK]; FIRST + layout::LEAST as usize];
+        let mut blocks = Blocks {
+            len: FIRST + layout::LEAST as usize,
+            ..Blocks::default()
+        };
         let mut table = [0; BLOCK];
         table[450] = layout::KIND;
         table[454..458].copy_from_slice(&(FIRST as u32).to_le_bytes());
@@ -80,8 +155,8 @@ impl Disk {
         model.power = None;
         model.request = None;
         let unflushed = core::mem::take(&mut model.unflushed);
-        if cut == Cut::Kept {
-            for (at, block) in unflushed {
+        for (n, (at, block)) in unflushed.into_iter().enumerate() {
+            if cut.keeps(n) {
                 model.blocks[at] = block;
             }
         }
@@ -113,10 +188,8 @@ impl StepDev for Disk {
             model.request = Some((request, left - 1));
             return Poll::Pending;
         }
-        match &mut model.power {
-            Some(0) => return Poll::Pending,
-            Some(n) => *n -= 1,
-            None => {}
+        if !model.has_power() {
+            return Poll::Pending;
         }
         model.request = None;
         if model.broken {
@@ -128,23 +201,12 @@ impl StepDev for Disk {
                 model.flaky.swap_remove(i);
                 return Poll::Ready(Err(()));
             }
-            Request::Read(at) => {
-                let at = at as usize;
-                let late = model.unflushed.iter().rfind(|(n, _)| *n == at);
-                match late {
-                    Some((_, late)) => *block = *late,
-                    None => *block = model.read(at)?,
-                }
-            }
+            Request::Read(at) => *block = model.latest(at as usize)?,
             Request::Write(at) => {
                 model.writes += 1;
                 model.unflushed.push((at as usize, *block));
             }
-            Request::Flush => {
-                for (at, block) in core::mem::take(&mut model.unflushed) {
-                    model.change(at, block)?;
-                }
-            }
+            Request::Flush => model.flush()?,
         }
         Poll::Ready(Ok(()))
     }
@@ -155,9 +217,10 @@ impl BlockDev for Disk {
     type Error = ();
 
     fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), ()> {
-        let model = self.0.borrow();
+        let mut model = self.0.borrow_mut();
         for (at, block) in (first as usize..).zip(data.as_chunks_mut::<BLOCK>().0) {
-            *block = model.read(at)?;
+            model.has_power().then_some(()).ok_or(())?;
+            *block = model.latest(at)?;
         }
         Ok(())
     }
@@ -165,13 +228,16 @@ impl BlockDev for Disk {
     fn write(&mut self, first: u32, data: &[u8]) -> Result<(), ()> {
         let mut model = self.0.borrow_mut();
         for (at, block) in (first as usize..).zip(data.as_chunks::<BLOCK>().0) {
-            model.change(at, *block)?;
+            model.has_power().then_some(()).ok_or(())?;
+            model.unflushed.push((at, *block));
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), ()> {
-        Ok(())
+        let mut model = self.0.borrow_mut();
+        model.has_power().then_some(()).ok_or(())?;
+        model.flush()
     }
 }
 
@@ -237,6 +303,7 @@ fn installed() -> Disk {
     let mut all = [&header[..], &payload[..]].concat();
     all.resize(4 * BLOCK, 0);
     disk.clone().write(layout.slot_a.first, &all).unwrap();
+    disk.clone().flush().unwrap();
     disk
 }
 
@@ -449,9 +516,15 @@ fn bad_updates_leave_the_other_slot_empty() {
 fn power_may_fail_at_any_time() {
     let new = sample(2, 3000);
     let mut results = Vec::new();
-    for cut in [Cut::Kept, Cut::Lost] {
+    for cut in Cut::all() {
         for requests in 0.. {
             let disk = installed();
+            let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+            for region in [layout.boot_state, layout.config] {
+                for at in region.first..region.first + region.blocks {
+                    disk.0.borrow_mut().blocks[at as usize] = [0; BLOCK];
+                }
+            }
             load(&disk);
             let now = &mut 0;
             let mut storage = open(&disk, Some(A));
@@ -471,6 +544,8 @@ fn power_may_fail_at_any_time() {
             let updated = started.slot == Slot::B;
             assert_eq!(updated, started.trial);
             let storage = open(&disk, Some(started));
+            let outdated = |area| storage.is_outdated(area);
+            assert!(![Area::Boot, Area::Config].into_iter().any(outdated));
             let config = storage.read(Area::Config).unwrap();
             let is_new = config == [2; 900];
             assert!(is_new || config == [1; 700]);
@@ -492,6 +567,52 @@ fn power_may_fail_at_any_time() {
         }
     }
     assert!(results.iter().all(|n| *n > 30), "{results:?}");
+}
+
+/// The same during the first start of a new image and just after it. An image that hangs
+/// must not be started again and again, so its one start has to be stored before.
+#[test]
+fn power_may_fail_while_an_update_is_started() {
+    let disk = installed();
+    let now = &mut 0;
+    let mut storage = open(&disk, Some(load(&disk)));
+    let ready = update(&mut storage, &disk, now, &sample(2, 1300));
+    assert_eq!(ready, Ok(Update::Ready));
+    let blocks = disk.0.borrow().blocks.clone();
+    let new = Started {
+        slot: Slot::B,
+        trial: true,
+    };
+    let mut before = 0;
+    for cut in Cut::all() {
+        for requests in 0.. {
+            let disk = Disk(Rc::new(RefCell::new(Model {
+                blocks: blocks.clone(),
+                power: Some(requests),
+                ..Model::default()
+            })));
+            let first = loader(&disk);
+            let complete = !disk.is_off();
+            disk.restart(cut);
+            if complete {
+                assert_eq!(
+                    first,
+                    Start::Image {
+                        slot: Slot::B,
+                        trial: true
+                    }
+                );
+                assert_eq!(load(&disk), A, "a second start, {cut:?}");
+                break;
+            }
+            let started = load(&disk);
+            assert!(started == new || started == A, "{started:?}");
+            before += u32::from(started == new);
+            disk.restart(cut);
+            assert_eq!(load(&disk), A, "a second start after {requests}, {cut:?}");
+        }
+    }
+    assert!(before > 100, "{before}");
 }
 
 #[test]
@@ -614,8 +735,7 @@ fn an_update_from_the_disk() {
     let mut all = [&header[..], &payload[..]].concat();
     all.resize(41 * BLOCK, 0);
     let spare = disk.0.borrow().blocks.len() as u32;
-    let more = [disk.0.borrow().blocks.clone(), vec![[0; BLOCK]; 60]].concat();
-    disk.0.borrow_mut().blocks = more;
+    disk.0.borrow_mut().blocks.len += 60;
     disk.clone().write(spare, &all).unwrap();
     let mut storage = open(&disk, Some(A));
     storage.update_from(spare, trust());
@@ -642,7 +762,7 @@ fn blank_secrets(disk: &Disk) -> store::Region {
 fn secrets_are_safe_before_they_are_used() {
     let first = [5; SECRETS_SIZE];
     let mut lost = 0;
-    for cut in [Cut::Kept, Cut::Lost] {
+    for cut in Cut::all() {
         for requests in 0.. {
             let disk = installed();
             let region = blank_secrets(&disk);
@@ -739,7 +859,7 @@ fn ring(keys: &[(&str, u8)]) -> [u8; keyring::SIZE] {
 fn preshared_keys_survive_a_change() {
     let (old, new) = (ring(&[("hub-1", 1)]), ring(&[("hub-1", 1), ("hub-2", 2)]));
     let (mut kept, mut lost) = (0, 0);
-    for cut in [Cut::Kept, Cut::Lost] {
+    for cut in Cut::all() {
         for requests in 0.. {
             let disk = installed();
             let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().preshared;

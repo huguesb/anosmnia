@@ -26,6 +26,8 @@ struct Model {
     request: Option<Request>,
     /// Requests until the power fails.
     power: Option<u32>,
+    /// Blocks of images until one goes wrong when it is stored. Until then nobody can tell.
+    wrong: Option<u32>,
 }
 
 impl Model {
@@ -40,6 +42,38 @@ impl Model {
     fn change(&mut self, at: u32, block: Block) {
         assert!((FIRST..FIRST + BLOCKS).contains(&at), "wrote block {at}");
         self.blocks.insert(at, block);
+    }
+
+    /// What is written last counts, also before it is safe.
+    fn latest(&self, at: u32) -> Block {
+        let late = self.unflushed.iter().rfind(|(n, _)| *n == at);
+        late.map_or_else(|| self.read(at), |(_, b)| *b)
+    }
+
+    fn flush(&mut self) {
+        for (at, mut block) in std::mem::take(&mut self.unflushed) {
+            let slots = [FIXED.layout.slot_a, FIXED.layout.slot_b];
+            if slots
+                .iter()
+                .any(|s| (s.first..s.first + s.blocks).contains(&at))
+            {
+                if self.wrong == Some(0) {
+                    block[7] ^= 1;
+                }
+                self.wrong = self.wrong.and_then(|n| n.checked_sub(1));
+            }
+            self.change(at, block);
+        }
+    }
+
+    /// Whether the power is still there for one more request.
+    fn has_power(&mut self) -> bool {
+        match &mut self.power {
+            Some(0) => return false,
+            Some(n) => *n -= 1,
+            None => {}
+        }
+        true
     }
 }
 
@@ -56,22 +90,13 @@ impl StepDev for Disk {
 
     fn poll(&mut self, block: &mut Block) -> Poll<Result<(), ()>> {
         let mut m = self.0.borrow_mut();
-        match &mut m.power {
-            Some(0) => return Poll::Pending,
-            Some(n) => *n -= 1,
-            None => {}
+        if !m.has_power() {
+            return Poll::Pending;
         }
         match m.request.take().expect("a request") {
-            Request::Read(at) => {
-                let late = m.unflushed.iter().rfind(|(n, _)| *n == at);
-                *block = late.map_or_else(|| m.read(at), |(_, b)| *b);
-            }
+            Request::Read(at) => *block = m.latest(at),
             Request::Write(at) => m.unflushed.push((at, *block)),
-            Request::Flush => {
-                for (at, block) in std::mem::take(&mut m.unflushed) {
-                    m.change(at, block);
-                }
-            }
+            Request::Flush => m.flush(),
         }
         Poll::Ready(Ok(()))
     }
@@ -82,20 +107,27 @@ impl BlockDev for Disk {
     type Error = ();
 
     fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), ()> {
+        let mut m = self.0.borrow_mut();
         for (at, block) in (first..).zip(data.as_chunks_mut::<BLOCK>().0) {
-            *block = self.0.borrow().read(at);
+            m.has_power().then_some(()).ok_or(())?;
+            *block = m.latest(at);
         }
         Ok(())
     }
 
     fn write(&mut self, first: u32, data: &[u8]) -> Result<(), ()> {
+        let mut m = self.0.borrow_mut();
         for (at, block) in (first..).zip(data.as_chunks::<BLOCK>().0) {
-            self.0.borrow_mut().change(at, *block);
+            m.has_power().then_some(()).ok_or(())?;
+            m.unflushed.push((at, *block));
         }
         Ok(())
     }
 
     fn flush(&mut self) -> Result<(), ()> {
+        let mut m = self.0.borrow_mut();
+        m.has_power().then_some(()).ok_or(())?;
+        m.flush();
         Ok(())
     }
 }
@@ -153,12 +185,34 @@ impl Loader for TestLoader {
     fn check(&mut self, slot: Slot) -> Check {
         match verify(&mut self.0, FIXED.layout.slot(slot), &FIXED.trust) {
             Ok(_) => Check::Good,
+            Err(image::Error::Device(())) => Check::Unreadable,
             Err(_) => Check::Bad,
         }
     }
 }
 
+/// What is there if the power fails now and all that was not flushed is lost.
+fn without_unflushed(disk: &Disk) -> Disk {
+    let blocks = disk.0.borrow().blocks.clone();
+    Disk(Rc::new(RefCell::new(Model {
+        blocks,
+        ..Model::default()
+    })))
+}
+
+/// What the loader starts when the power stays.
 fn load(disk: &Disk) -> Started {
+    let started = start(disk).expect("nothing to start");
+    if started.trial {
+        // Or an image that hangs would be started for ever.
+        let next = start(&without_unflushed(disk)).expect("nothing to start");
+        assert!(!next.trial, "a second start");
+    }
+    started
+}
+
+/// The loader. The power may fail meanwhile.
+fn start(disk: &Disk) -> Option<Started> {
     let mut dev = disk.clone();
     let mut buffer = [0; BootState::SIZE];
     let record = Record::open(&mut dev, FIXED.layout.boot_state, BootState::SIZE);
@@ -168,14 +222,14 @@ fn load(disk: &Disk) -> Started {
             // It is one of those that may run, as a whole.
             let first = FIXED.layout.slot(slot).first;
             let m = disk.0.borrow();
-            let header = m.read(first);
+            let header = m.latest(first);
             let (_, payload, good) = FIXED.images.iter().find(|i| i.0 == header).unwrap();
             assert!(good);
             let blocks = (first + 1..).zip(payload.chunks(BLOCK));
-            blocks.for_each(|(at, part)| assert!(m.read(at).starts_with(part)));
-            Started { slot, trial }
+            blocks.for_each(|(at, part)| assert!(m.latest(at).starts_with(part)));
+            Some(Started { slot, trial })
         }
-        other => panic!("nothing to start: {other:?}"),
+        Start::Retry | Start::Rescue => None,
     }
 }
 
@@ -198,10 +252,15 @@ pub fn run(data: &[u8]) {
     let mut all = [&header[..], payload].concat();
     all.resize(all.len().next_multiple_of(BLOCK), 0);
     disk.clone().write(FIXED.layout.slot_a.first, &all).unwrap();
+    disk.0.borrow_mut().flush();
 
     let mut possible: Possible = (0..7).map(|n| (n, vec![None])).collect();
     let mut now = 0;
     while !i.is_empty() {
+        if disk.0.borrow().power.is_some() {
+            start(&disk);
+            fail(&mut i, &disk, true);
+        }
         let started = load(&disk);
         let mut memory = vec![0; MEMORY];
         let mut storage =
@@ -215,26 +274,37 @@ pub fn run(data: &[u8]) {
                 "neither old nor new in {area:?}: {found:02x?}"
             );
             *p = vec![found];
+            // A write that was cut off is no loss.
+            assert!(!storage.is_outdated(area), "{area:?} looks outdated");
         }
+        assert!(!storage.is_outdated(Area::Boot), "the state looks outdated");
         let cut = use_it(&mut i, &mut storage, &disk, &mut now, &mut possible);
         drop(storage);
-        let mut m = disk.0.borrow_mut();
-        m.power = None;
-        m.request = None;
-        // What was not flushed may be there or not, or half of it.
-        for (at, block) in std::mem::take(&mut m.unflushed) {
-            match if cut { i.u8() % 4 } else { 0 } {
-                0 | 1 => m.change(at, block),
-                2 => {
-                    let mut half = m.read(at);
-                    half[..256].copy_from_slice(&block[..256]);
-                    m.change(at, half);
-                }
-                _ => {}
-            }
+        fail(&mut i, &disk, cut);
+        if i.u8() < 40 {
+            // The next start ends early.
+            disk.0.borrow_mut().power = Some(u32::from(i.u8()) % 60);
         }
     }
+    disk.0.borrow_mut().power = None;
     load(&disk);
+}
+
+/// What was not flushed may be there after a cut or not, or half of it.
+fn fail(i: &mut Input, disk: &Disk, cut: bool) {
+    let mut m = disk.0.borrow_mut();
+    (m.power, m.request, m.wrong) = (None, None, None);
+    for (at, block) in std::mem::take(&mut m.unflushed) {
+        match if cut { i.u8() % 4 } else { 0 } {
+            0 | 1 => m.change(at, block),
+            2 => {
+                let mut half = m.read(at);
+                half[..256].copy_from_slice(&block[..256]);
+                m.change(at, half);
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Returns whether the power has failed.
@@ -328,15 +398,16 @@ fn use_it(
                     }
                     *now = next.max(*now + 1);
                 }
-                keep(storage, possible);
+                keep(storage, disk, possible);
                 return off();
             }
             24 => return true,
+            25 => disk.0.borrow_mut().wrong = Some(i.u8().into()),
             _ => {
                 for _ in 0..i.u8() {
                     let Some(next) = storage.poll(*now) else {
                         if !matches!(storage.update(), Update::Receiving(..)) {
-                            keep(storage, possible);
+                            keep(storage, disk, possible);
                         }
                         break;
                     };
@@ -352,7 +423,16 @@ fn use_it(
 }
 
 /// What counts as stored stays.
-fn keep(storage: &Storage<Disk>, possible: &mut Possible) {
+fn keep(storage: &Storage<Disk>, disk: &Disk, possible: &mut Possible) {
+    if storage.update() == Update::Ready {
+        let slot = storage.status().started.unwrap().slot.other();
+        let image = verify(
+            &mut without_unflushed(disk),
+            FIXED.layout.slot(slot),
+            &FIXED.trust,
+        );
+        assert!(image.is_ok(), "ready, but not whole on the disk: {image:?}");
+    }
     for (n, (area, _)) in (0..).zip(AREAS) {
         let p = possible.get_mut(&n).unwrap();
         if let Some(last) = p.last().cloned().flatten()
