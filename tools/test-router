@@ -2062,6 +2062,9 @@ def blocklists():
     ok, out = admin("a-pc", lan, "lists", "off", "ads", "--for", "4s")
     check(ok and "NOT BLOCKED for 4s" in out and asked() == WEB and tcp("a-pc", WEB, 80) == "refused", "one category is off for a while")
     until("it is blocked again by itself", 8, lambda: asked() == "198.18.0.1")
+    ok, out = admin("a-pc", lan, "lists", "off", "--for", "4s")
+    check(ok and asked() == WEB and tcp("a-pc", WEB, 80) == "open", "all of them are off for a while")
+    until("they are blocked again by themselves", 8, lambda: asked() == "198.18.0.1" and tcp("a-pc", WEB, 80) == "refused")
 
     allow = more.replace("redirect_dns = true", 'allow_names = ["www.example.net"]\nallow_addresses = ["192.0.2.80/32"]')
     ok, out = admin("a-pc", lan, "config", "apply", changed("allowed", ("[tunnel]", allow)))
@@ -2071,11 +2074,14 @@ def blocklists():
     ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/blocklists.toml")
     until("without them, both are blocked again", 5, lambda: ok and asked() == "198.18.0.1" and tcp("a-pc", WEB, 80) == "refused")
 
+    ok, out, seconds = push(big)
+    check(ok and said().count("blocklists: in use") == 1, f"the same ones again are done after {seconds:.1f} s, and nothing happens{'' if ok else ': ' + out}")
     ok, out, _ = push(small)
     check(not ok and "less than half" in out and asked() == "198.18.0.1", "far fewer names than before are refused")
     check(not push(small, "--force")[0], "the key for lists cannot force them")
     with open(big, "rb") as f:
         damaged = bytearray(f.read())
+    damaged[8] ^= 1  # another date, or they would count as the same ones
     damaged[len(damaged) // 2] ^= 1
     with open(f"{OUT}/damaged", "wb") as f:
         f.write(damaged)
