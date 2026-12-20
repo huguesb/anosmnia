@@ -18,7 +18,8 @@ Do not start while one of these is open:
 
 Check that nothing at either site depends on what the new system does not have. **Owner**, for each site:
 
-- [ ] The ISP assigns the address by plain DHCP: no PPPoE, no VLAN tag, no login.
+- [ ] The ISP assigns the address by plain DHCP: no PPPoE, no VLAN tag, no login. Look at the WAN settings of the old router.
+- [x] The internet arrives as Ethernet at the WAN port, from the box that ends the fiber ("fiber box" below). True at both sites; there is no modem, and the SFP port is not used.
 - [ ] The WAN address is public. Otherwise the other site cannot connect directly.
 - [ ] Nothing needs IPv6, Wi-Fi, the SFP or USB ports of the router, a second LAN or VLANs, UPnP, a time server on the router, or SSH to it.
 - [ ] No device needs special DHCP options. The router offers its address, DNS and the local suffix.
@@ -40,7 +41,6 @@ One for each site, kept outside the repository. **Owner** provides all of it, mo
 | Hub's public address, if it is fixed, for when its name cannot be found | `tunnel.hub.fallback` |
 | Other site: its name for `hubd`, tunnel address, networks, suffix, DNS address | `[tunnel.site]` |
 | Firewall rules and port forwards | `[[firewall.rule]]`, `[[nat.forward]]` |
-| Network of the provider's modem, if someone uses its web page | `private.wan` |
 | Public names that point to devices in the LAN | `private.names` |
 | The NAS boxes' own tunnel, both ends. Leave it out until both sites have moved | `[nas]` |
 | Names for the preshared keys, such as `hub-1` and `site-1`. Not the keys themselves | `tunnel.hub.preshared_key`, `tunnel.site.preshared_key` |
@@ -51,7 +51,7 @@ Also note for each site:
 - [ ] public keys of the old router, and the hub's complete entry for it;
 - [ ] the names and addresses that others use (section 3);
 - [ ] who is on site, how to reach them without that site's internet connection, and when an outage hurts least;
-- [ ] how to restart the modem.
+- [ ] where the fiber box is, and how to switch it off and on.
 
 ## 3. What others rely on
 
@@ -182,7 +182,7 @@ Expect 5 to 15 minutes without internet.
 1. [ ] On the old router: `ifdown wan`, which may give its address back to the ISP. Then switch it off.
 2. [ ] Move the WAN cable, then the LAN cables. Do not connect both routers to the LAN at the same time: they have the same address.
 3. [ ] Start the new router. A computer on the LAN gets an address, and `omniactl status` shows a WAN address, without "NOT A PUBLIC ADDRESS".
-   - No WAN address: restart the modem and wait 5 minutes. Some accept only the first device that they see.
+   - No WAN address: switch the fiber box off and on, and wait 5 minutes. Some providers accept only the device that they saw first, for a while.
 4. [ ] Open a web page. If this works, the site is usable, and the rest is less urgent.
 5. [ ] On the hub: run `forward-SITE`. Within a minute `omniactl status` shows the hub "up" and DNS "through the hub".
 6. [ ] The other site gets the new key:
@@ -205,7 +205,7 @@ Expect 5 to 15 minutes without internet.
 ### After the second site
 
 - [ ] On the first site: the second one's NEW-KEY (step 6), and `[nas]` on **both**. Then watch one backup from start to end.
-- [ ] Both routers find each other through `hubd`: restart one modem, so that the WAN address may change, and see the site tunnel return within a few minutes.
+- [ ] Both routers find each other through `hubd`: disconnect the WAN cable of one router for some minutes, so that the WAN address may change, and see the site tunnel return within a few minutes.
 - [ ] **Owner:** when the old routers may be used for something else. Recommended: not before a month and one system update without trouble. Keep one as a spare.
 
 ## 6. Going back
@@ -213,7 +213,7 @@ Expect 5 to 15 minutes without internet.
 Takes a few minutes. Someone without experience can do steps 1 and 2, after which the internet works.
 
 1. [ ] Switch the new router off. Move the WAN cable and the LAN cables to the old one, and start it.
-2. [ ] Wait 3 minutes, and restart the modem if there is no internet.
+2. [ ] Wait 3 minutes, and switch the fiber box off and on if there is no internet.
 3. [ ] On the hub: `back-SITE`. If the provisioning was changed already, undo that too.
 4. [ ] The other site gets the old key back, and the old endpoint if it runs OpenWrt.
 5. [ ] Section 3 again.
@@ -228,8 +228,8 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 
 | What you see | Likely cause | What to do |
 |---|---|---|
-| No WAN address | The modem holds on to the old router; the ISP needs more than DHCP | Restart the modem, wait. Otherwise go back |
-| WAN address, but "NOT A PUBLIC ADDRESS" | The ISP or the modem translates addresses | The internet and the hub work. The other site must be reachable instead, or the modem changed to bridge mode |
+| No WAN address | The ISP holds on to the old router, or needs more than DHCP | Switch the fiber box off and on, wait. Otherwise go back |
+| WAN address, but "NOT A PUBLIC ADDRESS" | The ISP translates addresses | The internet and the hub work. The other site must be reachable instead, or the ISP asked for a public address |
 | Internet, but the hub is down | `forward-SITE` not run, wrong key, or the hub's provisioning has put the old key back | `wg show` on the hub: is there a handshake for NEW-KEY? |
 | The hub loses the old router while the new one is on the bench | The new key was added early and took the addresses | `back-SITE` |
 | `status` shows "IS NOT STORED", or "PRESHARED KEYS CANNOT BE READ" | The preshared key was never stored, or the disk is damaged | From the LAN: `omniactl psk add`; [install.md](install.md), "The first start" |
@@ -242,7 +242,6 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 | One device has no network | It still uses the old router's Ethernet address, or has an address set by hand | Reconnect it; add it to the config |
 | A name in the LAN does not resolve | Its lease was not renewed since the change | Reconnect the device, or give it a fixed address |
 | A public name for a device in the LAN gives no address | Protection against DNS rebinding | Add it to `private.names` |
-| The modem's web page is not reachable | Private addresses on the WAN are blocked | Add its network to `private.wan` |
 | `omniactl` gets no answer | Not from the LAN or the hub; wrong router key; an SSH key that is not in the config. curl alone: OpenSSL older than 3.5 | It never answers on the WAN, and not through the site tunnel unless `admin.from_site` is set |
 | A config change cuts you off | | Wait. The router returns to the last config by itself, after 120 s unless set otherwise |
 | The router restarts again and again, or does not start | Damaged image or partition table | Go back. Examine it on the bench with the serial console ([install.md](install.md), "What can go wrong") |
