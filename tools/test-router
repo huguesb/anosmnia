@@ -2186,6 +2186,7 @@ def telemetry_https():
         openssl("x509", "-req", "-in", f"{file}.csr", "-CA", f"{by}.crt", "-CAkey", f"{by}.key", "-extfile", f"{file}.ext", *dates, "-out", f"{file}.crt")
 
     def start_server(what, *command):
+        changes()
         stop_server(what)
         with open(f"{folder}/{what}.log", "a") as f:
             running[what] = subprocess.Popen([*LAB, "exec", "a-nas", *command], stdout=f, stderr=f)
@@ -2233,17 +2234,24 @@ def telemetry_https():
                    f'[telemetry_tls]\nname = "{name}"\ntrust = {trust}\n{login}\n[tunnel]')
         return changed("https", ("[tunnel]", section))
 
+    # How much was in the log before the last change. The router says why samples are lost
+    # when the reason changes, and that can be before the change is known to be done.
+    mark = [0]
+
+    def changes():
+        mark[0] = len(open(log).read()) if os.path.exists(log) else 0
+
     def apply(what, *args, **more):
+        changes()
         ok, text = admin("a-pc", lan, "config", "apply", config(*args, **more))
         check(ok, f"a config with {what}{'' if ok else ': ' + text}")
 
     def fails(what, why):
         """Samples are lost for this reason, and nobody has got anything."""
-        seen, before = len(stored()), len(open(log).read())
-        gone = lost()
+        seen, gone = len(stored()), lost()
         until(f"{what}: samples are lost", 30, lambda: lost() > gone)
         # The first one may have been lost because the server was just being replaced.
-        until("the log says why", 15, lambda: why in open(log).read()[before:])
+        until("the log says why", 15, lambda: why in open(log).read()[mark[0]:])
         print(f"  {why}")
 
     def used():
