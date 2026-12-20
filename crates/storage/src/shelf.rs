@@ -497,22 +497,25 @@ impl Shelf {
         sender: Sender,
         now_us: u64,
     ) -> Result<(), Refused> {
+        let header = Header::decode(header).ok_or(Refused::NotLists)?;
         match self.stage {
-            // Those that did not come to their end make room, but not an administrator's.
-            Stage::CheckNew if sender != Sender::Lists || self.sender == Sender::Lists => {}
+            // Those that did not come to their end make room. Only an administrator ends a
+            // check, which does not take long.
+            Stage::CheckNew if sender != Sender::Lists => {}
             Stage::Idle | Stage::Receive(..) | Stage::Again(_) => {}
             _ => return Err(Refused::Busy),
         }
         self.check = None;
         self.stage = Stage::Idle;
         self.arrival = Arrival::None;
-        let header = Header::decode(header).ok_or(Refused::NotLists)?;
         let current = places.current().map(|lists| *lists.header);
         if let Some(current) = current {
             self.guard.follow(size(&current), now_us);
         }
-        // An administrator may bring them to say that their size is right.
-        let is_settled = sender == Sender::Lists || self.guard.is(size(&header));
+        // An administrator may bring them to say that their size is right, or to let others
+        // bring more.
+        let is_settled =
+            sender == Sender::Lists || self.guard.is(size(&header)) && self.guard.is_open(now_us);
         if current == Some(header) && self.kept != Kept::Failed && is_settled {
             self.stage = Stage::Again(0);
             self.arrival = Arrival::Receiving(0);

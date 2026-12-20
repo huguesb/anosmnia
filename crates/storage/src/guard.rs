@@ -82,9 +82,10 @@ impl Guard {
         if sender != Sender::Lists || self.size.is_none() {
             (self.size, self.since) = (Some(size), time);
         }
-        if sender == Sender::Lists
-            && let Some(oldest) = self.pushes.iter_mut().min()
-        {
+        if sender != Sender::Lists {
+            // After a theft, the owner's new key works at once.
+            self.pushes = [0; PUSHES];
+        } else if let Some(oldest) = self.pushes.iter_mut().min() {
             *oldest = time;
         }
     }

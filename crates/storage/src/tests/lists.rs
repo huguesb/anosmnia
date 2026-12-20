@@ -410,6 +410,33 @@ fn a_thief_cannot_wear_the_disk() {
         settle(&mut s, &mut m, &disk, &mut now);
         assert_eq!(m.made(), Some(made));
     }
+    // After that the key that replaces the stolen one works at once, also if he only
+    // brought the same lists again.
+    for made in 20..24 {
+        let new = file(made, 500, END);
+        assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &new), Ok(()));
+    }
+    let next = file(24, 500, END);
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &next), often);
+    push_by(Sender::Admin, now, &mut s, &mut m, &file(23, 500, END)).unwrap();
+    settle(&mut s, &mut m, &disk, &mut now);
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &next), Ok(()));
+}
+
+/// Neither with rubbish nor with other lists.
+#[test]
+fn a_thief_does_not_end_a_check() {
+    let disk = large();
+    let (mut s, mut m) = start(&disk);
+    let new = file(2, 500, END);
+    push_by(Sender::Lists, 0, &mut s, &mut m, &new).unwrap();
+    assert_eq!(s.lists().0, Arrival::Checking);
+    let rubbish = push_by(Sender::Lists, 0, &mut s, &mut m, &[7; HEADER]);
+    assert_eq!(rubbish, Err(Refused::NotLists));
+    let other = push_by(Sender::Lists, 0, &mut s, &mut m, &file(3, 500, END));
+    assert_eq!(other, Err(Refused::Busy));
+    settle(&mut s, &mut m, &disk, &mut 0);
+    assert_eq!(m.made(), Some(2));
 }
 
 #[test]
