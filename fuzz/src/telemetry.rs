@@ -101,6 +101,8 @@ struct Bench<'a> {
     answers: HashMap<usize, (Vec<u8>, usize)>,
     /// Somebody has sent packets in the server's name.
     forged: bool,
+    /// The server leaves it to the router to end a connection.
+    stays: bool,
 }
 
 impl Bench<'_> {
@@ -191,7 +193,7 @@ impl Bench<'_> {
         if !part.is_empty() && self.other.send(id, self.now, part, &mut self.io[1]) {
             *sent += part.len();
         }
-        if *sent == text.len() {
+        if *sent == text.len() && !self.stays {
             self.other.close(id, self.now, &mut self.io[1]);
         }
         self.collect();
@@ -253,6 +255,9 @@ fn answer(i: &mut Input) -> Vec<u8> {
             b"HTTP/2 204 ............",
             b"220 mail ESMTP\r\n",
             b"HTTP/1.1 20",
+            b"HTTP/1.1 020 OK\r\n\r\n",
+            b"HTTP/1.x 204 No Content\r\n\r\n",
+            b"HTTP/1.1 2040 No Content\r\n\r\n",
             b"",
         ])
         .to_vec();
@@ -277,6 +282,7 @@ pub fn run(data: &[u8]) {
         is_router,
     };
     let mut io = [line(true, i.u32() | 1), line(false, 77)];
+    let stays = i.u8() & 1 != 0;
     let interval = i.pick(&[5_000, 15_000, 7_001, 3_600_000]);
     let server = Server {
         address: SocketAddrV4::new(SERVER.into(), PORT),
@@ -299,6 +305,7 @@ pub fn run(data: &[u8]) {
         ports: HashMap::new(),
         answers: HashMap::new(),
         forged: false,
+        stays,
     };
     while !i.is_empty() {
         let op = i.u8();
@@ -372,13 +379,15 @@ pub fn run(data: &[u8]) {
         b.now = next.max(b.now + 1);
     }
     assert!(good >= 2, "it does not recover: {:?}", b.last);
+    let open = b.connections().len();
+    assert!(open <= 3, "{open} connections were not closed");
 }
 
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut all = random(100, 300);
     // Without anything to disturb them.
-    for n in 0..11 {
-        let mut s = vec![1, 2, 3, 4, 0, 19, 0, 19, 40];
+    for n in 0..14 {
+        let mut s = vec![1, 2, 3, 4, n & 1, 0, 19, 0, 19, 40];
         for _ in 0..8 {
             s.extend([0, 0, 0, 0, 0, 0, 25, 100, 200, n, 100, 0, 0, 0, 0, 24, 0]);
         }

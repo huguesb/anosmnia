@@ -38,6 +38,8 @@ struct Site {
     next_keepalive: u64,
     /// The last question, if nothing has answered it.
     nonce: Option<[u8; 8]>,
+    /// The same, answered or not.
+    last_nonce: [u8; 8],
     asked: Option<u64>,
     was_lost: bool,
 }
@@ -88,7 +90,9 @@ impl Site {
         wanted.extend(NAMES[1 - self.number].bytes());
         wanted.resize(MESSAGE_LEN, 0);
         assert_eq!(request[..], wanted);
-        (self.nonce, self.asked) = (Some(nonce), Some(now));
+        // The first answer may be too old, so it soon asks again.
+        assert!(!news || next == Some(now + 1000), "it should hurry");
+        (self.nonce, self.asked, self.last_nonce) = (Some(nonce), Some(now), nonce);
         Some(request)
     }
 
@@ -187,6 +191,7 @@ fn sites(i: &mut Input) {
         heard: None,
         next_keepalive: start,
         nonce: None,
+        last_nonce: [0; 8],
         asked: None,
         was_lost: false,
     };
@@ -227,8 +232,10 @@ fn sites(i: &mut Input) {
             }
             10 => {
                 // Other answers, some of them nearly right.
-                let mut reply = b"OPL1\x02\0\0\0".to_vec();
-                reply.extend(w.sites[n].nonce.unwrap_or_default());
+                let mut reply = b"OPL1\x02".to_vec();
+                reply.extend([u8::from(i.u8() < 60), 0, 0]);
+                // Perhaps the second one to the same question.
+                reply.extend(w.sites[n].last_nonce);
                 let ip = i.pick(&[[203, 0, 113, 10], [127, 0, 0, 1], [0; 4], [224, 0, 0, 1]]);
                 reply.extend(ip);
                 reply.extend([i.u8() % 3, i.u8() % 3, 0, 0, 0, 0, 0, i.u8()]);
