@@ -20,11 +20,12 @@ memory: "systemctl --user status omnia-soak" shows every process that belongs to
 ends when you log out, unless "loginctl enable-linger" was called. All it needs and
 leaves is in ~/.local/state/omnia/soak/NAME, less than 1 GB: a copy of the tools, so that
 the checkout may change, keys, disks, samples.jsonl with a line for each minute,
-events.txt, and after a fault the folder "fault".
+the last telemetry of each router in "numbers", events.txt, and after a fault the folder "fault".
 
 The network is that of tools/lab with all ports of the routers on one wire, as on the
 bench. TCP and UDP run between the sites, between the NAS devices, to the internet and
-from the hub, with every byte compared. Meanwhile the hub monitors the routers, hosts ask
+from the hub, with every byte compared. Both routers send telemetry to a host at site a and
+ask the lab for the time. Meanwhile the hub monitors the routers, hosts ask
 their own router and the other site's, and addresses on LAN and WAN are renewed all the
 time. In turn come: a config that is kept, one that locks the administrator out, new WAN
 addresses, an outage of the hub, an update to the other version, a restart, one of both
@@ -95,15 +96,17 @@ VERSIONS = "1.0.0", "1.1.0"
 SAMPLE = 60  # seconds
 ROOM = 1 << 30  # bytes that must be free, or the run stops
 STALL = 1  # seconds without CPU time for a host of the test, after which it cannot blame a router
+NUMBERS = 30  # seconds between two samples of a router's telemetry
 CAPTURES = 120  # seconds between looks at what the routers have sent to the WAN
 SILENT = 10  # seconds without an answer that are a fault
 RECOVERY = 150  # seconds that everything may take to work again
 RESTARTS = 18  # times less often than the rest
 # Must stay zero in every job, whatever happens.
-WRONG = "tcp_bad", "udp_bad", "udp_repeated", "checksum_errors"
+WRONG = "samples_bad", "tcp_bad", "udp_bad", "udp_repeated", "checksum_errors"
 # Until the random numbers are ready, the tunnel service cannot answer the kernel, which
 # asks for a handshake again and again when there is traffic for the other site.
 EXPECTED = re.compile(r"last start:|^\[ +\d\.\d+\] queue 0: full, refused")
+DATE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (?=\[)")
 COMPLAINTS = re.compile(r"PANIC|FAULT|DAMAGED|stuck|failed|refused|no CPU time|lines dropped")
 # A dropped packet of this kind means that a table is full.
 FULL = "dropped: table full", "dropped: zone limit", "dropped: source limit"
@@ -195,7 +198,9 @@ def prepare(name, args):
     os.chmod(out, 0o700)
     print("building", flush=True)
     sh("cargo", "build", "--release", "-p", "omniactl", "-p", "hubd", "-p", "mkdisk", cwd=ROOT)
-    for tool in ("omniactl", "hubd"):
+    test.time_servers()
+    os.mkdir(f"{out}/tree/target/release/examples")
+    for tool in ("omniactl", "hubd", "examples/time-servers"):
         shutil.copy(f"{ROOT}/target/release/{tool}", f"{out}/tree/target/release/{tool}")
     os.makedirs(f"{out}/tree/crates/config")
     shutil.copy(f"{ROOT}/crates/config/ingress.toml", f"{out}/tree/crates/config/")
@@ -270,6 +275,8 @@ def config(out, site, keys, record=0, preshared=False):
         text = replace(text, '# preshared_key = "hub-1"', 'preshared_key = "hub"')
         text = replace(text, '# preshared_key = "site-1"', 'preshared_key = "site"')
     address = f"{test.SITES[site]['lan']}.{20 + record % 60}"
+    # Router b sends through the tunnel.
+    text = replace(text, "[tunnel]", f'[telemetry]\nserver = "{test.SITES["a"]["lan"]}.10:8428"\ninterval_secs = {NUMBERS}\nhosts = 4\n\n[tunnel]')
     return replace(text, "[tunnel]", f'[[dns.record]]\nname = "changing"\naddress = "{address}"\n\n[tunnel]')
 
 
@@ -345,7 +352,7 @@ class Node:
         return self.order(20, **{"try": {"kind": kind, "to": to, **more}})["answer"]
 
 
-def jobs(mbit, every):
+def jobs(mbit, every, out):
     """What the hosts do. Everything of the hub has a name that begins so."""
     a, b = (test.SITES[s] for s in SITES)
     slow = min(mbit, 1)
@@ -364,7 +371,7 @@ def jobs(mbit, every):
 
     return {
         "inet": [serve], "b-nas": [serve],
-        "a-nas": [serve, flow("NAS to NAS", "10.3.0.2", mbit)],
+        "a-nas": [serve, flow("NAS to NAS", "10.3.0.2", mbit), {"name": "numbers", "kind": "numbers", "port": 8428, "out": f"{out}/numbers"}],
         "a-pc": [flow("site to site", f"{b['lan']}.10", mbit), *asks("a", a, b)],
         "b-pc": asks("b", b, a),
         "hub": [flow("hub to a", f"{a['lan']}.10", slow)] + [q for s, own in (("a", a), ("b", b)) for q in (
@@ -379,6 +386,7 @@ class Soak:
         self.bench, self.routers = self.book["bench"], self.book["routers"]
         self.nodes, self.held, self.boots, self.logs, self.leases, self.plugs = {}, None, {}, {}, {}, {}
         self.moved = time.monotonic()  # when somebody last got a new address
+        self.doubts = {}  # what was wrong at the last look, but may have been bad luck
         self.excused, self.waited = 0, (cpu_waits(), time.monotonic())
         self.base = self.book["jobs"]
         self.start, self.before = time.monotonic(), self.book["ran"]
@@ -580,7 +588,8 @@ class Soak:
 
     def missing(self):
         """What has not come back, by job. Packets that are underway count too."""
-        return {name: job["lost"] if "lost" in job else job["udp_sent"] - job["udp_received"] for name, job in self.all_jobs()}
+        return {name: job["lost"] if "lost" in job else job["udp_sent"] - job["udp_received"] for name, job in self.all_jobs()
+                if "lost" in job or "udp_sent" in job}
 
     def late(self):
         """Packets that another one has overtaken."""
@@ -647,6 +656,8 @@ class Soak:
             asked = time.time()
             now = self.status(s)
             line[s] = self.judge(s, now, asked)
+            self.judge_time(s, now, asked)
+            line[s] |= self.judge_numbers(s, now, asked)
             time.sleep(0.6)  # it lets in only two connections in a second
             self.read_log(s)
             address = self.lan_address(s)
@@ -668,6 +679,36 @@ class Soak:
         """What the router's DHCP server has given to a host."""
         with contextlib.suppress(FileNotFoundError), open(f"/run/omnia-lab/{self.book['name']}/lease-{site}-pc.json") as f:
             return (json.load(f) or {}).get("address")
+
+    def doubt(self, what, wrong):
+        """A fault if it is wrong for the second time in a row: a service may just have started again."""
+        if wrong and self.doubts.get(what):
+            raise Fault(f"{what}: {wrong}")
+        self.doubts[what] = wrong
+
+    def judge_time(self, site, now, asked):
+        """The routers ask the time servers of the lab, which have the time of this machine."""
+        known = now.get("time")
+        if not known or not known["servers"] or now["uptime_secs"] < 2 * SAMPLE:
+            return
+        self.doubt(f"{site}: the time is not known", known["unix_ms"] is None and known)
+        if known["unix_ms"] is not None:
+            wrong = known["unix_ms"] / 1000 - asked
+            if not -known["error_ms"] / 1000 - 1 < wrong < time.time() - asked + known["error_ms"] / 1000 + 1:
+                raise Fault(f"{site}: the time is wrong by {wrong:+.1f} s: {known}")
+        self.doubt(f"{site}: too few time servers agree", known["agreeing"] < known["needed"] and known)
+
+    def judge_numbers(self, site, now, asked):
+        """Whether the telemetry arrives. Returns what to record of it."""
+        latest = self.nodes["a-nas"].jobs["numbers"]["latest"].get(f"{site}-ingress")
+        age = asked - latest["t"] if latest else 1e9
+        self.doubt(f"{site}: no telemetry", age > 3 * NUMBERS and f"the last came {age:.0f} s ago")
+        if not latest or age > now["uptime_secs"]:
+            return {}
+        wrong = latest["up"] + age - now["uptime_secs"]
+        if abs(wrong) > 4:
+            raise Fault(f"{site}: the telemetry has another uptime, by {wrong:+.0f} s: {latest}")
+        return {"numbers": {k: v for k, v in latest.items() if k not in ("t", "up")}}
 
     def judge(self, site, now, asked):
         """Find faults in a status, and return what to record of it."""
@@ -697,7 +738,8 @@ class Soak:
 
     def read_log(self, site):
         """Look at the lines that are new."""
-        lines = self.must(site, "logs", timeout=15).splitlines()
+        # The date is calculated anew each time, and can differ by a second.
+        lines = [DATE.sub("", line) for line in self.must(site, "logs", timeout=15).splitlines()]
         last = self.logs.get(site)
         new = lines[lines.index(last) + 1:] if last in lines else lines
         self.logs[site] = lines[-1] if lines else None
@@ -889,7 +931,8 @@ class Soak:
             self.adopt()
         self.up()
         self.moved = time.monotonic()
-        self.begin(jobs(self.book["mbit"], 1 if self.rounds else 5))
+        os.makedirs(f"{self.out}/numbers", exist_ok=True)
+        self.begin(jobs(self.book["mbit"], 1 if self.rounds else 5, self.out))
         self.settle()
         self.say("everything works")
         self.quiet(0)
@@ -1141,6 +1184,12 @@ def trends(site, samples):
         print(f"  {what:13} {statistics.median(map(of, first)):6.0f} in the first hour, {statistics.median(map(of, final)):6.0f} in the last, "
               f"from {min(every)} to {max(every)}")
     # Since the last restart. The router tells whole seconds, so little time says little.
+    numbers = [x["numbers"] for _, x in samples if x.get("numbers")]
+    if numbers:
+        print(f"  telemetry     {numbers[-1]['series']} series; {numbers[-1]['sent']:.0f} samples sent and {numbers[-1]['lost']:.0f} lost since the service started")
+        for what in ("admin", "time"):
+            if heap := [n[f"{what}_heap"] for n in numbers if f"{what}_heap" in n]:
+                print(f"  heap of {what:5} {heap[0]:.0f} bytes at first, {heap[-1]:.0f} now, {max(heap):.0f} at most")
     longest = max(samples, key=lambda x: abs(x[1]["drift"]))[1]
     print(f"  clock         {last['drift']:+.1f} s against this machine since it was first asked, {longest['drift']:+.1f} s at most")
     drops = {k.removeprefix("dropped: "): v for k, v in last["count"].items() if k.startswith("dropped")}

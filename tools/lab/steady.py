@@ -5,6 +5,7 @@ questions that must be answered, and commands. See tools/soak.
   steady.py JOBS    a JSON list of {"name", "kind", ...}, with these kinds:
 
   serve  PORT: sends all that comes back, over TCP and UDP
+  numbers  PORT: takes what routers send as telemetry, and keeps the last of each in OUT
   flow   to TO, PORT with MBIT, half of the packets UDP; each direction carries as much
   ping   TO
   dns    asks TO for ASK, and must be told WANT, or anything if there is no WANT
@@ -18,8 +19,10 @@ run when it should have. A line {"id", "run": [...], "timeout"} on the input run
 {"id", "try": {"kind", "to", ...}} one question. The answer has the same id. This
 program ends when its input does.
 """
+import http.server
 import json
 import os
+import re
 import socket
 import struct
 import subprocess
@@ -240,6 +243,67 @@ class Pulse:
         return round(worst, 2)
 
 
+def read_numbers(text):
+    """The values in Prometheus's text format, by name with labels. The router's own name
+    comes first."""
+    router, found = None, {}
+    for line in text.splitlines():
+        if line and not line.startswith("#"):
+            name, instance, labels, value = re.fullmatch(r'(\w+)\{instance="([^"]*)",?((?:\w+="[^"]*",?)*)\} (-?[0-9.]+)', line).groups()
+            if instance != (router or instance) or (name, labels) in found:
+                raise ValueError(line)
+            router = instance
+            found[name, labels] = float(value)
+    if ("omnia_uptime_seconds", "") not in found:
+        raise ValueError("no uptime")
+    return router, found
+
+
+class Numbers:
+    """Stands for VictoriaMetrics."""
+    KEPT = {"up": ("omnia_uptime_seconds", ""), "admin_heap": ("omnia_service_heap_used_bytes", 'service="admin"'),
+            "time_heap": ("omnia_service_heap_used_bytes", 'service="time"'),
+            "sent": ("omnia_telemetry_samples_total", 'result="sent"'), "lost": ("omnia_telemetry_samples_total", 'result="lost"')}
+
+    def __init__(self, port, out):
+        self.count, self.latest, self.why = {"samples": 0, "samples_bad": 0}, {}, ""
+        self.lock = threading.Lock()
+        numbers = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            timeout = 20
+
+            def do_POST(self):
+                text = self.rfile.read(int(self.headers["Content-Length"])).decode()
+                numbers.take(text, out)
+                self.send_response(204)
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("", port), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+
+    def take(self, text, out):
+        with self.lock:
+            self.count["samples"] += 1
+            try:
+                router, found = read_numbers(text)
+            except (ValueError, AttributeError) as e:
+                self.count["samples_bad"] += 1
+                self.why = repr(e)[:200]
+                return
+            self.latest[router] = {"t": time.time(), "series": len(found)} | {k: found[n] for k, n in self.KEPT.items() if n in found}
+            with open(f"{out}/{router}.new", "w") as f:
+                f.write(text)
+            os.rename(f"{out}/{router}.new", f"{out}/{router}.txt")
+
+    def report(self):
+        with self.lock:
+            return self.count | {"silent": 0, "why": self.why, "latest": dict(self.latest)}
+
+
 class Server:
     def __init__(self, port):
         self.checksums = checksum_errors()
@@ -303,6 +367,8 @@ def main():
         match job["kind"]:
             case "serve":
                 jobs[job["name"]] = Server(job["port"])
+            case "numbers":
+                jobs[job["name"]] = Numbers(job["port"], job["out"])
             case "flow":
                 jobs[job["name"]] = Flow(job["to"], job["port"], job["mbit"])
             case _:
