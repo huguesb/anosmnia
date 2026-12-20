@@ -83,7 +83,7 @@ pub struct Server {
 
 /// The problems of a server, by number. They are those of crate `nts`, which not
 /// everybody who shows them can use.
-pub const PROBLEMS: [&str; 15] = [
+pub const PROBLEMS: [&str; 16] = [
     "its name was not found",
     "no connection",
     "the TLS handshake did not succeed",
@@ -99,6 +99,7 @@ pub const PROBLEMS: [&str; 15] = [
     "its answers take too long",
     "it does not know the time",
     "most others say another time",
+    "the place that it names was not found",
 ];
 
 /// What the time service counts after the servers: answers, visits without one, TLS

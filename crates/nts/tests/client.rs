@@ -489,7 +489,7 @@ fn after_an_attack_all_is_as_before() {
     });
     let end = 5760 * S;
     net.run(end, 0, |_| Attacked);
-    assert_eq!(net.problem(0), Some(Problem::NoName));
+    assert_eq!(net.problem(0), Some(Problem::NoPlace));
     net.run(end + 5 * 3600 * S, 0, |_| Ahead(0));
     assert_eq!(net.client.servers().agreeing(net.now), 5);
     assert!(net.wrong_by().abs() < 0.01);
@@ -507,6 +507,16 @@ fn a_server_that_moves_back() {
     net.places[0].server.manners.host = None;
     net.run(6 * 3600 * S, 0, |_| Ahead(0));
     assert_eq!((net.problem(0), net.client.exchanges()), (None, 6));
+    // From now on it names one that is not there. It gets no more handshakes than any other
+    // server that fails: after hours, one in four of them.
+    net.places[0].server.manners.host = Some((MOVED.into(), TIME_PORT));
+    net.places[0].server.manners.kiss = Some(*b"NTSN");
+    net.run(86_400 * S, 0, |_| Ahead(0));
+    assert_eq!(net.problem(0), Some(Problem::NoPlace));
+    let before = net.client.exchanges();
+    net.run(11 * 86_400 * S, 0, |_| Ahead(0));
+    let count = net.client.exchanges() - before;
+    assert!((50..=70).contains(&count), "{count} in ten days");
 }
 
 #[test]
@@ -532,7 +542,7 @@ fn nobody_sends_us_into_our_own_networks() {
         net.run(60 * S, 0, |_| Ahead(0));
         assert_eq!(
             [0, 1].map(|who| net.problem(who)),
-            [Some(Problem::NoName); 2]
+            [Some(Problem::NoPlace); 2]
         );
         assert_eq!(net.client.servers().agreeing(net.now), 3);
     }

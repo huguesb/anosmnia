@@ -34,11 +34,13 @@ pub enum Problem {
     NotSynchronized,
     /// Most other servers say something else.
     Disagrees,
+    /// The place that it named for questions was not found, or is in a private network.
+    NoPlace,
 }
 
 impl Problem {
     /// All, in the order of their numbers.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::NoName,
         Self::NoConnection,
         Self::NoHandshake,
@@ -54,6 +56,7 @@ impl Problem {
         Self::Late,
         Self::NotSynchronized,
         Self::Disagrees,
+        Self::NoPlace,
     ];
 }
 
@@ -75,6 +78,7 @@ impl fmt::Display for Problem {
             Self::Late => "its answers take too long",
             Self::NotSynchronized => "it does not know the time",
             Self::Disagrees => "most others say another time",
+            Self::NoPlace => "the place that it names was not found",
         })
     }
 }

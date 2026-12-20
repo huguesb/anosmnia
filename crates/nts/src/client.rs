@@ -372,7 +372,7 @@ impl Client {
 
     fn end(
         &mut self,
-        result: Result<Sample, Problem>,
+        mut result: Result<Sample, Problem>,
         now_us: u64,
         io: &mut impl Io,
     ) -> Option<usize> {
@@ -381,14 +381,20 @@ impl Client {
             self.stack.abort(id, io);
         }
         if let Some(host) = self.hosts.get_mut(visit.who) {
+            let named = host.session.as_ref().is_some_and(|s| s.host.is_some());
+            if named && result == Err(Problem::NoName) {
+                result = Err(Problem::NoPlace);
+            }
             host.session.take_if(|session| match result {
                 Ok(_) => false,
                 // Until then somebody on the line may have made it. He could name a place
                 // to ask that does not exist, and we would go there for ever.
                 Err(_) if !session.is_proven() => true,
-                // This costs no cookie, so the session would not end by itself.
-                Err(Problem::NoName) => session.host.is_some(),
-                Err(Problem::NoAnswer | Problem::Late | Problem::NotSynchronized) => false,
+                Err(
+                    Problem::NoName | Problem::NoAnswer | Problem::Late | Problem::NotSynchronized,
+                ) => false,
+                // NoPlace is among them. It costs no cookie, so the session would not end
+                // by itself.
                 Err(_) => true,
             });
         }
