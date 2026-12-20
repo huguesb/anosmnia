@@ -168,6 +168,7 @@ The kernel and loader each choose one platform crate at build time, as the curre
 | `tcp`, `tls` | TCP for the router itself; rustls with our one set of algorithms | forbidden |
 | `fw`, `route` | Rules, connection tracking, NAT, shaping, route lookup | forbidden |
 | `config`, `image`, `store` | Schema and validation; image format and slot logic; power-safe records | forbidden |
+| `lists` | The file with blocklists, and how to search it | forbidden |
 | `hal` | The trait `NetDev`, packet buffers, the rings between the cores | small, reviewed |
 | `arch-armv7`, `plat-*` | Registers, page tables, DMA rings | allowed, documented |
 
@@ -551,6 +552,46 @@ As no authority signs for three of them, none can set our time alone. If an oper
 **A slow handshake fails.** Measured on 2026-12-20 with a client that waits before it goes on after the server's first bytes: with one second all five servers accept it. With two or more, Cloudflare, PTB and TimeNL hang up, while Netnod and Meta wait even ten. This is one reason to check certificates only afterwards, as that work is not under this limit.
 
 **Algorithms.** RSA with 2048 to 4096 bits, P-256 and P-384 are in this crate only. The admin interface does not accept them.
+
+### 8.5 Blocklists
+
+Names and addresses that others collect, such as those of advertisers or malware, are refused by the router. **Done so far:** the file and `omniactl lists make`, `check` and `why`. The router does not use the file yet; what it will do is described here as planned.
+
+**Who fetches.** Not the router. A timer on another computer runs `omniactl lists make SOURCES.toml FILE`. This fetches the sources over HTTPS with `curl`, understands the usual formats (one name per line, hosts files, `||name^` for browsers, networks), merges them and writes one file for all routers.
+
+```toml
+cache = "copies"            # folder for the last good copy of each source
+
+[[category]]                # up to four
+name = "ads"
+names = ["https://..."]     # or a file
+block = ["ads.example.com"] # your own names, addresses and networks
+
+[[category]]
+name = "malware"
+names = ["https://..."]
+addresses = ["https://..."]
+```
+
+- A name stands for itself and everything below it. Names that are already covered are left out.
+- If a source cannot be had, is no list, or has halved or doubled, its last copy is used and the others go on. `--accept-changes` takes the new size. The file counts as old as the oldest copy in it, so a source that keeps failing shows in the age of the lists.
+- Names below which others register, such as `co.uk` or `github.io`, are not blocked as a whole. That comes from the [public suffix list](https://publicsuffix.org/), which is fetched too. The command says which names it left out; an entry in `block` is taken all the same.
+- Networks for special uses are never listed: private ones, multicast, and 198.18.0.0/15, from which the dead-end address comes. A network wider than /8 is taken for a mistake.
+- `lists why SOURCES.toml NAME|ADDRESS` says which sources list something.
+
+**The file** is the same on the wire, on the disk and in memory (crate `lists`). It holds up to 2,000,000 names and 500,000 address ranges, which is 11 MB. A name is a 48-bit hash with a salt that is new in each file, so nobody can prepare names that collide. 20 bits select one of a million buckets, and an entry has the other 28 and one bit for each category. Addresses are ranges that do not overlap, with an index by their first 16 bits. SHA-256 covers all of it. Nothing in it is trusted when it is searched: a wrong file gives wrong answers, no worse.
+
+| Measured on 2026-12-20, with a full file | |
+|---|---|
+| A question for a name of four labels, three searches | 1,369 ARM instructions (QEMU's user mode, built for the A9) |
+| A question for an address | 63 ARM instructions |
+| Real lists: Hagezi Pro and its threat list, FireHOL level 1, level 2 and abusers of 30 days | 1,070,608 names, 378,220 ranges, 6.8 MB, made in 5 s |
+
+Instructions leave out what waiting for memory costs, which is not measured on the router yet. A question touches the same number of places with one million names as with two. Another name is taken for a listed one in 1 of 140 million searches with a full file; the allow list in the config is the way out.
+
+**On the router (planned).** Two copies on the disk (section 10.1) and two in memory. One in memory is in use while the other is filled and checked in small steps; then one atomic number switches both cores over. Names are asked in `dnsd` before the cache, addresses only when a connection between the WAN and the inside begins. Nothing is blocked until the lists are loaded after a start, and the status says so. Lists older than two weeks stay in use, and status and telemetry show their age.
+
+**What it cannot do.** Devices with their own encrypted DNS do not ask the router. A listed name behind an alias (CNAME) of another one is not seen. An address can belong to many, and then all of them are blocked.
 
 ## 9. Admin interface
 

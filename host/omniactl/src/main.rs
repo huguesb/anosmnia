@@ -6,6 +6,7 @@ mod client;
 mod files;
 mod hosts;
 mod keys;
+mod lists;
 mod show;
 mod time;
 
@@ -93,6 +94,9 @@ enum Command {
     /// Check, read and change the config.
     #[command(subcommand)]
     Config(ConfigCommand),
+    /// Make and examine blocklists: names and addresses that the routers refuse.
+    #[command(subcommand)]
+    Lists(lists::ListsCommand),
     /// Store and remove preshared keys for the tunnels, which the config names.
     #[command(subcommand)]
     Psk(PskCommand),
@@ -348,6 +352,8 @@ fn run(cli: Cli) -> Result<()> {
             target.connect()?.post("/config/revert")?;
             println!("the stored config runs again");
         }
+
+        Command::Lists(command) => lists::run(&command)?,
 
         Command::Psk(PskCommand::Add { name, file }) => {
             let key = keys::preshared(&file)?;
