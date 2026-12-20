@@ -203,6 +203,12 @@ impl Heard {
         place: PLACES as u16,
         blocked: false,
     };
+
+    /// The number of its place.
+    #[inline]
+    pub fn place(self) -> u16 {
+        self.place
+    }
 }
 
 /// Finds and counts hosts. Belongs to the core that handles packets.
@@ -428,6 +434,12 @@ impl<'a> Watch<'a> {
             }
         }
         self.set_kind(n, Kind::Known);
+    }
+
+    /// Whether the host in this place is known, and not only an address that somebody has
+    /// used. Those can change with every frame.
+    pub fn is_known(&self, place: u16) -> bool {
+        !matches!(self.kind(place.into()), Kind::Free | Kind::New)
     }
 
     #[inline]

@@ -23,8 +23,9 @@ fn shape(i: &mut Input) -> Shape {
 
 /// A turn, and what the rules call little.
 const QUANTUM: i64 = 1514;
-const LEAST: u64 = 128;
-const SPARED: u64 = 2 * 1514;
+const SPARED_BYTES: u64 = 2 * 1514;
+const SPARED_PLACES: u64 = 2;
+const OWN: usize = 8;
 
 /// The host of a class, then the connection.
 type Host = (u8, u32);
@@ -99,25 +100,42 @@ impl Model {
     }
 
     /// Dropped for want of room. Nobody loses anything to one who holds much more.
-    fn lost(&mut self, p: Packet, weights: [u8; CLASSES]) {
+    /// The router, host 0, loses nothing while it has little, unless nobody else has anything.
+    /// What counts is what has run out: places, or else bytes.
+    fn lost(&mut self, p: Packet, weights: [u8; CLASSES], by_places: bool) {
         let who = flow(&p);
         let held = |is_part: &dyn Fn(&Flow) -> bool| -> u64 {
             let parts = self.flows.iter().filter(|(f, _)| is_part(f));
-            parts.flat_map(|f| f.1).map(|p| LEAST.max(p.1.into())).sum()
+            let packets = parts.flat_map(|f| f.1);
+            packets
+                .map(|p| if by_places { 1 } else { p.1.into() })
+                .sum()
         };
+        let little = if by_places {
+            SPARED_PLACES
+        } else {
+            SPARED_BYTES
+        };
+        let is_spared = |h: Host| self.is_spared(h);
+        let all_spared = self.flows.keys().all(|f| is_spared(f.0));
+        assert!(
+            all_spared || !is_spared(who.0),
+            "the router loses the little it has"
+        );
+        let is_spared = |h: Host| !all_spared && is_spared(h);
         let own = held(&|f| f == &who);
         let host = held(&|f| f.0 == who.0);
-        let class = held(&|f| f.0.0 == who.0.0);
+        let class = held(&|f| f.0.0 == who.0.0 && !is_spared(f.0));
         let weight = |c: u8| u64::from(weights[usize::from(c)].max(1));
-        for f in self.flows.keys() {
+        for f in self.flows.keys().filter(|f| !is_spared(f.0)) {
             if f.0 == who.0 {
                 assert!(2 * own > held(&|g| g == f), "a small connection loses");
             } else if f.0.0 == who.0.0 {
                 assert!(2 * host > held(&|g| g.0 == f.0), "a small host loses");
             } else {
-                let (c, other) = (f.0.0, held(&|g| g.0.0 == f.0.0));
+                let (c, other) = (f.0.0, held(&|g| g.0.0 == f.0.0 && !is_spared(g.0)));
                 let is_worse = class * weight(c) >= other * weight(who.0.0);
-                match (class > SPARED, other > SPARED) {
+                match (class > little, other > little) {
                     (false, true) => panic!("a class with little loses"),
                     (true, false) => {}
                     _ => assert!(is_worse, "a class within its share loses"),
@@ -125,6 +143,19 @@ impl Model {
             }
         }
         self.gone(p);
+    }
+
+    /// Whether this is the router with the little that it never loses.
+    fn is_spared(&self, h: Host) -> bool {
+        let own = self.flows.iter().filter(|(f, _)| f.0 == h);
+        h.1 == 0 && own.map(|(_, q)| q.len()).sum::<usize>() <= OWN
+    }
+
+    /// How many packets count for the limit, and their bytes.
+    fn limited(&self) -> (usize, u64) {
+        let counted = self.flows.iter().filter(|(f, _)| !self.is_spared(f.0));
+        let packets: Vec<_> = counted.flat_map(|(_, q)| q).collect();
+        (packets.len(), packets.iter().map(|p| u64::from(p.1)).sum())
     }
 
     fn bytes(&self) -> u64 {
@@ -178,15 +209,16 @@ pub fn run(data: &[u8]) {
                 let mut dropped = s.enqueue(p, p.1, owner);
                 if was_full {
                     // Before there was a place for the new one.
-                    m.lost(dropped.expect("no room"), config.weights);
+                    m.lost(dropped.expect("no room"), config.weights, true);
                     dropped = s.trim();
                 }
                 m.add(p);
                 while let Some(p) = dropped {
-                    m.lost(p, config.weights);
+                    m.lost(p, config.weights, false);
                     dropped = s.trim();
                 }
-                assert!(m.bytes() <= config.limit.into() || m.len() <= 1);
+                let (len, bytes) = m.limited();
+                assert!(bytes <= config.limit.into() || len <= 1);
             }
             4 | 5 => {
                 for _ in 0..=op >> 5 {

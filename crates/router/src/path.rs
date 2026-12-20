@@ -39,6 +39,16 @@ const NO_SHAPE: Shape = Shape {
     weights: [1; CLASSES],
 };
 
+/// Who a packet belongs to in the shaper: 0 for the router, the place of a device on the LAN
+/// plus one, or the address of a host elsewhere, which is never that small.
+const LAST_DEVICE: u32 = 0xfffe;
+/// Devices that are not known yet, all as one, since anybody can invent some.
+const UNKNOWN: u32 = LAST_DEVICE;
+/// What the router says because somebody made it, such as an answer to a ping. It must not
+/// take the place of its own packets.
+const ANSWERS: u32 = 0xffff;
+const _: () = assert!(hosts::PLACES + 1 < UNKNOWN as usize);
+
 /// The class of a packet that does not wait in the shaper.
 const AT_ONCE: u8 = u8::MAX;
 
@@ -159,7 +169,7 @@ impl Lease {
 struct Held {
     packet: Buf,
     class: u8,
-    /// Where it came from, and its sender, or 0 for the router itself.
+    /// Where it came from, and who pays for it in the shaper.
     from: Side,
     host: u32,
     flow: u32,
@@ -547,7 +557,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                 if from == LAN {
                     self.hosts.sent(who, side(e.hop.iface), sender, e.len);
                 }
-                self.forward(io, packet, e, side(from), sender.to_bits(), now);
+                let host = match from {
+                    LAN => u32::from(who.place()).saturating_add(1),
+                    _ => sender.to_bits(),
+                };
+                self.forward(io, packet, e, side(from), host, now);
             }
             Verdict::Local { len } => {
                 if from == LAN {
@@ -565,7 +579,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     /// address stands for the one of the interface it leaves through.
     pub fn send(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
         if self.fill_source(&mut packet).is_some() {
-            self.send_own(io, packet, None, now);
+            self.send_own(io, packet, None, 0, now);
         }
     }
 
@@ -598,14 +612,21 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     }
 
     /// Sends a packet of the router itself, in this class or that of the rules.
-    fn send_own(&mut self, io: &mut impl Io, mut packet: Buf, class: Option<u8>, now: u64) {
+    fn send_own(
+        &mut self,
+        io: &mut impl Io,
+        mut packet: Buf,
+        class: Option<u8>,
+        host: u32,
+        now: u64,
+    ) {
         let len = packet.len();
         if packet.set_len(packet.capacity()).is_none() {
             return;
         }
         if let Verdict::Send(mut e) = self.fw.send(&mut packet, len, now) {
             e.class = class.unwrap_or(e.class);
-            self.forward(io, packet, e, Side::Router, 0, now);
+            self.forward(io, packet, e, Side::Router, host, now);
         }
     }
 
@@ -699,7 +720,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                 };
                 let payer = Payer {
                     class: held.class,
-                    host: inside.unwrap_or(held.host),
+                    host: inside.unwrap_or_else(|| self.payer(held.host)),
                     flow: held.flow,
                 };
                 self.shape(io, Waiting::Tunnel(peer, held.packet), len, payer, now);
@@ -732,10 +753,19 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             return;
         }
         if to == WAN && self.is_shaping && class != AT_ONCE {
+            let host = self.payer(host);
             let payer = Payer { class, host, flow };
             self.shape(io, Waiting::Frame(packet), len, payer, now);
         } else {
             io.transmit(to, packet);
+        }
+    }
+
+    /// Who pays for a packet of this host.
+    fn payer(&self, host: u32) -> u32 {
+        match host {
+            1..=LAST_DEVICE if !self.hosts.is_known(host.wrapping_sub(1) as u16) => UNKNOWN,
+            _ => host,
         }
     }
 
@@ -794,7 +824,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         }
         if protocol == proto::ICMP {
             if answer_ping(&mut packet).is_some() {
-                self.send_own(io, packet, None, now);
+                self.send_own(io, packet, None, ANSWERS, now);
             }
             return;
         }
@@ -829,7 +859,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             _ => None,
         };
         if answer.and_then(|len| packet.set_len(len)).is_some() {
-            self.send_own(io, packet, None, now);
+            self.send_own(io, packet, None, ANSWERS, now);
         }
     }
 
@@ -960,7 +990,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         };
         let port = self.tunnel_port;
         if put_udp_header(&mut packet, header, port, to.port()).is_some() {
-            self.send_own(io, packet, class, now);
+            self.send_own(io, packet, class, 0, now);
         }
     }
 

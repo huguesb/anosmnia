@@ -228,6 +228,23 @@ impl Site {
         self.frame(from, to, host_mac(ip(HOST)), ethertype::IPV4, packet);
     }
 
+    /// A packet that this device on the LAN sends, whatever address it has.
+    fn input_from(&mut self, device: Mac, packet: &[u8]) {
+        self.frame(LAN, self.own_mac(LAN), device, ethertype::IPV4, packet);
+    }
+
+    /// Two answers from the router in some time make a device known.
+    fn get_to_know(&mut self, hosts: &[&str]) {
+        for _ in 0..2 {
+            for host in hosts {
+                let ping = echo(host, "10.1.0.1", icmp::kind::ECHO_REQUEST, 7);
+                self.input_from(host_mac(ip(host)), &ping);
+            }
+            self.now += 12_000;
+        }
+        self.io.sent.clear();
+    }
+
     /// A packet from one of the router's own services.
     fn send(&mut self, packet: &[u8]) {
         let mut buf = self.io.alloc().unwrap();
@@ -1454,6 +1471,89 @@ fn upload(from: &str, to: &str, port: u16, len: usize) -> Vec<u8> {
     udp(&format!("{from}:{port}"), &format!("{to}:9"), &vec![0; len])
 }
 
+/// Another device in the LAN.
+const OTHER: &str = "10.1.0.250";
+
+/// How many packets of a device, or of the router if there is none, leave beside 40 tiny ones
+/// in each millisecond, which `flood` makes.
+fn beside(own: Option<&str>, len: usize, every: u32, flood: impl Fn(u32) -> (Mac, String)) -> u32 {
+    let [mut a, _] = slow_sites();
+    a.get_to_know(&[HOST, OTHER]);
+    let (mut n, mut got) = (0u32, 0);
+    for ms in 0..2000 {
+        a.now += 1;
+        match own {
+            _ if ms % every != 0 => {}
+            Some(own) => a.input_from(host_mac(ip(own)), &upload(own, INTERNET, 5000, len)),
+            None => a.send(&udp(
+                "0.0.0.0:5353",
+                &format!("{INTERNET}:53"),
+                &vec![0; len],
+            )),
+        }
+        for _ in 0..40 {
+            n += 1;
+            let (device, from) = flood(n);
+            a.input_from(device, &upload(&from, REMOTE, 10_000 + (n % 3) as u16, 40));
+        }
+        a.poll();
+        got += a.on_the_wan().0.len() as u32;
+    }
+    got
+}
+
+/// The addresses of a device do not matter, only the device. Those that nobody knows yet are
+/// one together, as anybody can invent some.
+#[test]
+fn many_addresses_bring_a_device_no_more() {
+    let address = |n: u32| format!("10.1.0.{}", 21 + n % 200);
+    let one = |n: u32| (host_mac(ip(HOST)), address(n));
+    let invented = |n: u32| {
+        let [_, a, b, c] = n.to_be_bytes();
+        (Mac([2, 9, 9, a, b, c]), address(n))
+    };
+    let new = |n: u32| (Mac([2, 9, 9, 9, 9, (n % 50) as u8]), address(n));
+    let floods: [&dyn Fn(u32) -> (Mac, String); 3] = [&one, &invented, &new];
+    for (i, flood) in floods.into_iter().enumerate() {
+        let got = beside(Some(OTHER), 1200, 1, flood);
+        assert!(got >= 370, "{i}: {got} of 2000 large packets");
+        for len in [60, 160, 1200] {
+            let got = beside(Some(OTHER), len, 20, flood);
+            assert!(got >= 99, "{i}: {got} of 100 with {len} bytes");
+            let got = beside(None, len, 20, flood);
+            assert!(got >= 99, "{i}: {got} of the router's 100, {len} bytes");
+        }
+    }
+}
+
+/// Somebody pings the router all the time, on a line that is too slow for the answers. What
+/// it has to say itself leaves all the same.
+#[test]
+fn answers_do_not_displace_what_the_router_says() {
+    for (len, every) in [(60, 20), (1200, 20), (1200, 4)] {
+        let [mut a, _] = slow_sites();
+        let (mut n, mut got) = (0u32, 0);
+        for ms in 0..2000 {
+            a.now += 1;
+            for _ in 0..40 {
+                n += 1;
+                let from = Ipv4Addr::from(0x0808_0000 + n % 5000).to_string();
+                a.input(WAN, &echo(&from, WAN_A, icmp::kind::ECHO_REQUEST, 7));
+            }
+            if ms % every == 0 {
+                a.send(&udp(
+                    "0.0.0.0:5353",
+                    &format!("{INTERNET}:53"),
+                    &vec![0; len],
+                ));
+            }
+            a.poll();
+            got += a.on_the_wan().0.iter().filter(|p| p.len() > len).count() as u32;
+        }
+        assert!(got >= 2000 / every - 3, "{len} {every}: {got}");
+    }
+}
+
 /// One host floods with tiny packets of 600 connections, inside or beside the tunnel. The
 /// others get what they want, up to their share. At 8 Mbit/s half of the line is 0.4 large
 /// packets in a millisecond.
@@ -1461,12 +1561,13 @@ fn upload(from: &str, to: &str, port: u16, len: usize) -> Vec<u8> {
 fn a_flood_takes_nothing_from_other_hosts() {
     let sent = |victim: (&str, usize, u32), flood: &str, per_ms: u32| {
         let [mut a, _] = slow_sites();
+        a.get_to_know(&[HOST, OTHER]);
         let (to, len, every) = victim;
         let (mut n, mut got) = (0u32, 0);
         for ms in 0..2000 {
             a.now += 1;
             if ms % every == 0 {
-                a.input(LAN, &upload("10.1.0.60", to, 5000, len));
+                a.input_from(host_mac(ip(OTHER)), &upload(OTHER, to, 5000, len));
             }
             for _ in 0..per_ms {
                 n += 1;

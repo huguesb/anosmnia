@@ -9,7 +9,8 @@
 //!
 //! When the queue is full, somebody loses his oldest packet: in the class that is furthest
 //! above its share, the host that holds the most, and there the connection that holds the
-//! most. A flood therefore only delays and drops itself.
+//! most. That is the most of what has run out, bytes or places. A flood therefore only delays
+//! and drops itself.
 //!
 //! Nothing here searches through all queues. Hosts and connections are found by hash, and
 //! the largest are ranked by powers of two, so "the most" is more than half of the largest.
@@ -22,12 +23,19 @@ const QUANTUM: i32 = 1514;
 /// Credit that builds up while nothing is sent, as time at the full rate.
 const BURST_MS: i64 = 4;
 
-/// Packets take a place, whatever their size, so small ones count as this many bytes when
-/// it matters who holds the most.
-const LEAST: u32 = 128;
-
 /// A class may hold this much, however small its share. With less it could not use it.
-const SPARED: u32 = 2 * 1514;
+const SPARED: Held = Held {
+    bytes: 2 * 1514,
+    places: 2,
+};
+
+/// In each class, the router loses nothing while it holds no more packets than this: its DNS
+/// and administration must work whatever others do. They do not count for the limit in bytes,
+/// so they take no room from others either.
+const OWN: u32 = 8;
+
+/// So many connections of a host are remembered after their last packet.
+const IDLE_FLOWS: u16 = 16;
 
 /// Shaping of one interface.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -38,7 +46,8 @@ pub struct Shape {
     pub rate: Option<u32>,
     /// Bytes that each packet takes on the link beyond its own length.
     pub overhead: u16,
-    /// Most bytes to queue, which bounds the delay of a busy flow.
+    /// Most bytes to queue, which bounds the delay of a busy flow. A few packets of the router
+    /// itself may come on top.
     pub limit: u32,
     /// Shares of the classes, at least 1.
     pub weights: [u8; CLASSES],
@@ -48,7 +57,7 @@ pub struct Shape {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Owner {
     pub class: u8,
-    /// The host in our networks, by its address, or 0 for the router itself.
+    /// The host in our networks, by any number, or 0 for the router itself.
     pub host: u32,
     /// Tells its connections apart.
     pub flow: u32,
@@ -62,10 +71,72 @@ struct Slot<P> {
     next: u16,
 }
 
-/// What a packet of this length counts when it matters who holds the most.
-fn size(len: u16) -> u32 {
-    u32::from(len).max(LEAST)
+/// What can run out.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Of {
+    Bytes,
+    Places,
 }
+
+/// What somebody has in the queue.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Held {
+    bytes: u32,
+    places: u32,
+}
+
+impl Held {
+    const NOTHING: Self = Self {
+        bytes: 0,
+        places: 0,
+    };
+
+    fn with(self, len: u16) -> Self {
+        Self {
+            bytes: self.bytes.saturating_add(len.into()),
+            places: self.places.saturating_add(1),
+        }
+    }
+
+    fn without(self, len: u16) -> Self {
+        self.less(Self {
+            bytes: len.into(),
+            places: 1,
+        })
+    }
+
+    fn less(self, other: Self) -> Self {
+        Self {
+            bytes: self.bytes.saturating_sub(other.bytes),
+            places: self.places.saturating_sub(other.places),
+        }
+    }
+
+    fn of(self, what: Of) -> u32 {
+        match what {
+            Of::Bytes => self.bytes,
+            Of::Places => self.places,
+        }
+    }
+
+    /// In which list of `Group::ranks` one that holds this belongs, for bytes and for places.
+    fn ranks(self) -> [Option<usize>; 2] {
+        if self.places == 0 {
+            return [None; 2];
+        }
+        let bytes = self.bytes.max(1).ilog2() as usize;
+        let places = self.places.ilog2() as usize;
+        [
+            Some(bytes.min(BYTE_RANKS - 1)),
+            Some(places.saturating_add(BYTE_RANKS).min(RANKS - 1)),
+        ]
+    }
+}
+
+/// One for each power of two that somebody can hold: at most `MOST_SLOTS` packets of 64 KiB.
+const BYTE_RANKS: usize = 26;
+const RANKS: usize = BYTE_RANKS + 11;
+const MOST_SLOTS: usize = 1024;
 
 /// The first and last member, or packet.
 #[derive(Clone, Copy)]
@@ -87,13 +158,15 @@ struct Link {
     next: u16,
 }
 
-/// Which of its two lists a member is linked into.
+/// Which of its lists a member is linked into.
 #[derive(Clone, Copy)]
 enum By {
     /// Those that take turns.
     Turn,
-    /// Those that hold about as much, or nothing.
-    Rank,
+    /// Those that hold about as many bytes, or nothing.
+    Bytes,
+    /// Those that hold about as many places.
+    Places,
 }
 
 /// A host in a class, or a connection of a host.
@@ -105,58 +178,65 @@ struct Member {
     /// The next with the same place in the table, or the next unused one.
     chain: u16,
     turn: Link,
-    rank: Link,
-    /// Whether it waits among those that were idle.
-    is_new: bool,
+    bytes: Link,
+    places: Link,
+    list: Turns,
+    /// Once idle: from when on it counts as new again, in `Group::visits`.
+    due: u32,
     /// Bytes it may still send in this turn. Negative if the last packet was
     /// larger than what was left, which counts against the next turn.
     deficit: i32,
-    /// See `size`. Who holds nothing stays until all others had a turn. Otherwise
-    /// it could stay ahead of them by sending one packet at a time.
-    size: u32,
+    held: Held,
 }
 
-/// One for each power of two that somebody can hold, in units of `LEAST`: 65534 packets
-/// of 64 KiB are less than 2^25 of these.
-const RANKS: usize = 25;
-
-fn rank(size: u32) -> Option<usize> {
-    let bits = (size / LEAST).checked_ilog2()?;
-    Some((bits as usize).min(RANKS - 1))
+/// Where a member waits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Turns {
+    /// Among those that just became active.
+    New,
+    /// Among those that had a turn.
+    Old,
+    /// It holds nothing.
+    Idle,
 }
 
 /// The hosts of a class, or the connections of a host.
 #[derive(Clone, Copy)]
 struct Group {
-    /// Those that just became active, and those that had a turn.
     new: List,
     old: List,
+    /// Those that hold nothing, the longest idle one first. Until all others had a turn, they
+    /// keep what is left of theirs, or what they owe. Otherwise one could get more by sending
+    /// one packet at a time. All are remembered until somebody needs the place.
+    idle: List,
+    idles: u16,
+    /// How many are in `old`, and how many times one of them had its turn or left.
+    olds: u32,
+    visits: u32,
     /// The first of those that hold about as much, and which of these there are.
     ranks: [u16; RANKS],
-    ranked: u32,
+    ranked: u64,
 }
 
 impl Group {
     const EMPTY: Self = Self {
         new: List::EMPTY,
         old: List::EMPTY,
+        idle: List::EMPTY,
+        idles: 0,
+        olds: 0,
+        visits: 0,
         ranks: [NONE; RANKS],
         ranked: 0,
     };
 
-    /// One that holds more than half of what the largest does.
-    fn largest(&self) -> Option<u16> {
-        self.ranks
-            .get(self.ranked.checked_ilog2()? as usize)
-            .copied()
+    fn list(&mut self, which: Turns) -> &mut List {
+        match which {
+            Turns::New => &mut self.new,
+            Turns::Old => &mut self.old,
+            Turns::Idle => &mut self.idle,
+        }
     }
-}
-
-/// Who is next in a group.
-enum Next {
-    Turn(u16),
-    /// This one has been idle for a whole round.
-    Leaves(u16),
 }
 
 /// All hosts, or all connections.
@@ -180,10 +260,12 @@ impl<const N: usize> Members<N> {
             parent: NONE,
             chain: NONE,
             turn: APART,
-            rank: APART,
-            is_new: false,
+            bytes: APART,
+            places: APART,
+            list: Turns::Idle,
+            due: 0,
             deficit: 0,
-            size: 0,
+            held: Held::NOTHING,
         }; N];
         let (mut rest, mut i) = (all.as_mut_slice(), 1);
         while let Some((m, tail)) = rest.split_first_mut() {
@@ -213,7 +295,8 @@ impl<const N: usize> Members<N> {
         let m = self.get_mut(n)?;
         Some(match by {
             By::Turn => &mut m.turn,
-            By::Rank => &mut m.rank,
+            By::Bytes => &mut m.bytes,
+            By::Places => &mut m.places,
         })
     }
 
@@ -270,14 +353,13 @@ impl<const N: usize> Members<N> {
         m.key = key;
         m.parent = parent;
         m.chain = core::mem::replace(first, n);
-        m.is_new = true;
-        // Enough for a large packet or some small ones, ahead of those that are busy.
-        m.deficit = QUANTUM / 2;
-        m.size = 0;
+        m.held = Held::NOTHING;
+        // As if its time as an idle one were over.
+        m.due = group.visits;
         let mut idle = self.idle;
-        self.append(&mut idle, n, By::Rank);
+        self.append(&mut idle, n, By::Bytes);
         self.idle = idle;
-        self.append(&mut group.new, n, By::Turn);
+        self.enter(group, n, Turns::Idle);
         Some(n)
     }
 
@@ -286,14 +368,9 @@ impl<const N: usize> Members<N> {
         let Some(m) = self.get(n).copied() else {
             return;
         };
-        let turns = if m.is_new {
-            &mut group.new
-        } else {
-            &mut group.old
-        };
-        self.unlink(turns, n, By::Turn);
+        self.exit(group, n);
         let mut idle = self.idle;
-        self.unlink(&mut idle, n, By::Rank);
+        self.unlink(&mut idle, n, By::Bytes);
         self.idle = idle;
         // Out of its chain, which is short.
         let place = Self::place(m.key, m.parent);
@@ -317,75 +394,144 @@ impl<const N: usize> Members<N> {
         }
     }
 
-    /// Notes how much one holds now.
-    fn resize(&mut self, group: &mut Group, n: u16, size: u32) {
-        let Some(m) = self.get_mut(n) else { return };
-        let (was, is) = (rank(m.size), rank(size));
-        m.size = size;
-        if was == is {
+    fn enter(&mut self, group: &mut Group, n: u16, list: Turns) {
+        match list {
+            Turns::New => {}
+            Turns::Old => group.olds = group.olds.saturating_add(1),
+            Turns::Idle => group.idles = group.idles.saturating_add(1),
+        }
+        if let Some(m) = self.get_mut(n) {
+            m.list = list;
+        }
+        self.append(group.list(list), n, By::Turn);
+    }
+
+    fn exit(&mut self, group: &mut Group, n: u16) {
+        let Some(list) = self.get(n).map(|m| m.list) else {
             return;
-        }
-        // The lists of a group have no use for their tail.
-        let list = |group: &Group, r: usize| List {
-            head: group.ranks.get(r).copied().unwrap_or(NONE),
-            tail: NONE,
         };
-        let mut idle = self.idle;
-        match was {
-            None => self.unlink(&mut idle, n, By::Rank),
-            Some(r) => {
-                let mut old = list(group, r);
-                self.unlink(&mut old, n, By::Rank);
-                set_rank(group, r, old.head);
+        match list {
+            Turns::New => {}
+            Turns::Old => {
+                group.olds = group.olds.saturating_sub(1);
+                group.visits = group.visits.wrapping_add(1);
             }
+            Turns::Idle => group.idles = group.idles.saturating_sub(1),
         }
-        match is {
-            None => self.append(&mut idle, n, By::Rank),
-            Some(r) => {
-                let first = list(group, r).head;
-                if let Some(link) = self.link(n, By::Rank) {
+        self.unlink(group.list(list), n, By::Turn);
+    }
+
+    /// It has its first packet, or its last one is gone.
+    fn wake_or_rest(&mut self, group: &mut Group, n: u16, rests: bool) {
+        self.exit(group, n);
+        let (visits, olds) = (group.visits, group.olds);
+        let Some(m) = self.get_mut(n) else { return };
+        let list = if rests {
+            m.due = visits.wrapping_add(olds);
+            Turns::Idle
+        } else {
+            if m.due.wrapping_sub(visits).cast_signed() <= 0 {
+                // Enough for a large packet or some small ones.
+                m.deficit = QUANTUM / 2;
+            }
+            // Ahead of those that are busy, unless it has used up its turn.
+            Turns::New
+        };
+        self.enter(group, n, list);
+    }
+
+    /// Notes how much one holds now.
+    fn resize(&mut self, group: &mut Group, n: u16, held: Held) {
+        let Some(m) = self.get_mut(n) else { return };
+        let (was, is) = (m.held.ranks(), held.ranks());
+        let changes = (m.held.places == 0) != (held.places == 0);
+        m.held = held;
+        if changes {
+            self.wake_or_rest(group, n, held.places == 0);
+            let mut idle = self.idle;
+            match held.places {
+                0 => {}
+                _ => self.unlink(&mut idle, n, By::Bytes),
+            }
+            self.idle = idle;
+        }
+        for ((was, is), by) in was.into_iter().zip(is).zip([By::Bytes, By::Places]) {
+            if was == is {
+                continue;
+            }
+            if let Some(r) = was {
+                // These lists have no use for their tail.
+                let mut list = List {
+                    head: group.ranks.get(r).copied().unwrap_or(NONE),
+                    tail: NONE,
+                };
+                self.unlink(&mut list, n, by);
+                set_rank(group, r, list.head);
+            }
+            if let Some(r) = is {
+                let first = group.ranks.get(r).copied().unwrap_or(NONE);
+                if let Some(link) = self.link(n, by) {
                     *link = Link {
                         prev: NONE,
                         next: first,
                     };
                 }
-                if let Some(f) = self.link(first, By::Rank) {
+                if let Some(f) = self.link(first, by) {
                     f.prev = n;
                 }
                 set_rank(group, r, n);
             }
         }
-        self.idle = idle;
+        if changes && held.places == 0 {
+            let mut idle = self.idle;
+            self.append(&mut idle, n, By::Bytes);
+            self.idle = idle;
+        }
     }
 
-    /// Has the members of a group take turns. Each is visited at most three times: as a
-    /// new one, to top up its deficit, and to find that it holds nothing.
-    fn next(&mut self, group: &mut Group) -> Option<Next> {
-        for _ in 0..N.saturating_mul(3) {
-            let is_new = group.new.head != NONE;
-            let n = if is_new {
-                group.new.head
-            } else {
-                group.old.head
+    /// The one whose turn it is. Whoever has used his up moves to the end, usually only the
+    /// one that was sent something before.
+    fn next(&mut self, group: &mut Group) -> Option<u16> {
+        for _ in 0..=N {
+            let n = match group.new.head {
+                NONE => group.old.head,
+                n => n,
             };
             let m = self.get_mut(n)?;
-            if m.deficit <= 0 {
-                m.deficit = m.deficit.max(1 - QUANTUM).saturating_add(QUANTUM);
-            } else if m.size > 0 {
-                return Some(Next::Turn(n));
-            } else if !is_new {
-                return Some(Next::Leaves(n));
+            if m.deficit > 0 {
+                return Some(n);
             }
-            m.is_new = false;
-            let from = if is_new {
-                &mut group.new
-            } else {
-                &mut group.old
-            };
-            self.unlink(from, n, By::Turn);
-            self.append(&mut group.old, n, By::Turn);
+            m.top_up();
+            self.exit(group, n);
+            self.enter(group, n, Turns::Old);
         }
         None
+    }
+
+    /// One that holds more than half of what the largest does, or than the largest of the
+    /// others if `spared` is not to be the one.
+    fn largest(&self, group: &Group, what: Of, spared: Option<u16>) -> Option<u16> {
+        const BYTES: u64 = (1 << BYTE_RANKS) - 1;
+        let mut ranked = match what {
+            Of::Bytes => group.ranked & BYTES,
+            Of::Places => group.ranked & !BYTES,
+        };
+        loop {
+            let r = ranked.checked_ilog2()?;
+            let n = *group.ranks.get(r as usize)?;
+            if Some(n) != spared {
+                return Some(n);
+            }
+            let m = self.get(n)?;
+            let next = match what {
+                Of::Bytes => m.bytes.next,
+                Of::Places => m.places.next,
+            };
+            match next {
+                NONE => ranked &= !1u64.checked_shl(r)?,
+                next => return Some(next),
+            }
+        }
     }
 
     fn charge(&mut self, n: u16, cost: u32) {
@@ -395,11 +541,20 @@ impl<const N: usize> Members<N> {
     }
 }
 
+impl Member {
+    /// For its next turn.
+    fn top_up(&mut self) {
+        if self.deficit <= 0 {
+            self.deficit = self.deficit.max(1 - QUANTUM).saturating_add(QUANTUM);
+        }
+    }
+}
+
 fn set_rank(group: &mut Group, r: usize, first: u16) {
     if let Some(head) = group.ranks.get_mut(r) {
         *head = first;
     }
-    let bit = 1u32.checked_shl(r as u32).unwrap_or(0);
+    let bit = 1u64.checked_shl(r as u32).unwrap_or(0);
     if first == NONE {
         group.ranked &= !bit;
     } else {
@@ -412,11 +567,24 @@ struct Class {
     hosts: Group,
     /// Like `Member::deficit`, for the class in this round.
     share: i32,
-    size: u32,
+    held: Held,
+    /// What the router holds of that.
+    own: Held,
+}
+
+impl Class {
+    /// What the router holds, if that is little.
+    fn spared(&self) -> Held {
+        if self.own.places <= OWN {
+            self.own
+        } else {
+            Held::NOTHING
+        }
+    }
 }
 
 /// Queues packets for one interface. `P` is a packet handle. Holds up to
-/// `SLOTS` packets, below 65535. It is large; keep it off small stacks.
+/// `SLOTS` packets, at most 1024. It is large; keep it off small stacks.
 pub struct Shaper<P, const SLOTS: usize> {
     config: Shape,
     slots: [Slot<P>; SLOTS],
@@ -438,11 +606,12 @@ pub struct Shaper<P, const SLOTS: usize> {
 
 impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
     pub const fn new(config: Shape) -> Self {
-        assert!(SLOTS > 0 && SLOTS < NONE as usize);
+        assert!(SLOTS > 0 && SLOTS <= MOST_SLOTS);
         let class = Class {
             hosts: Group::EMPTY,
             share: 0,
-            size: 0,
+            held: Held::NOTHING,
+            own: Held::NOTHING,
         };
         let mut slots = [const {
             Slot {
@@ -531,7 +700,7 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
     /// [`Shaper::trim`], if one was not enough.
     pub fn enqueue(&mut self, packet: P, len: u16, owner: Owner) -> Option<P> {
         let dropped = if self.free == NONE {
-            self.drop_from_largest()
+            self.drop_from_largest(Of::Places)
         } else {
             None
         };
@@ -556,7 +725,7 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
         }
         self.bytes = self.bytes.saturating_add(u32::from(len));
         self.len = self.len.saturating_add(1);
-        self.resize(f, |held| held.saturating_add(size(len)));
+        self.resize(f, |held| held.with(len));
         dropped.or_else(|| self.trim())
     }
 
@@ -585,16 +754,23 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
     }
 
     /// Changes how much a connection holds, and with it its host and class.
-    fn resize(&mut self, f: u16, change: impl Fn(u32) -> u32) -> Option<()> {
+    fn resize(&mut self, f: u16, change: impl Fn(Held) -> Held) -> Option<()> {
         let flow = self.flows.get(f)?;
-        let (h, held) = (flow.parent, flow.size);
+        let (h, held) = (flow.parent, flow.held);
         let group = self.flows_of.get_mut(usize::from(h))?;
         self.flows.resize(group, f, change(held));
         let host = self.hosts.get(h)?;
-        let held = host.size;
+        let held = host.held;
         let class = self.classes.get_mut(usize::from(host.parent))?;
-        class.size = change(class.size);
+        class.held = change(class.held);
+        if host.key == 0 {
+            class.own = change(held);
+        }
         self.hosts.resize(&mut class.hosts, h, change(held));
+        // The rest of a host with many connections must not become a lot of work.
+        if group.idles > IDLE_FLOWS {
+            self.flows.remove(group, group.idle.head);
+        }
         Some(())
     }
 
@@ -605,18 +781,12 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
         }
     }
 
-    /// Removes a host that holds nothing, with its connections. Each was a packet once, so
-    /// this is no more work than those were.
+    /// Removes a host that holds nothing, with the few connections that it still has.
     fn remove_host(&mut self, h: u16) {
-        while let Some(group) = self.flows_of.get_mut(usize::from(h)) {
-            let f = match group.new.head {
-                NONE => group.old.head,
-                f => f,
-            };
-            if f == NONE {
-                break;
-            }
-            self.flows.remove(group, f);
+        while let Some(group) = self.flows_of.get_mut(usize::from(h))
+            && group.idle.head != NONE
+        {
+            self.flows.remove(group, group.idle.head);
         }
         let class = self.hosts.get(h).map_or(NONE, |m| m.parent);
         if let Some(class) = self.classes.get_mut(usize::from(class)) {
@@ -626,9 +796,17 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
 
     /// Returns a packet to drop if more bytes are queued than allowed.
     pub fn trim(&mut self) -> Option<P> {
+        if self.bytes <= self.config.limit {
+            return None;
+        }
+        let (mut bytes, mut places) = (self.bytes, self.len as u32);
+        for spared in self.classes.iter().map(Class::spared) {
+            bytes = bytes.saturating_sub(spared.bytes);
+            places = places.saturating_sub(spared.places);
+        }
         // One packet may always wait, whatever its size.
-        (self.bytes > self.config.limit && self.len > 1)
-            .then(|| self.drop_from_largest())
+        (bytes > self.config.limit && places > 1)
+            .then(|| self.drop_from_largest(Of::Bytes))
             .flatten()
     }
 
@@ -691,7 +869,10 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
     /// new round if none has.
     fn next_class(&mut self) -> Option<usize> {
         for _ in 0..2 {
-            let found = self.classes.iter().position(|c| c.size > 0 && c.share > 0);
+            let found = self
+                .classes
+                .iter()
+                .position(|c| c.held.places > 0 && c.share > 0);
             if found.is_some() {
                 return found;
             }
@@ -705,19 +886,9 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
 
     /// The host and the connection whose turn it is.
     fn next_in_class(&mut self, c: usize) -> Option<(u16, u16)> {
-        let h = loop {
-            match self.hosts.next(&mut self.classes.get_mut(c)?.hosts)? {
-                Next::Turn(h) => break h,
-                Next::Leaves(h) => self.remove_host(h),
-            }
-        };
-        loop {
-            let group = self.flows_of.get_mut(usize::from(h))?;
-            match self.flows.next(group)? {
-                Next::Turn(f) => return Some((h, f)),
-                Next::Leaves(f) => self.flows.remove(group, f),
-            }
-        }
+        let h = self.hosts.next(&mut self.classes.get_mut(c)?.hosts)?;
+        let f = self.flows.next(self.flows_of.get_mut(usize::from(h))?)?;
+        Some((h, f))
     }
 
     /// Removes the oldest packet of a connection.
@@ -741,27 +912,46 @@ impl<P, const SLOTS: usize> Shaper<P, SLOTS> {
         }
         self.bytes = self.bytes.saturating_sub(u32::from(len));
         self.len = self.len.saturating_sub(1);
-        self.resize(f, |held| held.saturating_sub(size(len)));
+        self.resize(f, |held| held.without(len));
         Some((packet, len))
     }
 
-    fn drop_from_largest(&mut self) -> Option<P> {
-        let class = self.classes.get(self.class_above_its_share()?)?;
-        let h = class.hosts.largest()?;
-        let f = self.flows_of.get(usize::from(h))?.largest()?;
+    fn drop_from_largest(&mut self, what: Of) -> Option<P> {
+        // If only the router has something, it loses after all.
+        let (c, is_spared) = match self.class_above_its_share(what, true) {
+            Some(c) => (c, true),
+            None => (self.class_above_its_share(what, false)?, false),
+        };
+        let class = self.classes.get(c)?;
+        let spared = if is_spared && class.spared() != Held::NOTHING {
+            self.hosts.find(0, c as u16)
+        } else {
+            None
+        };
+        let h = self.hosts.largest(&class.hosts, what, spared)?;
+        let f = self
+            .flows
+            .largest(self.flows_of.get(usize::from(h))?, what, None)?;
         Some(self.take_head(f)?.0)
     }
 
     /// The class that holds the most for its weight. That is at least its share of all
-    /// that waits, so one within its share loses nothing to others.
-    fn class_above_its_share(&self) -> Option<usize> {
+    /// that waits, so one within its share loses nothing to others. What the router is
+    /// spared may be left out.
+    fn class_above_its_share(&self, what: Of, without_spared: bool) -> Option<usize> {
         let mut worst: Option<(bool, u64, u64, usize)> = None;
         for (c, (class, w)) in self.classes.iter().zip(self.config.weights).enumerate() {
-            if class.size == 0 {
+            let held = if without_spared {
+                class.held.less(class.spared())
+            } else {
+                class.held
+            };
+            if held.places == 0 {
                 continue;
             }
-            let (size, w) = (u64::from(class.size), u64::from(w.max(1)));
-            let much = class.size > SPARED;
+            let held = held.of(what);
+            let (size, w) = (u64::from(held), u64::from(w.max(1)));
+            let much = held > SPARED.of(what);
             let is_worse = worst.is_none_or(|(m, s, v, _)| match much == m {
                 true => size.saturating_mul(v) >= s.saturating_mul(w),
                 false => much,

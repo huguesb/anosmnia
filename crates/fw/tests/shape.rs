@@ -179,7 +179,7 @@ fn conserves_packets() {
         if rng(100) < if n / 1000 % 2 == 0 { 60 } else { 40 } {
             inside.insert(n);
             let len = [0, 1, 60, 1514, 2048, u16::MAX][rng(6) as usize];
-            let out = s.enqueue(n, len, of(rng(6) as u8, rng(4) as u32, rng(9) as u32));
+            let out = s.enqueue(n, len, of(rng(6) as u8, 1 + rng(4) as u32, rng(9) as u32));
             for p in out.into_iter().chain(std::iter::from_fn(|| s.trim())) {
                 assert!(inside.remove(&p));
             }
@@ -246,7 +246,8 @@ fn many_connections_bring_a_host_no_more() {
     assert!(sent >= 2600, "beside two: {sent}");
     // Who uses less than his share loses nothing.
     for hosts in [1, 5, 30] {
-        assert!(beside_a_flood(30, hosts, 3000, 100, 0) >= 4990, "{hosts}");
+        let sent = beside_a_flood(30, hosts, 3000, 100, 0);
+        assert!(sent >= 4970, "{hosts}: {sent}, and some still wait");
     }
 }
 
@@ -315,4 +316,170 @@ fn what_passes_counts_too() {
 
 fn fill_one(s: &mut Real) {
     assert_eq!(s.enqueue((0, 1, 0, 1500), 1500, of(0, 1, 1)), None);
+}
+
+/// A flood of many hosts, in the same class or another: the router's own few packets are not
+/// lost, and it does not take the line from the others with many.
+#[test]
+fn the_router_keeps_the_little_it_has() {
+    for (class, limit) in [(0, 125_000), (1, 125_000), (3, 125_000), (0, 12_000)] {
+        let mut s = Real::new(Shape { limit, ..LINE });
+        // What the router has in the queue, and what others have lost.
+        let (mut held, mut lost) = (0, 0);
+        for n in 0..80_000u32 {
+            // A quarter of the turns of one beside 20 others, or less.
+            let own = n % 800 == 0;
+            held += u32::from(own);
+            let owner = match own {
+                true => of(1, 0, n),
+                false => of(class, 1 + n % 20, n),
+            };
+            let len = if n % 7 < 3 { 1400 } else { 28 };
+            let mut dropped = s.enqueue((0, own.into(), n, len), len, owner);
+            while let Some(p) = dropped {
+                assert!(
+                    p.1 == 0 || held > 8,
+                    "{class} {limit}: the router had {held}"
+                );
+                held -= p.1;
+                lost += 1 - p.1;
+                dropped = s.trim();
+            }
+            // Little leaves, but enough for the router.
+            if n % 10 == 0 {
+                held -= s.dequeue(u64::from(n)).map_or(0, |p| p.1);
+            }
+        }
+        assert!(lost > 10_000, "{class} {limit}: {lost}");
+    }
+    // It has a few while each of a thousand others has one.
+    let mut s = Real::new(LINE);
+    for n in 0..5000u32 {
+        let own = n < 8;
+        let host = if own { 0 } else { n };
+        let mut dropped = s.enqueue((0, own.into(), n, 100), 100, of(0, host, n % 3));
+        while let Some(p) = dropped {
+            assert_eq!(p.1, 0, "after {n}");
+            dropped = s.trim();
+        }
+    }
+}
+
+/// What the router is spared does not come from others: both get half of the line, also
+/// where the limit is less than what it is spared.
+#[test]
+fn the_router_takes_no_more_than_its_share() {
+    for mbit in [1, 2, 20] {
+        let rate = mbit * 125_000;
+        let mut s = Real::new(Shape {
+            rate: Some(rate),
+            limit: rate / 20,
+            ..LINE
+        });
+        let mut sent = [0u32; 2];
+        for ms in 0..10_000 {
+            for host in [0, 0, 1, 1] {
+                let mut dropped = s.enqueue((0, host, 0, 1500), 1500, of(0, host, 1));
+                while dropped.is_some() {
+                    dropped = s.trim();
+                }
+            }
+            while let Some(p) = s.dequeue(ms) {
+                sent[p.1 as usize] += 1;
+            }
+        }
+        let all = sent[0] + sent[1];
+        assert!(all > 10 * rate / 1600, "{mbit} Mbit/s: {sent:?}");
+        assert!(
+            sent[0].abs_diff(sent[1]) < all / 40,
+            "{mbit} Mbit/s: {sent:?}"
+        );
+    }
+}
+
+/// A few small packets at once, beside some uploads on a slow line, where the limit in bytes
+/// is what is reached: they are not lost, whoever sends them.
+#[test]
+fn a_few_small_packets_are_not_lost_beside_uploads() {
+    let mix = |n: u32| {
+        let r = n.wrapping_mul(0x9e37_79b1);
+        (r ^ r >> 15).wrapping_mul(0x85eb_ca6b) >> 16
+    };
+    for mbit in [1, 2, 5, 10] {
+        for uploads in [2, 5, 10, 20] {
+            for (burst, host) in [(2, 0), (4, 0), (8, 0), (2, 500), (4, 500), (8, 500)] {
+                let rate = mbit * 125_000;
+                let mut s = Real::new(Shape {
+                    rate: Some(rate),
+                    limit: rate / 20,
+                    ..LINE
+                });
+                let mut n = 0;
+                let mut put = |s: &mut Real, host, flow, len| {
+                    n += 1;
+                    let mut dropped = s.enqueue((0, host, n, len), len, of(0, host, flow));
+                    while let Some(p) = dropped {
+                        assert_eq!(
+                            p.3, 1500,
+                            "{mbit} Mbit/s, {uploads} uploads, {burst} of {host}"
+                        );
+                        dropped = s.trim();
+                    }
+                };
+                for ms in 0..3000u64 {
+                    if ms % 97 == 0 {
+                        (0..burst).for_each(|flow| put(&mut s, host, flow, 80));
+                    }
+                    for i in 0..rate / 100_000 + 1 {
+                        put(&mut s, 1 + mix(ms as u32 * 32 + i) % uploads, 1, 1500);
+                        while s.dequeue(ms).is_some() {}
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Others always have packets. One has a few at a time, and the next as soon as one has left.
+/// That brings it no more than a share, as a host and as a connection.
+#[test]
+fn one_packet_at_a_time_brings_no_more() {
+    for others in [1, 2, 5, 20, 100] {
+        for (is_host, held) in [
+            (true, 1),
+            (true, 2),
+            (true, 3),
+            (false, 1),
+            (false, 2),
+            (false, 3),
+        ] {
+            let mut s = Real::new(Shape {
+                overhead: 0,
+                ..UNLIMITED
+            });
+            let owner = |who| {
+                if is_host {
+                    of(0, 1 + who, 1)
+                } else {
+                    of(0, 1, 1 + who)
+                }
+            };
+            for who in 0..=others {
+                for n in 0..if who == 0 { held } else { 4 } {
+                    assert_eq!(s.enqueue((0, who, n, 1500), 1500, owner(who)), None);
+                }
+            }
+            let mut mine = 0;
+            for _ in 0..20_000 {
+                let p = s.dequeue(0).unwrap();
+                mine += u32::from(p.1 == 0);
+                s.enqueue(p, 1500, owner(p.1));
+            }
+            let share = f64::from(mine) * f64::from(others + 1) / 20_000.0;
+            assert!(
+                (0.95..1.05).contains(&share),
+                "{held} beside {others}: {share}"
+            );
+        }
+    }
 }
