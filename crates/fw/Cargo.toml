@@ -3,6 +3,10 @@ name = "fw"
 version.workspace = true
 edition.workspace = true
 
+[features]
+# Lets the fuzzer look into the table of flows. The router is built without it.
+inspect = []
+
 [dependencies]
 lists = { path = "../lists" }
 route = { path = "../route" }

@@ -8,6 +8,9 @@ use wire::checksum::Delta;
 use wire::proto;
 use wire::tcp::flags;
 
+#[cfg(feature = "inspect")]
+pub(crate) mod inspect;
+
 /// Time in units of 1024 ms, which needs no division.
 pub fn ticks(ms: u64) -> u32 {
     (ms >> 10) as u32

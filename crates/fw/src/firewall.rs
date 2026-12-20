@@ -344,6 +344,18 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         self.table.len()
     }
 
+    /// Panics if the table is not in order.
+    #[cfg(feature = "inspect")]
+    pub fn check(&mut self) {
+        self.table.check();
+    }
+
+    /// Shows the flows.
+    #[cfg(feature = "inspect")]
+    pub fn places(&mut self, now: u64, each: impl FnMut(crate::Place)) {
+        self.table.places(self.epoch, ticks(now), each);
+    }
+
     /// Handles a packet that arrived on an interface.
     ///
     /// `buf` starts with the `len` bytes of the packet. Space behind it is used

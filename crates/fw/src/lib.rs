@@ -40,6 +40,8 @@ pub mod policy;
 pub mod shape;
 
 pub use conntrack::Table;
+#[cfg(feature = "inspect")]
+pub use conntrack::{State, inspect::Place};
 pub use direct::Traffic;
 pub use firewall::{Egress, Firewall, Interface, Reason, Verdict};
 pub use limit::Limit;

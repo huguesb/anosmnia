@@ -8,7 +8,7 @@ use std::net::Ipv4Addr;
 
 use ::wire::ipv4::{Fragments, Ipv4};
 use ::wire::proto;
-use fw::{Egress, Firewall, Table, Verdict};
+use fw::{Egress, Firewall, Place, State, Table, Verdict, Zone};
 use route::{Iface, Target};
 
 use crate::input::{Input, random};
@@ -18,6 +18,8 @@ use crate::packets::{answer, error, fix_header, packet, piece};
 const SELF: Iface = Iface(4);
 /// Shorter than any time after which a flow with answers is forgotten.
 const FRESH_MS: u64 = 20_000;
+/// After this time in units of 1024 ms a question is not worth much any more.
+const PATIENCE: u32 = 2;
 
 const HOSTS: [[u8; 4]; 16] = [
     [192, 168, 1, 20],
@@ -97,9 +99,93 @@ struct Model<'a, const FLOWS: usize, const LINES: usize> {
     /// Since when nothing changed that ends flows.
     calm: u64,
     recent: Vec<Vec<u8>>,
+    /// Who got the first fragment of a packet from the WAN, by its addresses, protocol
+    /// and number.
+    pieces: HashMap<(Ipv4Addr, Ipv4Addr, u8, u16), Ipv4Addr>,
+    /// How often the table was filled.
+    fills: u16,
+    rests: Vec<Vec<u8>>,
+}
+
+/// Whether nothing more will come, so that its place is free for anybody.
+fn is_over(p: &Place) -> bool {
+    let question = p.key.3 == proto::UDP && p.key.2 as u16 == 53;
+    let wait = if p.zone == Zone::SELF { 0 } else { PATIENCE };
+    p.expired
+        || matches!(p.state, State::Closed | State::Refused)
+        || question && p.state == State::Established && p.silent >= wait
+        // The router's answer to a question whose place has gone to another.
+        || p.zone == Zone::SELF && p.key.3 == proto::UDP && p.key.2 >> 16 == 53
+}
+
+/// The rules of section 5.5 for a flow whose place somebody from `zone` takes, whose
+/// source has `few` flows: whether it is wrong that it ends.
+fn is_wronged(p: &Place, zone: Zone, few: u32, many: u32) -> bool {
+    let strangers = zone == Zone::WAN && p.zone != Zone::WAN;
+    let answered = matches!(p.state, State::Established | State::HalfClosed);
+    let has_many = p.flows > many && p.flows / 2 >= few;
+    p.zone == Zone::SELF || strangers || answered && !has_many
 }
 
 impl<const FLOWS: usize, const LINES: usize> Model<'_, FLOWS, LINES> {
+    /// The flows, if the table is full enough for the rules to matter.
+    fn places(&mut self) -> Option<Vec<Place>> {
+        if self.fw.flows() < FLOWS - FLOWS / 16 {
+            return None;
+        }
+        let mut all = Vec::with_capacity(FLOWS);
+        self.fw.places(self.now, |p| all.push(p));
+        Some(all)
+    }
+
+    /// Compares the flows before and after a packet: only a full table may cost
+    /// somebody a flow, and only somebody whom the rules choose.
+    fn check_places(&mut self, before: &[Place], from: Iface, p: &[u8]) {
+        // Whoever loses a flow is seen at its place: free, or with another flow.
+        let mut stays = [false; FLOWS];
+        self.fw.places(self.now, |new| {
+            let old = before.binary_search_by_key(&new.place, |p| p.place);
+            stays[new.place] = old.is_ok_and(|i| before[i].key == new.key);
+        });
+        let gone = before.iter().filter(|p| !stays[p.place]);
+        let mut gone: Vec<_> = gone.copied().collect();
+        if gone.is_empty() {
+            return;
+        }
+        self.fw.check();
+        let source = Ipv4::parse(p).map_or(0, |p| p.src().to_bits());
+        // One that the new policy refuses ends with its next packet.
+        let right = |p: &Place| p.outdated || is_over(p);
+        let own = gone
+            .iter()
+            .filter(|p| right(p) && p.key.0 == source)
+            .count();
+        gone.retain(|p| !right(p));
+        assert!(gone.len() <= 1, "one packet ends {gone:?}");
+        // As the table counts them, which can be too high by chance.
+        let few = before.iter().find(|p| p.key.0 == source);
+        let few = few.map_or(0, |p| p.flows) - own as u32;
+        let zone = [Zone::LAN, Zone::WAN, Zone::HUB, Zone::SITE, Zone::SELF];
+        let zone = zone[usize::from(from.0)];
+        for p in gone {
+            let full = before.len() >= FLOWS - FLOWS / 64;
+            assert!(full, "{p:?} ends with {} flows", before.len());
+            let wronged = is_wronged(&p, zone, few, FLOWS as u32 / 64);
+            assert!(!wronged, "{p:?} ends for one of {zone:?} with {few}");
+        }
+    }
+
+    /// The rest of a packet goes where its first fragment went.
+    fn check_piece(&mut self, before: &Ipv4, after: &Ipv4) {
+        let id = (before.src(), before.dst(), before.proto(), before.id());
+        if before.is_fragment() && before.fragment_offset() == 0 {
+            self.pieces.insert(id, after.dst());
+        } else if before.is_fragment() {
+            let first = self.pieces.get(&id);
+            assert_eq!(first, Some(&after.dst()), "a fragment for somebody else");
+        }
+    }
+
     fn wan_address(&self) -> Ipv4Addr {
         let local = |a: &Ipv4Addr| self.fw.routes().lookup(*a) == Some(Target::Local);
         [wan_addr(1), Ipv4Addr::new(100, 64, 0, 77)]
@@ -211,11 +297,15 @@ impl<const FLOWS: usize, const LINES: usize> Model<'_, FLOWS, LINES> {
         if room {
             buf.resize(2048, 0xee);
         }
+        let places = self.places();
         let verdict = if from == SELF {
             self.fw.send(&mut buf, p.len(), self.now)
         } else {
             self.fw.receive(from, &mut buf, p.len(), self.now)
         };
+        if let Some(places) = places {
+            self.check_places(&places, from, p);
+        }
         let before = Ipv4::parse(p);
         let wanted = before.as_ref().filter(|b| {
             // Nothing special about it, so that it must get through.
@@ -250,6 +340,7 @@ impl<const FLOWS: usize, const LINES: usize> Model<'_, FLOWS, LINES> {
                 let after = Ipv4::parse(&buf[..e.len]).unwrap();
                 let before = before.expect("something came of nothing");
                 if from == WAN && e.hop.iface != WAN {
+                    self.check_piece(&before, &after);
                     assert!(
                         self.may_enter(&before, &after, e.hop.iface),
                         "{} became {} to {:?}",
@@ -321,6 +412,9 @@ fn attack<const FLOWS: usize, const LINES: usize>(
         outside: HashMap::new(),
         calm: 0,
         recent: vec![],
+        pieces: HashMap::new(),
+        fills: 0,
+        rests: vec![],
     };
     while !i.is_empty() {
         let op = i.u8();
@@ -340,9 +434,38 @@ fn attack<const FLOWS: usize, const LINES: usize>(
             }
             49 => {
                 // Fill the table.
-                for n in 0..u16::from(i.u8() / 2) {
-                    let src = format!("192.168.1.{}:{}", 100 + n % 50, 6000 + n);
-                    m.input(LAN, &udp(&src, "8.8.8.8:53", b""), true);
+                let many = i.u8();
+                m.fills += 1;
+                let mut rests = vec![];
+                let first = 6000 + 128 * (m.fills % 100);
+                for n in 0..u16::from(many / 2) {
+                    let src = format!("192.168.1.{}:{}", 100 + n % 50, first + n);
+                    if many.is_multiple_of(2) {
+                        m.input(LAN, &udp(&src, "8.8.8.8:53", b""), true);
+                        continue;
+                    }
+                    // All have an answer. Two hosts have many, or nobody has.
+                    let src = match n % 4 {
+                        0 | 1 if many % 4 == 1 => format!("192.168.1.{}:{}", 20 + n % 4, first + n),
+                        _ if many % 4 == 1 => src,
+                        _ => format!("192.168.1.{}:{}", 100 + n, first + n),
+                    };
+                    m.input(LAN, &udp(&src, "8.8.8.8:80", b""), true);
+                    let to = format!("{}:{}", m.wan_address(), first + n);
+                    let whole = udp_with("8.8.8.8:80", &to, &[1; 1600], |h| {
+                        (h.dont_fragment, h.id) = (false, first + n);
+                    });
+                    let mut parts = Fragments::new(Ipv4::parse(&whole).unwrap(), 1500).unwrap();
+                    let mut part = [0; 1500];
+                    for _ in 0..2 {
+                        let len = parts.write_next(&mut part).unwrap();
+                        rests.push(part[..len].to_vec());
+                    }
+                    m.input(WAN, &rests.swap_remove(rests.len() - 2), true);
+                }
+                // The rest of the answers comes when others may have the places.
+                for rest in std::mem::replace(&mut m.rests, rests) {
+                    m.input(WAN, &rest, true);
                 }
                 None
             }
@@ -409,5 +532,15 @@ pub fn run(data: &[u8]) {
 }
 
 pub fn seeds() -> Vec<Vec<u8>> {
-    random(200, 300)
+    let mut all = random(200, 300);
+    // With a full table at first, small or large.
+    for (n, rest) in random(100, 300).into_iter().enumerate() {
+        let (size, fills) = [(0, 1), (255, 12)][n % 2];
+        let many = [253, 255][n / 2 % 2];
+        let mut input = vec![size, n as u8];
+        input.extend([49, many].repeat(fills));
+        input.extend(rest);
+        all.push(input);
+    }
+    all
 }
