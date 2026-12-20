@@ -284,7 +284,11 @@ impl Client {
             }
             Kind::Nak if from_expected => {
                 self.drop_lease();
-                self.avoid = server;
+                // Whoever refuses what he has just offered is of no use. That an old
+                // address is not valid any more is news from the right one.
+                if matches!(self.state, State::Requesting { .. }) {
+                    self.avoid = server;
+                }
                 // A server that keeps refusing must not cause a tight loop.
                 let pause = SECOND << self.refusals.min(6);
                 self.refusals = self.refusals.saturating_add(1);

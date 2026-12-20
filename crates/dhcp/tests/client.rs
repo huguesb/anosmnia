@@ -218,18 +218,20 @@ fn refusal_restarts_with_growing_pauses() {
     b.receive(&nak(&m));
     b.deconfigured();
     let mut pauses = vec![];
-    for _ in 0..9 {
+    for n in 0..9 {
         let start = b.now;
         let (_, m) = b.sent();
         pauses.push((b.now - start) / S);
         assert_eq!((m.kind, m.option(50)), (DISCOVER, None));
-        // The server that refused us is passed over at first.
         b.receive(&reply(OFFER, &m, 3600));
-        let (_, m) = b.sent();
-        assert_eq!(m.kind, DISCOVER);
-        let (_, m) = b.sent();
-        b.receive(&reply(OFFER, &m, 3600));
-        let (_, m) = b.sent();
+        let (_, mut m) = b.sent();
+        if n > 0 {
+            // A server that refuses its own offer is passed over at first.
+            assert_eq!(m.kind, DISCOVER);
+            let (_, again) = b.sent();
+            b.receive(&reply(OFFER, &again, 3600));
+            m = b.sent().1;
+        }
         assert_eq!(m.kind, REQUEST);
         b.receive(&nak(&m));
     }
