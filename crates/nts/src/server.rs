@@ -135,6 +135,11 @@ impl TestAuthority {
         }
     }
 
+    /// The certificate of its root.
+    pub fn root(&self) -> &'static [u8] {
+        self.root
+    }
+
     pub fn authority(&self) -> Authority {
         Authority::Test(self.root)
     }

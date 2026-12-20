@@ -270,4 +270,15 @@ fn authorities_have_names_and_roots() {
         assert_eq!(authority.name().parse(), Ok(*authority));
     }
     assert!("Isrg".parse::<Authority>().is_err());
+    // The config has the same ones, and the defaults of section 8.4.
+    assert_eq!(config::Authority::ALL.len(), Authority::ALL.len());
+    for authority in config::Authority::ALL {
+        assert!(authority.name().parse::<Authority>().is_ok());
+    }
+    let defaults = config::Time::default().server;
+    let defaults: Vec<_> = defaults
+        .iter()
+        .map(|s| (&*s.host, s.authority.name()))
+        .collect();
+    assert_eq!(defaults, REAL.map(|(host, a)| (host, a.name())));
 }

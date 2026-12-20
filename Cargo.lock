@@ -1188,7 +1188,9 @@ dependencies = [
 name = "nts"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "aes-siv",
+ "config",
  "hmac",
  "nts",
  "p256",
@@ -1197,7 +1199,9 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "sha2",
+ "tcp",
  "tls",
+ "wire",
  "x25519-dalek",
  "zeroize",
 ]
@@ -1246,6 +1250,7 @@ dependencies = [
 name = "omniactl"
 version = "0.1.0"
 dependencies = [
+ "abi",
  "admin",
  "base64ct",
  "clap",
@@ -2080,6 +2085,21 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
 dependencies = [
  "cfg-if",
+]
+
+[[package]]
+name = "timed"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "common",
+ "config",
+ "erase",
+ "heapless 0.9.4",
+ "linked_list_allocator",
+ "nts",
+ "tcp",
+ "tls",
 ]
 
 [[package]]

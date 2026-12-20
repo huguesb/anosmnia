@@ -124,6 +124,8 @@
 //! | [`sys::CHANGE_BLOCK`] | encoded `hosts::Command`, length | 0, `Refused`, `Full` or `Empty` if that host is not blocked; needs permission |
 //! | [`sys::BLOCKS_STORED`] | | 0, `Pending` or `Unavailable`; needs permission |
 //! | [`sys::COUNT`] | [`COUNTS`] numbers of 32 bits, length | 0 |
+//! | [`sys::SET_CLOCK`] | encoded [`time::Clock`], length | 0 or `Refused`; needs permission |
+//! | [`sys::CLOCK`] | buffer of [`time::CLOCK_LEN`] bytes, length | 0, or `Unavailable` if nobody has set it |
 //!
 //! # Randomness
 //!
@@ -214,6 +216,8 @@ pub mod sys {
     pub const CHANGE_BLOCK: u32 = 31;
     pub const BLOCKS_STORED: u32 = 32;
     pub const COUNT: u32 = 33;
+    pub const SET_CLOCK: u32 = 34;
+    pub const CLOCK: u32 = 35;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -263,6 +267,7 @@ pub mod admin {
 mod network;
 mod preshared;
 mod system;
+pub mod time;
 pub use network::{
     Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
     ServiceStatus,

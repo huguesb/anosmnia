@@ -3,7 +3,8 @@
 use std::sync::LazyLock;
 
 use ::nts::server::{Connection, Manners, Server, TestAuthority};
-use ::nts::{Authority, Exchange, Provider, Sample, Session, agree, provider};
+use ::nts::{Authority, Client, Exchange, Io, Provider, Sample, Session, agree, provider};
+use std::net::SocketAddrV4;
 
 use crate::input::{Input, random as seeds_of};
 
@@ -170,6 +171,76 @@ fn certificates(i: &mut Input) {
     }
 }
 
+/// Remembers what the client has sent.
+#[derive(Default)]
+struct Sent {
+    segments: Vec<Vec<u8>>,
+    questions: Vec<(u16, SocketAddrV4)>,
+}
+
+impl tcp::Io for Sent {
+    fn send(&mut self, packet: &[u8]) {
+        assert!(packet.len() <= 1500);
+        self.segments.push(packet.to_vec());
+    }
+    fn random(&mut self) -> u32 {
+        7
+    }
+}
+
+impl Io for Sent {
+    fn look_for(&mut self, name: &str) {
+        assert_eq!(name, HOST);
+    }
+    fn ask(&mut self, port: u16, to: SocketAddrV4, _: &[u8]) {
+        self.questions.push((port, to));
+    }
+}
+
+/// The client that visits servers, with packets from nobody. It never gets a time.
+fn visits(i: &mut Input) {
+    let ports = 16_000..=16_003;
+    let servers = [(HOST, FIXED.authority); 3].into_iter();
+    // What it makes stays for ever, so there is one for all.
+    let provider = FIXED.provider.clone();
+    let mut client = Client::new(servers, ports.clone(), BUILT, 0, provider, random);
+    let mut io = Sent::default();
+    let mut now = 0;
+    while !i.is_empty() {
+        match i.u8() % 6 {
+            0 | 1 => now = client.deadline().max(now),
+            2 => now += u64::from(i.u16()),
+            3 => client.found(Some(i.array::<4>().into()), now, &mut io),
+            4 => {
+                // From where it has sent something, so that it can belong to it.
+                let mut packet = match io.segments.last() {
+                    Some(last) => last.clone(),
+                    None => i.bytes(60).to_vec(),
+                };
+                if packet.len() >= 40 {
+                    for n in 0..4 {
+                        packet.swap(12 + n, 16 + n);
+                    }
+                    packet.swap(20, 22);
+                    packet.swap(21, 23);
+                }
+                i.damage(&mut packet);
+                client.segment(&packet, now, &mut io);
+            }
+            _ => {
+                if let Some((port, from)) = io.questions.last().copied() {
+                    let packet = i.bytes(200);
+                    client.answer(from, port, packet, now, &mut io);
+                }
+            }
+        }
+        client.poll(now, &mut io);
+        assert!(client.servers().time().is_none(), "a time from nobody");
+    }
+    let of_ours = |p: &Vec<u8>| ports.contains(&u16::from_be_bytes([p[20], p[21]]));
+    assert!(io.segments.iter().all(of_ours));
+}
+
 /// If most are right, the result is.
 fn agreement(i: &mut Input) {
     let count = 1 + i.below(9);
@@ -207,8 +278,9 @@ fn agreement(i: &mut Input) {
 
 pub fn run(data: &[u8]) {
     let mut i = Input(data);
-    match i.u8() % 6 {
+    match i.u8() % 7 {
         0 => anything(&mut i),
+        6 => visits(&mut i),
         1 => {
             if let Some((_, there)) = exchange(&mut i, true) {
                 assert!(there.keys.is_some());
@@ -223,7 +295,7 @@ pub fn run(data: &[u8]) {
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut all = seeds_of(60, 120);
     for (n, s) in all.iter_mut().enumerate() {
-        s[0] = (n % 6) as u8;
+        s[0] = (n % 7) as u8;
     }
     all
 }

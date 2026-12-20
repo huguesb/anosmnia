@@ -37,6 +37,10 @@ macro_rules! authorities {
             }
 
             fn roots(self) -> Vec<&'static [u8]> {
+                #[cfg(feature = "lab")]
+                if let Some(root) = LAB_ROOT {
+                    return [root].to_vec();
+                }
                 match self {
                     $(Self::$name => [
                         $(&include_bytes!(concat!("../roots/", $root, ".der"))[..]),*
@@ -48,6 +52,11 @@ macro_rules! authorities {
         }
     };
 }
+
+/// For the servers of a test, whose key everybody knows: the only root there is then, for
+/// all authorities. tools/build refuses it in a release.
+#[cfg(feature = "lab")]
+const LAB_ROOT: Option<&[u8]> = Some(include_bytes!(env!("TIME_ROOT")));
 
 // The files are certificates as Mozilla's list has them.
 authorities! {

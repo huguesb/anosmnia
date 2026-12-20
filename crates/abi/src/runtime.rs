@@ -1,5 +1,6 @@
 //! The user-mode side: start-up, panics and system call wrappers.
 
+use crate::time::{CLOCK_LEN, Clock};
 use crate::{
     COUNTERS, COUNTS, ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network,
     PRESHARED_LEN, Preshared, PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN,
@@ -202,6 +203,22 @@ pub fn set_lease(lease: Option<&Lease>) -> Result<(), Error> {
     };
     // SAFETY: the kernel only reads the bytes.
     result(unsafe { call(sys::SET_LEASE, args) }.0).map(|_| ())
+}
+
+/// Tell everyone the time of day. Only for the service with that permission.
+pub fn set_clock(clock: &Clock) -> Result<(), Error> {
+    let bytes = clock.encode();
+    let args = [bytes.as_ptr() as u32, bytes.len() as u32, 0, 0];
+    // SAFETY: the kernel only reads the bytes.
+    result(unsafe { call(sys::SET_CLOCK, args) }.0).map(|_| ())
+}
+
+/// The time of day, if somebody has set it since the start. It is good for people and
+/// logs. Nothing may depend on it, as it can be missing or wrong.
+pub fn clock() -> Option<Clock> {
+    let mut bytes = [0; CLOCK_LEN];
+    fetch(sys::CLOCK, None, &mut bytes).ok()?;
+    Some(Clock::decode(&bytes))
 }
 
 /// State of the network.

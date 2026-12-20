@@ -25,6 +25,7 @@ struct One {
     /// Failures in a row that the server had a part in, and others.
     failures: u32,
     local: u32,
+    visited: bool,
     problem: Option<Problem>,
     sample: Option<Sample>,
 }
@@ -34,11 +35,15 @@ struct One {
 pub struct Servers {
     all: Vec<One>,
     time: Option<Sample>,
+    answers: u32,
+    failures: u32,
 }
 
 /// What is known about a server.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Status {
+    /// Whether there was a visit yet.
+    pub visited: bool,
     pub problem: Option<Problem>,
     /// How far it is ahead of what most say, if both are known.
     pub ahead_us: Option<i64>,
@@ -71,6 +76,8 @@ impl Servers {
         Self {
             all: (0..count).map(one).collect(),
             time: None,
+            answers: 0,
+            failures: 0,
         }
     }
 
@@ -97,6 +104,12 @@ impl Servers {
             return;
         };
         one.problem = result.err();
+        one.visited = true;
+        let count = match result {
+            Ok(_) => &mut self.answers,
+            Err(_) => &mut self.failures,
+        };
+        *count = count.wrapping_add(1);
         let pause = match result {
             Ok(sample) => {
                 (one.failures, one.local) = (0, 0);
@@ -134,6 +147,16 @@ impl Servers {
         self.time
     }
 
+    /// How many visits have brought a sample.
+    pub fn answers(&self) -> u32 {
+        self.answers
+    }
+
+    /// How many have not.
+    pub fn failures(&self) -> u32 {
+        self.failures
+    }
+
     /// How many servers say the same now. If this is close to [`Self::needed`], the next
     /// failure costs us the time.
     pub fn agreeing(&self, now_us: u64) -> usize {
@@ -153,6 +176,7 @@ impl Servers {
             .zip(sample)
             .is_some_and(|(a, s)| !a.allows(&s, now_us));
         Some(Status {
+            visited: one.visited,
             problem: one.problem.or(other.then_some(Problem::Disagrees)),
             ahead_us: self
                 .time

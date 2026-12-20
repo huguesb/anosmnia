@@ -9,6 +9,7 @@
 //! 3. The certificates of the server must be valid at the time that it claims, as we have
 //!    no other time yet. See [`Session::answer`].
 //! 4. [`Servers`] says when to ask whom, and believes only what most of them say.
+//! 5. [`Client`] does all of this, one server at a time.
 //!
 //! Nothing here does input or output. Everything needs an allocator. The algorithms for
 //! certificates are only here: the admin interface (crate `tls`) does not accept them.
@@ -30,6 +31,7 @@ extern crate alloc;
 
 mod agree;
 mod authority;
+mod client;
 mod exchange;
 mod packet;
 mod problem;
@@ -48,6 +50,7 @@ mod siv;
 
 pub use agree::{Agreement, Sample, agree};
 pub use authority::Authority;
+pub use client::{Client, Io, TIME_PORT};
 pub use exchange::Exchange;
 pub use problem::Problem;
 pub use provider::provider;

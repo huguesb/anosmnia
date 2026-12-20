@@ -36,12 +36,33 @@ pub enum Problem {
     Disagrees,
 }
 
+impl Problem {
+    /// All, in the order of their numbers.
+    pub const ALL: [Self; 15] = [
+        Self::NoName,
+        Self::NoConnection,
+        Self::NoHandshake,
+        Self::BadCertificate,
+        Self::OtherName,
+        Self::OtherAuthority,
+        Self::Expired,
+        Self::NotValidYet,
+        Self::BadExchange,
+        Self::Refused,
+        Self::OldCookie,
+        Self::NoAnswer,
+        Self::Late,
+        Self::NotSynchronized,
+        Self::Disagrees,
+    ];
+}
+
 impl fmt::Display for Problem {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::NoName => "its name was not found",
             Self::NoConnection => "no connection",
-            Self::NoHandshake => "the TLS handshake failed",
+            Self::NoHandshake => "the TLS handshake did not succeed",
             Self::BadCertificate => "its certificate proves nothing",
             Self::OtherName => "its certificate is for another name",
             Self::OtherAuthority => "its certificate is from another authority",

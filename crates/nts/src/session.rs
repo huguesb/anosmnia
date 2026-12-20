@@ -56,6 +56,11 @@ impl Session {
         }
     }
 
+    /// Whether there is a cookie left.
+    pub fn can_ask(&self) -> bool {
+        !self.cookies.is_empty()
+    }
+
     /// Makes a packet that asks for the time. `None` if there are no cookies left, and
     /// another exchange is needed. No cookie is used twice, as it would tell others that
     /// both questions are from us.

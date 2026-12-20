@@ -740,6 +740,7 @@ dependencies = [
  "rustls",
  "rustls-webpki",
  "sha2",
+ "tcp",
  "tls",
  "x25519-dalek",
  "zeroize",
