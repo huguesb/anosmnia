@@ -26,8 +26,8 @@ const PATIENCE: u64 = 10_000;
 struct Line {
     out: Vec<Vec<u8>>,
     random: u32,
-    /// The last port that a connection began from, for the router's side.
-    port: Option<u16>,
+    /// The port and number that the last connection began with, for the router's side.
+    began: Option<(u16, u32)>,
     /// The next number and the one acknowledged, as last sent by the router.
     seen: (u32, u32),
     is_router: bool,
@@ -44,7 +44,7 @@ impl Io for Line {
             let refuses = t.flags() & flags::RST != 0;
             assert!(refuses || PORTS.contains(&t.src_port()), "another port");
             if t.flags() & flags::SYN != 0 {
-                self.port = Some(t.src_port());
+                self.began = Some((t.src_port(), t.seq()));
             }
             let more = t.payload().len() as u32 + u32::from(t.flags() & 3 != 0);
             self.seen = (t.seq().wrapping_add(more), t.ack());
@@ -95,8 +95,8 @@ struct Bench<'a> {
     made: Vec<(usize, u64)>,
     events: usize,
     last: Option<Event>,
-    /// Which sample a port stands for.
-    ports: HashMap<u16, usize>,
+    /// Which sample a port and first number stand for.
+    began: Vec<(u16, u32, usize)>,
     /// Whose connections the server has. It can still have one when, a hundred samples
     /// later, another uses its port.
     owners: Vec<(Id, usize)>,
@@ -123,8 +123,14 @@ impl Bench<'_> {
             self.owners.retain(|(id, _)| open.contains(id));
             for id in open {
                 if !self.owners.iter().any(|(known, _)| *known == id) {
+                    // It can have waited for this packet since the port was used before.
                     let port = self.other.remote(id).unwrap().port();
-                    self.owners.push((id, self.ports[&port]));
+                    let seq = Tcp::parse(Ipv4::parse(&p).unwrap().payload())
+                        .unwrap()
+                        .seq();
+                    let same = self.began.iter().filter(|b| b.0 == port);
+                    let owner = same.min_by_key(|b| seq.wrapping_sub(b.1)).unwrap();
+                    self.owners.push((id, owner.2));
                 }
             }
         } else {
@@ -144,13 +150,13 @@ impl Bench<'_> {
                 to.for_each(|(o, b)| *o = b);
                 len
             };
-            self.io[0].port = None;
+            self.io[0].began = None;
             let event = self.push.poll(self.now, make, &mut self.io[0]);
             assert!(self.made.len() <= before + 1);
             if self.made.len() > before
-                && let Some(port) = self.io[0].port
+                && let Some((port, seq)) = self.io[0].began
             {
-                self.ports.insert(port, before);
+                self.began.push((port, seq, before));
             }
             if let Some(event) = event {
                 self.events += 1;
@@ -229,7 +235,7 @@ impl Bench<'_> {
             flags::RST | flags::ACK,
             flags::SYN,
         ]);
-        let port = self.ports.keys().max().copied().unwrap_or(15_000);
+        let port = self.began.iter().map(|b| b.0).max().unwrap_or(15_000);
         let mut t = vec![0; 20];
         t[..2].copy_from_slice(&PORT.to_be_bytes());
         t[2..4].copy_from_slice(&port.wrapping_sub(u16::from(i.u8() / 100)).to_be_bytes());
@@ -289,7 +295,7 @@ pub fn run(data: &[u8]) {
     let line = |is_router, random| Line {
         out: vec![],
         random,
-        port: None,
+        began: None,
         seen: (0, 0),
         is_router,
     };
@@ -314,7 +320,7 @@ pub fn run(data: &[u8]) {
         made: vec![],
         events: 0,
         last: None,
-        ports: HashMap::new(),
+        began: vec![],
         owners: vec![],
         answers: HashMap::new(),
         forged: false,
