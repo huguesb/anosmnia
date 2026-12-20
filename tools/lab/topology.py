@@ -43,7 +43,7 @@ HUB = {
 # Of the routers in QEMU, when they share a wire.
 QEMU_PORTS = {"wan-a": "02:00:00:00:0a:01", "lan-a": "02:00:00:00:0a:02", "wan-b": "02:00:00:00:0b:01", "lan-b": "02:00:00:00:0b:02"}
 CAPTURE_MB = 16
-PRIVATE_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")]
+PRIVATE_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15")]
 PRIVATE_SUFFIXES = ("home.arpa", "vpn.example", "10.in-addr.arpa", "168.192.in-addr.arpa")
 
 

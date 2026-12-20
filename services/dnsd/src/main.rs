@@ -64,6 +64,9 @@ fn main(mut env: Env) -> ! {
 
     let hosts = hosts(c);
     let hub_only: Vec<&str, 8> = c.dns.hub_only.iter().map(|s| &**s).collect();
+    let lists = c.blocklists.as_ref();
+    let allowed: Vec<&str, 16> =
+        lists.map_or_else(Vec::new, |l| l.allow_names.iter().map(|s| &**s).collect());
     let private: Vec<&str, 16> = c.private.names.iter().map(|s| &**s).collect();
     let tunnel = c.tunnel.as_ref();
     let config = dns::Config {
@@ -76,6 +79,7 @@ fn main(mut env: Env) -> ! {
         hub_name: tunnel.map_or("", |t| &t.hub.host),
         hub_only: &hub_only,
         private_names: &private,
+        allowed: &allowed,
     };
     let mut server = Server::new(&config, env.heap, abi::now_ms());
     let site = config.peer.as_ref().map(|p| p.server);

@@ -126,6 +126,10 @@
 //! | [`sys::COUNT`] | [`COUNTS`] numbers of 32 bits, length | 0 |
 //! | [`sys::SET_CLOCK`] | encoded [`time::Clock`], length | 0 or `Refused`; needs permission |
 //! | [`sys::CLOCK`] | buffer of [`time::CLOCK_LEN`] bytes, length | 0, or `Unavailable` if nobody has set it |
+//! | [`sys::LISTED`] | [`Listed`], name or address, length | categories that it has in the blocklists, and, 8 bits further, those that are blocked now; needs permission |
+//! | [`sys::LISTS`] | buffer of [`LISTS_LEN`] bytes, length | 0; needs permission |
+//! | [`sys::CHANGE_LISTS`] | [`ListsStep`], data, length | [`ListsArrival`]; needs permission |
+//! | [`sys::SWITCH_LISTS`] | number of a category or 255 for all, seconds for which it is not blocked | 0, or `Refused` if there is no such category; needs permission |
 //!
 //! # Randomness
 //!
@@ -218,6 +222,10 @@ pub mod sys {
     pub const COUNT: u32 = 33;
     pub const SET_CLOCK: u32 = 34;
     pub const CLOCK: u32 = 35;
+    pub const LISTED: u32 = 36;
+    pub const LISTS: u32 = 37;
+    pub const CHANGE_LISTS: u32 = 38;
+    pub const SWITCH_LISTS: u32 = 39;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -264,10 +272,15 @@ pub mod admin {
     pub const SAVED: usize = 80;
 }
 
+mod lists;
 mod network;
 mod preshared;
 mod system;
 pub mod time;
+pub use lists::{
+    LIST_CATEGORIES, LIST_CATEGORY_NAME, LISTS_LEN, ListCategory, Listed, Lists, ListsArrival,
+    ListsKept, ListsStep,
+};
 pub use network::{
     Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
     ServiceStatus,
@@ -278,7 +291,7 @@ pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, U
 /// The names of what the kernel counts: how much of the packet path's two tables is in
 /// use now, then the packets it has dropped, in the order of `fw::Reason`. The others
 /// follow, each for itself. Except for the first two, they only grow.
-pub const COUNTERS: [&str; 38] = [
+pub const COUNTERS: [&str; 40] = [
     "flows",
     "free buffers",
     "dropped: malformed",
@@ -293,6 +306,8 @@ pub const COUNTERS: [&str; 38] = [
     "dropped: fragment",
     "dropped: expired",
     "dropped: too big",
+    "dropped: listed",
+    "dropped: dead end",
     // Microseconds. With one core, the second one does nothing at all.
     "core 0: idle",
     "core 0: cipher",

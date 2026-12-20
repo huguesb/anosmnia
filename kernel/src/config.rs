@@ -127,6 +127,11 @@ impl Store {
         (!self.running().is_empty()).then_some(self.settings)
     }
 
+    /// The categories of the blocklists that the running config wants blocked.
+    pub fn blocked_categories(&self) -> &[config::Name] {
+        self.settings().map_or(&[], |s| &s.categories)
+    }
+
     /// The document that is running. Empty if there is none.
     pub fn running(&self) -> &[u8] {
         &self.documents[self.running][..self.lengths[self.running]]

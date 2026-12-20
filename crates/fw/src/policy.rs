@@ -13,8 +13,10 @@ pub const MAX_ZONES: usize = 16;
 pub const MAX_SETS: usize = 32;
 pub const MAX_ADDRS_PER_SET: usize = 32;
 pub const MAX_PORTS_PER_SET: usize = 16;
-pub const MAX_NAT_RULES: usize = 32;
+/// Those of the config, and two for DNS.
+pub const MAX_NAT_RULES: usize = 34;
 pub const MAX_EXCEPTIONS: usize = 8;
+pub const MAX_LISTED_EXCEPTIONS: usize = 32;
 
 /// A group of interfaces with the same trust, or the router itself. Numbers up
 /// to 15 are free for more zones, such as a guest network.
@@ -179,6 +181,8 @@ pub enum Destination {
     /// The current address of an interface.
     Interface(Iface),
     Addrs(Addrs),
+    /// Anywhere that the routes lead to through this interface.
+    Behind(Iface),
 }
 
 /// Redirects connections to another address, which may be one of the router's
@@ -233,6 +237,8 @@ pub struct Policy {
     pub public: Zones,
     /// Private networks that may be used in those zones all the same.
     pub public_except: Vec<Prefix, MAX_EXCEPTIONS>,
+    /// Hosts on the WAN that may be used although a blocklist has them.
+    pub listed_except: Vec<Prefix, MAX_LISTED_EXCEPTIONS>,
     /// Local ports that masquerading must leave alone, such as that of
     /// WireGuard.
     pub reserved_ports: Vec<u16, 8>,
@@ -266,6 +272,7 @@ impl Policy {
             direct: None,
             public: Zones::of(&[]),
             public_except: Vec::new(),
+            listed_except: Vec::new(),
             reserved_ports: Vec::new(),
             source_limit: 4096,
             zone_limits: [16384; MAX_ZONES],
@@ -295,6 +302,7 @@ impl Policy {
             let dst = match f.dst {
                 Destination::Interface(i) => iface(i),
                 Destination::Addrs(a) => addrs(a),
+                Destination::Behind(i) => iface(i),
             };
             let transport = matches!(f.proto, Protocol::Tcp | Protocol::Udp | Protocol::TcpOrUdp);
             let mapped = f
@@ -327,6 +335,7 @@ impl Policy {
         copy(&mut self.port_forwards, &from.port_forwards);
         copy(&mut self.reserved_ports, &from.reserved_ports);
         copy(&mut self.public_except, &from.public_except);
+        copy(&mut self.listed_except, &from.listed_except);
         self.direct = from.direct;
         self.public = from.public;
         self.source_limit = from.source_limit;

@@ -640,6 +640,7 @@ impl Kernel {
                     p.state = State::Starting(0);
                 }
             }
+            self.keeper.lists().touch();
             event = now;
         }
         for p in &mut self.processes {
@@ -651,6 +652,12 @@ impl Kernel {
         }
         self.store.settle(&mut self.keeper);
         event = event.min(self.keeper.poll(now));
+        if self.keeper.lists().is_stale() {
+            let wanted = self.store.blocked_categories();
+            if self.keeper.lists().refresh(wanted, now) {
+                self.net.lists_changed();
+            }
+        }
 
         if now >= self.next_check {
             self.next_check = now + 1_000_000;
@@ -696,6 +703,7 @@ impl Kernel {
     fn check(&mut self, now: u64) {
         let fails = |p: &Process| matches!(p.state, State::Failed(_) | State::Unusable);
         self.keeper.check(now, !self.processes.iter().any(fails));
+        self.keeper.lists().touch(); // the time of a category may be over
         if self.keeper.look_after_blocks(now) {
             self.net.set_blocked(self.keeper.blocks());
         }
@@ -1058,6 +1066,25 @@ fn system_call(
             })
         }
         sys::BLOCKS_STORED if p.service.admin => done(keeper.blocks_stored()),
+        sys::LISTED if p.service.names || p.service.admin => {
+            let value = space.readable(a1, a2).ok_or(BAD_POINTER)?;
+            let (all, blocked) = keeper.lists().look_up(a0, value)?;
+            Ok(Outcome::Return(u32::from_le_bytes([all, blocked, 0, 0])))
+        }
+        sys::LISTS if p.service.admin || p.service.watch => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; abi::LISTS_LEN] = out.try_into().map_err(|_| "length")?;
+            *out = keeper
+                .lists_status(store.blocked_categories(), now)
+                .encode();
+            Ok(Outcome::Return(0))
+        }
+        sys::CHANGE_LISTS if p.service.admin => {
+            let data = space.readable(a1, a2).ok_or(BAD_POINTER)?;
+            let answer = keeper.change_lists(a0, data);
+            Ok(Outcome::Return((answer as u8).into()))
+        }
+        sys::SWITCH_LISTS if p.service.admin => done(keeper.lists().switch(a0, a1, now)),
         sys::READ_LOG if p.service.admin => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))

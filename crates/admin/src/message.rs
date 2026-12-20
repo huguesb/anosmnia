@@ -9,6 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use config::{Hash, Key, Label, Mac, Name, Net, Role};
 
 use crate::lan::BlockRefusal;
+use crate::lists::{Lists, ListsRefusal};
 
 /// A change of the preshared keys. It takes effect when a config names the key, or at
 /// once if the running one already does and the key was missing.
@@ -147,6 +148,8 @@ pub enum Refusal {
     Preshared(PresharedRefusal),
     /// About a host on the LAN.
     Block(BlockRefusal),
+    /// About the blocklists.
+    Lists(ListsRefusal),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -207,6 +210,7 @@ impl Refusal {
             Self::Preshared(PresharedRefusal::Damaged) => 500,
             Self::Preshared(_) => 409,
             Self::Block(refusal) => refusal.code(),
+            Self::Lists(refusal) => refusal.code(),
             Self::NoLength => 411,
             Self::Unhealthy(_) => 412,
             Self::WrongLength => 413,
@@ -240,7 +244,7 @@ impl fmt::Display for Refusal {
             Self::NoLength => "Content-Length is missing",
             Self::NoHash => "say which config: ?hash=, as in the answer to PUT /config",
             Self::NoMemory => "other answers are still being sent",
-            Self::Denied => "this key may only read",
+            Self::Denied => "this key does not have the role for that",
             Self::Busy => "the router is busy with another change",
             Self::SystemOnTrial => "the running system is on trial: confirm it first",
             Self::Outdated { generation } => {
@@ -283,6 +287,7 @@ impl fmt::Display for Refusal {
             }
             Self::Preshared(refusal) => refusal.text(),
             Self::Block(refusal) => return refusal.fmt(f),
+            Self::Lists(refusal) => refusal.text(),
         })
     }
 }
@@ -356,6 +361,8 @@ pub struct Status {
     /// Routers did not always have this.
     #[serde(default)]
     pub time: Time,
+    #[serde(default)]
+    pub lists: Lists,
     pub services: Vec<Service, 16>,
     pub counters: Vec<Counter, 48>,
 }

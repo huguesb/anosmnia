@@ -5,6 +5,7 @@
 
 mod fetch;
 mod read;
+pub mod router;
 mod suffixes;
 
 use std::collections::HashMap;
@@ -17,7 +18,8 @@ use ::lists::{CATEGORIES, Category, Check, Header, Lists, MAX_NAMES, MAX_RANGES,
 use clap::Subcommand;
 use serde::Deserialize;
 
-use crate::{Result, files, show};
+use crate::client::Client;
+use crate::{Result, files, hosts, show};
 use fetch::Sources;
 use read::{Entries, Kind};
 use suffixes::Suffixes;
@@ -40,10 +42,49 @@ pub enum ListsCommand {
         sources: PathBuf,
         name_or_address: String,
     },
+    /// Bring a file to the router, which uses it at once.
+    Push {
+        file: PathBuf,
+        /// Also if it has less than half or more than twice as much as before, or a good
+        /// part of all addresses.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Say what the router blocks, and how old its lists are.
+    Status {
+        /// For programs.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Ask the router whether it blocks a name or an address.
+    Ask { name_or_address: String },
+    /// Do not block for a while: one category, or none at all. A restart ends it too.
+    Off {
+        category: Option<String>,
+        /// For how long: 30m, 2h, up to 7d.
+        #[arg(long = "for", value_parser = hosts::seconds, default_value = "1h")]
+        time: u32,
+    },
+    /// Block again.
+    On { category: Option<String> },
 }
 
-pub fn run(command: &ListsCommand) -> Result<()> {
+pub fn run(command: &ListsCommand, connect: impl Fn() -> Result<Client>) -> Result<()> {
     match command {
+        ListsCommand::Push { file, force } => push(connect, file, *force),
+        ListsCommand::Status { json } => {
+            let lists = router::get(&mut connect()?)?;
+            match json {
+                true => println!("{}", serde_json::to_string(&lists)?),
+                false => print!("{}", router::describe(&lists)),
+            }
+            Ok(())
+        }
+        ListsCommand::Ask { name_or_address } => router::ask(&mut connect()?, name_or_address),
+        ListsCommand::Off { category, time } => {
+            router::switch(&mut connect()?, category.as_deref(), Some(*time))
+        }
+        ListsCommand::On { category } => router::switch(&mut connect()?, category.as_deref(), None),
         ListsCommand::Make {
             sources,
             file,
@@ -266,12 +307,26 @@ fn make(path: &Path, out: &Path, accept_changes: bool) -> Result<()> {
     Ok(())
 }
 
+/// Does not trouble the router with a bad file.
+fn push(connect: impl Fn() -> Result<Client>, file: &Path, force: bool) -> Result<()> {
+    let bytes = read_file(file)?;
+    println!("{}", describe(&check_bytes(file, &bytes)?));
+    router::push(&mut connect()?, &bytes, force)
+}
+
+fn read_file(path: &Path) -> Result<Vec<u8>> {
+    let most = ::lists::HEADER + 4 * ::lists::MAX_WORDS;
+    files::read(path, "blocklists", most)
+}
+
 /// Reads a file and checks it as the router does.
 fn check(path: &Path) -> Result<Header> {
-    let most = ::lists::HEADER + 4 * ::lists::MAX_WORDS;
-    let bytes = files::read(path, "blocklists", most)?;
+    check_bytes(path, &read_file(path)?)
+}
+
+fn check_bytes(path: &Path, bytes: &[u8]) -> Result<Header> {
     let at = |text: &str| format!("{}: {text}", path.display());
-    let (header, words) = build::read(&bytes).ok_or_else(|| at("not a file with blocklists"))?;
+    let (header, words) = build::read(bytes).ok_or_else(|| at("not a file with blocklists"))?;
     let lists = Lists::new(&header, &words).ok_or_else(|| at("too short"))?;
     let mut check = Check::new(&lists);
     loop {

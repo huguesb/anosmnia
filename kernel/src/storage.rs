@@ -1,11 +1,14 @@
 //! What the kernel keeps on the disk, and the state of its own image. The crate
 //! `storage` does the work; without a disk the router runs all the same.
 
+use crate::lists::{self, Blocklists};
 use crate::platform::{self, Disk};
 use crate::random;
 use crate::restart::{self, Previous, Text};
 use crate::sync::{Lock, Once};
-use abi::{Error, PresharedAnswer, PresharedChange, UpdateAnswer, UpdateStep};
+use abi::{
+    Error, ListsArrival, ListsStep, PresharedAnswer, PresharedChange, UpdateAnswer, UpdateStep,
+};
 use core::fmt::Write;
 use hosts::Blocks;
 use image::{Reject, Slot, Started, Trust};
@@ -54,6 +57,7 @@ pub struct Keeper {
     /// has been counted.
     blocks: Blocks,
     counted_until: u64,
+    lists: Blocklists,
     /// Since when all services have been running.
     well_since: Option<u64>,
     healthy: bool,
@@ -156,6 +160,8 @@ impl Keeper {
         let mut keeper = Self {
             blocks,
             counted_until: platform::now_us(),
+            // SAFETY: as for this function.
+            lists: unsafe { Blocklists::new() },
             storage,
             public: None,
             previous,
@@ -221,6 +227,50 @@ impl Keeper {
         });
         self.save_blocks();
         any
+    }
+
+    pub fn lists(&mut self) -> &mut Blocklists {
+        &mut self.lists
+    }
+
+    /// A step of bringing new blocklists.
+    pub fn change_lists(&mut self, step: u32, data: &[u8]) -> ListsArrival {
+        const BEGIN: u32 = ListsStep::Begin as u32;
+        const BEGIN_FORCED: u32 = ListsStep::BeginForced as u32;
+        const DATA: u32 = ListsStep::Data as u32;
+        let Some(storage) = &mut self.storage else {
+            return ListsArrival::Unavailable;
+        };
+        let places = self.lists.places();
+        let result = match step {
+            BEGIN | BEGIN_FORCED => match data.as_array() {
+                Some(header) => storage.begin_lists(places, header, step == BEGIN_FORCED),
+                None => return ListsArrival::NotLists,
+            },
+            DATA => storage.add_to_lists(places, data),
+            _ => {
+                storage.end_lists();
+                Ok(())
+            }
+        };
+        match result {
+            Ok(()) => lists::arrival(storage.lists().0),
+            Err(why) => lists::refused(why),
+        }
+    }
+
+    pub fn lists_status(&self, wanted: &[config::Name], now: u64) -> abi::Lists {
+        let lists = self.lists.status(wanted, now);
+        let Some(storage) = &self.storage else {
+            return lists;
+        };
+        let (arrival, kept) = storage.lists();
+        abi::Lists {
+            loading: storage.is_loading_lists(),
+            arrival: lists::arrival(arrival),
+            kept: lists::kept(kept),
+            ..lists
+        }
     }
 
     fn keyring(&self) -> Option<&[u8]> {
@@ -501,7 +551,11 @@ impl Keeper {
 
     /// Let the disk work. Returns when to come back.
     pub fn poll(&mut self, now: u64) -> u64 {
-        let next = self.storage.as_mut().and_then(|s| s.poll(now));
+        let storage = self.storage.as_mut();
+        let next = storage.and_then(|s| {
+            let lists = s.work_on_lists(self.lists.places(), now);
+            s.poll(now).into_iter().chain(lists).min()
+        });
         #[cfg(feature = "dev")]
         self.watch_test(now);
         next.unwrap_or(u64::MAX)

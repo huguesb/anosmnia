@@ -64,6 +64,12 @@ pub struct Shared {
     /// How many configs were put to the test.
     trials: usize,
     pub preshared: Vec<(String, [u8; 32])>,
+    /// The file with the blocklists in use, and one that arrives.
+    lists: Option<Vec<u8>>,
+    new_lists: Vec<u8>,
+    arrival: Arrival,
+    /// Seconds for which each category is not blocked.
+    off: [u32; 4],
     blocks: hosts::Blocks,
     /// The original LAN address: with any other, the test cannot reach us.
     home: config::Net,
@@ -107,6 +113,10 @@ impl Simulator {
             stop: false,
             started: Vec::new(),
             trials: 0,
+            lists: None,
+            new_lists: Vec::new(),
+            arrival: Arrival::None,
+            off: [0; 4],
             blocks: hosts::Blocks::default(),
             preshared: ["hub-1", "site-1"].map(|n| (n.into(), [1; 32])).into(),
             home: Document::parse(document).unwrap().config.lan.address,
@@ -273,6 +283,7 @@ impl Router for Kernel {
                 unix_ms: Some(1_797_000_000_000),
                 ..admin::Time::default()
             },
+            lists: self.lists(),
             services: heapless::Vec::new(),
             counters: heapless::Vec::new(),
         }
@@ -418,6 +429,76 @@ impl Router for Kernel {
         let mut shared = self.shared();
         let state = shared.state().unwrap().confirm(slot);
         shared.save(&state).then_some(()).ok_or(Refusal::Storage)
+    }
+    fn lists(&mut self) -> Lists {
+        let shared = self.shared();
+        let Some((header, _)) = shared.lists.as_deref().and_then(lists::build::read) else {
+            return Lists {
+                arrival: shared.arrival,
+                ..Lists::default()
+            };
+        };
+        let categories = header.categories.iter().zip(shared.off);
+        let categories = categories.filter(|(c, _)| !c.name().is_empty());
+        Lists {
+            arrival: shared.arrival,
+            kept: Kept::Yes,
+            made: Some(header.made),
+            names: header.names,
+            ranges: header.ranges,
+            categories: categories
+                .map(|(c, off)| Category {
+                    name: c.name().try_into().unwrap(),
+                    names: c.names,
+                    addresses: c.addresses,
+                    wanted: true,
+                    off_seconds: off,
+                })
+                .collect(),
+            ..Lists::default()
+        }
+    }
+    fn listed(&mut self, subject: &Subject) -> (u8, u8) {
+        let shared = self.shared();
+        let Some((header, words)) = shared.lists.as_deref().and_then(lists::build::read) else {
+            return (0, 0);
+        };
+        let lists = lists::Lists::new(&header, &words).unwrap();
+        let all = match subject {
+            Subject::Name(_) => lists.name(&subject.encode(), 15),
+            Subject::Address(a) => lists.address((*a).into()),
+        };
+        let on = (0..4).filter(|n| shared.off[*n] == 0);
+        (all, all & on.fold(0, |set, n| set | 1 << n))
+    }
+    fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal> {
+        for (n, off) in (0..).zip(&mut self.shared().off) {
+            if category.is_none_or(|wanted| wanted == n) {
+                *off = seconds;
+            }
+        }
+        Ok(())
+    }
+    fn lists_begin(&mut self, header: &Block, _: bool) -> Result<(), Refusal> {
+        self.shared().new_lists = header.to_vec();
+        Ok(())
+    }
+    fn lists_data(&mut self, data: &[u8]) -> Result<(), Refusal> {
+        self.shared().new_lists.extend(data);
+        Ok(())
+    }
+    /// Those from the first second of 1970 count as unusual.
+    fn lists_finish(&mut self) -> Result<(), Refusal> {
+        let mut shared = self.shared();
+        let new = std::mem::take(&mut shared.new_lists);
+        let (header, _) = lists::build::read(&new).ok_or(Refusal::Lists(ListsRefusal::Damaged))?;
+        if header.made == 1 {
+            shared.arrival = Arrival::Refused(ListsRefusal::Unusual);
+            return Ok(());
+        }
+        shared.lists = Some(new);
+        shared.arrival = Arrival::Used;
+        Ok(())
     }
 }
 

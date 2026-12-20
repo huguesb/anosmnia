@@ -37,10 +37,24 @@ mod search;
 #[cfg(test)]
 mod tests;
 
+use core::net::Ipv4Addr;
+
 pub use check::{Check, Wrong};
 pub use hash::Salt;
 pub use header::{Category, HEADER, Header};
 pub use search::Lists;
+
+/// The answer to a question for a blocked name. Nothing is there, so whoever connects to
+/// it is refused at once.
+pub const DEAD_END: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
+/// Its network, which is for measurements in laboratories: the first address and the
+/// length of the prefix. No packet to or from it leaves the router.
+pub const DEAD_ENDS: (Ipv4Addr, u8) = (Ipv4Addr::new(198, 18, 0, 0), 15);
+
+/// Whether an address is in [`DEAD_ENDS`].
+pub fn is_dead_end(address: Ipv4Addr) -> bool {
+    matches!(address.octets(), [198, 18 | 19, ..])
+}
 
 /// Categories in a file. Each has one bit in a set.
 pub const CATEGORIES: usize = 4;

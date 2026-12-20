@@ -19,6 +19,7 @@ use wg::Cidr;
 const NETWORKS: usize = 9;
 const DHCP_SERVER: u16 = 67;
 const DHCP_CLIENT: u16 = 68;
+const DNS: u16 = 53;
 /// What a packet takes on Ethernet beyond its own length: header, checksum,
 /// preamble and gap.
 const ETHERNET_OVERHEAD: u16 = 38;
@@ -63,6 +64,8 @@ pub struct Settings {
     pub fixed_hosts: Vec<[u8; 6], { hosts::FIXED }>,
     /// The only place that the telemetry service may talk to.
     pub telemetry: Option<SocketAddrV4>,
+    /// The categories of the blocklists that are blocked.
+    pub categories: Vec<config::Name, { lists::CATEGORIES }>,
 }
 
 impl Settings {
@@ -75,6 +78,7 @@ impl Settings {
         shape: None,
         fixed_hosts: Vec::new(),
         telemetry: None,
+        categories: Vec::new(),
     };
 
     /// Whether the WAN may have this address. Networks that are ours already
@@ -84,7 +88,7 @@ impl Settings {
         let tunnel = self.tunnel.iter().flat_map(|t| t.hub.iter().chain(&t.site));
         let mut own = tunnel
             .map(|c| (c.address, c.prefix))
-            .chain([self.lan])
+            .chain([self.lan, lists::DEAD_ENDS])
             .filter_map(|(a, len)| Prefix::new(a, len));
         let overlap = |a: Prefix, b: Prefix| a.contains(b.network()) || b.contains(a.network());
         lease.is_valid() && wan.is_some_and(|w| !own.any(|o| overlap(o, w)))
@@ -106,6 +110,17 @@ impl Settings {
             let network = prefix(n.address(), n.prefix()).ok_or(Error::TooLarge)?;
             let all = &mut self.policy.public_except;
             all.push(network).map_err(|_| Error::TooLarge)?;
+        }
+        if let Some(b) = &config.blocklists {
+            for n in &b.allow_addresses {
+                let network = prefix(n.address(), n.prefix()).ok_or(Error::TooLarge)?;
+                let all = &mut self.policy.listed_except;
+                all.push(network).map_err(|_| Error::TooLarge)?;
+            }
+            for c in &b.categories {
+                let all = &mut self.categories;
+                all.push(c.clone()).map_err(|_| Error::TooLarge)?;
+            }
         }
         self.sets(config)?;
         self.implied(config)?;
@@ -247,7 +262,28 @@ impl Settings {
         }
     }
 
+    /// Plain DNS to a server on the WAN comes to the router instead.
+    fn redirect_dns(&mut self) -> Result<(), Error> {
+        for proto in [Protocol::Udp, Protocol::Tcp] {
+            let forward = PortForward {
+                from: Zones::of(&[Zone::LAN]),
+                src: Addrs::Any,
+                dst: Destination::Behind(WAN),
+                proto,
+                ports: (DNS, DNS),
+                to: self.lan.0,
+                to_port: None,
+            };
+            let all = &mut self.policy.port_forwards;
+            all.push(forward).map_err(|_| Error::TooLarge)?;
+        }
+        Ok(())
+    }
+
     fn forwards(&mut self, config: &Config) -> Result<(), Error> {
+        if config.blocklists.as_ref().is_some_and(|b| b.redirect_dns) {
+            self.redirect_dns()?;
+        }
         if config.nat.forward.is_empty() {
             return Ok(());
         }

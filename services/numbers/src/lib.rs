@@ -98,6 +98,7 @@ pub fn write(document: &Document, out: &mut [u8]) -> usize {
             needed: time.needed(),
             servers: &servers,
         },
+        lists: abi::lists(),
     };
     telemetry::write(&numbers, out)
 }

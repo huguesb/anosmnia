@@ -114,6 +114,7 @@ pub fn status(s: &Status) -> String {
         }
         .into(),
     );
+    line("lists", crate::lists::router::summary(&s.lists));
     line("time", time_of_day(&s.time));
     for server in &s.time.servers {
         let state = match (&server.problem, server.good) {
@@ -128,10 +129,7 @@ pub fn status(s: &Status) -> String {
         );
     }
     for client in &s.clients {
-        let role = match client.role {
-            config::Role::Read => "read",
-            config::Role::Admin => "admin",
-        };
+        let role = client.role.name();
         let since = time(client.seconds);
         line(
             "client",

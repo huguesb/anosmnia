@@ -197,6 +197,9 @@ fn roles_are_enforced_and_strangers_refused() {
         "PUT /psk/hub-2",
         "DELETE /psk/hub-1",
         "POST /psk/discard-damaged",
+        "PUT /lists",
+        "POST /lists/off?seconds=60",
+        "POST /lists/on",
     ] {
         let mut reader = b.connect(READER).unwrap();
         let body: &[u8] = if what.starts_with("PUT") {
@@ -206,12 +209,165 @@ fn roles_are_enforced_and_strangers_refused() {
         };
         assert_eq!(
             b.fails(&mut reader, what, body),
-            (403, "this key may only read".into())
+            (403, "this key does not have the role for that".into())
         );
         assert!(!reader.reboot);
     }
     assert!(b.router.flash.is_empty() && b.router.restored == 0);
     assert_eq!(b.router.preshared.len(), 2);
+}
+
+/// With the key of a computer that only brings lists.
+fn with_nightly() -> Bench {
+    let mut b = Bench::new();
+    let [admin, reader] = KEYS;
+    let keys = [admin, reader, (STRANGER, "nightly", "lists")];
+    b.router.stored = document_with(1, &keys).0;
+    b.router.running = b.router.stored.clone();
+    b.crash();
+    b
+}
+
+fn begin_lists(len: usize) -> Vec<u8> {
+    let head = format!("PUT /lists HTTP/1.1\r\n{HOST}Content-Length: {len}\r\n\r\n");
+    [head.as_bytes(), &[7; 512]].concat()
+}
+
+#[test]
+fn a_key_for_lists_can_do_nothing_else() {
+    let mut b = with_nightly();
+    let mut c = b.connect(STRANGER).unwrap();
+    assert_eq!(b.ask(&mut c, "GET /lists", b"").0, 200);
+    for what in [
+        "GET /status",
+        "GET /config",
+        "GET /logs",
+        "GET /hosts",
+        "GET /metrics",
+        "GET /lists/why?of=a.example",
+        "POST /lists/off?seconds=60",
+        "POST /reboot",
+    ] {
+        let mut c = b.connect(STRANGER).unwrap();
+        assert_eq!(b.fails(&mut c, what, b"").0, 403, "{what}");
+    }
+    for what in [
+        "PUT /lists?force=1",
+        "PUT /config",
+        "PUT /image",
+        "PUT /psk/a",
+    ] {
+        let mut c = b.connect(STRANGER).unwrap();
+        assert_eq!(b.fails(&mut c, what, &[7; 600]).0, 403, "{what}");
+    }
+    assert!(b.router.pushes.is_empty() && b.router.flash.is_empty());
+
+    let lists = [&[7; 512][..], &[1; 40_000]].concat();
+    let mut c = b.connect(STRANGER).unwrap();
+    let (code, text) = b.ask(&mut c, "PUT /lists", &lists);
+    let answer: Lists = serde_json::from_str(&text).unwrap();
+    assert_eq!((code, answer.arrival), (200, Arrival::Checking));
+    let sent = b.router.pushes.iter();
+    let sent = sent.filter_map(|p| p.strip_prefix("data ")?.parse::<usize>().ok());
+    assert_eq!(sent.sum::<usize>(), 40_000);
+    b.router.pushes.retain(|p| !p.starts_with("data"));
+    assert_eq!(b.router.pushes, ["begin false", "finish"]);
+
+    let mut admin = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut admin, "PUT /lists?force=1", &lists).0, 200);
+    assert_eq!(b.fails(&mut admin, "PUT /lists", &[7; 512]).0, 413);
+    let mut admin = b.connect(ADMIN).unwrap();
+    assert_eq!(b.fails(&mut admin, "PUT /lists", &[6; 600]).0, 422);
+}
+
+/// Whoever brings lists slowly, or never finishes, does not keep the owner from his work.
+#[test]
+fn lists_make_room_for_the_administrator() {
+    let mut b = with_nightly();
+    let mut nightly = b.connect(STRANGER).unwrap();
+    assert_eq!(b.say(&mut nightly, &begin_lists(9000)), "");
+    let mut other = b.connect(ADMIN).unwrap();
+    assert_eq!(b.fails(&mut other, "PUT /lists", &[7; 600]).0, 409);
+    let mut admin = b.connect(ADMIN).unwrap();
+    let keys = [KEYS[0], KEYS[1], (STRANGER, "nightly", "lists")];
+    let next = document_with(2, &keys).0;
+    assert_eq!(b.ask(&mut admin, "PUT /config", &next).0, 200);
+    let answer = b.say(&mut nightly, &[1; 100]);
+    assert!(answer.starts_with("HTTP/1.1 409 "), "{answer}");
+    assert!(!b.server.is_open(nightly.id));
+    assert!(!b.router.pushes.contains(&"finish".into()));
+
+    // A config on trial does not keep lists out.
+    let mut nightly = b.connect(STRANGER).unwrap();
+    assert_eq!(b.ask(&mut nightly, "PUT /lists", &[7; 600]).0, 200);
+    let mut admin = b.connect(ADMIN).unwrap();
+    assert!(b.trial(&mut admin).is_some());
+}
+
+#[test]
+fn a_key_that_loses_its_role_cannot_bring_lists() {
+    let mut b = with_nightly();
+    let [admin, reader] = KEYS;
+    let next = document_with(2, &[admin, reader, (STRANGER, "nightly", "read")]).0;
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut c, "PUT /config", &next).0, 200);
+    let mut nightly = b.connect(STRANGER).unwrap();
+    assert_eq!(b.fails(&mut nightly, "PUT /lists", &[7; 600]).0, 403);
+}
+
+#[test]
+fn categories_can_be_switched_off_for_a_while() {
+    let mut b = Bench::new();
+    let mut c = b.connect(ADMIN).unwrap();
+    let off = |text: &str| {
+        let lists: Lists = serde_json::from_str(text).unwrap();
+        let all = lists.categories.iter().map(|c| c.off_seconds);
+        all.collect::<Vec<_>>()
+    };
+    let (_, text) = b.ask(&mut c, "POST /lists/off?seconds=60&category=tracking", b"");
+    assert_eq!(off(&text), [0, 60]);
+    let (_, text) = b.ask(&mut c, "POST /lists/off?seconds=600", b"");
+    assert_eq!(off(&text), [600, 600]);
+    let (_, text) = b.ask(&mut c, "POST /lists/on?category=ads", b"");
+    assert_eq!(off(&text), [0, 600]);
+    let (_, text) = b.ask(&mut c, "POST /lists/on", b"");
+    assert_eq!(off(&text), [0, 0]);
+    for (what, code) in [
+        ("POST /lists/off", 422),
+        ("POST /lists/off?seconds=0", 422),
+        ("POST /lists/off?seconds=604801", 422),
+        ("POST /lists/off?seconds=60&category=none", 404),
+        ("POST /lists/on?category=longer-than-sixteen-letters", 404),
+        ("GET /lists/why", 422),
+        ("GET /lists/why?of=a..b", 422),
+        ("PUT /lists/on", 405),
+    ] {
+        let mut c = b.connect(ADMIN).unwrap();
+        assert_eq!(b.fails(&mut c, what, b"").0, code, "{what}");
+        b.server.disconnect(c.id);
+    }
+}
+
+#[test]
+fn a_name_is_explained() {
+    let mut b = Bench::new();
+    let mut c = b.connect(READER).unwrap();
+    let (_, text) = b.ask(&mut c, "GET /lists/why?of=A.Example.", b"");
+    let why: Why = serde_json::from_str(&text).unwrap();
+    assert_eq!(why.categories, ["ads", "tracking"]);
+    assert_eq!(why.blocked, ["ads"]);
+    assert!(!why.allowed);
+
+    let name = Subject::parse("Ab.example.").unwrap();
+    assert_eq!(name.encode(), b"\x02ab\x07example\0");
+    let address = Subject::parse("192.0.2.1").unwrap();
+    assert_eq!(address.encode(), [192, 0, 2, 1]);
+    let long = ["a"; 127].join(".");
+    assert_eq!(Subject::parse(&long).unwrap().encode().len(), 255);
+    assert_eq!(Subject::parse(&(long + "a.a")), None);
+    for bad in ["", ".", "a b", "a..b", "a/b", &"a".repeat(64)] {
+        assert_eq!(Subject::parse(bad), None, "{bad:?}");
+    }
 }
 
 /// Neither an answer nor the log repeats a preshared key, wherever a client puts it.

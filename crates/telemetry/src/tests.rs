@@ -57,6 +57,14 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
         session_age_ms: None,
         ..tunnel
     };
+    let mut lists = abi::Lists {
+        kept: abi::ListsKept::Yes,
+        made: 1_797_000_000,
+        ..abi::Lists::default()
+    };
+    lists.categories[0].name[..3].copy_from_slice(b"ads");
+    lists.categories[0].names = 5;
+    lists.categories[0].wanted = true;
     f(&Numbers {
         instance: "ingress",
         labels: &[("site", "a")],
@@ -97,6 +105,7 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
             needed: 2,
             servers: &["one.example", "two.example", "three.example"],
         },
+        lists,
     })
 }
 
@@ -243,7 +252,10 @@ fn the_text_has_the_right_form_and_values() {
     // Every counter of the kernel is somewhere.
     let count = |start: &str| series.keys().filter(|k| k.starts_with(start)).count();
     assert_eq!(count("omnia_port_"), 16);
-    assert_eq!(count("omnia_dropped_packets_total"), 12);
+    assert_eq!(count("omnia_dropped_packets_total"), 14);
+    assert_eq!(count("omnia_dns_questions_total"), 3);
+    assert_eq!(count("omnia_dns_blocked_total"), 1);
+    assert_eq!(count("omnia_blocklists_names"), 1);
     assert_eq!(count("omnia_socket_link"), 4);
 }
 
@@ -251,7 +263,7 @@ fn the_text_has_the_right_form_and_values() {
 #[test]
 fn there_are_not_many_series() {
     let few = read(&text(0, 1 << 17)).len();
-    assert!(few <= 120, "{few}");
+    assert!(few <= 125, "{few}");
     assert_eq!(read(&text(64, 1 << 17)).len(), few + 64 * 4);
 }
 

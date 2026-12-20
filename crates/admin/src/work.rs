@@ -14,6 +14,7 @@ use zeroize::Zeroize;
 use crate::access::Access;
 use crate::http::{Answer, Request};
 use crate::lan;
+use crate::lists::{self, Lists, Subject};
 use crate::message::{
     Applied, Connected, HashText, Health, Lease, Preshared, PresharedChange, PresharedRefusal,
     Refusal, Status,
@@ -82,6 +83,17 @@ pub trait Router {
     fn flash_data(&mut self, data: &[u8]) -> Result<(), Refusal>;
     fn flash_finish(&mut self) -> Result<(), Refusal>;
     fn flash_confirm(&mut self) -> Result<(), Refusal>;
+
+    fn lists(&mut self) -> Lists;
+    /// The categories of a name or an address, and those of them that are blocked now. The
+    /// first category has the lowest bit.
+    fn listed(&mut self, subject: &Subject) -> (u8, u8);
+    /// Does not block one category, or none, for so many seconds.
+    fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal>;
+    /// New lists follow in parts. They are used some time after the last one.
+    fn lists_begin(&mut self, header: &Block, force: bool) -> Result<(), Refusal>;
+    fn lists_data(&mut self, data: &[u8]) -> Result<(), Refusal>;
+    fn lists_finish(&mut self) -> Result<(), Refusal>;
 }
 
 /// Who asks, and when.
@@ -131,6 +143,12 @@ enum Upload {
         name: Name,
         len: usize,
         received: usize,
+    },
+    Lists {
+        force: bool,
+        /// As for an image.
+        filled: usize,
+        left: usize,
     },
 }
 
@@ -272,7 +290,18 @@ impl Work {
             Request::DiscardPreshared => {
                 router.change_preshared(PresharedChange::DiscardDamaged)?
             }
-            Request::Apply { .. } | Request::Install { .. } | Request::AddPreshared(_) => {
+            Request::Lists => return Ok(Answer::json(200, &router.lists())),
+            Request::WhyListed(subject) => {
+                return Ok(Answer::json(200, &lists::why(subject, router)));
+            }
+            Request::SwitchLists { category, seconds } => {
+                let lists = lists::switch(category.as_ref(), *seconds, router)?;
+                return Ok(Answer::json(200, &lists));
+            }
+            Request::Apply { .. }
+            | Request::Install { .. }
+            | Request::AddPreshared(_)
+            | Request::PushLists { .. } => {
                 return Err(Refusal::Malformed);
             }
         }
@@ -282,12 +311,19 @@ impl Work {
     /// Whether a client may send this body, which is `len` bytes long. One client
     /// cannot interrupt another.
     pub fn begin(&mut self, client: u32, request: &Request, len: usize) -> Result<(), Refusal> {
-        // A preshared key may be what is missing while something is on trial.
-        let is_key = matches!(request, Request::AddPreshared(_));
-        if !is_key && self.system_deadline_ms.is_some() {
+        // A preshared key may be what is missing while something is on trial. Blocklists
+        // have nothing to do with it.
+        let is_lists = matches!(request, Request::PushLists { .. });
+        let apart = is_lists || matches!(request, Request::AddPreshared(_));
+        if !apart && self.system_deadline_ms.is_some() {
             return Err(Refusal::SystemOnTrial);
         }
-        if !is_key && self.trial.is_some() || self.upload.is_some() {
+        // They can wait until the next night. Only an administrator sends anything else.
+        if !is_lists {
+            self.upload
+                .take_if(|(_, u)| matches!(u, Upload::Lists { .. }));
+        }
+        if !apart && self.trial.is_some() || self.upload.is_some() {
             return Err(Refusal::Busy);
         }
         let upload = match request {
@@ -313,10 +349,31 @@ impl Work {
                 filled: 0,
                 left: len,
             },
+            Request::PushLists { force } if len > BLOCK => Upload::Lists {
+                force: *force,
+                filled: 0,
+                left: len,
+            },
             _ => return Err(Refusal::WrongLength),
         };
         self.upload = Some((client, upload));
         Ok(())
+    }
+
+    /// Whether somebody with this role may go on with what he sends. It may be another one
+    /// since he began.
+    pub fn may_send(&self, client: u32, role: Role) -> bool {
+        match &self.upload {
+            Some((sender, Upload::Lists { force: false, .. })) if *sender == client => {
+                role != Role::Read
+            }
+            _ => role == Role::Admin,
+        }
+    }
+
+    /// Whether his lists had to make room for something else.
+    pub fn is_interrupted(&self, client: u32) -> bool {
+        self.upload.as_ref().is_none_or(|(c, _)| *c != client)
     }
 
     /// Takes the next part of a body. Returns the answer when that was the last one.
@@ -389,12 +446,7 @@ impl Work {
                 let header: &mut Block = self.buffer.first_chunk_mut().ok_or(Refusal::Storage)?;
                 *left = left.checked_sub(data.len()).ok_or(Refusal::WrongLength)?;
                 if *filled < BLOCK {
-                    let place = header.get_mut(*filled..).unwrap_or_default();
-                    let count = place.len().min(data.len());
-                    place.iter_mut().zip(data).for_each(|(o, b)| *o = *b);
-                    *filled = filled.saturating_add(count);
-                    data = data.get(count..).unwrap_or_default();
-                    if *filled < BLOCK {
+                    if !fill(header, filled, &mut data) {
                         return Ok(None);
                     }
                     router.flash_begin(header, *allow_older)?;
@@ -407,6 +459,31 @@ impl Work {
                 }
                 router.flash_finish()?;
                 Ok(Some(Answer::json(200, &Done {})))
+            }
+            Some((
+                _,
+                Upload::Lists {
+                    force,
+                    filled,
+                    left,
+                },
+            )) => {
+                let header: &mut Block = self.buffer.first_chunk_mut().ok_or(Refusal::Storage)?;
+                *left = left.checked_sub(data.len()).ok_or(Refusal::WrongLength)?;
+                if *filled < BLOCK {
+                    if !fill(header, filled, &mut data) {
+                        return Ok(None);
+                    }
+                    router.lists_begin(header, *force)?;
+                }
+                if !data.is_empty() {
+                    router.lists_data(data)?;
+                }
+                if *left > 0 {
+                    return Ok(None);
+                }
+                router.lists_finish()?;
+                Ok(Some(Answer::json(200, &router.lists())))
             }
             None => Err(Refusal::WrongLength),
         }
@@ -461,6 +538,16 @@ impl Work {
         self.changed = true;
         Ok(Answer::json(200, &answer))
     }
+}
+
+/// Takes what the first block lacks. Returns whether it is complete.
+fn fill(block: &mut Block, filled: &mut usize, data: &mut &[u8]) -> bool {
+    let place = block.get_mut(*filled..).unwrap_or_default();
+    let count = place.len().min(data.len());
+    let part = data.split_off(..count).unwrap_or_default();
+    place.iter_mut().zip(part).for_each(|(o, b)| *o = *b);
+    *filled = filled.saturating_add(count);
+    *filled >= BLOCK
 }
 
 /// Adds a part of a body to those before it. Returns whether that was the last one.

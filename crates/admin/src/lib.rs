@@ -14,6 +14,11 @@
 //! | `PUT /image`, `?older=1` | admin | installs a system |
 //! | `POST /image/confirm` | admin | keeps the running system |
 //! | `POST /reboot` | admin | |
+//! | `GET /lists` | any | JSON: the blocklists in use, and how far new ones are |
+//! | `GET /lists/why?of=NAME` | read | JSON: the categories of a name or an address |
+//! | `PUT /lists` | lists, admin | brings new ones |
+//! | `PUT /lists?force=1` | admin | the same if they are unusual |
+//! | `POST /lists/off?seconds=N`, `&category=C`, `POST /lists/on` | admin | does not block for a while |
 //!
 //! [`Server`] is the router's side. It does no input or output itself: the caller
 //! passes bytes from the network and carries out operations through [`Router`].
@@ -38,6 +43,7 @@ mod connections;
 mod http;
 mod lan;
 mod limits;
+mod lists;
 mod message;
 mod server;
 mod trial;
@@ -48,6 +54,10 @@ pub use access::{Access, HOST};
 pub use connections::{Connections, Restart};
 pub use lan::{BlockRefusal, Blocked, Host, LeaseKind, Sides, Stored, Traffic};
 pub use limits::DIRECTIONS;
+pub use lists::{
+    Arrival, Category, CategoryName, Kept, LONGEST_OFF, Lists, ListsRefusal, OUTDATED_SECS,
+    Subject, Why, refusal,
+};
 pub use message::*;
 pub use server::{MAX_OUT, Server, Step};
 pub use work::{Failed, Router};

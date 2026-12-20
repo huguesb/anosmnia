@@ -3,5 +3,8 @@ name = "dns"
 version.workspace = true
 edition.workspace = true
 
+[dependencies]
+lists = { path = "../lists" }
+
 [lints]
 workspace = true

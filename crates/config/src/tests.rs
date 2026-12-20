@@ -155,9 +155,19 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     let (telemetry, time) = (new.config.telemetry.clone(), new.config.time.clone());
     assert!(telemetry.is_some() && old.config.telemetry.is_none());
     assert!(time.is_some() && old.config.time.is_none());
+    // Nothing is blocked, as in every older system.
+    let blocklists = new.config.blocklists.clone();
+    assert!(blocklists.is_some() && old.config.blocklists.is_none());
+    // Whoever has the unknown role may do nothing.
+    let mut admin = new.config.admin.clone();
+    admin.key.retain(|k| k.role != Role::Lists);
+    assert_eq!(admin.key.len() + 1, new.config.admin.key.len());
+    assert_eq!(old.config.admin, admin);
     let old = Config {
         telemetry,
         time,
+        blocklists,
+        admin: new.config.admin.clone(),
         ..old.config
     };
     assert_eq!(old, new.config);
@@ -170,6 +180,7 @@ fn schema_1_is_read_and_written_as_it_was() {
     const SCHEMA_1: &[u8] = include_bytes!("tests/schema1.bin");
     let old = Document::parse(SCHEMA_1).unwrap();
     assert_eq!((&old.config.telemetry, &old.config.time), (&None, &None));
+    assert_eq!(old.config.blocklists, None);
     let mut new = old.config.clone();
     let (telemetry, time) = (example().telemetry, example().time);
     for (telemetry, time) in [(None, None), (telemetry, None), (None, time)] {
@@ -180,6 +191,77 @@ fn schema_1_is_read_and_written_as_it_was() {
         assert_eq!(current.config, new);
         let len = current.write_previous(&mut previous).unwrap();
         assert!(previous[..len] == *SCHEMA_1);
+    }
+}
+
+/// Test routers have configs of the first systems with schema 2, which end one byte earlier
+/// if they have no blocklists.
+#[test]
+fn the_first_form_of_schema_2_is_read() {
+    let mut config = example();
+    config.blocklists = None;
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = Document::write(7, &config, "text", &mut out).unwrap();
+    let size = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
+    assert_eq!(out.remove(HEADER + size - 1), 0);
+    out[12..16].copy_from_slice(&(size as u32 - 1).to_le_bytes());
+    let end = len - 1 - HASH;
+    let hash = Sha256::digest(&out[..end]);
+    out[end..end + HASH].copy_from_slice(&hash);
+    assert_eq!(Document::parse(&out[..len - 1]).unwrap().config, config);
+}
+
+#[test]
+fn blocklists_are_checked() {
+    for (from, to, problem) in [
+        ("\"ads\", ", "\"Ads\", ", "categories number 1: use only"),
+        (
+            "\"ads\", ",
+            "\"malware\", ",
+            "categories number 2: is there twice",
+        ),
+        (
+            "shop.example",
+            "shop..example",
+            "allow_names number 1: not a valid",
+        ),
+        (
+            "203.0.113.0/28",
+            "203.0.113.1/28",
+            "allow_addresses number 1: the address has",
+        ),
+    ] {
+        let found = self::problem(from, to);
+        assert!(
+            found.starts_with(&format!("blocklists.{problem}")),
+            "{found}"
+        );
+    }
+    assert_eq!(problem("\"ads\", \"malware\"", ""), "no problem");
+}
+
+/// The network of the answers for blocked names must lead nowhere.
+#[test]
+fn nobody_uses_the_network_for_blocked_names() {
+    for (from, to) in [
+        ("10.99.0.0/24", "198.18.0.0/16"),
+        ("10.99.0.0/24", "198.0.0.0/8"),
+        ("10.2.0.0/24", "198.19.7.0/24"),
+        ("10.1.0.192/26", "198.18.0.1/32"),
+        ("\"1.1.1.1\"", "\"198.18.0.1\""),
+        ("10.1.0.20", "198.19.255.255"),
+        ("address = \"10.99.0.2\"", "address = \"198.18.0.2\""),
+        ("address = \"10.99.0.3\"", "address = \"198.18.0.3\""),
+        (
+            "port = 51820\n",
+            "port = 51820\nfallback = \"198.18.0.3\"\n",
+        ),
+    ] {
+        let found = problem(from, to);
+        assert!(
+            found.ends_with("reserved for blocked names"),
+            "{to}: {found}"
+        );
     }
 }
 
@@ -598,6 +680,11 @@ fn sizes_stay_within_their_limits() {
     };
     fill(&mut c.time.as_mut().unwrap().server, server);
 
+    let b = c.blocklists.as_mut().unwrap();
+    fill(&mut b.categories, long());
+    fill(&mut b.allow_names, long());
+    fill(&mut b.allow_addresses, net);
+
     fill(&mut c.private.names, long());
     fill(c.private.wan.insert(heapless::Vec::new()), net);
 
@@ -605,7 +692,7 @@ fn sizes_stay_within_their_limits() {
     // The tunnel and shaping parts of the example are not at their limit; they
     // can grow by less than 1 KiB.
     println!("largest binary {binary}, in memory {}", size_of::<Config>());
-    assert!(binary + 1024 <= 32 * 1024);
+    assert!(binary + 1024 <= 34 * 1024);
     assert!(size_of::<Config>() <= 40 * 1024);
 }
 

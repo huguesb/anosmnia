@@ -646,6 +646,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
     /// what would have waited for its turn.
     pub fn finish(&mut self) {
         self.areas.iter_mut().for_each(Stored::hurry);
+        // Those can wait until the next time.
+        self.shelf.stop();
     }
 
     /// Does what is possible without waiting. Returns when to call again, unless

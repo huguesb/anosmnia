@@ -106,10 +106,10 @@ fn policy(i: &mut Input) -> Policy {
         let forward = PortForward {
             from: zones(i),
             src: addrs(i, &p),
-            dst: if i.u8() & 1 != 0 {
-                Destination::Interface(Iface(i.below(4) as u8))
-            } else {
-                Destination::Addrs(addrs(i, &p))
+            dst: match i.u8() {
+                n if n & 1 == 0 => Destination::Addrs(addrs(i, &p)),
+                128.. => Destination::Behind(Iface(i.below(4) as u8)),
+                _ => Destination::Interface(Iface(i.below(4) as u8)),
             },
             proto: protocol(i),
             ports: range(i),
@@ -254,6 +254,10 @@ fn way(p: &Policy, f: Flow) -> Option<Way> {
             && match r.dst {
                 Destination::Interface(n) => own(n.0.into()) == Some(f.dst.0),
                 Destination::Addrs(a) => address(p, a, f.dst.0),
+                Destination::Behind(n) => {
+                    let dst = f.dst.0.octets();
+                    HOSTS.iter().position(|h| h.contains(&dst)) == Some(n.0.into())
+                }
             }
     });
     let dst = forward.map_or(f.dst, |r| {

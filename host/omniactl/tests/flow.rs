@@ -383,8 +383,11 @@ fn strangers_get_nothing_and_readers_cannot_write() {
     let new = b.config("[[admin.key]]", &reader);
     b.good(&["config", "apply", &new]);
     b.good(&["--key", &key, "status"]);
-    b.fails(&["--key", &key, "reboot"], "may only read");
-    b.fails(&["--key", &key, "config", "apply", &new], "may only read");
+    b.fails(&["--key", &key, "reboot"], "does not have the role");
+    b.fails(
+        &["--key", &key, "config", "apply", &new],
+        "does not have the role",
+    );
 }
 
 /// The desktop gets a key beside the laptop's, and then the laptop's is removed.
@@ -566,4 +569,56 @@ fn curl_works_with_a_copy_of_the_key() {
         certificate.starts_with("-----BEGIN CERTIFICATE-----\nMII"),
         "{certificate}"
     );
+}
+
+/// A file with one name, as "lists make" writes it.
+fn lists_file(b: &Bench, name: &str, made: u64) -> String {
+    let mut categories = [lists::Category::default(); lists::CATEGORIES];
+    categories[0] = lists::Category::new("ads").unwrap();
+    let names = [(lists::build::wire("ads.example").unwrap(), 1)];
+    let ranges = lists::build::ranges(&[(0xc000_0200, 0xc000_02ff, 1)], &[]);
+    let salt = || lists::Salt([(); 2].map(|()| getrandom::u64().unwrap()));
+    let file = lists::build::file(made, categories, &names, &ranges, salt).unwrap();
+    let path = b.dir.path().join(name);
+    std::fs::write(&path, file).unwrap();
+    path.to_str().unwrap().into()
+}
+
+#[test]
+fn lists_are_pushed_asked_and_switched_off() {
+    let b = Bench::new();
+    b.status_has("lists      none");
+    assert!(
+        b.good(&["lists", "ask", "ads.example"])
+            .contains("is not listed")
+    );
+    let file = lists_file(&b, "lists", 1_797_000_000);
+    let said = b.good(&["lists", "push", &file]);
+    assert!(
+        said.contains("uses them") && said.contains("stored"),
+        "{said}"
+    );
+    b.status_has("lists      1 names and ");
+
+    // The router would refuse these.
+    let unusual = lists_file(&b, "unusual", 1);
+    b.fails(&["lists", "push", &unusual], "--force");
+    std::fs::write(b.dir.path().join("lists"), [7; 5000]).unwrap();
+    b.fails(&["lists", "push", &file], "not a file with blocklists");
+
+    let ask = |what: &str| b.good(&["lists", "ask", what]);
+    assert!(ask("x.ads.example").contains("is blocked as ads"));
+    assert!(ask("192.0.2.9").contains("is blocked as ads"));
+    assert!(ask("192.0.3.9").contains("is not listed"));
+    b.fails(&["lists", "ask", "a b"], "refused");
+
+    let off = b.good(&["lists", "off", "ads", "--for", "2h"]);
+    assert!(
+        off.contains("ads: 1 names, 256 addresses, NOT BLOCKED for 2h0m"),
+        "{off}"
+    );
+    assert!(ask("ads.example").contains("is not blocked now"));
+    b.fails(&["lists", "off", "none"], "no such category");
+    assert!(b.good(&["lists", "on"]).contains("addresses, blocked"));
+    assert!(b.good(&["lists", "status", "--json"]).contains("\"ads\""));
 }

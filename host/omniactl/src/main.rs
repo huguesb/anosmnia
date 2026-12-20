@@ -94,7 +94,7 @@ enum Command {
     /// Check, read and change the config.
     #[command(subcommand)]
     Config(ConfigCommand),
-    /// Make and examine blocklists: names and addresses that the routers refuse.
+    /// Make blocklists, which are names and addresses that the routers refuse, and use them.
     #[command(subcommand)]
     Lists(lists::ListsCommand),
     /// Store and remove preshared keys for the tunnels, which the config names.
@@ -353,7 +353,7 @@ fn run(cli: Cli) -> Result<()> {
             println!("the stored config runs again");
         }
 
-        Command::Lists(command) => lists::run(&command)?,
+        Command::Lists(command) => lists::run(&command, || target.connect())?,
 
         Command::Psk(PskCommand::Add { name, file }) => {
             let key = keys::preshared(&file)?;

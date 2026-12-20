@@ -146,6 +146,10 @@ impl Io for Sockets {
     fn hub_address(&mut self, address: Option<Ipv4Addr>) {
         println!("hub address: {address:?}");
     }
+
+    fn is_blocked(&mut self, _: &Client, _: &[u8]) -> bool {
+        false
+    }
 }
 
 fn serve_tcp(listener: TcpListener, connections: Connections, events: Sender<Event>) {
@@ -212,6 +216,7 @@ fn main() -> io::Result<()> {
         hub_name: option("--hub-name").unwrap_or(""),
         hub_only: &options("--hub-only"),
         private_names: &options("--private-name"),
+        allowed: &[],
     };
 
     let listen = (needed("--listen").parse::<Ipv4Addr>().expect("address"), 53);

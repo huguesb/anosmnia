@@ -884,3 +884,120 @@ fn direct_flow_falls_back_and_recovers() {
     let wan = receive(&mut r[0], LAN, &p, 62_000).on(WAN);
     assert_eq!(describe(&wan), "100.64.0.11:51821 > 100.64.0.200:51821");
 }
+
+/// Blocks the first two networks for documentation, each in a category of its own.
+fn lists() -> lists::Lists<'static> {
+    use lists::{Category, Salt, build};
+    let net = |a: &str, set| (ip(a).to_bits(), ip(a).to_bits() | 255, set);
+    let ranges = build::ranges(&[net("192.0.2.0", 1), net("198.51.100.0", 2)], &[]);
+    let mut categories = [Category::default(); 4];
+    categories[0] = Category::new("one").unwrap();
+    categories[1] = Category::new("two").unwrap();
+    let mut n = 0;
+    let salt = || {
+        n += 1;
+        Salt([n, 5])
+    };
+    let file = build::file(1, categories, &[], &ranges, salt).unwrap();
+    let (header, words) = build::read(&file).unwrap();
+    lists::Lists::new(Box::leak(Box::new(header)), words.leak()).unwrap()
+}
+
+#[test]
+fn listed_hosts_on_the_wan_are_out_of_reach() {
+    let mut f = router(1);
+    let (one, two) = ("192.0.2.9:443", "198.51.100.9:443");
+    let c = "192.168.1.20:4000";
+    receive(&mut f, LAN, &tcp(c, one, SYN), 0).on(WAN);
+    f.set_lists(Some(lists()), 1);
+    // Also for a connection from before.
+    let p = receive(&mut f, LAN, &tcp(c, one, ACK), 0).on(LAN);
+    assert_eq!(describe(&p), "192.0.2.9:443 > 192.168.1.20:4000");
+    assert_eq!(f.flows(), 0);
+    let p = receive(&mut f, LAN, &udp(c, one, b""), 0).on(LAN);
+    assert_eq!(Ipv4::parse(&p).unwrap().proto(), wire::proto::ICMP);
+    assert_eq!(f.drops(Reason::Listed), 1);
+    // The other category does not count yet.
+    receive(&mut f, LAN, &tcp(c, two, SYN), 0).on(WAN);
+    f.set_lists(Some(lists()), 3);
+    // Nobody has to send anything for the connection to end.
+    for _ in 0..8 {
+        f.poll(&mut [0; 40], 0);
+    }
+    assert_eq!(f.flows(), 0);
+    receive(&mut f, LAN, &tcp(c, two, SYN), 0).on(LAN);
+
+    // From there, nothing comes in, and nobody gets an answer.
+    let open = "100.64.0.11:8080";
+    let from = |a| tcp(a, open, SYN);
+    let refused = Out::Dropped(Reason::Listed);
+    assert_eq!(receive(&mut f, WAN, &from("192.0.2.77:999"), 0), refused);
+    receive(&mut f, WAN, &from("203.0.113.7:999"), 0).on(LAN);
+    // The router's own traffic is not concerned, nor is that in tunnels.
+    send(&mut f, &udp("100.64.0.11:9999", one, b""), 0).on(WAN);
+
+    // An exception, and no lists at all.
+    let mut p = policy(1);
+    p.listed_except.push(net("192.0.2.8/31")).unwrap();
+    f.set_policy(&p).unwrap();
+    receive(&mut f, LAN, &tcp(c, one, SYN), 0).on(WAN);
+    receive(&mut f, LAN, &tcp(c, "192.0.2.10:443", SYN), 0).on(LAN);
+    f.set_lists(None, 3);
+    receive(&mut f, LAN, &tcp(c, "192.0.2.10:443", SYN), 0).on(WAN);
+}
+
+/// The address for blocked names is in this network. There are no lists here.
+#[test]
+fn nothing_from_or_to_a_dead_end_leaves_the_router() {
+    let mut f = router(1);
+    let c = "192.168.1.20:4000";
+    f.update_routes(|r| {
+        let to_site = Target::Via {
+            iface: SITE,
+            gateway: None,
+        };
+        r.insert(net("198.19.0.0/16"), to_site).unwrap();
+    });
+    for dead in ["198.18.0.1:443", "198.19.255.255:443"] {
+        let p = receive(&mut f, LAN, &tcp(c, dead, SYN), 0).on(LAN);
+        assert_eq!(describe(&p), format!("{dead} > {c}"));
+        let p = receive(&mut f, LAN, &udp(c, dead, b""), 0).on(LAN);
+        assert_eq!(Ipv4::parse(&p).unwrap().proto(), wire::proto::ICMP);
+        // What fits no connection, from the router itself, and from out there.
+        receive(&mut f, LAN, &tcp(c, dead, ACK), 0).on(LAN);
+        let dropped = Out::Dropped(Reason::DeadEnd);
+        let own = udp("100.64.0.11:9999", dead, b"");
+        assert_eq!(send(&mut f, &own, 0), dropped);
+        assert_eq!(receive(&mut f, WAN, &tcp(SERVER, dead, SYN), 0), dropped);
+        let spoofed = Out::Dropped(Reason::Spoofed);
+        for from in [LAN, WAN, SITE] {
+            let p = tcp(dead, "100.64.0.11:8080", SYN);
+            assert_eq!(receive(&mut f, from, &p, 0), spoofed);
+        }
+        assert_eq!(f.drops(Reason::DeadEnd) % 5, 0);
+    }
+    assert_eq!(f.flows(), 0);
+}
+
+#[test]
+fn redirect_of_what_goes_to_the_wan() {
+    let mut f = router(1);
+    let mut p = policy(1);
+    p.port_forwards
+        .push(PortForward {
+            from: Zones::of(&[Zone::LAN]),
+            src: Addrs::Any,
+            dst: Destination::Behind(WAN),
+            proto: Protocol::Udp,
+            ports: (53, 53),
+            to: ip("192.168.1.1"),
+            to_port: None,
+        })
+        .unwrap();
+    f.set_policy(&p).unwrap();
+    let q = receive(&mut f, LAN, &udp(CLIENT, SERVER, b"q"), 0).local();
+    assert_eq!(describe(&q), "192.168.1.20:4000 > 192.168.1.1:53");
+    let q = udp(CLIENT, "192.168.2.1:53", b"q");
+    let q = receive(&mut f, LAN, &q, 0).on(SITE);
+    assert_eq!(describe(&q), "192.168.1.20:4000 > 192.168.2.1:53");
+}

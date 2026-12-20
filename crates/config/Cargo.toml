@@ -8,6 +8,7 @@ workspace = true
 
 [dependencies]
 base64ct = "1"
+lists = { path = "../lists" }
 heapless = { version = "0.9", features = ["serde"] }
 postcard = { version = "1", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive"] }

@@ -1,7 +1,7 @@
 //! Sends messages, over UDP or on TCP connections.
 
 use crate::{HUB_ADDRESS, OURSELVES, REPLIES, TCP_REPLIES, TIME_ADDRESSES, UPSTREAM, origin};
-use abi::{COUNTS, Interface, PACKET_HEADER};
+use abi::{COUNTS, Interface, Listed, PACKET_HEADER};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use dns::{Client, Destination, MAX_MESSAGE, Origin, Server};
 use tcp::{Id, Stack};
@@ -216,6 +216,15 @@ impl dns::Io for Net {
 
     fn random(&mut self) -> u32 {
         common::random_u32()
+    }
+
+    fn is_blocked(&mut self, client: &Client, name: &[u8]) -> bool {
+        // The time servers are the owner's choice.
+        let blocked = *client != OURSELVES && abi::listed(Listed::Name, name).1 != 0;
+        if blocked {
+            self.count(8);
+        }
+        blocked
     }
 
     fn hub_address(&mut self, address: Option<Ipv4Addr>) {

@@ -2,9 +2,10 @@
 
 use crate::time::{CLOCK_LEN, Clock};
 use crate::{
-    COUNTERS, COUNTS, ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network,
-    PRESHARED_LEN, Preshared, PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN,
-    ServiceStatus, System, UpdateAnswer, UpdateStep, sys,
+    COUNTERS, COUNTS, ConfigChange, Error, LISTS_LEN, Lease, Listed, Lists, ListsArrival,
+    ListsStep, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, PRESHARED_LEN, Preshared,
+    PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN, ServiceStatus, System, UpdateAnswer,
+    UpdateStep, sys,
 };
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
@@ -413,6 +414,40 @@ pub fn update(step: UpdateStep, data: &[u8]) -> (UpdateAnswer, usize) {
     // SAFETY: the kernel only reads the data.
     let (answer, taken) = unsafe { call(sys::UPDATE, args) };
     (UpdateAnswer::from_number(answer), taken as usize)
+}
+
+/// Whether a name is on a blocklist, as in a DNS message and in lower case, or an address.
+/// Returns its categories, and those of them that are blocked now. Only for the DNS and
+/// admin services.
+pub fn listed(what: Listed, value: &[u8]) -> (u8, u8) {
+    let args = [what as u32, value.as_ptr() as u32, value.len() as u32, 0];
+    // SAFETY: the kernel only reads the value.
+    let [all, blocked, ..] = unsafe { call(sys::LISTED, args) }.0.to_le_bytes();
+    (all, blocked)
+}
+
+/// The blocklists in use. Only for the admin and telemetry services.
+pub fn lists() -> Lists {
+    let mut bytes = [0; LISTS_LEN];
+    // Cannot fail: the length is right.
+    let _ = fetch(sys::LISTS, None, &mut bytes);
+    Lists::decode(&bytes)
+}
+
+/// Carry out a step of bringing new blocklists. Only for the admin service, as is the
+/// next.
+pub fn change_lists(step: ListsStep, data: &[u8]) -> ListsArrival {
+    let args = [step as u32, data.as_ptr() as u32, data.len() as u32, 0];
+    // SAFETY: the kernel only reads the data.
+    ListsArrival::from_number(unsafe { call(sys::CHANGE_LISTS, args) }.0 as u8)
+}
+
+/// Do not block a category for so many seconds, or none of them. With 0 seconds, block it
+/// again.
+pub fn switch_lists(category: Option<u8>, seconds: u32) -> Result<(), Error> {
+    let category = category.unwrap_or(u8::MAX).into();
+    // SAFETY: no pointers involved.
+    result(unsafe { call(sys::SWITCH_LISTS, [category, seconds, 0, 0]) }.0).map(|_| ())
 }
 
 /// Copy the end of the log, as much as fits. Only for the admin service.

@@ -4,9 +4,10 @@
 
 use alloc::vec::Vec;
 
-use config::{Hash, Mac, Name};
+use config::{Hash, Mac, Name, Role};
 
 use crate::lan::BlockRefusal;
+use crate::lists::{CategoryName, LONGEST_OFF, ListsRefusal, Subject};
 use crate::message::{HashText, PresharedRefusal, Refusal};
 
 /// Longest head: the first line and the headers, with the empty line at the end.
@@ -170,10 +171,24 @@ pub enum Request {
     AddPreshared(Name),
     RemovePreshared(Name),
     DiscardPreshared,
+    Lists,
+    /// Whether a name or an address is on them.
+    WhyListed(Subject),
+    /// Uses the blocklists in the body. `force` accepts unusual ones.
+    PushLists {
+        force: bool,
+    },
+    /// Does not block one category, or none, for some time. 0 ends that.
+    SwitchLists {
+        category: Option<CategoryName>,
+        seconds: u32,
+    },
 }
 
 impl Request {
-    pub fn role(&self) -> config::Role {
+    /// Whether somebody with this role may ask it.
+    pub fn allows(&self, role: Role) -> bool {
+        let reads = matches!(role, Role::Read | Role::Admin);
         match self {
             Self::Status
             | Self::Leases
@@ -181,8 +196,11 @@ impl Request {
             | Self::Keys
             | Self::Logs
             | Self::Metrics
-            | Self::Config => config::Role::Read,
-            _ => config::Role::Admin,
+            | Self::Config
+            | Self::WhyListed(_) => reads,
+            Self::Lists => true,
+            Self::PushLists { force: false } => matches!(role, Role::Lists | Role::Admin),
+            _ => role == Role::Admin,
         }
     }
 
@@ -195,7 +213,9 @@ impl Request {
             | Self::Keys
             | Self::Logs
             | Self::Metrics
-            | Self::Config => {
+            | Self::Config
+            | Self::Lists
+            | Self::WhyListed(_) => {
                 return None;
             }
             Self::Block { .. } => "block a host",
@@ -209,13 +229,20 @@ impl Request {
             Self::AddPreshared(_) => "store a preshared key",
             Self::RemovePreshared(_) => "remove a preshared key",
             Self::DiscardPreshared => "discard the damaged preshared keys",
+            Self::PushLists { force: false } => "use new blocklists",
+            Self::PushLists { force: true } => "use new blocklists, however unusual",
+            Self::SwitchLists { seconds: 0, .. } => "block again what is on the blocklists",
+            Self::SwitchLists { .. } => "not use the blocklists for a while",
         })
     }
 
     pub fn has_body(&self) -> bool {
         matches!(
             self,
-            Self::Apply { .. } | Self::Install { .. } | Self::AddPreshared(_)
+            Self::Apply { .. }
+                | Self::Install { .. }
+                | Self::AddPreshared(_)
+                | Self::PushLists { .. }
         )
     }
 }
@@ -260,10 +287,32 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
             force: fields.flag("force")?,
         },
         (Delete, path) if path.starts_with(HOSTS) => Request::Unblock(host(path)?),
+        (Get, "/lists") => Request::Lists,
+        (Get, "/lists/why") => Request::WhyListed(
+            fields
+                .take("of")
+                .and_then(Subject::parse)
+                .ok_or(Refusal::Lists(ListsRefusal::BadName))?,
+        ),
+        (Put, "/lists") => Request::PushLists {
+            force: fields.flag("force")?,
+        },
+        (Post, "/lists/off") => Request::SwitchLists {
+            category: category(&mut fields)?,
+            seconds: fields
+                .number("seconds")?
+                .filter(|s| (1..=LONGEST_OFF).contains(s))
+                .ok_or(Refusal::Lists(ListsRefusal::BadTime))?,
+        },
+        (Post, "/lists/on") => Request::SwitchLists {
+            category: category(&mut fields)?,
+            seconds: 0,
+        },
         (
             _,
             "/status" | "/leases" | "/hosts" | "/keys" | "/logs" | "/metrics" | "/config"
-            | "/config/confirm" | "/config/revert" | "/image" | "/image/confirm" | "/reboot",
+            | "/config/confirm" | "/config/revert" | "/image" | "/image/confirm" | "/reboot"
+            | "/lists" | "/lists/why" | "/lists/off" | "/lists/on",
         ) => return Err(Refusal::WrongMethod),
         (_, path) if path.starts_with(PRESHARED) || path.starts_with(HOSTS) => {
             return Err(Refusal::WrongMethod);
@@ -293,6 +342,13 @@ fn name(path: &str) -> Result<Name, Refusal> {
     let name = path.strip_prefix(PRESHARED).filter(|n| config::is_label(n));
     let name = name.and_then(|n| n.try_into().ok());
     name.ok_or(Refusal::Preshared(PresharedRefusal::BadName))
+}
+
+/// The category in the query, if there is one.
+fn category(fields: &mut Fields) -> Result<Option<CategoryName>, Refusal> {
+    let name = fields.take("category").map(CategoryName::try_from);
+    let name = name.transpose();
+    name.map_err(|_| Refusal::Lists(ListsRefusal::Unknown))
 }
 
 /// The query: at most two fields.

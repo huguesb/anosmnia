@@ -88,6 +88,34 @@ pub(crate) fn answer(config: &Config, names: &Names, q: &Question, out: &mut Res
     }
 }
 
+/// How long clients keep the answer for a blocked name. It ends soon after somebody has
+/// allowed the name.
+const BLOCKED_TTL: u32 = 30;
+
+/// Answers for a blocked name. It has an address, but no host has that. Of all other
+/// types, there is nothing.
+pub(crate) fn refer_to_nobody(q: &Question, out: &mut Response) {
+    out.set_empty(q, rcode::OK);
+    if q.qtype() != qtype::A {
+        return;
+    }
+    let mut w = Writer::new(&mut out.buf);
+    w.len = out.len;
+    let written = (|| {
+        w.u16(POINTER | QUESTION_NAME)?;
+        w.u16(qtype::A)?;
+        w.u16(CLASS_IN)?;
+        w.u32(BLOCKED_TTL)?;
+        w.u16(4)?;
+        w.put(&lists::DEAD_END.octets())
+    })();
+    // There is always room for it behind the question.
+    if written.is_some() {
+        out.len = w.len;
+        out.counts = [1, 0, 0];
+    }
+}
+
 fn fill(config: &Config, names: &Names, q: &Question, out: &mut Response) -> Option<()> {
     let reverse = Reverse::parse(q.name());
     let apex = match &reverse {

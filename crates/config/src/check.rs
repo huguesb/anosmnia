@@ -4,6 +4,8 @@
 use core::fmt;
 use core::net::Ipv4Addr;
 
+use lists::{DEAD_ENDS, is_dead_end};
+
 use crate::schema::*;
 use crate::value::{Key, Net, Ports};
 
@@ -99,7 +101,7 @@ fn is_private(address: Ipv4Addr) -> bool {
 pub const METRICS_HOSTS: usize = 64;
 
 /// The labels that the crate `telemetry` gives to its numbers.
-pub const METRIC_LABELS: [&str; 16] = [
+pub const METRIC_LABELS: [&str; 17] = [
     "name",
     "side",
     "instance",
@@ -110,6 +112,7 @@ pub const METRIC_LABELS: [&str; 16] = [
     "socket",
     "reason",
     "tunnel",
+    "category",
     "direction",
     "result",
     "server",
@@ -121,6 +124,7 @@ pub const METRIC_LABELS: [&str; 16] = [
 const LABEL: &str = "use only lower-case letters, digits and inner hyphens";
 const DOMAIN: &str = "not a valid lower-case DNS name";
 const NOT_IN_LAN: &str = "the address is not a usable address in the LAN";
+const DEAD: &str = "198.18.0.0/15 is reserved for blocked names";
 const NO_SET: &str = "there is no address set with this name";
 
 impl Config {
@@ -146,6 +150,9 @@ impl Config {
         }
         if let Some(time) = &self.time {
             check_time(time)?;
+        }
+        if let Some(blocklists) = &self.blocklists {
+            check_blocklists(blocklists)?;
         }
         self.check_admin()
     }
@@ -260,6 +267,7 @@ impl Config {
                 i,
                 "must be a public address",
             )?;
+            need_at(!is_dead_end(*server), "dns.public", i, DEAD)?;
         }
 
         for (i, lease) in self.dhcp.fixed.iter().enumerate() {
@@ -267,6 +275,7 @@ impl Config {
         }
         for (i, record) in dns.record.iter().enumerate() {
             need_at(is_label(&record.name), "dns.record", i, LABEL)?;
+            need_at(!is_dead_end(record.address), "dns.record", i, DEAD)?;
         }
         let taken = "the name is already used";
         let fixed = self.dhcp.fixed.iter().map(|l| &l.name);
@@ -295,6 +304,7 @@ impl Config {
         let lan = &self.lan.address;
         let outside = !lan.contains(tunnel.address);
         need(outside, "tunnel.address", "must not be inside the LAN")?;
+        need(!is_dead_end(tunnel.address), "tunnel.address", DEAD)?;
         need(tunnel.port != 0, "tunnel.port", "must not be 0")?;
         let room = self.wan.mtu.saturating_sub(60);
         let mtu_ok = (1280.min(room)..=room).contains(&tunnel.mtu);
@@ -308,6 +318,8 @@ impl Config {
         need(hub.key != Key([0; 32]), "tunnel.hub.key", "missing")?;
         need(is_domain(&hub.host), "tunnel.hub.host", DOMAIN)?;
         need(hub.port != 0, "tunnel.hub.port", "must not be 0")?;
+        let fallback_ok = !hub.fallback.is_some_and(is_dead_end);
+        need(fallback_ok, "tunnel.hub.fallback", DEAD)?;
         let fields = ["tunnel.hub.preshared_key", "tunnel.site.preshared_key"];
         for (name, field) in tunnel.preshared_keys().into_iter().zip(fields) {
             // This also refuses most keys that somebody puts here by mistake.
@@ -358,6 +370,7 @@ impl Config {
             "tunnel.site.address",
             "must differ from ours, outside the LAN",
         )?;
+        need(!is_dead_end(site.address), "tunnel.site.address", DEAD)?;
         need(is_domain(&site.suffix), "tunnel.site.suffix", DOMAIN)?;
         check_networks(&site.networks, "tunnel.site.networks")?;
         let in_site = |a| site.networks.iter().any(|n| n.contains(a));
@@ -626,6 +639,9 @@ fn check_networks(networks: &[Net], field: &'static str) -> Check {
             i,
             "the prefix must be /8 or longer",
         )?;
+        let (dead, len) = DEAD_ENDS;
+        let clear = Net::new(dead, len).is_none_or(|d| !d.overlaps(network));
+        need_at(clear, field, i, DEAD)?;
     }
     Ok(())
 }
@@ -639,6 +655,21 @@ fn check_time(time: &Time) -> Check {
     // With one or two, a single one could set the time or prevent that.
     let enough = time.server.is_empty() || time.server.len() >= 3;
     need(enough, "time.server", "needs three servers, or none")
+}
+
+fn check_blocklists(blocklists: &Blocklists) -> Check {
+    let field = "blocklists.categories";
+    for (i, category) in blocklists.categories.iter().enumerate() {
+        need_at(is_label(category), field, i, LABEL)?;
+    }
+    unique(blocklists.categories.iter(), field, "is there twice")?;
+    for (i, name) in blocklists.allow_names.iter().enumerate() {
+        need_at(is_domain(name), "blocklists.allow_names", i, DOMAIN)?;
+    }
+    match blocklists.allow_addresses.is_empty() {
+        true => Ok(()),
+        false => check_networks(&blocklists.allow_addresses, "blocklists.allow_addresses"),
+    }
 }
 
 fn check_shaping(shaping: &Shaping) -> Check {

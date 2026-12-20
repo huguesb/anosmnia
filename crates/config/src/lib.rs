@@ -35,13 +35,13 @@ pub use value::{Key, Mac, Net, Ports, SshKey, public_key};
 /// | Schema | New |
 /// |---|---|
 /// | 1 | |
-/// | 2 | `telemetry`, `time` |
+/// | 2 | `telemetry`, `time`, `blocklists`, the role `lists` |
 pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
 const PREVIOUS: u16 = SCHEMA - 1;
 /// Builds for a test pretend that there is a newer schema. It has the same contents.
 const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
 /// Upper limit for a whole document. The binary part alone cannot exceed
-/// 32 KiB, whatever the config contains.
+/// 34 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
 
 pub type Hash = [u8; 32];
@@ -146,8 +146,9 @@ impl<'a> Document<'a> {
         if text.len() != size([t0, t1, t2, t3])? || !whole {
             return Err(Error::Malformed);
         }
-        // What is new is at the end, and a zero for each says that it is absent.
-        let absent = if schema < 2 { &[0, 0][..] } else { &[] };
+        // What is new is at the end, and a zero for each says that it is absent. The first
+        // systems with schema 2 did not have the last one.
+        let absent = if schema < 2 { &[0, 0, 0][..] } else { &[0] };
         let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
         let config = Config::deserialize(&mut reader).map_err(|_| Error::Malformed)?;
         reader.finalize().map_err(|_| Error::Malformed)?;
@@ -192,17 +193,11 @@ impl<'a> Document<'a> {
         let (header, rest) = out
             .split_first_chunk_mut::<HEADER>()
             .ok_or(Error::TooLarge)?;
-        // What schema 1 does not know is at the end.
-        let new = match schema {
-            ..2 => postcard::to_slice(&(&config.telemetry, &config.time), rest)
-                .map_err(|_| Error::TooLarge)?
-                .len(),
-            _ => 0,
+        let body = match schema {
+            ..2 => write_schema_1(config, rest),
+            _ => postcard::to_slice(config, rest).map(|b| b.len()),
         };
-        let body = postcard::to_slice(config, rest)
-            .map_err(|_| Error::TooLarge)?
-            .len()
-            .saturating_sub(new);
+        let body = body.map_err(|_| Error::TooLarge)?;
         let used = body.checked_add(text.len()).ok_or(Error::TooLarge)?;
         rest.get_mut(body..used)
             .ok_or(Error::TooLarge)?
@@ -225,6 +220,39 @@ impl<'a> Document<'a> {
         hash.copy_from_slice(&Sha256::digest(signed));
         start.checked_add(HASH).ok_or(Error::TooLarge)
     }
+}
+
+/// Leaves out what schema 1 does not know. The form has nothing but the fields, in their
+/// order.
+fn write_schema_1(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
+    let Config {
+        hostname,
+        wan,
+        lan,
+        dhcp,
+        dns,
+        tunnel,
+        nas,
+        firewall,
+        nat,
+        shaping,
+        admin,
+        private,
+        telemetry: _,
+        time: _,
+        blocklists: _,
+    } = config;
+    let Admin {
+        key,
+        from_site,
+        confirm_secs,
+    } = admin;
+    let key = key.iter().filter(|k| k.role != Role::Lists);
+    let key: heapless::Vec<&AdminKey, 8> = key.collect();
+    let admin = (key, from_site, confirm_secs);
+    let first = (hostname, wan, lan, dhcp, dns, tunnel);
+    let all = (first, nas, firewall, nat, shaping, admin, private);
+    postcard::to_slice(&all, out).map(|b| b.len())
 }
 
 /// Reads one piece of memory after the other. No text may be in both.
@@ -262,9 +290,9 @@ impl<'a> Flavor<'a> for Chain<'a> {
         Ok(taken)
     }
 
-    /// Everything must have been used.
+    /// Everything that was sent must have been used.
     fn finalize(self) -> postcard::Result<()> {
-        match self.body.is_empty() && self.absent.is_empty() {
+        match self.body.is_empty() {
             true => Ok(()),
             false => Err(postcard::Error::DeserializeBadEncoding),
         }

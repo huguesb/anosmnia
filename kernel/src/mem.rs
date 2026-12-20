@@ -170,6 +170,7 @@ pub unsafe fn build() -> [Result<Space, &'static str>; SERVICES.len()] {
         map(&mut l1.0, &mut pool, addr, addr, len, Kind::Registers);
     }
     let note = platform::NOTE;
+    assert!(!footprint().contains(&note), "the kernel covers the note");
     map(
         &mut l1.0,
         &mut pool,

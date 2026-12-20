@@ -108,7 +108,7 @@ impl Caller<'_> {
     fn step(&mut self) {
         let any = self.random.next();
         let small = self.random.below(9);
-        let number = self.random.below(sys::CLOCK + 1);
+        let number = self.random.below(sys::SWITCH_LISTS + 1);
         let len = self.len();
         let args = match number {
             sys::EXIT | sys::REBOOT => return,
@@ -128,6 +128,9 @@ impl Caller<'_> {
             | sys::CHANGE_BLOCK
             | sys::BLOCKS_STORED
             | sys::SET_CLOCK
+            | sys::LISTS
+            | sys::CHANGE_LISTS
+            | sys::SWITCH_LISTS
                 if self.wild =>
             {
                 return;
@@ -264,6 +267,20 @@ impl Caller<'_> {
                 let len = 4 * abi::COUNTS as u32;
                 [self.input(len), len, any, any]
             }
+            sys::LISTED => {
+                let what = any & 1;
+                let len = if what == 0 { len.min(255) } else { 4 };
+                [what, self.input(len), len, any]
+            }
+            sys::LISTS => {
+                let len = abi::LISTS_LEN as u32;
+                [self.out(len), len, any, any]
+            }
+            sys::CHANGE_LISTS => {
+                let len = self.random.pick(&[len, 512]);
+                [self.random.pick(&[small, any]), self.input(len), len, any]
+            }
+            sys::SWITCH_LISTS => [self.random.pick(&[small, 255, any]), any, any, any],
             sys::NOW | sys::PUBLISH => [any; 4],
             sys::LOG => [self.input(len), len, any, any],
             // Those that fill what they get as far as they can.

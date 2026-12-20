@@ -575,7 +575,7 @@ As no authority signs for three of them, none can set our time alone. If an oper
 
 ### 8.5 Blocklists
 
-Names and addresses that others collect, such as those of advertisers or malware, are refused by the router. **Done so far:** the file and `omniactl lists make`, `check` and `why`. The router does not use the file yet; what it will do is described here as planned.
+Names and addresses that others collect, such as those of advertisers or malware, are refused by the router. Another computer makes one file, and the router uses it.
 
 **Who fetches.** Not the router. A timer on another computer runs `omniactl lists make SOURCES.toml FILE`. This fetches the sources over HTTPS with `curl`, understands the usual formats (one name per line, hosts files, `||name^` for browsers, networks), merges them and writes one file for all routers.
 
@@ -609,7 +609,39 @@ addresses = ["https://..."]
 
 Instructions leave out what waiting for memory costs, which is not measured on the router yet. A question touches the same number of places with one million names as with two. Another name is taken for a listed one in 1 of 140 million searches with a full file; the allow list in the config is the way out.
 
-**On the router (planned).** Two copies on the disk (section 10.1) and two in memory. One in memory is in use while the other is filled and checked in small steps; then one atomic number switches both cores over. Names are asked in `dnsd` before the cache, addresses only when a connection between the WAN and the inside begins. Nothing is blocked until the lists are loaded after a start, and the status says so. Lists older than two weeks stay in use, and status and telemetry show their age.
+**Into the router.** `omniactl lists push FILE` checks the file and sends it, best each night after `lists make`. The key for that can have the role `lists`, which may bring lists and see their state, and nothing else. An administrator's upload of anything else interrupts it. Lists with less than half or more than twice as much as before, or with more than a sixteenth of all addresses, are refused; an administrator can force them.
+
+There are two places in memory. One is in use while the other is filled, and checked in small steps on core 0. Then one atomic number switches to it, and the old place is free as soon as core 1 has said that it looks there no more. Afterwards the lists are stored. The disk has two copies as well, and the one in use is never written over (section 10.1), so a power cut at any moment leaves good lists. After a start the lists come from there. **Until they are loaded, nothing is blocked.** The status says so.
+
+| In QEMU, on 2026-12-20, with 1,500,001 names | |
+|---|---|
+| From the first byte until they are used and stored | 3.3 s |
+| Pings to the other site meanwhile, one every 10 ms | All came back, the slowest after 1 ms |
+| After a start, until they are in use | 2.8 s |
+
+How long the eMMC of a router needs is not measured yet.
+
+**What is blocked** says the config:
+
+```toml
+[blocklists]
+categories = ["ads", "malware"]     # of those in the file
+allow_names = ["shop.example.com"]  # with all names below
+allow_addresses = ["192.0.2.0/24"]
+redirect_dns = true                 # whoever asks another DNS server gets our answer
+```
+
+- **Names.** The answer is 198.18.0.1 for an A question, valid for 30 seconds, and otherwise that there is nothing of that kind. `dnsd` asks the kernel before it looks into its cache, so a list counts at once, and a device that asks again and again costs no more than with any other name. Only what would go to the internet is looked up: our own names, the other site's and the hub's cannot be blocked. The time servers are never blocked either.
+- **198.18.0.1** never leaves the router on any interface, nor does anything else in 198.18.0.0/15, also without lists. A connection there is refused at once, so programs do not wait. No config may use that network, and a lease from the ISP in it is refused.
+- **Addresses** are looked up when a connection between the WAN and the inside begins, in both directions. New lists or another config count for existing connections too. Neither the tunnels nor the router's own connections are concerned.
+- **DNS elsewhere.** With `redirect_dns`, questions to port 53 of any server on the internet are answered by the router.
+- **For a while.** `omniactl lists off [CATEGORY] --for 1h` ends the blocking for up to a week, and `lists on` brings it back. So does a restart.
+- **Why?** `omniactl lists ask NAME|ADDRESS` says which categories something is in, and whether the config makes an exception.
+- **Old lists** stay in use. After two weeks the status says that they are out of date, and the telemetry has the time when they were made.
+
+**Where it is searched.** The packet path reads the lists itself. `dnsd` asks with a system call (`listed`), as does the admin service, and has no access to the 11 MB. Both places are in the kernel's memory, 22 MB in all.
+
+`tools/test-router blocklists` tries all of this with 1.5 million names, two power cuts, a damaged file, and a second router whose disk has no room.
 
 **What it cannot do.** Devices with their own encrypted DNS do not ask the router. A listed name behind an alias (CNAME) of another one is not seen. An address can belong to many, and then all of them are blocked.
 
@@ -627,6 +659,11 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 | `PUT /config?seconds=N`, `&without_me=1` | admin | Starts a trial (section 7). Without the second field, a config is refused in which the client's key is no administrator any more (section 9.2). The body is what `omniactl config pack --generation N FILE` prints |
 | `POST /config/confirm?hash=H`, `&force=1` | admin | Over a new connection. curl makes one each time |
 | `POST /config/revert` | admin | |
+| `GET /lists` | any | The blocklists in use, and how far new ones are (section 8.5), as JSON |
+| `GET /lists/why?of=NAME` | read | The categories of a name or an address, and which are blocked |
+| `PUT /lists` | lists, admin | `curl -T FILE`. The answer comes when all has arrived; `GET /lists` says what became of it |
+| `PUT /lists?force=1` | admin | The same, also for unusual lists |
+| `POST /lists/off?seconds=N`, `&category=C`, `POST /lists/on` | admin | Does not block for a while |
 | `GET /hosts` | read | Who is on the LAN, with traffic and blocks (section 5.6), as JSON |
 | `PUT /hosts/MAC/block?seconds=N`, `&force=1`, `DELETE /hosts/MAC/block` | admin | Block a host, for a time or for good, and unblock it |
 | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2) |
@@ -707,7 +744,7 @@ Signatures stay classical, because SSH keys are. That matters only once an attac
 ### 9.4 Limits
 
 - **Listening.** LAN and the hub tunnel. Never WAN. The site tunnel is off by default, so that one compromised site does not expose the other's admin port.
-- **Connections.** Eight, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
+- **Connections.** Eight, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read` or `lists`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
 - **Time.** A handshake with a stranger costs milliseconds, and the service does one thing at a time. So it serves all known clients first, and then does one step of one stranger before it looks again. The directions take turns. Whoever is logged in thus waits for one stranger at most, and whoever comes through the hub for one or two.
 - **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is his plus a hash of who he is, with a secret that changes every minute (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
 - **Memory.** The admin service has a heap of 1280 KiB in its own memory; only the time service has one too. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
@@ -785,7 +822,8 @@ labels = [{ name = "site", value = "a" }]
 | Packet path | Connections in the table, and dropped packets for each reason |
 | Tunnels | For hub and site: up or not, age of the session, bytes |
 | WAN | Whether there is an address, how often it has changed, end of the lease |
-| DNS | Answers to clients by result, questions asked of each kind of server, whether the hub is used |
+| DNS | Answers to clients by result, questions asked of each kind of server, whether the hub is used, questions for blocked names |
+| Blocklists | For each category: names, addresses and whether it is blocked; when the lists were made, whether they are still loading and are stored |
 | LAN | Leases |
 | System | Uptime, version and slot, config generation, trials, restarts of each service |
 | Time | The time and how wrong it can be, how many servers agree, and for each whether it is good, what its problem is and how far ahead it is; visits and TLS handshakes |

@@ -11,6 +11,7 @@ use crate::policy::{
 };
 use core::net::{Ipv4Addr, SocketAddrV4};
 use heapless::Vec;
+use lists::{Lists, is_dead_end};
 use route::{Full, Hop, Iface, Prefix, Routes, Target};
 use wire::icmp::{self, Error, Icmp};
 use wire::ipv4::{Ipv4, Ipv4Mut};
@@ -57,10 +58,14 @@ pub enum Reason {
     Expired,
     /// Does not fit the next link and forbids fragmentation.
     TooBig,
+    /// The host on the WAN is on a blocklist.
+    Listed,
+    /// It goes to an address that stands for a blocked name.
+    DeadEnd,
 }
 
 impl Reason {
-    pub const COUNT: usize = Self::TooBig as usize + 1;
+    pub const COUNT: usize = Self::DeadEnd as usize + 1;
     pub const ALL: [Self; Self::COUNT] = [
         Self::Malformed,
         Self::Spoofed,
@@ -74,6 +79,8 @@ impl Reason {
         Self::Fragment,
         Self::Expired,
         Self::TooBig,
+        Self::Listed,
+        Self::DeadEnd,
     ];
 }
 
@@ -109,6 +116,22 @@ enum Answer {
     Reset,
     Icmp(Error),
     Probe([u8; crate::direct::PROBE_LEN]),
+}
+
+/// Tells the sender that nobody wants it.
+fn refused(proto: u8) -> Answer {
+    match proto {
+        proto::TCP => Answer::Reset,
+        _ => Answer::Icmp(Error::PortUnreachable),
+    }
+}
+
+/// The same, but only for our own users.
+fn refusal(reason: Reason, from: Zone, proto: u8) -> Stop {
+    match from {
+        Zone::WAN => Stop::Drop(reason),
+        _ => Stop::Answer(reason, refused(proto)),
+    }
 }
 
 enum Stop {
@@ -197,6 +220,8 @@ pub struct Firewall<'a, const FLOWS: usize, const LINES: usize> {
     /// not been compared with them.
     ending: Vec<(u8, u32), 64>,
     ending_next: usize,
+    /// Hosts on the WAN that nobody may have to do with, and the categories that count.
+    lists: Option<(Lists<'a>, u8)>,
 }
 
 impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
@@ -217,7 +242,15 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             epoch: 0,
             ending: Vec::new(),
             ending_next: 0,
+            lists: None,
         }
+    }
+
+    /// Uses other blocklists, of which only the `active` categories count. Flows that they
+    /// do not allow end. After this, nothing reads those from before.
+    pub fn set_lists(&mut self, lists: Option<Lists<'a>>, active: u8) {
+        self.lists = lists.map(|lists| (lists, active));
+        self.changed();
     }
 
     /// Uses another key, as for [`Firewall::new`]. Forgets all flows.
@@ -783,7 +816,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             return broadcast_udp && key.ports == DHCP_REQUEST;
         }
         // Loopback, "this network", multicast and reserved addresses.
-        if matches!(src.octets()[0], 0 | 127 | 224..) {
+        if matches!(src.octets()[0], 0 | 127 | 224..) || is_dead_end(src) {
             return false;
         }
         match self.routes.lookup(src) {
@@ -806,6 +839,16 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         })
     }
 
+    /// Whether a blocklist has this address, and the policy makes no exception.
+    fn is_listed(&self, a: Ipv4Addr) -> bool {
+        let Some((lists, active)) = &self.lists else {
+            return false;
+        };
+        let p = &self.policy;
+        let mut except = p.listed_except.iter().chain(&p.public_except);
+        lists.address(a.to_bits()) & active != 0 && !except.any(|p| p.contains(a))
+    }
+
     /// Applies port forwards, routes, rules and masquerading to the first
     /// packet of a flow. Without `now`, only asks what they would decide:
     /// rate limits count as met and nothing is counted.
@@ -823,6 +866,11 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         let redirect = self.redirect(zone, key);
         let (dst, dport) = redirect.unwrap_or((Ipv4Addr::from_bits(key.dst), key.dport()));
 
+        // The DNS service gives such an address for a blocked name. It must not get out,
+        // whatever the routes and the rules say.
+        if is_dead_end(dst) {
+            return Err(refusal(Reason::DeadEnd, zone, key.proto));
+        }
         let target = if dst.is_broadcast() || dst.is_multicast() {
             Some(Target::Broadcast)
         } else {
@@ -864,14 +912,20 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         match action {
             Some(Action::Accept) => {}
             Some(Action::Reject) if !broadcast => {
-                let answer = match key.proto {
-                    proto::TCP => Answer::Reset,
-                    _ => Answer::Icmp(Error::PortUnreachable),
-                };
-                return Err(Stop::Answer(Reason::Policy, answer));
+                return Err(Stop::Answer(Reason::Policy, refused(key.proto)));
             }
             None if state == States::INVALID => return Err(Stop::Drop(Reason::Invalid)),
             _ => return Err(POLICY),
+        }
+
+        let outside = match (zone, to) {
+            (Zone::SELF, _) | (_, Zone::SELF) => None,
+            (_, Zone::WAN) => Some(dst),
+            (Zone::WAN, _) => Some(src),
+            _ => None,
+        };
+        if outside.is_some_and(|a| self.is_listed(a)) {
+            return Err(refusal(Reason::Listed, zone, key.proto));
         }
 
         // A server on the client's own network would answer it directly,
@@ -912,6 +966,10 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                         .and_then(|p| p.addr)
                         .is_some_and(|(a, _)| a == dst),
                     Destination::Addrs(a) => self.policy.addr_matches(a, dst),
+                    Destination::Behind(i) => {
+                        let to = self.routes.lookup(dst);
+                        matches!(to, Some(Target::Via { iface, .. }) if iface == i)
+                    }
                 }
         };
         let f = self.policy.port_forwards.iter().find(applies)?;
@@ -1076,7 +1134,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         let (out, back) = (hop(peer)?, hop(d.local.0)?);
         // The hub tells us where the peer is. Packets of this flow do not go
         // through `plan`, so what holds there has to be checked here.
-        if out.iface != d.wan || back.iface == d.wan || self.is_foreign(d.wan, peer) {
+        let foreign = self.is_foreign(d.wan, peer) || is_dead_end(peer);
+        if out.iface != d.wan || back.iface == d.wan || foreign {
             return None;
         }
         let key = |src: Ipv4Addr, sport, dst: Ipv4Addr, dport| Key {

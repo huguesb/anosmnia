@@ -65,6 +65,26 @@ pub struct Config {
     pub telemetry: Option<Telemetry>,
     #[serde(default)]
     pub time: Option<Time>,
+    #[serde(default)]
+    pub blocklists: Option<Blocklists>,
+}
+
+/// How the lists that `omniactl lists push` brings are used (docs/architecture.md,
+/// section 8.5). Without this, they are not.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blocklists {
+    /// The categories in the lists that are blocked.
+    pub categories: Vec<Name, 4>,
+    /// Names, with all below them, that are never blocked.
+    #[serde(default)]
+    pub allow_names: Vec<String<63>, 16>,
+    /// Networks on the WAN that are never blocked.
+    #[serde(default)]
+    pub allow_addresses: Vec<Net, 32>,
+    /// Answers plain DNS questions from the LAN to servers on the WAN here.
+    #[serde(default)]
+    pub redirect_dns: bool,
 }
 
 /// Where the router gets the time of day (docs/architecture.md, section 8.4). Without
@@ -491,9 +511,22 @@ pub struct AdminKey {
     pub role: Role,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
+/// What the owner of a key may do. No role but `admin` includes another one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
     Read,
     Admin,
+    /// Brings new blocklists, and sees nothing else. New in schema 2.
+    Lists,
+}
+
+impl Role {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Read => "read",
+            Self::Admin => "admin",
+            Self::Lists => "lists",
+        }
+    }
 }

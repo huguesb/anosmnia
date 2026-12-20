@@ -2,13 +2,13 @@
 
 use abi::time::{SERVERS, Server};
 use abi::{
-    ConfigChange, Error, Network, PresharedAnswer, ServiceState, ServiceStatus, UpdateAnswer,
-    UpdateStep,
+    ConfigChange, Error, Listed, ListsStep, Network, PresharedAnswer, ServiceState, ServiceStatus,
+    UpdateAnswer, UpdateStep,
 };
 use admin::{
-    Access, BlockRefusal, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Preshared,
-    PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Service, Status, Time, TimeServer,
-    TunnelStatus, WanLease,
+    Access, BlockRefusal, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Lists,
+    ListsRefusal, Preshared, PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Service,
+    Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, is_label};
@@ -212,6 +212,14 @@ fn update(step: UpdateStep, data: &[u8], limit_ms: u64) -> Result<usize, Refusal
     })
 }
 
+/// Carry out a step of bringing new blocklists.
+fn change_lists(step: ListsStep, data: &[u8]) -> Result<(), Refusal> {
+    match admin::refusal(abi::change_lists(step, data)) {
+        Some(refusal) => Err(Refusal::Lists(refusal)),
+        None => Ok(()),
+    }
+}
+
 impl Router for Gate {
     fn status(&mut self) -> Status {
         let network = abi::network();
@@ -297,6 +305,7 @@ impl Router for Gate {
             preshared: self.preshared(),
             dns_uses_hub: dns,
             time,
+            lists: self.lists(),
             services,
             counters: abi::COUNTERS
                 .into_iter()
@@ -505,5 +514,39 @@ impl Router for Gate {
         update(UpdateStep::Confirm, &[], STORE_LIMIT_MS)?;
         abi::log!("this system is confirmed");
         Ok(())
+    }
+
+    fn lists(&mut self) -> Lists {
+        let now = abi::clock().map(|c| c.at(abi::now_us()) / 1_000_000);
+        Lists::new(&abi::lists(), now)
+    }
+
+    fn listed(&mut self, subject: &Subject) -> (u8, u8) {
+        let kind = match subject {
+            Subject::Name(_) => Listed::Name,
+            Subject::Address(_) => Listed::Address,
+        };
+        abi::listed(kind, &subject.encode())
+    }
+
+    fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal> {
+        let done = abi::switch_lists(category, seconds);
+        done.map_err(|_| Refusal::Lists(ListsRefusal::Unknown))
+    }
+
+    fn lists_begin(&mut self, header: &store::Block, force: bool) -> Result<(), Refusal> {
+        let step = match force {
+            true => ListsStep::BeginForced,
+            false => ListsStep::Begin,
+        };
+        change_lists(step, header)
+    }
+
+    fn lists_data(&mut self, data: &[u8]) -> Result<(), Refusal> {
+        change_lists(ListsStep::Data, data)
+    }
+
+    fn lists_finish(&mut self) -> Result<(), Refusal> {
+        change_lists(ListsStep::End, &[])
     }
 }

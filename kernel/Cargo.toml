@@ -32,6 +32,7 @@ hosts = { path = "../crates/hosts" }
 heapless = { version = "0.9", default-features = false }
 noise = { path = "../crates/noise" }
 image = { path = "../crates/image" }
+lists = { path = "../crates/lists" }
 plat-omnia = { path = "../crates/plat-omnia", optional = true }
 plat-virt = { path = "../crates/plat-virt", optional = true }
 route = { path = "../crates/route" }

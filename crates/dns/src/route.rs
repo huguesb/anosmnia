@@ -231,6 +231,7 @@ mod tests {
             hub_name: "hub.example.net",
             hub_only: &["vpn.example.net", "x.a.example.net"],
             private_names: &[],
+            allowed: &[],
         };
         use Route::{Default, HubOnly, Local, Peer as ToPeer};
         for (name, kind, want) in [

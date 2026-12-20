@@ -58,6 +58,7 @@ pub fn config() -> &'static Config<'static> {
         hub_name: "hub.example.net",
         hub_only: &["vpn.example.net"],
         private_names: &["inside.example"],
+        allowed: &["good.ads.example"],
     };
     &CONFIG
 }
@@ -306,6 +307,8 @@ pub struct Recorder {
     pub rng: Rng,
     pub sent: Vec<(Destination, Vec<u8>)>,
     pub hub: Vec<Option<Ipv4Addr>>,
+    /// How often it was asked whether a name is blocked. All below ads.example are.
+    pub looked_up: usize,
 }
 
 impl Recorder {
@@ -314,6 +317,7 @@ impl Recorder {
             rng: Rng(seed),
             sent: vec![],
             hub: vec![],
+            looked_up: 0,
         }
     }
 }
@@ -329,5 +333,11 @@ impl Io for Recorder {
 
     fn hub_address(&mut self, address: Option<Ipv4Addr>) {
         self.hub.push(address);
+    }
+
+    fn is_blocked(&mut self, client: &Client, name: &[u8]) -> bool {
+        assert_eq!(client.origin, Origin::Lan);
+        self.looked_up += 1;
+        name.ends_with(b"\x03ads\x07example\0")
     }
 }

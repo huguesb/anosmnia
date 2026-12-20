@@ -166,9 +166,17 @@ impl Shelf {
 
     /// The disk has done that.
     pub fn finished(&mut self, good: bool) {
-        self.done = Some(good);
+        self.done = (!matches!(self.stage, Stage::Idle)).then_some(good);
         self.started = false;
         self.request = None;
+    }
+
+    /// Gives up what is not finished. The copies stay as good as they are.
+    pub fn stop(&mut self) {
+        self.region = None;
+        self.stage = Stage::Idle;
+        self.done = None;
+        self.kept = Kept::NoRoom;
     }
 
     /// Whether `work` has something to do at once.

@@ -13,6 +13,9 @@
 //! | Peer suffix and peer network | Peer site only |
 //! | Hub-only suffixes, and private names in general | Hub only |
 //! | Everything else | Hub, or public resolvers while the hub is down |
+//!
+//! Of the last kind, those on a blocklist are answered here, with an address that leads
+//! nowhere.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![cfg_attr(

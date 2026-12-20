@@ -7,6 +7,7 @@
 #[macro_use]
 mod log;
 mod config;
+mod lists;
 mod mem;
 mod net;
 mod path;

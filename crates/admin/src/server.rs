@@ -15,8 +15,9 @@ use crate::work::{Context, Router, Work};
 /// A client must prove who he is in this time.
 const HANDSHAKE_MS: u64 = 5_000;
 const IDLE_MS: u64 = 60_000;
-/// Time for all of an image, for any other body, and for an answer. Only one client at a
-/// time can send a body, and one whose key was removed still gets his last answer.
+/// Time for all of an image or of blocklists, for any other body, and for an answer. Only
+/// one client at a time can send a body, and one whose key was removed still gets his last
+/// answer.
 const IMAGE_MS: u64 = 600_000;
 const BODY_MS: u64 = 60_000;
 const ANSWER_MS: u64 = 120_000;
@@ -260,10 +261,7 @@ impl<const N: usize> Server<N> {
                 *oldest = entry;
             }
         }
-        let role = match who.role {
-            Role::Read => "read",
-            Role::Admin => "admin",
-        };
+        let role = who.role.name();
         router.log(format_args!(
             "{} ({role}) is here, from {address}",
             who.name
@@ -391,14 +389,14 @@ impl<const N: usize> Server<N> {
             // It may have been removed from the config since.
             let who = self.access.who(key)?;
             session.rank = match who.role {
-                Role::Read => Rank::Useful,
+                Role::Read | Role::Lists => Rank::Useful,
                 Role::Admin => Rank::Essential,
             };
             if used > 0 {
                 session.prolong(now_ms);
             }
             let limit = match who.role {
-                Role::Read => ANSWERS_MAX / 2,
+                Role::Read | Role::Lists => ANSWERS_MAX / 2,
                 Role::Admin => ANSWERS_MAX,
             };
             let context = Context {
@@ -485,9 +483,13 @@ impl Session {
     ) {
         let now_ms = context.now_ms;
         let (result, then) = if let Some((then, _)) = self.body {
+            let (client, role) = (context.client, context.who.role);
+            if work.is_interrupted(client) {
+                return self.refuse(now_ms, &Refusal::Busy, Then::Close);
+            }
             // His role may be another one since the request began.
-            if context.who.role < Role::Admin {
-                work.disconnect(context.client);
+            if !work.may_send(client, role) {
+                work.disconnect(client);
                 return self.refuse(now_ms, &Refusal::Denied, Then::Close);
             }
             (work.receive(context, data, router), then)
@@ -516,7 +518,7 @@ impl Session {
                     return self.refuse(now_ms, &refusal, Then::Close);
                 }
                 let time = match request {
-                    Request::Install { .. } => IMAGE_MS,
+                    Request::Install { .. } | Request::PushLists { .. } => IMAGE_MS,
                     _ => BODY_MS,
                 };
                 self.body = Some((then, now_ms.saturating_add(time)));
@@ -586,7 +588,7 @@ fn admit(
             return Err(Refusal::UnknownHost);
         }
         let request = http::route(&head)?;
-        if request.role() > role {
+        if !request.allows(role) {
             return Err(Refusal::Denied);
         }
         if request.has_body() && head.length.is_none() {

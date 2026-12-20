@@ -10,6 +10,7 @@ config = { path = "../config" }
 fw = { path = "../fw" }
 hal = { path = "../hal" }
 hosts = { path = "../hosts" }
+lists = { path = "../lists" }
 heapless = { version = "0.9", default-features = false }
 route = { path = "../route" }
 wg = { path = "../wg" }

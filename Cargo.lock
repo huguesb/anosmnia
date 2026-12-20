@@ -417,6 +417,7 @@ version = "0.1.0"
 dependencies = [
  "base64ct",
  "heapless 0.9.4",
+ "lists",
  "postcard",
  "serde",
  "sha2",
@@ -605,6 +606,9 @@ dependencies = [
 [[package]]
 name = "dns"
 version = "0.1.0"
+dependencies = [
+ "lists",
+]
 
 [[package]]
 name = "dnsd"
@@ -754,6 +758,7 @@ name = "fw"
 version = "0.1.0"
 dependencies = [
  "heapless 0.9.4",
+ "lists",
  "route",
  "wire",
 ]
@@ -1004,6 +1009,7 @@ dependencies = [
  "heapless 0.9.4",
  "hosts",
  "image",
+ "lists",
  "noise",
  "omnia-aead",
  "plat-omnia",
@@ -1554,6 +1560,7 @@ dependencies = [
  "hal",
  "heapless 0.9.4",
  "hosts",
+ "lists",
  "omnia-aead",
  "route",
  "toml",

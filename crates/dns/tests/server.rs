@@ -941,3 +941,39 @@ fn private_names_may_have_private_addresses() {
     }
     assert!(!passes(&mut b, "notinside.example", A, &address));
 }
+
+#[test]
+fn blocked_names_lead_nowhere() {
+    let mut b = Bench::new();
+    for name in ["ads.example", "x.y.ads.example"] {
+        let m = b.ask(name, A);
+        assert_eq!(m.addresses(), [lists::DEAD_END]);
+        assert_eq!((m.rcode(), m.sections[0][0].ttl), (OK, 30));
+        const HTTPS: u16 = 65;
+        for kind in [AAAA, HTTPS, NS] {
+            let m = b.ask(name, kind);
+            assert_eq!((m.rcode(), m.sections[0].len()), (OK, 0));
+        }
+    }
+    // Neither those that are allowed, nor others that look like it.
+    for name in ["good.ads.example", "a.good.ads.example", "myads.example"] {
+        b.query(lan(50, 5000), &Msg::query(7, name, A));
+        let up = b.only_upstream();
+        b.answer(
+            &up,
+            &up.msg.answer(OK, &[record(name, A, 60, &[192, 0, 2, 1])]),
+        );
+        assert_eq!(
+            b.only_reply().addresses(),
+            ["192.0.2.1".parse::<Ipv4Addr>().unwrap()]
+        );
+    }
+    // Nobody looks for names that are not for the internet.
+    let before = b.io.looked_up;
+    b.query(
+        lan(50, 5000),
+        &Msg::query(7, "ads.example.vpn.example.net", A),
+    );
+    assert_eq!(b.only_upstream().server, HUB);
+    assert_eq!(b.io.looked_up, before);
+}

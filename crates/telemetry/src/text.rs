@@ -4,13 +4,16 @@
 use core::fmt::{self, Display, Write};
 
 use abi::time::{ANSWERS, Clock, FAILURES, HANDSHAKES, HEAP_USED, SERVERS, Server};
-use abi::{COUNTERS, COUNTS, Disk, Network, SOCKETS, ServiceState, ServiceStatus, System};
+use abi::{
+    COUNTERS, COUNTS, Disk, Lists, ListsKept, Network, SOCKETS, ServiceState, ServiceStatus, System,
+};
 
 /// The values that belong to [`COUNTERS`].
 pub type Kernel = [u64; COUNTERS.len()];
 
-/// What the DNS service counts: answers by result, then questions by whom it asks.
-pub const DNS: [&str; 8] = [
+/// What the DNS service counts: answers by result, then questions by whom it asks, and
+/// questions for blocked names.
+pub const DNS: [&str; 9] = [
     "success",
     "no such name",
     "failure",
@@ -19,8 +22,10 @@ pub const DNS: [&str; 8] = [
     "hub",
     "site",
     "public",
+    "blocked",
 ];
 const RESULTS: usize = 5;
+const BLOCKED: usize = 8;
 /// What the telemetry service counts: samples that arrived, and those that did not.
 pub const PUSHES: usize = 2;
 
@@ -70,6 +75,7 @@ pub struct Numbers<'a> {
     pub tunnels: &'a [Tunnel],
     pub hosts: &'a [Host<'a>],
     pub time: Time<'a>,
+    pub lists: Lists,
 }
 
 /// Writes all numbers into `out` and returns the length. Without enough room, the last
@@ -213,6 +219,7 @@ fn all(t: &mut Text, n: &Numbers) -> fmt::Result {
     kernel(t, n)?;
     network(t, n)?;
     dns(t, n)?;
+    lists(t, n)?;
     pushes(t, n)?;
     time(t, n)?;
     hosts(t, n)
@@ -480,13 +487,61 @@ fn dns(t: &mut Text, n: &Numbers) -> fmt::Result {
     }
     t.counter("omnia_dns_questions_total", "Questions to other servers.")?;
     for (server, count) in servers.iter().zip(s.counts.iter().skip(RESULTS)) {
-        t.value(&[("server", server)], count)?;
+        if *server != "blocked" {
+            t.value(&[("server", server)], count)?;
+        }
     }
+    t.counter(
+        "omnia_dns_blocked_total",
+        "Questions for names on the blocklists.",
+    )?;
+    t.value(&[], s.counts.get(BLOCKED).copied().unwrap_or(0))?;
     t.gauge(
         "omnia_dns_uses_hub",
         "1 if the hub answers, 0 if public servers are asked.",
     )?;
     t.value(&[], u8::from(s.published == 1))
+}
+
+/// Nothing if the config wants no lists and there are none.
+fn lists(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let l = &n.lists;
+    if l.made == 0 && !l.loading {
+        return Ok(());
+    }
+    t.gauge(
+        "omnia_blocklists_loading",
+        "1 while the router reads them after a start: nothing is blocked yet.",
+    )?;
+    t.value(&[], u8::from(l.loading))?;
+    if l.made == 0 {
+        return Ok(());
+    }
+    t.gauge(
+        "omnia_blocklists_made_seconds",
+        "When the oldest part of the lists was current, since 1970.",
+    )?;
+    t.value(&[], l.made)?;
+    t.gauge(
+        "omnia_blocklists_kept",
+        "1 if the lists in use will be there after a restart.",
+    )?;
+    t.value(&[], u8::from(l.kept == ListsKept::Yes))?;
+    t.gauge("omnia_blocklists_names", "Names on the lists.")?;
+    let categories = l.categories.iter().filter(|c| !c.name().is_empty());
+    for c in categories.clone() {
+        t.value(&[("category", &Name(&c.name))], c.names)?;
+    }
+    t.gauge("omnia_blocklists_addresses", "Addresses on the lists.")?;
+    for c in categories.clone() {
+        t.value(&[("category", &Name(&c.name))], c.addresses)?;
+    }
+    t.gauge("omnia_blocklists_blocked", "1 if the category is blocked.")?;
+    for c in categories {
+        let blocked = c.wanted && c.off_seconds == 0;
+        t.value(&[("category", &Name(&c.name))], u8::from(blocked))?;
+    }
+    Ok(())
 }
 
 fn pushes(t: &mut Text, n: &Numbers) -> fmt::Result {

@@ -4,7 +4,7 @@
 use config::{Config, State, Verdict};
 use fw::policy::{Action, Addrs, Ports, Zones};
 use fw::{Limit, Zone};
-use router::{Error, Settings};
+use router::{Error, Lease, Settings};
 use std::net::Ipv4Addr;
 
 fn ingress() -> Config {
@@ -164,4 +164,31 @@ fn the_isp_cannot_take_over_our_networks() {
     assert!(!s.allows(&lease("10.99.0.9", 28, "10.99.0.10")));
     assert!(!s.allows(&lease("10.200.0.9", 8, "10.200.0.1")));
     assert!(!s.allows(&lease("198.51.100.10", 24, "192.0.2.1")));
+}
+
+#[test]
+fn blocklists_have_exceptions() {
+    let s = translate(&with(
+        r#"
+        [blocklists]
+        categories = ["ads", "malware"]
+        allow_addresses = ["203.0.113.0/28"]
+        redirect_dns = true
+        "#,
+    ))
+    .unwrap();
+    s.policy.validate().unwrap();
+    assert_eq!(s.categories[..], ["ads", "malware"]);
+    let except = s.policy.listed_except[0];
+    assert_eq!(except.network(), Ipv4Addr::new(203, 0, 113, 0));
+    let f = &s.policy.port_forwards;
+    assert_eq!((f.len(), f[0].ports, f[0].to), (2, (53, 53), s.lan.0));
+    // An ISP that hands out an address where blocked names lead does not get far.
+    let lease = |a: [u8; 4], gateway: [u8; 4]| Lease {
+        address: a.into(),
+        prefix: 24,
+        gateway: gateway.into(),
+    };
+    assert!(s.allows(&lease([198, 17, 0, 9], [198, 17, 0, 1])));
+    assert!(!s.allows(&lease([198, 18, 0, 9], [198, 18, 0, 1])));
 }

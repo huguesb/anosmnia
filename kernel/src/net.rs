@@ -125,7 +125,8 @@ static BLOCKED: Lock<Option<Macs>> = Lock::new(None);
 type Macs = Vec<hosts::Mac, { hosts::BLOCKED }>;
 /// The service that gives out addresses hears about them this often.
 const ANNOUNCE_US: u64 = 10_000_000;
-/// Tells the forwarder that there is a new address, tunnel session, key or block.
+/// Tells the forwarder that there is a new address, tunnel session, key, block or
+/// blocklist.
 static NEWS: AtomicBool = AtomicBool::new(false);
 /// Tells the first core that traffic waits for a tunnel.
 static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
@@ -184,6 +185,8 @@ pub struct Forwarder {
     was_busy: bool,
     idle_us: u64,
     next_count: u64,
+    /// For `lists::follow`.
+    lists: u32,
 }
 
 /// Where the forwarder's packets go.
@@ -271,9 +274,11 @@ impl Forwarder {
         self.check_links(now_us);
         #[cfg(feature = "selftest")]
         crate::selftest::break_device(&mut self.ports.devices);
-        if NEWS.swap(false, Ordering::Acquire)
-            && let Some(router) = &mut self.router
-        {
+        let news = NEWS.swap(false, Ordering::Acquire);
+        if news {
+            crate::lists::follow(&mut self.lists, self.router.as_deref_mut());
+        }
+        if news && let Some(router) = &mut self.router {
             if let Some(key) = FIREWALL_KEY.lock().take() {
                 router.set_key(key);
             }
@@ -674,6 +679,7 @@ impl Host {
             was_busy: true,
             idle_us: 0,
             next_count: 0,
+            lists: 0,
         });
         // SAFETY: the entry point and its stack are reserved for that core.
         unsafe { platform::start_second_core() };
@@ -724,6 +730,11 @@ impl Host {
     pub fn set_blocked(&mut self, blocks: &Blocks) {
         *BLOCKED.lock() = Some(blocks.macs());
         self.announce_at = 0;
+        self.tell_forwarder();
+    }
+
+    /// The forwarder has to look at them.
+    pub fn lists_changed(&mut self) {
         self.tell_forwarder();
     }
 

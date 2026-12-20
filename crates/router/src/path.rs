@@ -399,6 +399,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             .set_blocked(blocked, |(_, address)| fw.end_flows(LAN, address));
     }
 
+    /// Uses other blocklists; see [`Firewall::set_lists`].
+    pub fn set_lists(&mut self, lists: Option<lists::Lists<'a>>, active: u8) {
+        self.fw.set_lists(lists, active);
+    }
+
     /// Whether a service may have this frame from the WAN or the LAN, which it gets past
     /// the router. Counts it as a sign of life.
     pub fn admits(&mut self, from: Iface, frame: &[u8], now: u64) -> bool {

@@ -58,6 +58,8 @@ pub struct Config<'a> {
     pub hub_only: &'a [&'a str],
     /// Suffixes of other names that may have private addresses.
     pub private_names: &'a [&'a str],
+    /// Suffixes of names that are never blocked.
+    pub allowed: &'a [&'a str],
 }
 
 /// The other site.
@@ -107,6 +109,9 @@ pub trait Io {
     fn random(&mut self) -> u32;
     /// The result of [`Server::resolve_hub`]; `None` if no resolver knew it.
     fn hub_address(&mut self, address: Option<Ipv4Addr>);
+    /// Whether this client must not reach a name, which is as in a message and in lower
+    /// case. Only names that somebody on the internet would be asked for come here.
+    fn is_blocked(&mut self, client: &Client, name: &[u8]) -> bool;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +267,12 @@ impl<'a> Server<'a> {
             local::answer(self.config, &self.names, question, &mut response);
         } else if client.origin == Origin::Peer {
             response.set_empty(question, rcode::REFUSED);
+        } else if route == Route::Default
+            && !is_below(question.name(), self.config.allowed)
+            && io.is_blocked(&client, question.name())
+        {
+            // Before the cache: what was asked before the name was listed does not count.
+            local::refer_to_nobody(question, &mut response);
         } else if let Some((len, code)) =
             self.cache.get(now_ms, question, variant, &mut response.buf)
         {

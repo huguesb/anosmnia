@@ -29,6 +29,8 @@ SECTIONS
     /* What Ethernet controllers may access. Aligned to the size of the packet
        buffers, so that one address window covers those. */
     .dma (NOLOAD) : ALIGN(0x1000000) { *(.dma.pool) *(.dma) . = ALIGN(4096); }
+    /* 22 MiB of blocklists. In front of the buffers, they could cost 16 MiB more. */
+    .lists (NOLOAD) : { *(.lists) . = ALIGN(4096); }
     /* Each stack grows down towards an unmapped page. The first is large because
        start-up builds large values on it. */
     .stacks (NOLOAD) : {

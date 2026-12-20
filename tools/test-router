@@ -625,7 +625,7 @@ def https():
     check(trial["generation"] == first and trial["trial"]["hash"] == applied["hash"] and 30 < trial["trial"]["seconds_left"] < 59,
           f"after its failure, the config is still on trial, for {trial['trial']['seconds_left']} s")
     says("the new key may read", get(name="curl-p256"), 200)
-    says("and nothing else", curl("a-pc", lan, *confirm, name="curl-p256"), 403, "may only read")
+    says("and nothing else", curl("a-pc", lan, *confirm, name="curl-p256"), 403, "does not have the role")
     says("a confirm for something else", curl("a-pc", lan, "-X", "POST", f"/config/confirm?hash={'0' * 64}"), 409)
     says("the confirm", curl("a-pc", lan, *confirm), 200)
     check(generation() == first + 1, "it is stored")
@@ -1958,6 +1958,140 @@ def telemetry():
             server.terminate()
 
 
+def blocklists():
+    """Router a gets lists, uses them and has them again after a restart. Router b has no
+    room for them on its disk."""
+    lan, log, info = "10.1.0.1", f"{OUT}/a.log", json.loads(lab("info"))
+    key = identity.ssh(f"{OUT}/nightly")
+    said = lambda: open(log, errors="replace").read()
+
+    def asked(name="www.example.net", server=lan, kind="A", node="a-pc"):
+        out = on(node, "dig", f"@{server}", "+short", "+time=1", "+tries=1", name, kind)
+        return None if out is None else out.strip()
+
+    def make(name, names, addresses):
+        """A file for the routers."""
+        folder = f"{OUT}/{name}"
+        os.makedirs(folder, exist_ok=True)
+        with open(f"{folder}/names", "w") as f:
+            f.write("".join(f"{n}\n" for n in names))
+        with open(f"{folder}/addresses", "w") as f:
+            f.write("".join(f"{a}\n" for a in addresses))
+        with open(f"{folder}/suffixes", "w") as f:
+            f.write("com\nnet\nco.uk\n")
+        with open(f"{folder}/sources.toml", "w") as f:
+            f.write('cache = "copies"\npublic_suffixes = "suffixes"\n\n'
+                    '[[category]]\nname = "ads"\nnames = ["names"]\n\n'
+                    '[[category]]\nname = "malware"\naddresses = ["addresses"]\n')
+        done = sh(OMNIACTL, "lists", "make", f"{folder}/sources.toml", f"{folder}/lists")
+        if done.returncode:
+            raise Failed(done.stdout + done.stderr)
+        return f"{folder}/lists"
+
+    def push(file, *options, who="nightly", node="a-pc", router=lan, site="a"):
+        began = time.monotonic()
+        ok, out = admin(node, router, "lists", "push", file, *options, who=who, site=site, wait=120)
+        return ok, out, time.monotonic() - began
+
+    many = [f"host-{n}.tracker-{n % 5000}.com" for n in range(1_500_000)]
+    big = make("big", [*many, "www.example.net"], [f"{WEB}/32", *(f"100.{a}.{b}.0/25" for a in range(128, 192) for b in range(256))])
+    small = make("small", ["www.example.net"], [f"{WEB}/32"])
+    check("lists      none" in admin("a-pc", lan, "status")[1], "there are no lists at first")
+    more = ('[blocklists]\ncategories = ["ads", "malware"]\nredirect_dns = true\n\n'
+            f'[[admin.key]]\nname = "nightly"\nssh = {json.dumps(key.strip())}\nrole = "lists"\n\n[tunnel]')
+    ok, out = admin("a-pc", lan, "config", "apply", changed("blocklists", ("[tunnel]", more)))
+    check(ok, f"a config that wants them{'' if ok else ': ' + out}")
+    until("without lists, nothing is blocked", 5, lambda: asked() == WEB)
+    check(tcp("a-pc", WEB, 80) == "open", "no address either")
+    check(not admin("a-pc", lan, "status", who="nightly")[0], "the key for lists sees nothing else")
+
+    # What passes the router meanwhile shows whether it stands still.
+    pings = subprocess.Popen([*LAB, "exec", "a-pc", "ping", "-n", "-i", "0.01", "-W", "1", pc("b")], stdout=subprocess.PIPE, text=True)
+    ok, out, seconds = push(big)
+    longest = 0
+    for _ in range(20):
+        began = time.monotonic()
+        dns("a-pc", lan)
+        longest = max(longest, time.monotonic() - began)
+    pings.send_signal(signal.SIGINT)
+    found = re.search(r"(\d+) packets transmitted, (\d+) received.*?= [\d.]+/([\d.]+)/([\d.]+)/", pings.communicate()[0], re.S)
+    check(ok, f"1,500,001 names are there, used and stored after {seconds:.1f} s{'' if ok else ': ' + out}")
+    sent, came, mean, worst = (float(n) for n in found.groups())
+    check(came >= sent * 0.99, f"meanwhile {came:.0f} of {sent:.0f} pings to the other site came back, after {mean:.1f} ms, or {worst:.0f} at worst")
+    check(longest < 1, f"a question for a name of ours took {1000 * longest:.0f} ms at worst")
+
+    check(asked() == "198.18.0.1", "a listed name leads nowhere")
+    check(asked("deep.below.www.example.net") == "198.18.0.1", "so does what is below it")
+    check(asked("host-77.tracker-77.com") == "198.18.0.1", "and one from the long list")
+    check(asked(kind="AAAA") == "" and asked(kind="HTTPS") == "", "it has nothing else")
+    check(asked("time.cloudflare.com") not in ("", None, "198.18.0.1"), "another one is found")
+    check(dns("a-pc", lan) and dns("a-pc", lan, "nas.b.home.arpa") is False, "our own names are as before")
+    check(asked(server="9.9.9.9") == "198.18.0.1", "whoever asks another server gets our answer")
+    check(dns("a-pc", "10.2.0.1"), "but whoever asks the other site gets there")
+    for to in ("198.18.0.1", "198.19.255.254", WEB):
+        began = time.monotonic()
+        check(tcp("a-pc", to, 80) == "refused" and time.monotonic() - began < 1, f"a connection to {to} is refused at once")
+    check(tcp("b-pc", WEB, 80) == "open", "the other site is not concerned")
+    ask = lambda what: admin("a-pc", lan, "lists", "ask", what)[1].strip()
+    check("blocked as malware" in ask(WEB) and "blocked as ads" in ask("www.example.net"), f"the router says why: {ask(WEB)}")
+    check("not listed" in ask("www.example.org"), "or that it is not listed")
+    ok, text = admin("a-pc", lan, "metrics")
+    counted = re.search(r"omnia_dns_blocked_total\{[^}]*\} (\d+)", text)
+    check(ok and int(counted[1]) >= 5 and re.search(r'omnia_blocklists_names\{[^}]*category="ads"\} 1500001', text), "the numbers say so too")
+
+    ok, out = admin("a-pc", lan, "lists", "off", "ads", "--for", "4s")
+    check(ok and "NOT BLOCKED for 4s" in out and asked() == WEB and tcp("a-pc", WEB, 80) == "refused", "one category is off for a while")
+    until("it is blocked again by itself", 8, lambda: asked() == "198.18.0.1")
+
+    allow = more.replace("redirect_dns = true", 'allow_names = ["www.example.net"]\nallow_addresses = ["192.0.2.80/32"]')
+    ok, out = admin("a-pc", lan, "config", "apply", changed("allowed", ("[tunnel]", allow)))
+    check(ok, f"a config with exceptions{'' if ok else ': ' + out}")
+    until("the name works", 5, lambda: asked() == WEB)
+    check(tcp("a-pc", WEB, 80) == "open" and "the config allows it" in ask(WEB), "so does the address")
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/blocklists.toml")
+    until("without them, both are blocked again", 5, lambda: ok and asked() == "198.18.0.1" and tcp("a-pc", WEB, 80) == "refused")
+
+    ok, out, _ = push(small)
+    check(not ok and "less than half" in out and asked() == "198.18.0.1", "far fewer names than before are refused")
+    check(not push(small, "--force")[0], "the key for lists cannot force them")
+    with open(big, "rb") as f:
+        damaged = bytearray(f.read())
+    damaged[len(damaged) // 2] ^= 1
+    with open(f"{OUT}/damaged", "wb") as f:
+        f.write(damaged)
+    curl_key("curl-nightly", "nightly")
+    _, code, _ = curl("a-pc", lan, "-T", f"{OUT}/damaged", "/lists", name="curl-nightly")
+    until("the router finds the damage itself", 60, lambda: "damaged" in admin("a-pc", lan, "lists", "status")[1])
+    check(code == 200 and asked("host-77.tracker-77.com") == "198.18.0.1", "those before stay in use")
+
+    # From its disk, after a power cut.
+    cut_power("a")
+    os.unlink(log)
+    ROUTERS["a"] = start("a", info)
+    until("after a power cut, the internet is there", 30, lambda: ping("a-pc", "192.0.2.10"))
+    until("the names are blocked", 60, lambda: asked() == "198.18.0.1")
+    at = lambda text: float(re.search(rf"\[ *([\d.]+)\][^\n]*{text}", said())[1])
+    check(True, f"the lists were in use {at('blocklists: in use') - at('packets are handled by core'):.1f} s after the packets")
+    until("the administrator gets in again", 30, lambda: admin("a-pc", lan, "status")[0])
+    check("1500001 names" in admin("a-pc", lan, "status")[1], "the status names them")
+
+    # In the middle of storing others.
+    pushing = subprocess.Popen([*LAB, "exec", "a-pc", OMNIACTL, "--router", lan, "--router-key", ROUTER_KEYS["a"], "--key", f"{OUT}/laptop",
+                                "lists", "push", small, "--force"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    until("others are in use", 60, lambda: "1 names" in admin("a-pc", lan, "lists", "status")[1])
+    cut_power("a")
+    pushing.kill()
+    os.unlink(log)
+    ROUTERS["a"] = start("a", info)
+    until("after another power cut, there are lists again", 60, lambda: asked() == "198.18.0.1")
+
+    ok, out, _ = push(small, who="laptop", node="b-pc", router="10.2.0.1", site="b")
+    check(not ok and "uses them" in out and "cannot store" in out, "router b uses lists, and says that it cannot store them")
+    ok, _ = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+    until("without the section, nothing is blocked", 5, lambda: ok and asked() == WEB and tcp("a-pc", WEB, 80) == "open")
+    check(tcp("a-pc", "198.18.0.1", 80) == "refused", "but nothing goes to 198.18.0.1")
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -1970,7 +2104,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -1991,6 +2125,7 @@ GROUPS = (
     ("hosts",),
     ("telemetry",),
     ("time_of_day",),
+    ("blocklists",),
 )
 
 
@@ -1999,7 +2134,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmnop'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmnopq'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:

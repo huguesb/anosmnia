@@ -4,9 +4,13 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+lists = { path = "../lists" }
 route = { path = "../route" }
 wire = { path = "../wire" }
 heapless = { version = "0.9", default-features = false }
+
+[dev-dependencies]
+lists = { path = "../lists", features = ["build"] }
 
 [lints]
 workspace = true

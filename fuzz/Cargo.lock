@@ -208,6 +208,7 @@ version = "0.1.0"
 dependencies = [
  "base64ct",
  "heapless",
+ "lists",
  "postcard",
  "serde",
  "sha2",
@@ -356,6 +357,9 @@ dependencies = [
 [[package]]
 name = "dns"
 version = "0.1.0"
+dependencies = [
+ "lists",
+]
 
 [[package]]
 name = "ecdsa"
@@ -449,6 +453,7 @@ name = "fw"
 version = "0.1.0"
 dependencies = [
  "heapless",
+ "lists",
  "route",
  "wire",
 ]
@@ -652,6 +657,13 @@ checksum = "a9fd2f41a1cba099f79a0b6b6c35656cf7c03351a7bae8ff0f28f25270f929d2"
 dependencies = [
  "arbitrary",
  "cc",
+]
+
+[[package]]
+name = "lists"
+version = "0.1.0"
+dependencies = [
+ "sha2",
 ]
 
 [[package]]
@@ -1023,6 +1035,7 @@ dependencies = [
  "hal",
  "heapless",
  "hosts",
+ "lists",
  "omnia-aead",
  "route",
  "wg",
@@ -1272,6 +1285,7 @@ version = "0.1.0"
 dependencies = [
  "image",
  "layout",
+ "lists",
  "store",
  "zeroize",
 ]

@@ -55,7 +55,8 @@ fn may_change(router: &mut Fake, who: u8) -> bool {
 /// All that only an administrator may change.
 fn state(r: &Fake) -> impl PartialEq + std::fmt::Debug + use<> {
     let sizes = (r.flash.len(), r.preshared.len(), r.restored);
-    (sizes, r.stored.clone(), r.running.clone())
+    let lists = (r.pushes.len(), r.lists.clone());
+    (sizes, lists, r.stored.clone(), r.running.clone())
 }
 
 impl Bench {
@@ -188,7 +189,7 @@ impl Bench {
 
 fn request(i: &mut Input, router: &Fake) -> Vec<u8> {
     let hash = |d: &[u8]| HashText(*d.last_chunk().unwrap());
-    let (mut line, body): (String, Vec<u8>) = match i.u8() % 24 {
+    let (mut line, body): (String, Vec<u8>) = match i.u8() % 28 {
         n @ 0..5 => {
             let what = ["status", "leases", "keys", "logs", "config"][usize::from(n)];
             (format!("GET /{what}"), vec![])
@@ -226,6 +227,21 @@ fn request(i: &mut Input, router: &Fake) -> Vec<u8> {
         }
         20 => (format!("DELETE /psk/key-{}", i.u8() % 6), vec![]),
         21 => ("POST /psk/discard-damaged".into(), vec![]),
+        22 | 23 => {
+            let mut body = vec![7; i.pick(&[512, 511, 600, 5000, 20_000])];
+            i.damage(&mut body);
+            (format!("PUT /lists{}", i.pick(&["", "?force=1"])), body)
+        }
+        24 => {
+            let what = i.pick(&[
+                "GET /lists",
+                "GET /lists/why?of=a.example",
+                "POST /lists/off?seconds=60",
+                "POST /lists/off?seconds=60&category=ads",
+                "POST /lists/on",
+            ]);
+            (what.into(), vec![])
+        }
         _ => {
             let len = i.below(256);
             let raw = String::from_utf8_lossy(i.bytes(len)).into_owned();

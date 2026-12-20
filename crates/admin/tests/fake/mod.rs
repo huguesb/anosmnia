@@ -117,6 +117,9 @@ pub struct Fake {
     pub hosts: Vec<Report>,
     pub blocks: Vec<hosts::Block>,
     pub preshared: Vec<(config::Name, [u8; 32])>,
+    pub lists: Lists,
+    /// What happened to them.
+    pub pushes: Vec<String>,
 }
 
 impl Default for Fake {
@@ -142,6 +145,19 @@ impl Default for Fake {
             preshared: ["hub-1", "site-1"]
                 .map(|n| (n.try_into().unwrap(), [1; 32]))
                 .into(),
+            lists: Lists {
+                made: Some(1),
+                categories: ["ads", "tracking"]
+                    .map(|name| Category {
+                        name: name.try_into().unwrap(),
+                        wanted: true,
+                        ..Category::default()
+                    })
+                    .into_iter()
+                    .collect(),
+                ..Lists::default()
+            },
+            pushes: vec![],
         }
     }
 }
@@ -185,6 +201,7 @@ impl Router for Fake {
             preshared: Preshared::default(),
             dns_uses_hub: true,
             time: Time::default(),
+            lists: self.lists.clone(),
             services: Small::new(),
             counters: Small::new(),
         }
@@ -308,6 +325,37 @@ impl Router for Fake {
     }
     fn flash_confirm(&mut self) -> Result<(), Refusal> {
         self.flash.push("confirm".into());
+        Ok(())
+    }
+    fn lists(&mut self) -> Lists {
+        self.lists.clone()
+    }
+    /// Everything is in both categories, and the first is blocked.
+    fn listed(&mut self, _: &Subject) -> (u8, u8) {
+        (3, 1)
+    }
+    fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal> {
+        for (n, c) in (0..).zip(&mut self.lists.categories) {
+            if category.is_none_or(|wanted| wanted == n) {
+                c.off_seconds = seconds;
+            }
+        }
+        Ok(())
+    }
+    fn lists_begin(&mut self, header: &Block, force: bool) -> Result<(), Refusal> {
+        if header != &[7; 512] {
+            return Err(Refusal::Lists(ListsRefusal::NotLists));
+        }
+        self.pushes.push(format!("begin {force}"));
+        Ok(())
+    }
+    fn lists_data(&mut self, data: &[u8]) -> Result<(), Refusal> {
+        self.pushes.push(format!("data {}", data.len()));
+        Ok(())
+    }
+    fn lists_finish(&mut self) -> Result<(), Refusal> {
+        self.pushes.push("finish".into());
+        self.lists.arrival = Arrival::Checking;
         Ok(())
     }
 }
