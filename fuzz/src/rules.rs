@@ -257,6 +257,7 @@ fn way(p: &Policy, f: Flow) -> Option<Way> {
                 Destination::Behind(n) => {
                     let dst = f.dst.0.octets();
                     HOSTS.iter().position(|h| h.contains(&dst)) == Some(n.0.into())
+                        && !(n.0 == 1 && hidden(f.dst.0))
                 }
             }
     });
