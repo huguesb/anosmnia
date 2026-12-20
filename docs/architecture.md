@@ -598,7 +598,7 @@ addresses = ["https://..."]
 - A name stands for itself and everything below it. Names that are already covered are left out.
 - If a source cannot be had, is no list, or has halved or doubled, its last copy is used and the others go on. `--accept-changes` takes the new size. The file counts as old as the oldest copy in it, so a source that keeps failing shows in the age of the lists.
 - Names below which others register, such as `co.uk` or `github.io`, are not blocked as a whole. That comes from the [public suffix list](https://publicsuffix.org/), which is fetched too. The command says which names it left out; an entry in `block` is taken all the same.
-- Networks for special uses are never listed: private ones, multicast, and 198.18.0.0/15, from which the dead-end address comes. A network wider than /8 is taken for a mistake.
+- Networks for special uses are never listed: private ones, multicast, and 198.18.0.0/15, from which the dead-end address comes. A network wider than /8 is taken for a mistake. The router refuses both itself too, also when several networks in a row are wider together; only the second can be forced.
 - `lists why SOURCES.toml NAME|ADDRESS` says which sources list something.
 
 **The file** is the same on the wire, on the disk and in memory (crate `lists`). It holds up to 2,000,000 names and 500,000 address ranges, which is 11 MB. A name is a 48-bit hash with a salt that is new in each file, so nobody can prepare names that collide. 20 bits select one of a million buckets, and an entry has the other 28 and one bit for each category. Addresses are ranges that do not overlap, with an index by their first 16 bits. SHA-256 covers all of it. Nothing in it is trusted when it is searched: a wrong file gives wrong answers, no worse.
@@ -611,7 +611,16 @@ addresses = ["https://..."]
 
 Instructions leave out what waiting for memory costs, which is not measured on the router yet. A question touches the same number of places with one million names as with two. Another name is taken for a listed one in 1 of 140 million searches with a full file; the allow list in the config is the way out.
 
-**Into the router.** `omniactl lists push FILE` checks the file and sends it, best each night after `lists make`. The key for that can have the role `lists`, which may bring lists and see their state, and nothing else. An administrator's upload of anything else interrupts it. Lists with less than half or more than twice as much as before, or with more than a sixteenth of all addresses, are refused; an administrator can force them.
+**Into the router.** `omniactl lists push FILE` checks the file and sends it, best each night after `lists make`. The key for that can have the role `lists`, which may bring lists and see their state, and nothing else. That key lies on a computer that nobody looks after, so whoever steals it should be able to do little:
+
+- **Size.** Names and address ranges are compared with a reference. Less than half or more than twice as much is refused, as is nothing where there was something, or something where there was nothing. An administrator's lists set the reference at once. Otherwise it follows the lists in use, but only once in 24 hours. So a thief needs a day for each time that he halves the lists, and the first address ranges have to come from an administrator. More than a sixteenth of all addresses is refused as well. An administrator can force all this with `--force`.
+- **Writes.** The role `lists` can bring four new lists in 24 hours. The same ones again are answered as done and written nowhere. An administrator has no limit.
+- **Time.** The whole upload may take the role `lists` two minutes. An administrator's upload of anything interrupts it, and so do his lists if those of the role are still being checked, but not the other way round.
+- **What is left.** Within these limits he can list what he likes for a while. `lists off` and an administrator's lists are the way back.
+
+The 24 hours are time that the router has run, never the date. The reference and the times of the four are in the mark of each copy on the disk, so they cost no writes of their own and hold after a restart. How long the router ran between the last upload and a restart is not known then, so it does not count. A router that restarts each day therefore refuses the nightly lists after four nights, until it has run for long enough or an administrator brings some.
+
+Lists dated more than a day ahead are used, as the clock that is wrong may be the router's. The status warns about them.
 
 There are two places in memory. One is in use while the other is filled, and checked in small steps on core 0. Then one atomic number switches to it, and the old place is free as soon as core 1 has said that it looks there no more. Afterwards the lists are stored. The disk has two copies as well, and the one in use is never written over (section 10.1), so a power cut at any moment leaves good lists. After a start the lists come from there. **Until they are loaded, nothing is blocked.** The status says so.
 

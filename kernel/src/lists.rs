@@ -311,6 +311,8 @@ pub fn refused(why: Refused) -> ListsArrival {
         Refused::TooManyAddresses => ListsArrival::TooManyAddresses,
         Refused::WrongLength => ListsArrival::WrongLength,
         Refused::Damaged => ListsArrival::Damaged,
+        Refused::TooOften => ListsArrival::TooOften,
+        Refused::Special => ListsArrival::Special,
     }
 }
 

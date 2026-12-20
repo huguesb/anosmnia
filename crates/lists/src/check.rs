@@ -1,7 +1,9 @@
+use core::net::Ipv4Addr;
+
 use sha2::{Digest, Sha256};
 
 use crate::search::sum;
-use crate::{BUCKETS, CATEGORIES, INDEX, LINE, LINES, Lists};
+use crate::{BUCKETS, CATEGORIES, INDEX, LINE, LINES, Lists, NEVER};
 
 /// Why a file is not used.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,6 +34,11 @@ pub struct Check {
     /// Names and addresses so far, for each category.
     seen: [[u32; 2]; CATEGORIES],
     listed: u32,
+    /// Listed addresses in one piece, whatever their categories: the last ones, and the
+    /// most.
+    piece: u32,
+    widest: u32,
+    is_special: bool,
 }
 
 impl Check {
@@ -43,12 +50,25 @@ impl Check {
             names: 0,
             seen: [[0; 2]; CATEGORIES],
             listed: 0,
+            piece: 0,
+            widest: 0,
+            is_special: false,
         }
     }
 
     /// How many addresses are listed, once all is checked.
     pub fn listed(&self) -> u32 {
         self.listed
+    }
+
+    /// How many of them are in one piece at most.
+    pub fn widest(&self) -> u32 {
+        self.widest
+    }
+
+    /// Whether one is in a network that is [`NEVER`] listed.
+    pub fn is_special(&self) -> bool {
+        self.is_special
     }
 
     /// Goes on, always with the same `lists`. `None` until the end.
@@ -177,10 +197,24 @@ impl Check {
                     let len = start.checked_sub(first)?;
                     self.listed = self.listed.checked_add(len)?;
                     self.count(old, 1, len);
+                    self.piece = self.piece.saturating_add(len);
+                    self.widest = self.widest.max(self.piece);
+                    self.is_special |= is_special(first, start);
+                } else {
+                    self.piece = 0;
                 }
             }
             None => (set != 0).then_some(())?,
         }
         (set == 0 || at.checked_add(1)? < lists.starts.len()).then_some(())
     }
+}
+
+/// Whether a range, whose end is the first address behind it, has one that is never listed.
+fn is_special(first: u32, end: u32) -> bool {
+    NEVER.iter().any(|(network, len)| {
+        let network = Ipv4Addr::to_bits(*network);
+        let last = network | u32::MAX.checked_shr((*len).into()).unwrap_or(0);
+        first <= last && network < end
+    })
 }

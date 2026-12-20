@@ -3,7 +3,7 @@
 use std::fmt::Write;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use admin::{Arrival, Kept, Lists, OUTDATED_SECS, Refusal, Why};
+use admin::{Arrival, Kept, Lists, OUTDATED_SECS, Refusal, Why, is_ahead};
 
 use crate::client::{self, Client};
 use crate::{Result, show};
@@ -124,9 +124,15 @@ pub fn summary(lists: &Lists) -> String {
         Some(made) => {
             // The router may not know the time.
             let now = SystemTime::now().duration_since(UNIX_EPOCH);
-            let ours = || now.map_or(0, |n| n.as_secs().saturating_sub(made));
-            let age = lists.age_secs.unwrap_or_else(ours);
-            let old = if age > OUTDATED_SECS {
+            let now = now.map_or(made, |n| n.as_secs());
+            let age = lists.age_secs.unwrap_or(now.saturating_sub(made));
+            let is_ahead = match lists.age_secs {
+                Some(_) => lists.from_future,
+                None => is_ahead(made, now),
+            };
+            let old = if is_ahead {
+                ", MADE IN THE FUTURE: a clock is wrong"
+            } else if age > OUTDATED_SECS {
                 ", OUT OF DATE"
             } else {
                 ""
@@ -175,6 +181,13 @@ mod tests {
         lists.age_secs = Some(86_400);
         lists.kept = Kept::Yes;
         assert_eq!(summary(&lists), "0 names and 0 address ranges, 1d0h old");
+        lists.age_secs = Some(0);
+        lists.from_future = true;
+        assert_eq!(
+            summary(&lists),
+            "0 names and 0 address ranges, 0s old, MADE IN THE FUTURE: a clock is wrong"
+        );
+        lists.from_future = false;
         lists.age_secs = Some(15 * 86_400);
         lists.kept = Kept::Failed;
         lists.arrival = Arrival::Refused(ListsRefusal::Damaged);

@@ -51,6 +51,24 @@ pub const DEAD_END: Ipv4Addr = Ipv4Addr::new(198, 18, 0, 1);
 /// length of the prefix. No packet to or from it leaves the router.
 pub const DEAD_ENDS: (Ipv4Addr, u8) = (Ipv4Addr::new(198, 18, 0, 0), 15);
 
+/// Never listed, whatever a source says: networks for special uses (RFC 6890), which
+/// include those of the sites and their providers.
+pub const NEVER: [(Ipv4Addr, u8); 11] = [
+    (Ipv4Addr::new(0, 0, 0, 0), 8),
+    (Ipv4Addr::new(10, 0, 0, 0), 8),
+    (Ipv4Addr::new(100, 64, 0, 0), 10),
+    (Ipv4Addr::new(127, 0, 0, 0), 8),
+    (Ipv4Addr::new(169, 254, 0, 0), 16),
+    (Ipv4Addr::new(172, 16, 0, 0), 12),
+    (Ipv4Addr::new(192, 0, 0, 0), 24),
+    (Ipv4Addr::new(192, 88, 99, 0), 24),
+    (Ipv4Addr::new(192, 168, 0, 0), 16),
+    DEAD_ENDS,
+    (Ipv4Addr::new(224, 0, 0, 0), 3),
+];
+/// More addresses in one piece are taken for a mistake: a network of /8.
+pub const WIDEST: u32 = 1 << 24;
+
 /// Whether an address is in [`DEAD_ENDS`].
 pub fn is_dead_end(address: Ipv4Addr) -> bool {
     matches!(address.octets(), [198, 18 | 19, ..])

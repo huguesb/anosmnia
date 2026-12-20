@@ -34,6 +34,8 @@ pub struct Lists {
     pub age_secs: Option<u64>,
     /// They are older than two weeks.
     pub outdated: bool,
+    /// They say that they were made tomorrow or later, so a clock is wrong.
+    pub from_future: bool,
     pub names: u32,
     pub ranges: u32,
     pub categories: Vec<Category, LIST_CATEGORIES>,
@@ -73,6 +75,16 @@ pub enum Kept {
     NoRoom,
 }
 
+/// Who brings lists, which decides how much they may differ, and how often they may come.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Sender {
+    /// Somebody with the role `lists`.
+    Lists,
+    Admin,
+    /// An administrator who knows that they are unusual.
+    Insisting,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ListsRefusal {
@@ -80,6 +92,8 @@ pub enum ListsRefusal {
     NotLists,
     Unusual,
     TooManyAddresses,
+    TooOften,
+    Special,
     WrongLength,
     Damaged,
     Unavailable,
@@ -95,6 +109,7 @@ impl ListsRefusal {
             Self::Unknown => 404,
             Self::Busy | Self::Unusual => 409,
             Self::WrongLength => 413,
+            Self::TooOften => 429,
             Self::Unavailable => 507,
             _ => 422,
         }
@@ -105,10 +120,16 @@ impl ListsRefusal {
             Self::Busy => "the router still reads, checks or stores other lists: try again",
             Self::NotLists => "not a file with blocklists, or one that is too large",
             Self::Unusual => {
-                "the lists have less than half or more than twice as much as those in use: if that is right, use --force"
+                "the lists have less than half or more than twice as much as before, or no names or no addresses for the first time: if that is right, an administrator can use --force"
             }
             Self::TooManyAddresses => {
-                "the lists block more than a sixteenth of all addresses: if that is right, use --force"
+                "the lists block more than a sixteenth of all addresses, or more than a /8 in one piece: if that is right, an administrator can use --force"
+            }
+            Self::TooOften => {
+                "this key has brought four new lists while the router ran for the last 24 hours: wait, or use an administrator's key"
+            }
+            Self::Special => {
+                "the lists have an address that is never listed, such as a private one"
             }
             Self::WrongLength => "the lists are not complete",
             Self::Damaged => "the lists are damaged",
@@ -211,6 +232,7 @@ impl Lists {
             made,
             age_secs,
             outdated: age_secs.is_some_and(|age| age > OUTDATED_SECS),
+            from_future: made.zip(now).is_some_and(|(made, now)| is_ahead(made, now)),
             names: lists.names,
             ranges: lists.ranges,
             categories: lists.categories.iter().filter_map(Category::new).collect(),
@@ -234,6 +256,11 @@ impl Category {
     }
 }
 
+/// Whether lists were made more than a day after `now`.
+pub fn is_ahead(made: u64, now: u64) -> bool {
+    made > now.saturating_add(86_400)
+}
+
 /// What a step of bringing new lists has met with. `None` if it went well.
 pub fn refusal(arrival: ListsArrival) -> Option<ListsRefusal> {
     Some(match arrival {
@@ -247,6 +274,8 @@ pub fn refusal(arrival: ListsArrival) -> Option<ListsRefusal> {
         ListsArrival::TooManyAddresses => ListsRefusal::TooManyAddresses,
         ListsArrival::WrongLength => ListsRefusal::WrongLength,
         ListsArrival::Damaged => ListsRefusal::Damaged,
+        ListsArrival::TooOften => ListsRefusal::TooOften,
+        ListsArrival::Special => ListsRefusal::Special,
         ListsArrival::Unavailable => ListsRefusal::Unavailable,
     })
 }

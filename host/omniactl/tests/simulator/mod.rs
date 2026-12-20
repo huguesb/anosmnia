@@ -479,7 +479,7 @@ impl Router for Kernel {
         }
         Ok(())
     }
-    fn lists_begin(&mut self, header: &Block, _: bool) -> Result<(), Refusal> {
+    fn lists_begin(&mut self, header: &Block, _: Sender) -> Result<(), Refusal> {
         self.shared().new_lists = header.to_vec();
         Ok(())
     }

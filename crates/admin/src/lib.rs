@@ -55,8 +55,8 @@ pub use connections::{Connections, Restart};
 pub use lan::{BlockRefusal, Blocked, Host, LeaseKind, Sides, Stored, Traffic};
 pub use limits::DIRECTIONS;
 pub use lists::{
-    Arrival, Category, CategoryName, Kept, LONGEST_OFF, Lists, ListsRefusal, OUTDATED_SECS,
-    Subject, Why, refusal,
+    Arrival, Category, CategoryName, Kept, LONGEST_OFF, Lists, ListsRefusal, OUTDATED_SECS, Sender,
+    Subject, Why, is_ahead, refusal,
 };
 pub use message::*;
 pub use server::{MAX_OUT, Server, Step};

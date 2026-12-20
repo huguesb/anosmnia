@@ -7,8 +7,8 @@ use abi::{
 };
 use admin::{
     Access, BlockRefusal, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Lists,
-    ListsRefusal, Preshared, PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Service,
-    Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
+    ListsRefusal, Preshared, PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Sender,
+    Service, Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, is_label};
@@ -534,10 +534,11 @@ impl Router for Gate {
         done.map_err(|_| Refusal::Lists(ListsRefusal::Unknown))
     }
 
-    fn lists_begin(&mut self, header: &store::Block, force: bool) -> Result<(), Refusal> {
-        let step = match force {
-            true => ListsStep::BeginForced,
-            false => ListsStep::Begin,
+    fn lists_begin(&mut self, header: &store::Block, sender: Sender) -> Result<(), Refusal> {
+        let step = match sender {
+            Sender::Lists => ListsStep::Begin,
+            Sender::Admin => ListsStep::BeginAsAdmin,
+            Sender::Insisting => ListsStep::BeginForced,
         };
         change_lists(step, header)
     }

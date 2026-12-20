@@ -342,11 +342,11 @@ impl Router for Fake {
         }
         Ok(())
     }
-    fn lists_begin(&mut self, header: &Block, force: bool) -> Result<(), Refusal> {
+    fn lists_begin(&mut self, header: &Block, sender: Sender) -> Result<(), Refusal> {
         if header != &[7; 512] {
             return Err(Refusal::Lists(ListsRefusal::NotLists));
         }
-        self.pushes.push(format!("begin {force}"));
+        self.pushes.push(format!("begin {sender:?}"));
         Ok(())
     }
     fn lists_data(&mut self, data: &[u8]) -> Result<(), Refusal> {

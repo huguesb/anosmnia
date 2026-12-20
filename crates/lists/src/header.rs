@@ -92,7 +92,13 @@ impl Header {
                 addresses: word(rest)?,
             };
         }
-        let good = header.names <= MAX_NAMES
+        // Whoever switches one of two with the same name off would not get what he sees.
+        let all = &header.categories;
+        let is_twice = all.iter().enumerate().any(|(n, c)| {
+            !c.name().is_empty() && all.iter().take(n).any(|other| other.name() == c.name())
+        });
+        let good = !is_twice
+            && header.names <= MAX_NAMES
             && header.ranges <= MAX_RANGES
             && header.categories.iter().all(Category::is_valid)
             && rest.iter().all(|b| *b == 0);

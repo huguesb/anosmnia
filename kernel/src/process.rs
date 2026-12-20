@@ -1097,7 +1097,7 @@ fn system_call(
         }
         sys::CHANGE_LISTS if p.service.admin => {
             let data = space.readable(a1, a2).ok_or(BAD_POINTER)?;
-            let answer = keeper.change_lists(a0, data);
+            let answer = keeper.change_lists(a0, data, now);
             Ok(Outcome::Return((answer as u8).into()))
         }
         sys::SWITCH_LISTS if p.service.admin => done(keeper.lists().switch(a0, a1, now)),

@@ -59,9 +59,9 @@ pub enum ListsArrival {
     Busy = 4,
     /// Not a file with lists.
     NotLists = 5,
-    /// Less than half or more than twice as much as before.
+    /// Less than half or more than twice as much as before, or nothing.
     Unusual = 6,
-    /// More than a sixteenth of all addresses.
+    /// More than a sixteenth of all addresses, or more than a /8 in one piece.
     TooManyAddresses = 7,
     /// More or less data than it should be.
     WrongLength = 8,
@@ -69,6 +69,10 @@ pub enum ListsArrival {
     Damaged = 9,
     /// The router has no disk that it can use.
     Unavailable = 10,
+    /// Somebody who may only bring lists has brought enough of them for a day.
+    TooOften = 11,
+    /// With an address that is never listed.
+    Special = 12,
 }
 
 /// Whether the lists in use will be there after a restart.
@@ -90,14 +94,17 @@ pub enum ListsKept {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum ListsStep {
-    /// Begin with the header, which is the first 512 bytes.
+    /// Begin with the header, which is the first 512 bytes. Somebody has sent it who may
+    /// do nothing else.
     Begin = 0,
-    /// The same, for lists that are unusual.
-    BeginForced = 1,
+    /// The same from an administrator.
+    BeginAsAdmin = 1,
+    /// The same from one who knows that the lists are unusual.
+    BeginForced = 2,
     /// Take the next part.
-    Data = 2,
+    Data = 3,
     /// Nothing more will come.
-    End = 3,
+    End = 4,
 }
 
 /// What to look for in the lists.
@@ -124,6 +131,8 @@ impl ListsArrival {
             7 => Self::TooManyAddresses,
             8 => Self::WrongLength,
             9 => Self::Damaged,
+            11 => Self::TooOften,
+            12 => Self::Special,
             _ => Self::Unavailable,
         }
     }
@@ -244,7 +253,7 @@ mod tests {
 
     #[test]
     fn answers_survive_as_numbers() {
-        for n in 0..=10 {
+        for n in 0..=12 {
             assert_eq!(ListsArrival::from_number(n) as u8, n);
         }
     }

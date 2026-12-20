@@ -20,6 +20,7 @@
 mod area;
 #[cfg(feature = "fetch")]
 mod fetch;
+mod guard;
 pub mod keyring;
 mod shelf;
 #[cfg(test)]
@@ -35,6 +36,7 @@ use store::{ATTEMPTS, BLOCK, Block, BlockDev, Record, Request, StepDev};
 use zeroize::Zeroize;
 
 pub use area::Progress;
+pub use guard::Sender;
 pub use shelf::{Arrival, Kept, Places, Refused};
 
 /// The things that are stored as records, the most urgent first.
@@ -374,15 +376,16 @@ impl<'m, D: StepDev> Storage<'m, D> {
         self.shelf.is_loading()
     }
 
-    /// Begins to take new blocklists, whose file starts with `header`. Unless they are
-    /// `forced`, they must not differ too much from those in use.
+    /// Begins to take new blocklists, whose file starts with `header`. Unless somebody
+    /// insists, they must not differ too much from those before.
     pub fn begin_lists(
         &mut self,
         places: &mut impl Places,
         header: &Block,
-        forced: bool,
+        sender: Sender,
+        now_us: u64,
     ) -> Result<(), Refused> {
-        self.shelf.begin(places, header, forced)
+        self.shelf.begin(places, header, sender, now_us)
     }
 
     /// The next part of the file.

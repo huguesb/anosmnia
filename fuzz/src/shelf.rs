@@ -10,7 +10,7 @@ use std::task::Poll;
 use layout::{BLOCKS, KIND, LEAST};
 use lists::{Category, HEADER, Header, Lists, Salt, build};
 use sha2::{Digest, Sha256};
-use storage::{Area, Arrival, Kept, MEMORY, Places, Refused, Storage};
+use storage::{Area, Arrival, Kept, MEMORY, Places, Refused, Sender, Storage};
 use store::{ATTEMPTS, BLOCK, Block, Request, StepDev};
 
 use crate::input::{Input, random};
@@ -187,7 +187,8 @@ static FILES: LazyLock<Files> = LazyLock::new(|| {
         let names: Vec<_> = (0..names)
             .map(|n| (build::wire(&format!("n{n}.example")).unwrap(), 1))
             .collect();
-        let listed = [(1 << 24, (1 << 24) + addresses, 1)];
+        // None of them is in a network for special uses.
+        let listed = [(0x2000_0000, 0x2000_0000 + addresses, 1)];
         let ranges = build::ranges(if addresses == 0 { &[] } else { &listed }, &[]);
         let mut salt = made;
         let file = build::file(made, categories, &names, &ranges, || {
@@ -218,13 +219,22 @@ struct World {
     /// Or anything that was right once, because the disk has lost something.
     any: bool,
     storing: bool,
+    /// Who has brought the last ones, and how often others than an administrator had
+    /// theirs used since the start. No day passes here.
+    sender: Sender,
+    accepted: u32,
 }
 
 impl World {
     /// One step of the kernel's loop. Returns whether there is more to do.
     fn step(&mut self, s: &mut Storage<Disk>, m: &mut Memory) -> bool {
         let was_loading = s.is_loading_lists();
+        let before = m.in_use;
         let lists = s.work_on_lists(m, self.now);
+        if m.in_use != before && !was_loading && self.sender == Sender::Lists {
+            self.accepted += 1;
+            assert!(self.accepted <= 4, "too often");
+        }
         if was_loading && !s.is_loading_lists() {
             let hash = m.hash();
             let lost = self.disk.0.borrow().failed >= ATTEMPTS;
@@ -268,7 +278,7 @@ fn push(i: &mut Input, w: &mut World, s: &mut Storage<Disk>, m: &mut Memory) {
     let n = i.below(FILES.all.len());
     let mut file = FILES.all[n].clone();
     let how = i.u8();
-    let forced = how & 1 != 0;
+    let sender = [Sender::Lists, Sender::Insisting, Sender::Admin][usize::from(how % 3)];
     let mut whole = true;
     match how >> 4 {
         0..10 => {}
@@ -295,7 +305,7 @@ fn push(i: &mut Input, w: &mut World, s: &mut Storage<Disk>, m: &mut Memory) {
     }
     let (header, mut rest) = file.split_first_chunk::<HEADER>().unwrap();
     let before = m.hash();
-    let begun = s.begin_lists(m, header, forced);
+    let begun = s.begin_lists(m, header, sender, w.now);
     assert_eq!(m.hash(), before);
     if whole && n == 6 {
         assert!(begun.is_err(), "no room for it");
@@ -304,6 +314,7 @@ fn push(i: &mut Input, w: &mut World, s: &mut Storage<Disk>, m: &mut Memory) {
         assert!(s.add_to_lists(m, &[1]).is_err());
         return;
     }
+    w.sender = sender;
     let part = 1 + usize::from(i.u16());
     let work = i.u8() < 64;
     while !rest.is_empty() {
@@ -378,6 +389,8 @@ pub fn run(data: &[u8]) {
         possible: [None].into(),
         any: false,
         storing: false,
+        sender: Sender::Admin,
+        accepted: 0,
     };
     for _ in 0..5 {
         let mut memory = vec![0; MEMORY];
@@ -398,6 +411,7 @@ pub fn run(data: &[u8]) {
         }
         use_it(&mut i, &mut w, &mut storage, &mut m);
         w.storing = false;
+        w.accepted = 0;
         drop(storage);
         disk.0.borrow_mut().restart(&mut i);
         // The disk forgets something now and then.

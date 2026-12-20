@@ -15,10 +15,12 @@ use crate::work::{Context, Router, Work};
 /// A client must prove who he is in this time.
 const HANDSHAKE_MS: u64 = 5_000;
 const IDLE_MS: u64 = 60_000;
-/// Time for all of an image or of blocklists, for any other body, and for an answer. Only
+/// Time for all of an image or of an administrator's blocklists, for any other body, and for an answer. Only
 /// one client at a time can send a body, and one whose key was removed still gets his last
 /// answer.
 const IMAGE_MS: u64 = 600_000;
+/// Time for blocklists from somebody who may do nothing else.
+const LISTS_MS: u64 = 120_000;
 const BODY_MS: u64 = 60_000;
 const ANSWER_MS: u64 = 120_000;
 
@@ -514,10 +516,12 @@ impl Session {
                 router.log(format_args!("{} asks to {change}", context.who.name));
             }
             if request.has_body() {
-                if let Err(refusal) = work.begin(context.client, &request, length) {
+                if let Err(refusal) = work.begin(context.client, context.who.role, &request, length)
+                {
                     return self.refuse(now_ms, &refusal, Then::Close);
                 }
                 let time = match request {
+                    Request::PushLists { .. } if context.who.role != Role::Admin => LISTS_MS,
                     Request::Install { .. } | Request::PushLists { .. } => IMAGE_MS,
                     _ => BODY_MS,
                 };

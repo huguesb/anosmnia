@@ -271,10 +271,16 @@ fn a_key_for_lists_can_do_nothing_else() {
     let sent = sent.filter_map(|p| p.strip_prefix("data ")?.parse::<usize>().ok());
     assert_eq!(sent.sum::<usize>(), 40_000);
     b.router.pushes.retain(|p| !p.starts_with("data"));
-    assert_eq!(b.router.pushes, ["begin false", "finish"]);
+    assert_eq!(b.router.pushes, ["begin Lists", "finish"]);
+    b.router.pushes.clear();
 
     let mut admin = b.connect(ADMIN).unwrap();
     assert_eq!(b.ask(&mut admin, "PUT /lists?force=1", &lists).0, 200);
+    let mut admin = b.connect(ADMIN).unwrap();
+    assert_eq!(b.ask(&mut admin, "PUT /lists", &lists).0, 200);
+    b.router.pushes.retain(|p| p.starts_with("begin"));
+    assert_eq!(b.router.pushes, ["begin Insisting", "begin Admin"]);
+    let mut admin = b.connect(ADMIN).unwrap();
     assert_eq!(b.fails(&mut admin, "PUT /lists", &[7; 512]).0, 413);
     let mut admin = b.connect(ADMIN).unwrap();
     assert_eq!(b.fails(&mut admin, "PUT /lists", &[6; 600]).0, 422);
@@ -286,8 +292,6 @@ fn lists_make_room_for_the_administrator() {
     let mut b = with_nightly();
     let mut nightly = b.connect(STRANGER).unwrap();
     assert_eq!(b.say(&mut nightly, &begin_lists(9000)), "");
-    let mut other = b.connect(ADMIN).unwrap();
-    assert_eq!(b.fails(&mut other, "PUT /lists", &[7; 600]).0, 409);
     let mut admin = b.connect(ADMIN).unwrap();
     let keys = [KEYS[0], KEYS[1], (STRANGER, "nightly", "lists")];
     let next = document_with(2, &keys).0;
@@ -302,6 +306,41 @@ fn lists_make_room_for_the_administrator() {
     assert_eq!(b.ask(&mut nightly, "PUT /lists", &[7; 600]).0, 200);
     let mut admin = b.connect(ADMIN).unwrap();
     assert!(b.trial(&mut admin).is_some());
+}
+
+/// One byte now and then kept everybody else out for as long as a thief liked.
+#[test]
+fn slow_lists_make_room_for_those_of_the_administrator() {
+    let mut b = with_nightly();
+    let mut nightly = b.connect(STRANGER).unwrap();
+    b.say(&mut nightly, &begin_lists(9000));
+    let mut admin = b.connect(ADMIN).unwrap();
+    assert_eq!(b.say(&mut admin, &begin_lists(9000)), "");
+    let answer = b.say(&mut nightly, &[1; 100]);
+    assert!(answer.starts_with("HTTP/1.1 409 "), "{answer}");
+    // Nobody pushes out an administrator, not even another one with lists.
+    for key in [STRANGER, ADMIN] {
+        let mut other = b.connect(key).unwrap();
+        assert_eq!(b.fails(&mut other, "PUT /lists", &[7; 600]).0, 409);
+    }
+    // He has ten minutes.
+    for _ in 0..12 {
+        b.poll(b.now + 40_000);
+        assert_eq!(b.say(&mut admin, &[1; 700]), "");
+    }
+    let answer = b.say(&mut admin, &[1; 88]);
+    assert!(answer.starts_with("HTTP/1.1 200 "), "{answer}");
+
+    // Others have two, however often they send something.
+    let mut nightly = b.connect(STRANGER).unwrap();
+    b.say(&mut nightly, &begin_lists(9000));
+    let start = b.now;
+    while b.server.is_open(nightly.id) {
+        assert!(b.now <= start + 121_000);
+        b.poll(b.now + 1000);
+        b.say(&mut nightly, &[1]);
+    }
+    assert!(b.now >= start + 119_000);
 }
 
 #[test]

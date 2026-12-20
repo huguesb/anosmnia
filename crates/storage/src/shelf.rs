@@ -7,8 +7,10 @@
 //! The mark is written last and removed first, so a copy with a mark is complete unless
 //! the disk has damaged it, which the check in memory finds.
 
-use lists::{Check, HEADER, Header, Lists};
+use lists::{Check, HEADER, Header, Lists, WIDEST};
 use store::{ATTEMPTS, BLOCK, Block, Region, Request};
+
+use crate::guard::{Guard, SAVED, Sender, Size};
 
 const MARK: [u8; 8] = *b"OMBLmark";
 const _: () = assert!(HEADER == BLOCK);
@@ -39,10 +41,14 @@ pub enum Refused {
     Busy,
     /// Not a file with blocklists.
     NotLists,
-    /// They have less than half or more than twice as much as those in use.
+    /// They have less than half or more than twice as much as before, or none.
     Unusual,
-    /// They have more than a sixteenth of all addresses.
+    /// They have more than a sixteenth of all addresses, or more than a /8 in one piece.
     TooManyAddresses,
+    /// Somebody who is no administrator has brought enough of them for a day.
+    TooOften,
+    /// They have an address that is never listed.
+    Special,
     /// More or less data than the header says, or no header before.
     WrongLength,
     Damaged,
@@ -82,6 +88,8 @@ enum Stage {
     Idle,
     /// Blocks of words that are complete, and bytes of the next.
     Receive(u32, usize),
+    /// Those in use are coming again: bytes so far.
+    Again(usize),
     CheckNew,
     /// Writing to this copy: the number of the step.
     Store(usize, u32),
@@ -92,6 +100,7 @@ enum Stage {
 struct Copy {
     number: u64,
     header: Header,
+    guard: Guard,
 }
 
 pub(crate) struct Shelf {
@@ -112,8 +121,9 @@ pub(crate) struct Shelf {
     done: Option<bool>,
     tries: usize,
     arrival: Arrival,
-    /// Accept them even if they are unusual.
-    forced: bool,
+    /// Who brings them.
+    sender: Sender,
+    guard: Guard,
     kept: Kept,
 }
 
@@ -136,7 +146,8 @@ impl Shelf {
             done: None,
             tries: 0,
             arrival: Arrival::None,
-            forced: false,
+            sender: Sender::Lists,
+            guard: Guard::default(),
             kept: match region {
                 Some(_) if writable => Kept::No,
                 _ => Kept::NoRoom,
@@ -221,9 +232,9 @@ impl Shelf {
             other => other,
         };
         match self.stage {
-            Stage::Idle | Stage::Receive(..) => None,
+            Stage::Idle | Stage::Receive(..) | Stage::Again(_) => None,
             Stage::Look(n) => {
-                self.look(n, result);
+                self.look(n, result, now_us);
                 self.request.is_none().then_some(now_us)
             }
             Stage::Load(copy, at) => {
@@ -231,18 +242,18 @@ impl Shelf {
                 self.request.is_none().then_some(now_us)
             }
             Stage::CheckLoaded(_) | Stage::CheckNew => {
-                self.look_at_all(places);
+                self.look_at_all(places, now_us);
                 Some(now_us.saturating_add(PAUSE_US))
             }
             Stage::Store(copy, step) => {
-                self.store(places, copy, step, result);
+                self.store(places, copy, step, result, now_us);
                 None
             }
         }
     }
 
     /// Finds out what the copies say.
-    fn look(&mut self, n: u8, result: Option<bool>) {
+    fn look(&mut self, n: u8, result: Option<bool>, now_us: u64) {
         let (copy, block) = (usize::from(n / 2), u32::from(n % 2));
         let mut next = n;
         if let Some(good) = result {
@@ -251,10 +262,23 @@ impl Shelf {
                 *unknown |= !good;
             }
             let found = match (good, block) {
-                (true, 0) => Header::decode(&self.block).map(|header| Copy { number: 0, header }),
-                (true, _) => known.and_then(|copy| {
-                    let number = mark_of(&self.block, &copy.header)?;
-                    Some(Copy { number, ..copy })
+                (true, 0) => Header::decode(&self.block).map(|header| Copy {
+                    number: 0,
+                    header,
+                    guard: Guard::default(),
+                }),
+                (true, _) => known.and_then(|Copy { header, .. }| {
+                    let (number, saved) = mark_of(&self.block, &header)?;
+                    let guard = match saved == [0; SAVED] {
+                        // From a system that had no such record.
+                        true => Guard::new(size(&header), now_us),
+                        false => Guard::decode(&saved, now_us)?,
+                    };
+                    Some(Copy {
+                        number,
+                        header,
+                        guard,
+                    })
                 }),
                 _ => None,
             };
@@ -271,8 +295,10 @@ impl Shelf {
             }
             return;
         }
-        let numbers = self.copies.iter().flatten().map(|c| c.number);
-        self.last = numbers.max().unwrap_or(0);
+        // Also if the rest of it turns out to be bad.
+        if let Some(newest) = self.copies.iter().flatten().max_by_key(|c| c.number) {
+            (self.last, self.guard) = (newest.number, newest.guard);
+        }
         self.load_next();
     }
 
@@ -325,20 +351,27 @@ impl Shelf {
     }
 
     /// Some steps of the check of what is in the free place.
-    fn look_at_all(&mut self, places: &mut impl Places) {
+    fn look_at_all(&mut self, places: &mut impl Places, now_us: u64) {
         let Some((Some(header), words)) = places.free() else {
             return; // Somebody still reads it.
         };
+        let size = size(header);
         let result = match Lists::new(header, words) {
             Some(lists) => {
                 let check = self.check.get_or_insert_with(|| Check::new(&lists));
                 let result = (0..CHECKS).find_map(|_| check.step(&lists));
                 let Some(result) = result else { return };
                 result.map_err(|_| Refused::Damaged).and_then(|()| {
-                    let many = check.listed() > MOST_ADDRESSES;
-                    match many && !self.forced {
-                        true => Err(Refused::TooManyAddresses),
-                        false => Ok(()),
+                    let many = check.listed() > MOST_ADDRESSES || check.widest() > WIDEST;
+                    // Those on the disk were accepted once, whatever they have.
+                    if matches!(self.stage, Stage::CheckLoaded(_)) {
+                        Ok(())
+                    } else if check.is_special() {
+                        Err(Refused::Special)
+                    } else if many && self.sender != Sender::Insisting {
+                        Err(Refused::TooManyAddresses)
+                    } else {
+                        Ok(())
                     }
                 })
             }
@@ -346,8 +379,7 @@ impl Shelf {
         };
         self.check = None;
         match (self.stage, result) {
-            // They were accepted once, whatever they have.
-            (Stage::CheckLoaded(copy), Ok(()) | Err(Refused::TooManyAddresses)) => {
+            (Stage::CheckLoaded(copy), Ok(())) => {
                 places.publish();
                 self.on_disk = Some(copy);
                 self.kept = Kept::Yes;
@@ -356,6 +388,7 @@ impl Shelf {
             (Stage::CheckLoaded(copy), Err(_)) => self.give_up(copy),
             (_, Ok(())) => {
                 places.publish();
+                self.guard.accepted(self.sender, size, now_us);
                 self.arrival = Arrival::Used;
                 self.stage = Stage::Idle;
                 if self.kept != Kept::NoRoom {
@@ -375,7 +408,14 @@ impl Shelf {
     }
 
     /// Writes the lists in use, step by step.
-    fn store(&mut self, places: &impl Places, copy: usize, step: u32, result: Option<bool>) {
+    fn store(
+        &mut self,
+        places: &impl Places,
+        copy: usize,
+        step: u32,
+        result: Option<bool>,
+        now_us: u64,
+    ) {
         let Some(lists) = places.current() else {
             self.stage = Stage::Idle;
             return;
@@ -412,7 +452,7 @@ impl Shelf {
                     Some((copy, 0))
                 }
                 2 => {
-                    self.block = mark(number, lists.header);
+                    self.block = mark(number, lists.header, &self.guard.encode(now_us));
                     Some((copy, 1))
                 }
                 4 if is_other_unknown => {
@@ -424,7 +464,11 @@ impl Shelf {
                 _ => {
                     let header = *lists.header;
                     if let Some(copy) = self.copies.get_mut(copy) {
-                        *copy = Some(Copy { number, header });
+                        *copy = Some(Copy {
+                            number,
+                            header,
+                            guard: self.guard,
+                        });
                     }
                     self.last = number;
                     self.unknown = [false; 2];
@@ -450,33 +494,42 @@ impl Shelf {
         &mut self,
         places: &mut impl Places,
         header: &Block,
-        forced: bool,
+        sender: Sender,
+        now_us: u64,
     ) -> Result<(), Refused> {
-        // Those that did not come to their end make room.
-        if !matches!(
-            self.stage,
-            Stage::Idle | Stage::Receive(..) | Stage::CheckNew
-        ) {
-            return Err(Refused::Busy);
+        match self.stage {
+            // Those that did not come to their end make room, but not an administrator's.
+            Stage::CheckNew if sender != Sender::Lists || self.sender == Sender::Lists => {}
+            Stage::Idle | Stage::Receive(..) | Stage::Again(_) => {}
+            _ => return Err(Refused::Busy),
         }
         self.check = None;
         self.stage = Stage::Idle;
         self.arrival = Arrival::None;
         let header = Header::decode(header).ok_or(Refused::NotLists)?;
-        // The first ones of a kind are always welcome.
-        let usual = |old: u32, new: u32| old == 0 || old / 2 <= new && new / 2 <= old;
-        let is_usual = places.current().is_none_or(|old| {
-            usual(old.header.names, header.names) && usual(old.header.ranges, header.ranges)
-        });
-        if !is_usual && !forced {
+        let current = places.current().map(|lists| *lists.header);
+        if let Some(current) = current {
+            self.guard.follow(size(&current), now_us);
+        }
+        // An administrator may bring them to say that their size is right.
+        let is_settled = sender == Sender::Lists || self.guard.is(size(&header));
+        if current == Some(header) && self.kept != Kept::Failed && is_settled {
+            self.stage = Stage::Again(0);
+            self.arrival = Arrival::Receiving(0);
+            return Ok(());
+        }
+        if sender != Sender::Insisting && !self.guard.is_usual(size(&header)) {
             return Err(Refused::Unusual);
+        }
+        if sender == Sender::Lists && !self.guard.is_open(now_us) {
+            return Err(Refused::TooOften);
         }
         let (place, words) = places.free().ok_or(Refused::Busy)?;
         if header.words() > words.len() {
             return Err(Refused::NotLists);
         }
         *place = Some(header);
-        self.forced = forced;
+        self.sender = sender;
         self.stage = Stage::Receive(0, 0);
         self.arrival = Arrival::Receiving(0);
         Ok(())
@@ -484,8 +537,10 @@ impl Shelf {
 
     /// What follows the header, in parts. More than the header says is refused.
     pub fn add(&mut self, places: &mut impl Places, mut data: &[u8]) -> Result<(), Refused> {
-        let Stage::Receive(mut at, mut fill) = self.stage else {
-            return Err(Refused::WrongLength);
+        let (mut at, mut fill) = match self.stage {
+            Stage::Receive(at, fill) => (at, fill),
+            Stage::Again(got) => return self.add_again(places, got.saturating_add(data.len())),
+            _ => return Err(Refused::WrongLength),
         };
         let Some((Some(header), words)) = places.free() else {
             return Err(Refused::Busy);
@@ -521,12 +576,31 @@ impl Shelf {
         Ok(())
     }
 
+    /// The same for lists that are in use already. There is nothing to do with them.
+    fn add_again(&mut self, places: &impl Places, got: usize) -> Result<(), Refused> {
+        let all = places.current().map(|lists| lists.header.words());
+        let all = all.unwrap_or(0).saturating_mul(4);
+        if got > all {
+            self.refuse(Refused::WrongLength);
+            return Err(Refused::WrongLength);
+        }
+        (self.stage, self.arrival) = match got == all {
+            true => (Stage::Idle, Arrival::Used),
+            false => (Stage::Again(got), Arrival::Receiving(got)),
+        };
+        Ok(())
+    }
+
     /// Nothing more will come, whatever is missing.
     pub fn end(&mut self) {
-        if matches!(self.stage, Stage::Receive(..)) {
+        if matches!(self.stage, Stage::Receive(..) | Stage::Again(_)) {
             self.refuse(Refused::WrongLength);
         }
     }
+}
+
+fn size(header: &Header) -> Size {
+    [header.names, header.ranges]
 }
 
 /// How many blocks the words take.
@@ -558,16 +632,17 @@ fn take(words: &[u32], block: u32) -> Block {
 }
 
 /// Says that the copy with this header is complete. The one with the higher number is
-/// newer.
-fn mark(number: u64, header: &Header) -> Block {
+/// newer. `saved` is what a [`Guard`] has to know after a restart.
+fn mark(number: u64, header: &Header, saved: &[u8; SAVED]) -> Block {
     let mut block = [0; BLOCK];
     let number = number.to_le_bytes();
-    let bytes = MARK.iter().chain(&number).chain(&header.hash);
+    let bytes = MARK.iter().chain(&number).chain(&header.hash).chain(saved);
     block.iter_mut().zip(bytes).for_each(|(to, b)| *to = *b);
     block
 }
 
-fn mark_of(block: &Block, header: &Header) -> Option<u64> {
+fn mark_of(block: &Block, header: &Header) -> Option<(u64, [u8; SAVED])> {
     let number = u64::from_le_bytes(*block.get(8..)?.first_chunk()?);
-    (*block == mark(number, header)).then_some(number)
+    let saved = *block.get(48..)?.first_chunk()?;
+    (*block == mark(number, header, &saved)).then_some((number, saved))
 }

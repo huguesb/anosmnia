@@ -14,7 +14,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ::lists::build::{self, Range, Refused};
-use ::lists::{CATEGORIES, Category, Check, Header, Lists, MAX_NAMES, MAX_RANGES, Salt};
+use ::lists::{
+    CATEGORIES, Category, Check, Header, Lists, MAX_NAMES, MAX_RANGES, NEVER, Salt, WIDEST,
+};
 use clap::Subcommand;
 use serde::Deserialize;
 
@@ -184,24 +186,6 @@ impl Plan {
     }
 }
 
-/// Never listed, whatever a source says: networks for special uses (RFC 6890), which
-/// include those of the sites and their providers.
-const NEVER: [(Ipv4Addr, u8); 11] = [
-    (Ipv4Addr::new(0, 0, 0, 0), 8),
-    (Ipv4Addr::new(10, 0, 0, 0), 8),
-    (Ipv4Addr::new(100, 64, 0, 0), 10),
-    (Ipv4Addr::new(127, 0, 0, 0), 8),
-    (Ipv4Addr::new(169, 254, 0, 0), 16),
-    (Ipv4Addr::new(172, 16, 0, 0), 12),
-    (Ipv4Addr::new(192, 0, 0, 0), 24),
-    (Ipv4Addr::new(192, 88, 99, 0), 24),
-    (Ipv4Addr::new(192, 168, 0, 0), 16),
-    (Ipv4Addr::new(198, 18, 0, 0), 15),
-    (Ipv4Addr::new(224, 0, 0, 0), 3),
-];
-/// A network with a shorter prefix is taken for a mistake.
-const WIDEST: u32 = 1 << 24;
-
 /// Which names are in which categories.
 #[derive(Default)]
 struct Names {
@@ -332,6 +316,11 @@ fn check_bytes(path: &Path, bytes: &[u8]) -> Result<Header> {
     loop {
         if let Some(result) = check.step(&lists) {
             result.map_err(|wrong| at(&format!("damaged: {wrong:?}")))?;
+            if check.is_special() {
+                return Err(
+                    at("it lists an address for a special use, such as a private one").into(),
+                );
+            }
             return Ok(header);
         }
     }

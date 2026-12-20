@@ -14,7 +14,7 @@ use zeroize::Zeroize;
 use crate::access::Access;
 use crate::http::{Answer, Request};
 use crate::lan;
-use crate::lists::{self, Lists, Subject};
+use crate::lists::{self, Lists, Sender, Subject};
 use crate::message::{
     Applied, Connected, HashText, Health, Lease, Preshared, PresharedChange, PresharedRefusal,
     Refusal, Status,
@@ -91,7 +91,7 @@ pub trait Router {
     /// Does not block one category, or none, for so many seconds.
     fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal>;
     /// New lists follow in parts. They are used some time after the last one.
-    fn lists_begin(&mut self, header: &Block, force: bool) -> Result<(), Refusal>;
+    fn lists_begin(&mut self, header: &Block, sender: Sender) -> Result<(), Refusal>;
     fn lists_data(&mut self, data: &[u8]) -> Result<(), Refusal>;
     fn lists_finish(&mut self) -> Result<(), Refusal>;
 }
@@ -145,7 +145,7 @@ enum Upload {
         received: usize,
     },
     Lists {
-        force: bool,
+        sender: Sender,
         /// As for an image.
         filled: usize,
         left: usize,
@@ -310,7 +310,13 @@ impl Work {
 
     /// Whether a client may send this body, which is `len` bytes long. One client
     /// cannot interrupt another.
-    pub fn begin(&mut self, client: u32, request: &Request, len: usize) -> Result<(), Refusal> {
+    pub fn begin(
+        &mut self,
+        client: u32,
+        role: Role,
+        request: &Request,
+        len: usize,
+    ) -> Result<(), Refusal> {
         // A preshared key may be what is missing while something is on trial. Blocklists
         // have nothing to do with it.
         let is_lists = matches!(request, Request::PushLists { .. });
@@ -318,10 +324,13 @@ impl Work {
         if !apart && self.system_deadline_ms.is_some() {
             return Err(Refusal::SystemOnTrial);
         }
-        // They can wait until the next night. Only an administrator sends anything else.
-        if !is_lists {
-            self.upload
-                .take_if(|(_, u)| matches!(u, Upload::Lists { .. }));
+        // They can wait until the next night, and so can an administrator's own if he sends
+        // something else.
+        if role == Role::Admin {
+            self.upload.take_if(|(_, upload)| match upload {
+                Upload::Lists { sender, .. } => !is_lists || *sender == Sender::Lists,
+                _ => false,
+            });
         }
         if !apart && self.trial.is_some() || self.upload.is_some() {
             return Err(Refusal::Busy);
@@ -350,7 +359,11 @@ impl Work {
                 left: len,
             },
             Request::PushLists { force } if len > BLOCK => Upload::Lists {
-                force: *force,
+                sender: match (role, force) {
+                    (Role::Admin, true) => Sender::Insisting,
+                    (Role::Admin, false) => Sender::Admin,
+                    _ => Sender::Lists,
+                },
                 filled: 0,
                 left: len,
             },
@@ -364,9 +377,13 @@ impl Work {
     /// since he began.
     pub fn may_send(&self, client: u32, role: Role) -> bool {
         match &self.upload {
-            Some((sender, Upload::Lists { force: false, .. })) if *sender == client => {
-                role != Role::Read
-            }
+            Some((
+                c,
+                Upload::Lists {
+                    sender: Sender::Lists,
+                    ..
+                },
+            )) if *c == client => role != Role::Read,
             _ => role == Role::Admin,
         }
     }
@@ -463,7 +480,7 @@ impl Work {
             Some((
                 _,
                 Upload::Lists {
-                    force,
+                    sender,
                     filled,
                     left,
                 },
@@ -474,7 +491,7 @@ impl Work {
                     if !fill(header, filled, &mut data) {
                         return Ok(None);
                     }
-                    router.lists_begin(header, *force)?;
+                    router.lists_begin(header, *sender)?;
                 }
                 if !data.is_empty() {
                     router.lists_data(data)?;

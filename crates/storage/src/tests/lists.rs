@@ -46,12 +46,16 @@ impl Places for Memory {
 }
 
 fn file(made: u64, names: usize, last: u32) -> Vec<u8> {
+    file_with(made, names, &[(1 << 24, last, 1)])
+}
+
+fn file_with(made: u64, names: usize, ranges: &[build::Range]) -> Vec<u8> {
     let mut categories = [Category::default(); 4];
     categories[0] = Category::new("ads").unwrap();
     let names: Vec<_> = (0..names)
         .map(|n| (build::wire(&format!("n{n}.example")).unwrap(), 1))
         .collect();
-    let ranges = build::ranges(&[(1 << 24, last, 1)], &[]);
+    let ranges = build::ranges(ranges, &[]);
     let mut salt = made;
     build::file(made, categories, &names, &ranges, || {
         salt = salt.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
@@ -79,9 +83,24 @@ fn settle(s: &mut Storage<Disk>, m: &mut Memory, disk: &Disk, now: &mut u64) {
     panic!("it does not end");
 }
 
+/// By an administrator.
 fn push(s: &mut Storage<Disk>, m: &mut Memory, file: &[u8], forced: bool) -> Result<(), Refused> {
+    let sender = match forced {
+        true => Sender::Insisting,
+        false => Sender::Admin,
+    };
+    push_by(sender, 0, s, m, file)
+}
+
+fn push_by(
+    sender: Sender,
+    now: u64,
+    s: &mut Storage<Disk>,
+    m: &mut Memory,
+    file: &[u8],
+) -> Result<(), Refused> {
     let (header, rest) = file.split_first_chunk::<HEADER>().unwrap();
-    s.begin_lists(m, header, forced)?;
+    s.begin_lists(m, header, sender, now)?;
     // In parts that do not fit anything.
     rest.chunks(1337)
         .try_for_each(|part| s.add_to_lists(m, part))?;
@@ -192,7 +211,7 @@ fn unsuitable_lists_are_refused() {
     push(&mut s, &mut m, &file(1, 500, END), false).unwrap();
     let good = file(2, 500, END);
     let begin = |s: &mut Storage<Disk>, m: &mut Memory, file: &[u8]| {
-        s.begin_lists(m, file.first_chunk().unwrap(), false)
+        s.begin_lists(m, file.first_chunk().unwrap(), Sender::Admin, 0)
     };
     // They are complete, so others can take their place until they are used.
     settle(&mut s, &mut m, &disk, &mut now);
@@ -209,7 +228,7 @@ fn unsuitable_lists_are_refused() {
     }
     let wrong = |s: &Storage<Disk>, why| assert_eq!(s.lists().0, Arrival::Refused(why));
     // Too much of the internet, unless somebody insists.
-    let most = file(7, 500, 0x2fff_ffff);
+    let most = file_with(7, 500, &[(0x2000_0000, 0x5fff_ffff, 1)]);
     push(&mut s, &mut m, &most, false).unwrap();
     settle(&mut s, &mut m, &disk, &mut now);
     wrong(&s, Refused::TooManyAddresses);
@@ -289,4 +308,184 @@ fn unreadable_lists_do_not_come_back() {
     settle(&mut s, &mut m, &disk, &mut 0);
     assert_eq!(s.lists().1, Kept::Yes);
     assert_eq!(start(&disk).1.made(), Some(9));
+}
+
+/// Brings lists as somebody who may do nothing else, and waits until they are stored.
+fn nightly(
+    s: &mut Storage<Disk>,
+    m: &mut Memory,
+    disk: &Disk,
+    now: &mut u64,
+    file: &[u8],
+) -> Result<(), Refused> {
+    push_by(Sender::Lists, *now, s, m, file)?;
+    settle(s, m, disk, now);
+    match s.lists().0 {
+        Arrival::Refused(why) => Err(why),
+        _ => Ok(()),
+    }
+}
+
+const HOUR: u64 = 3_600_000_000;
+
+/// Whoever has stolen a key for lists cannot empty them step by step within a day, not
+/// even with restarts in between.
+#[test]
+fn a_thief_cannot_empty_the_lists() {
+    let disk = large();
+    let (mut s, mut m) = start(&disk);
+    let mut now = 0;
+    push(&mut s, &mut m, &file(1, 4000, END), false).unwrap();
+    settle(&mut s, &mut m, &disk, &mut now);
+    let bring = |s: &mut _, m: &mut _, now: &mut _, made, names| {
+        nightly(s, m, &disk, now, &file(made, names, END))
+    };
+    assert_eq!(bring(&mut s, &mut m, &mut now, 2, 2000), Ok(()));
+    let unusual = Err(Refused::Unusual);
+    assert_eq!(bring(&mut s, &mut m, &mut now, 3, 1999), unusual);
+    assert_eq!(bring(&mut s, &mut m, &mut now, 3, 0), unusual);
+    disk.restart(Cut::Lost);
+    let (mut s, mut m) = start(&disk);
+    now = 23 * HOUR;
+    assert_eq!(bring(&mut s, &mut m, &mut now, 3, 1999), unusual);
+    // They are compared with 4000, so these are welcome.
+    assert_eq!(bring(&mut s, &mut m, &mut now, 4, 8000), Ok(()));
+    // After a day it follows those in use, once.
+    now += 2 * HOUR;
+    assert_eq!(bring(&mut s, &mut m, &mut now, 5, 3999), unusual);
+    assert_eq!(bring(&mut s, &mut m, &mut now, 5, 4000), Ok(()));
+    assert_eq!(bring(&mut s, &mut m, &mut now, 6, 3999), unusual);
+    // An administrator changes that at once, also with the same lists.
+    push(&mut s, &mut m, &file(5, 4000, END), false).unwrap();
+    settle(&mut s, &mut m, &disk, &mut now);
+    assert_eq!(bring(&mut s, &mut m, &mut now, 7, 2000), Ok(()));
+
+    // No names are only usual where there were none, and then others are not.
+    push(&mut s, &mut m, &file(8, 0, END), true).unwrap();
+    settle(&mut s, &mut m, &disk, &mut now);
+    now += 25 * HOUR;
+    assert_eq!(bring(&mut s, &mut m, &mut now, 9, 1), unusual);
+    assert_eq!(bring(&mut s, &mut m, &mut now, 9, 0), Ok(()));
+}
+
+#[test]
+fn a_thief_cannot_wear_the_disk() {
+    let disk = large();
+    let (mut s, mut m) = start(&disk);
+    let mut now = 0;
+    // The first ones of all are welcome.
+    for made in 1..=4 {
+        now += HOUR;
+        let new = file(made, 500, END);
+        assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &new), Ok(()));
+    }
+    let before = s.requests;
+    let fifth = file(5, 500, END);
+    let often = Err(Refused::TooOften);
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &fifth), often);
+    // The same ones are fine, and nothing happens.
+    let fourth = file(4, 500, END);
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &fourth), Ok(()));
+    assert_eq!(s.lists(), (Arrival::Used, Kept::Yes));
+    let short = nightly(&mut s, &mut m, &disk, &mut now, &fourth[..900]);
+    assert_eq!(short, Err(Refused::WrongLength));
+    let long = [&fourth[..], &[0]].concat();
+    let long = nightly(&mut s, &mut m, &disk, &mut now, &long);
+    assert_eq!(long, Err(Refused::WrongLength));
+    assert_eq!(s.requests, before);
+
+    disk.restart(Cut::Lost);
+    let (mut s, mut m) = start(&disk);
+    // The first one was three hours before the last was stored.
+    now = 20 * HOUR;
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &fourth), Ok(()));
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &fifth), often);
+    now = 21 * HOUR + HOUR / 60;
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &fifth), Ok(()));
+    let sixth = file(6, 500, END);
+    assert_eq!(nightly(&mut s, &mut m, &disk, &mut now, &sixth), often);
+    // An administrator has no limit.
+    for made in 7..20 {
+        push(&mut s, &mut m, &file(made, 500, END), false).unwrap();
+        settle(&mut s, &mut m, &disk, &mut now);
+        assert_eq!(m.made(), Some(made));
+    }
+}
+
+#[test]
+fn a_thief_does_not_replace_what_an_administrator_brings() {
+    let disk = large();
+    let (mut s, mut m) = start(&disk);
+    let (old, new) = (file(1, 500, END), file(2, 500, END));
+    push_by(Sender::Lists, 0, &mut s, &mut m, &old).unwrap();
+    push(&mut s, &mut m, &new, false).unwrap();
+    assert_eq!(s.lists().0, Arrival::Checking);
+    let result = push_by(Sender::Lists, 0, &mut s, &mut m, &old);
+    assert_eq!(result, Err(Refused::Busy));
+    settle(&mut s, &mut m, &disk, &mut 0);
+    assert_eq!(m.made(), Some(2));
+}
+
+/// What `omniactl` leaves out. A thief does not use it.
+#[test]
+fn the_router_itself_refuses_what_is_never_listed() {
+    // Two networks next to each other count as one, whatever their categories.
+    let wide = [(0x2000_0000, 0x20ff_ffff, 1), (0x2100_0000, 0x2100_0000, 2)];
+    let gap = [(0x09ff_ffff, 0x09ff_ffff, 1), (0x0b00_0000, 0x0b00_0000, 1)];
+    let special = Err(Refused::Special);
+    let bring = |sender, ranges: &[build::Range]| {
+        let mut categories = [Category::default(); 4];
+        categories[..2].copy_from_slice(&["a", "b"].map(|n| Category::new(n).unwrap()));
+        let ranges = build::ranges(ranges, &[]);
+        let new = build::file(1, categories, &[], &ranges, || Salt([3, 4])).unwrap();
+        let disk = large();
+        let (mut s, mut m) = start(&disk);
+        push_by(sender, 0, &mut s, &mut m, &new).unwrap();
+        settle(&mut s, &mut m, &disk, &mut 0);
+        match s.lists().0 {
+            Arrival::Refused(why) => Err(why),
+            _ => Ok(()),
+        }
+    };
+    assert_eq!(bring(Sender::Lists, &wide[..1]), Ok(()));
+    let too_many = Err(Refused::TooManyAddresses);
+    assert_eq!(bring(Sender::Lists, &wide), too_many);
+    assert_eq!(bring(Sender::Insisting, &wide), Ok(()));
+    assert_eq!(bring(Sender::Lists, &gap), Ok(()));
+    for ranges in [
+        (0x0a01_0203, 0x0a01_0203, 1),
+        (0xdfff_ffff, 0xe000_0000, 1),
+        (0xffff_fffe, 0xffff_fffe, 1),
+    ] {
+        assert_eq!(bring(Sender::Lists, &[ranges]), special);
+        assert_eq!(bring(Sender::Insisting, &[ranges]), special);
+    }
+}
+
+/// Lists that an older system has stored are used, and the next ones compared with them.
+#[test]
+fn lists_without_a_record_are_used() {
+    let disk = large();
+    let (mut s, mut m) = start(&disk);
+    let mut now = 0;
+    push(&mut s, &mut m, &file(1, 500, END), false).unwrap();
+    settle(&mut s, &mut m, &disk, &mut now);
+    let mark = FIRST + layout::LEAST as usize + 1;
+    let change = |at: std::ops::Range<usize>, bits: Option<u8>| {
+        let block = &mut disk.0.borrow_mut().blocks[mark];
+        block[at]
+            .iter_mut()
+            .for_each(|b| *b = bits.map_or(0, |x| *b ^ x));
+    };
+    // Nobody writes such a record.
+    for (at, bits) in [(48, 2), (63, 1), (80, 1)] {
+        change(at..at + 1, Some(bits));
+        assert_eq!(start(&disk).1.made(), None);
+        change(at..at + 1, Some(bits));
+    }
+    change(48..80, None);
+    let (mut s, mut m) = start(&disk);
+    assert_eq!(m.made(), Some(1));
+    let result = nightly(&mut s, &mut m, &disk, &mut now, &file(2, 249, END));
+    assert_eq!(result, Err(Refused::Unusual));
 }

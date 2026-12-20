@@ -14,7 +14,7 @@ use hosts::Blocks;
 use image::{Reject, Slot, Started, Trust};
 use noise::SecretKey;
 use storage::keyring::{self, Keyring, Refused};
-use storage::{Area, MEMORY, Progress, Refusal, SECRETS_SIZE, Secrets, Storage, Update};
+use storage::{Area, MEMORY, Progress, Refusal, SECRETS_SIZE, Secrets, Sender, Storage, Update};
 use zeroize::Zeroizing;
 
 /// The public keys given to the build in IMAGE_KEYS.
@@ -234,19 +234,23 @@ impl Keeper {
     }
 
     /// A step of bringing new blocklists.
-    pub fn change_lists(&mut self, step: u32, data: &[u8]) -> ListsArrival {
+    pub fn change_lists(&mut self, step: u32, data: &[u8], now: u64) -> ListsArrival {
         const BEGIN: u32 = ListsStep::Begin as u32;
+        const BEGIN_AS_ADMIN: u32 = ListsStep::BeginAsAdmin as u32;
         const BEGIN_FORCED: u32 = ListsStep::BeginForced as u32;
         const DATA: u32 = ListsStep::Data as u32;
         let Some(storage) = &mut self.storage else {
             return ListsArrival::Unavailable;
         };
         let places = self.lists.places();
+        let mut begin = |sender| {
+            let header = data.as_array().ok_or(storage::Refused::NotLists)?;
+            storage.begin_lists(places, header, sender, now)
+        };
         let result = match step {
-            BEGIN | BEGIN_FORCED => match data.as_array() {
-                Some(header) => storage.begin_lists(places, header, step == BEGIN_FORCED),
-                None => return ListsArrival::NotLists,
-            },
+            BEGIN => begin(Sender::Lists),
+            BEGIN_AS_ADMIN => begin(Sender::Admin),
+            BEGIN_FORCED => begin(Sender::Insisting),
             DATA => storage.add_to_lists(places, data),
             _ => {
                 storage.end_lists();
