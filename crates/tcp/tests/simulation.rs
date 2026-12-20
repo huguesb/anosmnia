@@ -256,26 +256,32 @@ fn two_ends_that_disagree_do_not_answer_for_ever() {
     assert_eq!(io.out.len(), 2);
 }
 
+/// Delivers everything, until nobody answers any more. Returns how much the client got.
+fn deliver_all(now: u64, a: &mut End, b: &mut End, io: &mut Wire) -> usize {
+    let mut answers = 0;
+    while !io.out.is_empty() {
+        for p in std::mem::take(&mut io.out).into_iter().map(with_source) {
+            if p[16..20] == CLIENT {
+                answers += 1;
+                a.receive(now, &p, None, io);
+            } else {
+                b.receive(now, &p, Some(0), io);
+            }
+        }
+    }
+    answers
+}
+
 /// The window is closed, and the segment that says that it is open again gets lost.
 #[test]
 fn a_window_that_opens_is_noticed() {
     let mut io = wire(7);
     let (mut a, mut b) = (Box::new(End::new()), Box::new(End::new()));
     let client = a.connect(0, 1000, server(), &mut io).unwrap();
-    let exchange = |now, a: &mut End, b: &mut End, io: &mut Wire| {
-        while !io.out.is_empty() {
-            for p in std::mem::take(&mut io.out).into_iter().map(with_source) {
-                match p[16..20] == CLIENT {
-                    true => a.receive(now, &p, None, io),
-                    false => b.receive(now, &p, Some(0), io),
-                }
-            }
-        }
-    };
-    exchange(0, &mut a, &mut b, &mut io);
+    deliver_all(0, &mut a, &mut b, &mut io);
     for _ in 0..2 {
         assert!(a.send(client, 0, &[7; 2048], &mut io));
-        exchange(0, &mut a, &mut b, &mut io);
+        deliver_all(0, &mut a, &mut b, &mut io);
     }
     let id = b.at(0).unwrap();
     assert_eq!((b.received(id).len(), a.room(client)), (4096, 3000));
@@ -286,8 +292,52 @@ fn a_window_that_opens_is_noticed() {
     io.out.clear();
     let now = a.deadline().expect("it asks again");
     a.poll(now, &mut io);
-    exchange(now, &mut a, &mut b, &mut io);
+    deliver_all(now, &mut a, &mut b, &mut io);
     assert_eq!(b.received(id), b"more");
+}
+
+/// The other side answers whenever it is asked, but takes nothing. RFC 9293 would keep
+/// such a connection for ever; see `TRIES`.
+#[test]
+fn a_window_that_stays_closed_ends_a_connection() {
+    let mut io = wire(8);
+    let (mut a, mut b) = (Box::new(End::new()), Box::new(End::new()));
+    let client = a.connect(0, 1000, server(), &mut io).unwrap();
+    deliver_all(0, &mut a, &mut b, &mut io);
+    for _ in 0..2 {
+        assert!(a.send(client, 0, &[7; 2048], &mut io));
+        deliver_all(0, &mut a, &mut b, &mut io);
+    }
+    let id = b.at(0).unwrap();
+    let mut now = 0;
+    // The first time it takes something late, which gives it all of the time again.
+    for again in [true, false] {
+        let since = now;
+        assert!(a.send(client, now, b"more", &mut io));
+        while now < since + 38_000 {
+            now = a.deadline().unwrap();
+            a.poll(now, &mut io);
+            assert_eq!(deliver_all(now, &mut a, &mut b, &mut io), 1);
+            assert!(a.exists(client) && b.received(id).len() == 4096);
+        }
+        if again {
+            b.consume(id, 4096, &mut io);
+            deliver_all(now, &mut a, &mut b, &mut io);
+            assert_eq!(b.received(id), b"more");
+            for len in [2048, 2044] {
+                assert!(a.send(client, now, &vec![7; len], &mut io));
+                deliver_all(now, &mut a, &mut b, &mut io);
+            }
+            continue;
+        }
+        now = a.deadline().unwrap();
+        a.poll(now, &mut io);
+        assert!(!a.exists(client));
+        assert!((70_000..80_000).contains(&(now - since)), "{}", now - since);
+        // The other side hears of it.
+        deliver_all(now, &mut a, &mut b, &mut io);
+        assert!(!b.exists(id));
+    }
 }
 
 #[test]

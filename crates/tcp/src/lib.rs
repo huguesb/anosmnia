@@ -2,7 +2,8 @@
 //! messages. It has no I/O: the caller passes in packets and the time, and
 //! sends what comes out.
 //!
-//! It keeps to what RFC 9293 requires, and leaves out what only matters for
+//! It keeps to what RFC 9293 requires, except that it gives up a peer who takes nothing
+//! for more than a minute (`TRIES` in `socket`). It leaves out what only matters for
 //! speed. Segments that arrive out of order are dropped, to be sent again.
 //! Little is under way at a time, which takes the place of congestion control.
 //! There is no TIME-WAIT state: ports are not used again soon, and whoever

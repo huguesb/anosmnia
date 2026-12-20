@@ -16,7 +16,10 @@ const MIN_MSS: u16 = 256;
 /// Bytes under way at most, whatever the window.
 const IN_FLIGHT: usize = 4 * MSS;
 const FIRST_RETRY_MS: u64 = 300;
-/// The last wait is about 20 seconds; together they are 40.
+/// So often do we ask without progress. The waits double from 0.3 to 38 seconds, and
+/// together they are 77. This also counts for a peer that answers, but keeps its window
+/// closed. RFC 9293 (3.8.6.1) wants such a connection kept for as long as he answers. But
+/// we have few places, and one who takes nothing must not hold one for ever.
 const TRIES: u8 = 7;
 /// A handshake that nobody completes is given up sooner.
 const HANDSHAKE_TRIES: u8 = 4;
@@ -525,6 +528,12 @@ impl<const RX: usize, const TX: usize> Socket<RX, TX> {
             }
         }
         if !after(self.acked, tcp.ack()) {
+            // The byte that asked was not taken, so what follows it would not be either.
+            // The timer stays, or a window that opens and closes would hold us for ever.
+            let asked = self.next.wrapping_sub(self.acked) == 1 && self.tx_len > 0;
+            if self.window == 0 && window > 0 && asked {
+                self.next = self.acked;
+            }
             self.window = window;
         }
     }
