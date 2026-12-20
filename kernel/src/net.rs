@@ -147,12 +147,15 @@ static DROPS: [AtomicU64; Reason::COUNT] = [const { AtomicU64::new(0) }; Reason:
 static IDLE: AtomicU64 = AtomicU64::new(0);
 /// Of each device, received and sent: bytes, frames, errors, and those without room.
 static TRAFFIC: [[AtomicU64; 8]; DEVICES] = [const { [const { AtomicU64::new(0) }; 8] }; DEVICES];
+/// Frames for others, by device.
+static REFUSED: [AtomicU64; DEVICES] = [const { AtomicU64::new(0) }; DEVICES];
 /// Where each group of [`abi::COUNTERS`] begins.
 const CORES: usize = 2 + Reason::COUNT;
 const DISK: usize = CORES + 3;
 const ADDRESSES: usize = DISK + 4;
 const PORTS: usize = ADDRESSES + 1;
-const _: () = assert!(abi::COUNTERS.len() == PORTS + 8 * DEVICES);
+const OTHERS: usize = PORTS + 8 * DEVICES;
+const _: () = assert!(abi::COUNTERS.len() == OTHERS + DEVICES);
 /// Counts rounds of the second core.
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
@@ -425,12 +428,14 @@ impl Forwarder {
             let Some(device) = device else { continue };
             let [received, mut sent] = device.traffic();
             sent.dropped += self.ports.refused[i];
+            REFUSED[i].store(received.refused, Ordering::Relaxed);
             let numbers = [received, sent].map(|t| {
                 let Traffic {
                     bytes,
                     frames,
                     errors,
                     dropped,
+                    refused: _,
                 } = t;
                 [bytes, frames, errors, dropped]
             });
@@ -1051,7 +1056,8 @@ impl Host {
             CORES..DISK => cores[i - CORES],
             DISK..ADDRESSES => disk[i - DISK].into(),
             ADDRESSES => self.addresses,
-            _ => TRAFFIC.as_flattened()[i - PORTS].load(Ordering::Relaxed),
+            PORTS..OTHERS => TRAFFIC.as_flattened()[i - PORTS].load(Ordering::Relaxed),
+            _ => REFUSED[i - OTHERS].load(Ordering::Relaxed),
         })
     }
 

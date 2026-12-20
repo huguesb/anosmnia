@@ -42,6 +42,8 @@ const MAX_RX: usize = 1536;
 const RX_ROOM: usize = BUF_SIZE - HEADROOM;
 /// The queue registers count at most this many descriptors at a time.
 const MAX_UPDATE: usize = 255;
+/// In [`INTR_OLD_CAUSE`]: a frame came and queue 0 had no free descriptor.
+const NO_DESCRIPTOR: u32 = 1 << 16;
 
 // Registers, for queue 0.
 const RXQ_CONFIG: usize = 0x1400;
@@ -240,9 +242,11 @@ pub struct Stats {
     pub rx_frames: u64,
     pub rx_bad_frames: u64,
     pub rx_crc_errors: u64,
-    /// No descriptor was free, so software is too slow; also counts frames that
-    /// the address filter refused.
+    /// No descriptor was free, so software is too slow. In doubt, a refused frame
+    /// counts here.
     pub rx_discards: u64,
+    /// Frames for others, refused by the address filter. They are no loss.
+    pub rx_refused: u64,
     /// The internal FIFO overflowed: the bus is too slow.
     pub rx_overruns: u64,
     pub tx_bytes: u64,
@@ -277,6 +281,8 @@ pub struct Mvneta<const N: usize> {
     tx_pending: usize,
     /// Written to the ring, but not yet announced to the controller.
     tx_queued: usize,
+    /// No receive descriptor was free at some time since the last [`Self::update_stats`].
+    rx_full: bool,
     link: Link,
     mac: [u8; 6],
     stats: Stats,
@@ -336,6 +342,7 @@ impl<const N: usize> Mvneta<N> {
             tx_oldest: 0,
             tx_pending: 0,
             tx_queued: 0,
+            rx_full: false,
             link: Link::DOWN,
             mac,
             stats: Stats::default(),
@@ -587,9 +594,30 @@ impl<const N: usize> Mvneta<N> {
         }
     }
 
+    /// How many received frames wait in the ring.
+    #[inline(always)]
+    fn waiting(&self) -> usize {
+        (self.regs.read(RXQ_STATUS) & 0x3fff) as usize
+    }
+
+    /// Frames that the controller has discarded since the last call, and whether that
+    /// can be for want of descriptors. It has one counter for those and for the frames
+    /// that the address filter refuses, so we look for signs of a full ring.
+    fn discards(&mut self) -> (u64, bool) {
+        let r = self.regs;
+        // Cleared before the counter is read, so that a later loss leaves its sign.
+        let before = r.read(INTR_OLD_CAUSE);
+        r.write(INTR_OLD_CAUSE, !NO_DESCRIPTOR);
+        let count = r.read(RX_DISCARDS);
+        let cause = before | r.read(INTR_OLD_CAUSE);
+        let full = core::mem::take(&mut self.rx_full) || self.waiting() >= RX_RING;
+        (count.into(), full || cause & NO_DESCRIPTOR != 0)
+    }
+
     /// Add the hardware counters to the totals and return those.
     pub fn update_stats(&mut self) -> Stats {
         let r = self.regs;
+        let (discards, full) = self.discards();
         let mib = |offset: usize| u64::from(r.read(MIB + offset));
         // The low half of a 64-bit counter must be read first.
         let wide = |offset: usize| {
@@ -601,7 +629,10 @@ impl<const N: usize> Mvneta<N> {
         s.rx_frames += mib(0x10);
         s.rx_bad_frames += mib(0x14);
         s.rx_crc_errors += mib(0x74);
-        s.rx_discards += u64::from(r.read(RX_DISCARDS));
+        match full {
+            true => s.rx_discards += discards,
+            false => s.rx_refused += discards,
+        }
         s.rx_overruns += u64::from(r.read(RX_OVERRUNS));
         s.tx_bytes += wide(0x38);
         s.tx_frames += mib(0x40);
@@ -669,18 +700,21 @@ impl<const N: usize> NetDev for Mvneta<N> {
                 frames: s.rx_frames,
                 errors: s.rx_bad_frames,
                 dropped: s.rx_discards + s.rx_overruns + s.sw_no_buffer,
+                refused: s.rx_refused,
             },
             Traffic {
                 bytes: s.tx_bytes,
                 frames: s.tx_frames,
                 errors: s.tx_errors,
                 dropped: 0,
+                refused: 0,
             },
         ]
     }
 
     fn receive(&mut self, budget: usize, mut sink: impl FnMut(Buf)) -> usize {
-        let waiting = (self.regs.read(RXQ_STATUS) & 0x3fff) as usize;
+        let waiting = self.waiting();
+        self.rx_full |= waiting >= RX_RING;
         let count = waiting.min(budget).min(MAX_UPDATE);
         if count == 0 {
             return 0;
@@ -924,6 +958,43 @@ mod tests {
         assert_eq!(b.pool.available(), BUFFERS);
         device.end.store(true, Relaxed);
         worker.join().unwrap();
+    }
+
+    /// The controller counts lost frames and those for others together.
+    #[test]
+    fn frames_for_others_are_no_loss() {
+        let mut b = bench(Behaviour::Correct);
+        let device = b.device;
+        let check = |port: &mut Mvneta<BUFFERS>, lost, refused| {
+            let s = port.update_stats();
+            assert_eq!((s.rx_discards, s.rx_refused), (lost, refused));
+        };
+        let port = b.port.as_mut().unwrap();
+        device.discard(3, false);
+        check(port, 0, 3);
+        // The controller says that it had no descriptor, once.
+        device.discard(4, true);
+        check(port, 4, 3);
+        device.discard(1, false);
+        check(port, 4, 4);
+
+        let worker = std::thread::spawn(move || device.run());
+        while !device.is_full() {
+            std::thread::yield_now();
+        }
+        device.end.store(true, Relaxed);
+        worker.join().unwrap();
+        // The ring is full now,
+        device.discard(5, false);
+        check(port, 9, 4);
+        // and was full since the last look.
+        device.discard(6, false);
+        port.receive(10, drop);
+        check(port, 15, 4);
+        device.discard(7, false);
+        check(port, 15, 11);
+        // Nobody stops the queues any more.
+        std::mem::forget(b);
     }
 
     /// Whatever the controller reports, the driver stays within its own memory.

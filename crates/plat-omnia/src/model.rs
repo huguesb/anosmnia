@@ -27,6 +27,8 @@ const RXQ_UPDATE: usize = 0x1500;
 const WIN_BASE: usize = 0x2200;
 const WIN_DISABLE: usize = 0x2290;
 const TXQ_COMMAND: usize = 0x2448;
+const RX_DISCARDS: usize = 0x2484;
+const INTR_OLD_CAUSE: usize = 0x25a8;
 const RXQ_COMMAND: usize = 0x2680;
 const TXQ_BASE: usize = 0x3c00;
 const TXQ_SIZE: usize = 0x3c20;
@@ -52,6 +54,9 @@ pub(crate) struct Device {
     closed: AtomicU32,
     rx: Queue,
     tx: Queue,
+    /// Frames thrown away since this was last read, and the causes of interrupts.
+    discards: AtomicU32,
+    causes: AtomicU32,
     /// The machine is being switched off.
     pub(crate) end: AtomicBool,
     /// Frames taken from the transmit ring.
@@ -156,6 +161,8 @@ pub(crate) fn read(address: usize) -> u32 {
         // The CPU only writes to what it gets back here, and does not write before
         // it knows the result, so this needs no barrier.
         Some(TXQ_STATUS) => d.tx.done.load(Acquire) << 16 | d.tx.given.load(Relaxed),
+        Some(RX_DISCARDS) => d.discards.swap(0, Relaxed),
+        Some(INTR_OLD_CAUSE) => d.causes.load(Relaxed),
         Some(RXQ_COMMAND) => d.rx.command.load(Acquire),
         Some(TXQ_COMMAND) => d.tx.command.load(Acquire),
         _ => PLAIN.with_borrow_mut(|plain| {
@@ -191,6 +198,9 @@ pub(crate) fn write(address: usize, value: u32) {
         Some(RXQ_UPDATE | TXQ_UPDATE) if d.behaviour != Behaviour::Correct => {}
         Some(RXQ_UPDATE) => d.rx.update(value >> 16 & 0xff, value & 0xff),
         Some(TXQ_UPDATE) => d.tx.update(value & 0xff, value >> 16 & 0xff),
+        Some(INTR_OLD_CAUSE) => {
+            d.causes.fetch_and(value, Relaxed);
+        }
         Some(RXQ_COMMAND) => d.rx.command(value),
         Some(TXQ_COMMAND) => d.tx.command(value),
         Some(WIN_DISABLE) => d.closed.store(value, Relaxed),
@@ -225,12 +235,21 @@ impl Device {
             closed: AtomicU32::new(0x3f),
             rx: Queue::default(),
             tx: Queue::default(),
+            discards: AtomicU32::new(0),
+            causes: AtomicU32::new(0),
             end: AtomicBool::new(false),
             sent: AtomicUsize::new(0),
         }));
         DEVICE.set(Some(device));
         PLAIN.with_borrow_mut(BTreeMap::clear);
         device
+    }
+
+    /// Throw frames away, with or without saying that queue 0 had no descriptor.
+    pub(crate) fn discard(&self, count: u32, no_descriptor: bool) {
+        self.discards.fetch_add(count, Relaxed);
+        self.causes
+            .fetch_or(u32::from(no_descriptor) << 16, Relaxed);
     }
 
     /// Whether every receive descriptor is waiting for the CPU.

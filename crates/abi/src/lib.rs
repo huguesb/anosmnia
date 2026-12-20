@@ -291,7 +291,7 @@ pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, U
 /// The names of what the kernel counts: how much of the packet path's two tables is in
 /// use now, then the packets it has dropped, in the order of `fw::Reason`. The others
 /// follow, each for itself. Except for the first two, they only grow.
-pub const COUNTERS: [&str; 40] = [
+pub const COUNTERS: [&str; 42] = [
     "flows",
     "free buffers",
     "dropped: malformed",
@@ -333,6 +333,9 @@ pub const COUNTERS: [&str; 40] = [
     "lan: frames out",
     "lan: errors out",
     "lan: no room out",
+    // Frames for other addresses, which the port did not take. They are no loss.
+    "wan: refused in",
+    "lan: refused in",
 ];
 
 /// How many numbers each service can have others see, besides the one that it

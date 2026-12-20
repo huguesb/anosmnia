@@ -818,7 +818,7 @@ labels = [{ name = "site", value = "a" }]
 | CPU | Seconds of core 0 for each service, for the tunnels' cipher and idle; of core 1 idle. The rest of core 0 is the kernel, the rest of core 1 the packet path |
 | Memory | What each service has; heap in use of `admin` and `time`, the only ones with a heap; free packet buffers |
 | Disk | Blocks read and written, flushes, errors, state |
-| Ports | For WAN and LAN: bytes, frames, errors, and frames dropped for want of room; link speed of each socket |
+| Ports | For WAN and LAN: bytes, frames, errors, frames dropped for want of room, and received frames for others that the port refused, which are no loss; link speed of each socket |
 | Packet path | Connections in the table, and dropped packets for each reason |
 | Tunnels | For hub and site: up or not, age of the session, bytes |
 | WAN | Whether there is an address, how often it has changed, end of the lease |
@@ -832,6 +832,7 @@ labels = [{ name = "site", value = "a" }]
 - **Cost.** Nothing is counted for each packet that was not counted before. The Ethernet controllers count by themselves. CPU time is measured where a core goes to sleep and wakes up, not at each packet; so the cipher's share of core 1 is not known, only that of core 0.
 - **One source.** The kernel's numbers are `abi::COUNTERS`, which the status shows too. One function in the crate `telemetry` turns them into text, for the service and for `GET /metrics`.
 - **After a restart** counters begin at zero, which Prometheus's functions expect. Those of a service do so when only that service restarts.
+- **Lost or refused.** The Ethernet controller has one counter for frames that found no free descriptor and for those that its address filter refuses. The driver reads it once a second. It takes them for lost if the receive ring was seen full since the last time, or the controller has set its bit for a missing descriptor, and else for refused. So a refused frame can count as lost in a second with a full ring, but hardly the other way round. The bit has its meaning from the headers of the BSD drivers and is not yet tested on a router; the full ring is seen without it.
 - **Dropped as "no address".** Packets that arrive on the WAN before the ISP has given an address used to count as spoofed, since no route led back to anyone. This was the case for some two seconds after each start, while the other site kept sending. They are still dropped, but have the reason that applies.
 - **No temperature yet.** The chip has a sensor, which U-Boot starts when it sets up the memory, so the kernel would only have to read a register (0xe4078, with a bit that says whether the value is valid). It is left out until the value has been compared on a router; QEMU has no such sensor.
 - **Tested with VictoriaMetrics 1.158.0**, once and by hand: a sample with made-up numbers was imported, and every series came back with its value. The router itself has only talked to a small server of our own, in `tools/test-router`. VictoriaMetrics answers 204 even to lines that it cannot read, so "sent" means that the server took the sample, not that it understood it.

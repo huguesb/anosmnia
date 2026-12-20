@@ -209,6 +209,8 @@ fn the_text_has_the_right_form_and_values() {
     assert_eq!(of(bytes), kernel("lan: bytes out"));
     let dropped = "omnia_port_dropped_total{port=\"wan\",direction=\"in\"}";
     assert_eq!(of(dropped), kernel("wan: no room in"));
+    let refused = "omnia_port_refused_total{port=\"lan\",direction=\"in\"}";
+    assert_eq!(of(refused), kernel("lan: refused in"));
     let reason = "omnia_dropped_packets_total{reason=\"no address\"}";
     assert_eq!(of(reason), kernel("dropped: no address"));
     assert_eq!(
@@ -251,7 +253,7 @@ fn the_text_has_the_right_form_and_values() {
     );
     // Every counter of the kernel is somewhere.
     let count = |start: &str| series.keys().filter(|k| k.starts_with(start)).count();
-    assert_eq!(count("omnia_port_"), 16);
+    assert_eq!(count("omnia_port_"), 18);
     assert_eq!(count("omnia_dropped_packets_total"), 14);
     assert_eq!(count("omnia_dns_questions_total"), 3);
     assert_eq!(count("omnia_dns_blocked_total"), 1);

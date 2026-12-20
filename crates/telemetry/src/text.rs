@@ -397,6 +397,11 @@ fn network(t: &mut Text, n: &Numbers) -> fmt::Result {
             "no room",
             "Frames for which there was no room.",
         ),
+        (
+            "omnia_port_refused_total",
+            "refused",
+            "Frames for other addresses that the port did not take. They are no loss.",
+        ),
     ] {
         t.counter(name, help)?;
         for (port, start) in ports {

@@ -30,6 +30,9 @@ pub struct Traffic {
     pub errors: u64,
     /// Good frames for which there was no room.
     pub dropped: u64,
+    /// Frames for other addresses that the device did not take. They are no loss. Only
+    /// for received ones, and only if the device counts them.
+    pub refused: u64,
 }
 
 /// An Ethernet device.
