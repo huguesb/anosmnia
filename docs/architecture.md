@@ -609,7 +609,7 @@ addresses = ["https://..."]
 | A question for an address | 63 ARM instructions |
 | Real lists: Hagezi Pro and its threat list, FireHOL level 1, level 2 and abusers of 30 days | 1,070,608 names, 378,220 ranges, 6.8 MB, made in 5 s |
 
-Instructions leave out what waiting for memory costs, which is not measured on the router yet. A question touches the same number of places with one million names as with two. Another name is taken for a listed one in 1 of 140 million searches with a full file; the allow list in the config is the way out.
+Instructions leave out what waiting for memory costs, which the measurement on a router below includes. A question touches the same number of places with one million names as with two. Another name is taken for a listed one in 1 of 140 million searches with a full file; the allow list in the config is the way out.
 
 **Into the router.** `omniactl lists push FILE` checks the file and sends it, best each night after `lists make`. The key for that can have the role `lists`, which may bring lists and see their state, and nothing else. That key lies on a computer that nobody looks after, so whoever steals it should be able to do little:
 
@@ -630,7 +630,7 @@ There are two places in memory. One is in use while the other is filled, and che
 | Pings to the other site meanwhile, one every 10 ms | All came back, the slowest after 1 ms |
 | After a start, until they are in use | 2.8 s |
 
-How long the eMMC of a router needs is not measured yet.
+On router b, on 2026-12-20, with 1,500,000 names and 32,768 ranges (7.0 MB): in use 2.60 s after the push began, stored after 8.50 s, and in use 2.85 s after the start of the kernel. Meanwhile no ping was lost, the slowest came back after 0.95 ms, and the slowest DNS answer took 2.06 ms. Looking up a name takes 1.0 µs, an address 0.09 µs. NAT (932 Mbit/s) and the tunnel (895 and 887 Mbit/s) are as fast as without lists.
 
 **What is blocked** says the config:
 

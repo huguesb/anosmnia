@@ -150,10 +150,11 @@ def push(bench, seconds):
 def lookups(bench):
     for _ in range(3):
         since = bench.type("time lists")
-        pattern = r"looking up (\d+) names took (\d+) us, (\d+) addresses (\d+) us"
+        pattern = r"looking up (\d+) names took (\d+) us, (\d+) addresses (\d+) us, (\d+) names of 127 labels (\d+) us"
         until("the kernel measures", 10, lambda: re.search(pattern, bench.log(since)))
-        names, a, addresses, b = map(int, re.search(pattern, bench.log(since)).groups())
-        print(f"  looking up a name takes {1000 * a / names:.0f} ns, an address {1000 * b / addresses:.0f} ns")
+        names, a, addresses, b, long, c = map(int, re.search(pattern, bench.log(since)).groups())
+        print(f"  looking up a name takes {1000 * a / names:.0f} ns, an address {1000 * b / addresses:.0f} ns, "
+              f"a name of 127 labels {1000 * c / long:.0f} ns")
         time.sleep(1)
 
 

@@ -222,11 +222,27 @@ impl Blocklists {
             name.copy_within(1..9, 10);
             black_box(lists.name(black_box(&name), u8::MAX));
         });
+        // As many labels as there can be, with new ones at the end, where they count.
+        let mut long = [1; 255];
+        long[254] = 0;
+        let longest = time(&mut |n| {
+            for (at, byte) in long[..254]
+                .iter_mut()
+                .skip(1)
+                .step_by(2)
+                .rev()
+                .take(16)
+                .enumerate()
+            {
+                *byte = b'a' + (n >> (4 * (at % 8)) & 15) as u8;
+            }
+            black_box(lists.name(black_box(&long), u8::MAX));
+        });
         let addresses = time(&mut |n| {
             black_box(lists.address(black_box(n)));
         });
         log!(
-            "blocklists: looking up {COUNT} names took {names} us, {COUNT} addresses {addresses} us"
+            "blocklists: looking up {COUNT} names took {names} us, {COUNT} addresses {addresses} us, {COUNT} names of 127 labels {longest} us"
         );
     }
 
