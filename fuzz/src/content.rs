@@ -44,7 +44,8 @@ fn partitions(i: &mut Input) {
         0,
         1,
         layout::BLOCKS,
-        layout::BLOCKS - 1,
+        layout::LEAST,
+        layout::LEAST - 1,
         0x8000_0000,
         u32::MAX,
     ];
@@ -73,7 +74,7 @@ fn partitions(i: &mut Input) {
         l.slot_b,
     ];
     let mut end = 0;
-    for r in regions {
+    for r in regions.into_iter().chain(l.lists) {
         assert!(r.first > 0 && u64::from(r.first) >= end, "they overlap");
         end = u64::from(r.first) + u64::from(r.blocks);
         let inside = all.iter().filter(|p| p.kind == layout::KIND).any(|p| {

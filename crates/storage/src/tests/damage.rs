@@ -223,7 +223,7 @@ impl Damage<'_> {
 fn partition(layout: Option<Layout>) -> Range<u32> {
     layout.map_or(0..0, |l| {
         let first = l.boot_state.first;
-        first..first + layout::BLOCKS
+        first..first + layout::LEAST
     })
 }
 

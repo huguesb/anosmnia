@@ -50,8 +50,9 @@ struct Options {
     /// someone installs a disk with one: only a config says who may change it.
     #[arg(long)]
     config: Option<PathBuf>,
-    /// Size of the disk in MiB; larger than needed is fine.
-    #[arg(long, default_value_t = 256)]
+    /// Size of the disk in MiB; larger than needed is fine. Only what is used takes up
+    /// space. QEMU's cards must have a power of two.
+    #[arg(long, default_value_t = 2048)]
     size: u64,
 }
 
@@ -220,7 +221,7 @@ mod tests {
             slot_a: path("image"),
             slot_b: None,
             config: Some("../../crates/config/example.toml".into()),
-            size: 256,
+            size: 2048,
         };
         build(&options).unwrap();
 

@@ -176,11 +176,12 @@ def start(site, info, cores=2, installed=None, writes=None):
     if installed is not None:
         first = ["-kernel", f"{ROOT}/target/loader-virt.bin", "-append", installed]
     if not os.path.exists(disk):
-        # Only our partition, which begins at 128 MiB. The rest is empty.
-        entry = struct.pack("<B3xB3xII", 0, KIND, 262144, 176128)
+        # Only our partition, which begins at 128 MiB. The rest is empty. Router b has the
+        # size from before 2026-12-20, without room for blocklists.
+        entry = struct.pack("<B3xB3xII", 0, KIND, 262144, 2097152 if site == "a" else 176128)
         with open(disk, "wb") as f:
             f.write(bytes(446 + 2 * 16) + entry + bytes(16) + b"\x55\xaa")
-            f.truncate(256 << 20)
+            f.truncate(2 << 30)
     drive = ["-drive", f"file={disk},format=raw,if=none,id=disk"]
     if writes:
         open(writes, "w").close()
@@ -1004,7 +1005,7 @@ def older_system():
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
     check(found == [b"\3", b"\3"], f"both copies are in the new schema: {found}")
-    shutil.copy(f"{OUT}/a.disk", f"{OUT}/newer.disk")
+    sh("cp", "--sparse=always", f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
     with open(f"{OUT}/a.disk", "r+b") as disk:
@@ -1020,7 +1021,7 @@ def older_system():
 
     # It fails three times, here for lack of power.
     cut_power("a")
-    shutil.copy(f"{OUT}/newer.disk", f"{OUT}/a.disk")
+    sh("cp", "--sparse=always", f"{OUT}/newer.disk", f"{OUT}/a.disk")
     for _ in range(3):
         os.unlink(f"{OUT}/a.log")
         ROUTERS["a"] = start("a", info, installed="")
@@ -1931,6 +1932,9 @@ def main():
         for s in SITES:
             until(f"{s}: a LAN host has an address", 10, lambda: pc(s))
         tunnels_up()
+        for s in SITES:
+            smaller = "the older, smaller size" in open(f"{OUT}/{s}.log").read()
+            check(smaller == (s == "b"), f"{s}: the log says whether the partition is an older one")
         for name in args.case or CASES:
             if name in PRIVATE_WAN:
                 # They put private addresses on the WAN themselves.

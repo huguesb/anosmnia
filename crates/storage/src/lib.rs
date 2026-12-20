@@ -352,6 +352,11 @@ impl<'m, D: StepDev> Storage<'m, D> {
         Ok(storage)
     }
 
+    /// Whether the partition is large enough for blocklists.
+    pub fn has_room_for_lists(&self) -> bool {
+        self.layout.lists.is_some()
+    }
+
     /// What was stored, or what will be. `None` if there is nothing valid.
     pub fn read(&self, area: Area) -> Option<&[u8]> {
         self.areas.get(area as usize)?.data()

@@ -12,6 +12,12 @@
 //! | 12288 | 16 MiB | runtime state: time mark, DHCP leases, from 14336 on 4 MiB for the config in the previous schema, from 22528 on 512 KiB for the last addresses of the tunnels' other ends, and from 23552 on 512 KiB for the blocked hosts; the rest is not used |
 //! | 45056 | 32 MiB | slot A |
 //! | 110592 | 32 MiB | slot B |
+//! | 176128 | 64 MiB | blocklists, two copies of up to 32 MiB |
+//! | 307200 | 874 MiB | not used |
+//!
+//! Routers installed before 2026-12-20 have a partition that ends behind slot B. They
+//! work, but have no room for blocklists. An installation does not write to what is not
+//! used, so whoever takes some of it finds what was on the disk before.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -30,8 +36,11 @@ use store::{Block, Region};
 
 /// Partition type "non-filesystem data", so that no system tries to mount it.
 pub const KIND: u8 = 0xda;
-/// Size of the partition in blocks.
-pub const BLOCKS: u32 = 176_128;
+/// Size of the partition in blocks: 1 GiB.
+pub const BLOCKS: u32 = 2_097_152;
+/// What a system cannot do without, up to the end of slot B. Older partitions are not
+/// larger.
+pub const LEAST: u32 = 176_128;
 /// The largest image, with its header, in bytes.
 pub const SLOT_SIZE: usize = 32 << 20;
 
@@ -79,6 +88,8 @@ pub struct Layout {
     pub blocks: Region,
     pub slot_a: Region,
     pub slot_b: Region,
+    /// Two copies of the blocklists. Older partitions have no room for them.
+    pub lists: Option<Region>,
 }
 
 impl Layout {
@@ -112,6 +123,7 @@ impl Layout {
             blocks: area(23_552, 1024)?,
             slot_a: area(45_056, 65_536)?,
             slot_b: area(110_592, 65_536)?,
+            lists: area(LEAST, 131_072),
         })
     }
 
@@ -141,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn areas_fill_the_partition_without_overlap() {
+    fn areas_are_in_the_partition_without_overlap() {
         let first = 262_144;
         let table = disk(&[(0xe, 512, 100), (0x83, 1024, 100), (KIND, first, BLOCKS)]);
         let layout = Layout::find(&table).unwrap();
@@ -157,20 +169,32 @@ mod tests {
             layout.blocks,
             layout.slot_a,
             layout.slot_b,
+            layout.lists.unwrap(),
         ];
         assert_eq!(areas[0].first, first);
         for pair in areas.windows(2) {
             assert!(pair[0].first + pair[0].blocks <= pair[1].first);
         }
-        assert_eq!(areas[10].first + areas[10].blocks, first + BLOCKS);
+        assert_eq!(areas[10].first + areas[10].blocks, first + LEAST);
+        assert!(areas[11].first + areas[11].blocks <= first + BLOCKS);
         assert_eq!(layout.slot_a.blocks as usize * BLOCK, SLOT_SIZE);
+    }
+
+    #[test]
+    fn an_older_partition_only_lacks_the_lists() {
+        let find = |blocks| Layout::find(&disk(&[(KIND, 512, blocks)])).unwrap();
+        let new = find(BLOCKS);
+        for blocks in [LEAST, LEAST + 131_071] {
+            assert_eq!(find(blocks), Layout { lists: None, ..new });
+        }
+        assert_eq!(find(LEAST + 131_072), new);
     }
 
     #[test]
     fn refuses_a_disk_without_our_partition() {
         assert_eq!(Layout::find(&[0; BLOCK]), None);
         assert_eq!(Layout::find(&disk(&[(0x83, 512, BLOCKS)])), None);
-        assert_eq!(Layout::find(&disk(&[(KIND, 512, BLOCKS - 1)])), None);
+        assert_eq!(Layout::find(&disk(&[(KIND, 512, LEAST - 1)])), None);
         assert_eq!(Layout::find(&disk(&[(KIND, u32::MAX, BLOCKS)])), None);
         assert_eq!(Layout::find(&disk(&[(KIND, 0, BLOCKS)])), None);
         // Another entry may be the right one.

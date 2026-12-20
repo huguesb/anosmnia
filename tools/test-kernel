@@ -356,8 +356,8 @@ def calls(name, cores):
     with tempfile.TemporaryDirectory(prefix="test-kernel-") as d:
         disk = f"{d}/disk"
         with open(disk, "wb") as f:
-            f.write(bytes(446) + struct.pack("<B3xB3xII", 0, 0xda, 2048, 176128) + bytes(48) + b"\x55\xaa")
-            f.truncate(100 << 20)
+            f.write(bytes(446) + struct.pack("<B3xB3xII", 0, 0xda, 2048, 2097152) + bytes(48) + b"\x55\xaa")
+            f.truncate(1100 << 20)
         with Machine(name, "-drive", f"file={disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk",
                      cores=cores, net=True, image=CALLS_IMAGE) as m:
             m.wait_log("packets are handled by", 10)

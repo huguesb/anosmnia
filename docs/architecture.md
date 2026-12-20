@@ -744,7 +744,7 @@ labels = [{ name = "site", value = "a" }]
 
 ### 10.1 eMMC layout
 
-OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them alone during development. One new partition after them holds everything of ours:
+OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them alone during development. One new partition of 1 GiB after them holds everything of ours:
 
 | Area | Size | Contents |
 |---|---|---|
@@ -761,6 +761,10 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Blocked hosts | 0.5 MB | Two alternating records, section 5.6 |
 | Free | 10 MB | Not used |
 | Slot A, slot B | 32 MB each | Signed images |
+| Blocklists | 64 MB | Two alternating copies |
+| Free | 874 MB | Not used |
+
+The partition was 86 MB until 2026-12-20 and ended behind slot B. A router with that size works, but has no room for blocklists, and says so in its log. Only a new installation changes it. An installation does not write to the free part, so an area that begins there later must recognise what is not its own.
 
 Exact positions are in `crates/layout`; `host/mkdisk` builds a complete disk. What an installation writes, and the way back, is in [install.md](install.md).
 

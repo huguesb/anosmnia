@@ -343,7 +343,7 @@ class PowerCuts:
             ("not in use", area + 22_528, 45_056 - 22_528),
             ("behind the image in slot A", slots["A"] + 20_480, 45_056),
             ("behind the image in slot B", slots["B"] + 20_480, 45_056),
-            ("behind our partition", self.bench.END, 8192),
+            ("behind slot B", self.bench.END, 8192),
         ):
             near = min(count, 8192)
             parts = [(name, block + (count - near if block == 0 else 0), near)]

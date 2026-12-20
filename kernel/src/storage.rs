@@ -137,6 +137,11 @@ impl Keeper {
             if !status.writable {
                 log!("storage: this build only reads");
             }
+            if !storage.has_room_for_lists() {
+                log!(
+                    "storage: the partition has the older, smaller size, without room for blocklists"
+                );
+            }
         }
         let blocks = match storage.as_ref().and_then(|s| s.read(Area::Blocks)) {
             Some(stored) => Blocks::decode(stored).unwrap_or_else(|| {

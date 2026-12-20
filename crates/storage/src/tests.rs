@@ -62,11 +62,11 @@ struct Disk(Rc<RefCell<Model>>);
 
 impl Disk {
     fn new() -> Self {
-        let mut blocks = vec![[0x77; BLOCK]; FIRST + layout::BLOCKS as usize];
+        let mut blocks = vec![[0x77; BLOCK]; FIRST + layout::LEAST as usize];
         let mut table = [0; BLOCK];
         table[450] = layout::KIND;
         table[454..458].copy_from_slice(&(FIRST as u32).to_le_bytes());
-        table[458..462].copy_from_slice(&layout::BLOCKS.to_le_bytes());
+        table[458..462].copy_from_slice(&layout::LEAST.to_le_bytes());
         table[510..].copy_from_slice(&[0x55, 0xaa]);
         blocks[0] = table;
         Self(Rc::new(RefCell::new(Model {

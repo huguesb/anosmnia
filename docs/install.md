@@ -10,14 +10,14 @@ There are two ways. The rest of this page is about the first, which keeps OpenWr
 
 ## In place of OpenWrt
 
-This erases OpenWrt and everything else in the first 214 MiB of the eMMC, which is all that OpenWrt's image uses. It needs no OpenWrt that works, only the serial console and the network adapter of the lab:
+This erases OpenWrt and everything else in the first 214 MiB of the eMMC, which is all that OpenWrt's image uses. Our partition goes on for another 938 MiB. Of those, only the first MiB of each copy of the blocklists is erased, and what else was there stays. It needs no OpenWrt that works, only the serial console and the network adapter of the lab:
 
 ```
 mkdisk DISK --loader target/loader-omnia.bin --slot-a IMAGE --slot-b IMAGE --config FIRST.toml
 tools/install-router a DISK --unit-file FILE
 ```
 
-FILE holds the router's serial number, as `printenv serial#` shows it in U-Boot. Keep it outside the repository. The tool stops if the router has another one. U-Boot writes the disk, with the workaround for its clock ("What the running system writes"), and then the tool reads all of it back. That takes less than two minutes. Then the router starts by itself.
+FILE holds the router's serial number, as `printenv serial#` shows it in U-Boot. Keep it outside the repository. The tool stops if the router has another one. U-Boot writes the disk, with the workaround for its clock ("What the running system writes"), and then the tool reads all that it wrote back. That takes less than two minutes. Then the router starts by itself.
 
 What differs from the way that keeps OpenWrt:
 
@@ -47,8 +47,8 @@ In this order, so that OpenWrt boots until the last step:
 
 | Step | Where | What |
 |---|---|---|
-| 1 | Blocks 262144 to 438271 | Our area, copied from a disk built by `host/mkdisk`: boot state, empty storage areas, the signed image in slot A |
-| 2 | Block 0, bytes 478 to 493 | Partition entry 3: type `da`, first block 262144, 176128 blocks. The rest of block 0 stays as it is |
+| 1 | Blocks 262144 to 438271 | Our area, copied from a disk built by `host/mkdisk`: boot state, empty storage areas, the signed image in slot A. Then zeros in blocks 438272 to 440319 and 503808 to 505855, the start of each copy of the blocklists |
+| 2 | Block 0, bytes 478 to 493 | Partition entry 3: type `da`, first block 262144, 2097152 blocks (1 GiB). The rest of block 0 stays as it is |
 | 3 | Partition 1 | New files `loader.bin` and `openwrt.scr`, a copy of OpenWrt's `boot.scr` |
 | 4 | Partition 1 | `boot.scr` is replaced. From here on, our loader starts |
 
@@ -59,7 +59,7 @@ Closing the network boot hole (architecture, section 2.2) is a separate decision
 All of this can be done from OpenWrt. Before step 1:
 
 - copy the first 128 MiB of the eMMC to another machine, and check the copy's hash. OpenWrt keeps writing to partition 2, so hash the same bytes that are sent, not the eMMC a second time;
-- check that block 0 matches the table above and that blocks 262144 to 438271 are not in use;
+- check that block 0 matches the table above and that blocks 262144 to 2359295 are in no partition;
 - connect the serial console.
 
 After each step, read back what was written and compare. After steps 2 and 3, restart and see that OpenWrt still starts. After step 2, start the exact `loader.bin` from RAM, which shows that it accepts the image:
@@ -84,6 +84,8 @@ Copy `area.bin`, `entry.bin`, `boot.scr` and the loader, as `loader.bin`, to `/t
 ```
 # Step 1
 dd if=/tmp/area.bin of=/dev/mmcblk0 bs=1M seek=128 conv=notrunc,fsync
+dd if=/dev/zero of=/dev/mmcblk0 bs=1M seek=214 count=1 conv=notrunc,fsync
+dd if=/dev/zero of=/dev/mmcblk0 bs=1M seek=246 count=1 conv=notrunc,fsync
 # Step 2
 dd if=/tmp/entry.bin of=/dev/mmcblk0 bs=1 seek=478 conv=notrunc,fsync
 # Step 3
