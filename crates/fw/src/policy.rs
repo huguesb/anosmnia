@@ -275,7 +275,15 @@ impl Policy {
             listed_except: Vec::new(),
             reserved_ports: Vec::new(),
             source_limit: 4096,
-            zone_limits: [16384; MAX_ZONES],
+            // Whoever is on the internet cannot take all places.
+            zone_limits: {
+                let mut limits = [16384; MAX_ZONES];
+                #[expect(clippy::indexing_slicing)] // a number below MAX_ZONES
+                {
+                    limits[Zone::WAN.0 as usize] = 8192;
+                }
+                limits
+            },
         }
     }
 

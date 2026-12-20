@@ -662,19 +662,83 @@ fn limits() {
     p.source_limit = 10;
     p.zone_limits[usize::from(Zone::LAN.0)] = 15;
     f.set_policy(&p).unwrap();
-    let mut open = |host: u8, port: u16| {
+    let mut open = |host: u8, port: u16, answered: bool| {
         let c = format!("192.168.1.{host}:{port}");
-        receive(&mut f, LAN, &udp(&c, SERVER, b""), 0)
+        let out = receive(&mut f, LAN, &udp(&c, SERVER, b""), 0);
+        if answered {
+            let back = udp(SERVER, &format!("100.64.0.11:{port}"), b"");
+            receive(&mut f, WAN, &back, 0).on(LAN);
+        }
+        out
     };
     for port in 0..10 {
-        open(20, 1000 + port).on(WAN);
+        open(20, 1000 + port, true).on(WAN);
     }
-    assert_eq!(open(20, 2000), Out::Dropped(Reason::SourceLimit));
-    open(20, 1000).on(WAN);
+    assert_eq!(open(20, 2000, false), Out::Dropped(Reason::SourceLimit));
+    open(20, 1000, true).on(WAN);
     for port in 0..5 {
-        open(21, 1000 + port).on(WAN);
+        open(21, 1100 + port, true).on(WAN);
     }
-    assert_eq!(open(21, 2000), Out::Dropped(Reason::ZoneLimit));
+    assert_eq!(open(21, 2000, false), Out::Dropped(Reason::ZoneLimit));
+    f.set_policy(&p).unwrap();
+    assert_eq!(f.flows(), 15);
+}
+
+/// The connections that a host has closed do not count against it.
+#[test]
+fn short_connections_at_the_limit() {
+    let mut f = router(1);
+    let mut p = policy(1);
+    p.source_limit = 10;
+    f.set_policy(&p).unwrap();
+    for port in 4000..4500 {
+        let client = format!("192.168.1.20:{port}");
+        open_tcp(&mut f, &client, "9.9.9.9:443");
+        let reset = tcp_with(&client, "9.9.9.9:443", RST, 100, 0, b"");
+        receive(&mut f, LAN, &reset, 0).on(WAN);
+    }
+    assert_eq!(f.flows(), 10);
+}
+
+/// Five hosts have as many connections as fit, all in use.
+#[test]
+fn a_full_table_leaves_room_for_the_others() {
+    let mut f = router(1);
+    open_tcp(&mut f, "192.168.1.30:4001", "9.9.9.9:443");
+    let client = |n: u16| format!("192.168.1.{}:{}", 100 + n % 5, 10_000 + n);
+    for n in 0..1007 {
+        open_tcp(&mut f, &client(n), "9.9.9.9:443");
+    }
+    assert_eq!(f.flows(), 1024 - 16);
+    // They get no more themselves.
+    let syn = tcp(&client(2000), "9.9.9.9:443", SYN);
+    assert_eq!(
+        receive(&mut f, LAN, &syn, 0),
+        Out::Dropped(Reason::TableFull)
+    );
+    // The router's own services answer them and everyone else.
+    for n in 0..14 {
+        let question = udp(&client(3000 + n), "192.168.1.1:53", b"q");
+        receive(&mut f, LAN, &question, 0).local();
+    }
+    // Others get to the internet, with many connections, and keep them.
+    for port in 0..30 {
+        open_tcp(
+            &mut f,
+            &format!("192.168.1.31:{}", 5000 + port),
+            "9.9.9.9:443",
+        );
+    }
+    for old in (0..30).map(|n| format!("192.168.1.31:{}", 5000 + n)) {
+        receive(&mut f, LAN, &tcp(&old, "9.9.9.9:443", ACK), 0).on(WAN);
+    }
+    receive(
+        &mut f,
+        LAN,
+        &tcp("192.168.1.30:4001", "9.9.9.9:443", ACK),
+        0,
+    )
+    .on(WAN);
 }
 
 #[test]
@@ -693,7 +757,7 @@ fn a_full_table_keeps_answered_flows() {
         )
         .on(WAN);
     }
-    assert_eq!(f.flows(), 1024);
+    assert_eq!(f.flows(), 1024 - 16);
     receive(
         &mut f,
         LAN,

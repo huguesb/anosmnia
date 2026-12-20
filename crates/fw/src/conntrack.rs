@@ -388,6 +388,8 @@ pub struct Table<const FLOWS: usize, const LINES: usize> {
     /// Head of the list of used and freed flows, plus one.
     free: u32,
     cursor: usize,
+    /// Where `any` has looked last.
+    look: u32,
 }
 
 impl<const FLOWS: usize, const LINES: usize> Default for Table<FLOWS, LINES> {
@@ -397,6 +399,12 @@ impl<const FLOWS: usize, const LINES: usize> Default for Table<FLOWS, LINES> {
 }
 
 impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
+    /// Places that only flows from and to the router itself may take, such as those of
+    /// the DNS and admin services.
+    pub(crate) const KEPT: usize = FLOWS / 64;
+    /// A source with more flows than this can lose some when the table is full.
+    const MANY: u32 = (FLOWS / 64) as u32;
+
     pub const fn new() -> Self {
         assert!(FLOWS > 0 && FLOWS < (1 << (ID_BITS - 1)) - 1);
         assert!(LINES > 0 && LINES <= u32::MAX as usize);
@@ -441,6 +449,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
             fresh: 0,
             free: 0,
             cursor: 0,
+            look: 0,
         }
     }
 
@@ -624,25 +633,90 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
         i
     }
 
-    /// Frees a place in a full table: an expired flow or, failing that, one
-    /// that was never answered. Looks at a limited number of flows.
-    pub(crate) fn make_room(&mut self, now: u32) {
-        const LOOK_AT: usize = 64;
-        let mut unanswered = None;
-        for _ in 0..LOOK_AT {
-            let i = self.next_in_turn();
-            let Some(f) = self.get(i) else { continue };
-            if f.expires < now {
-                return self.remove(i);
-            }
-            if !f.assured() {
-                unanswered = Some(i);
-            }
-        }
-        if let Some(i) = unanswered {
-            self.remove(i);
-        }
+    /// Another flow by chance. The steps of the golden ratio come close to every place
+    /// soon, also if a host has all of its flows side by side.
+    fn any(&mut self) -> usize {
+        self.look = self.look.wrapping_add(0x9e37_79b1);
+        (u64::from(self.look).wrapping_mul(self.fresh.into()) >> 32) as usize
     }
+
+    /// Ends a flow in favour of a new one, if there is one that is worth less. Looks at a
+    /// limited number, which finds one with near certainty if they are not rare.
+    ///
+    /// Best is one that has expired or is closed, then the one of those not yet answered
+    /// that was silent for the longest time. The last resort are answered ones of a host
+    /// with very many, at least twice as many as the newcomer. Nobody else loses a
+    /// connection that is in use. (Hosts can share both of their counters by chance, so
+    /// that one with few seems to have many. With ten such hosts, that is one in 40,000.)
+    pub(crate) fn make_room(&mut self, new: &Newcomer, among: Among, now: u32) -> bool {
+        /// So many are enough if one of them was not answered. In a flood most are not.
+        const ENOUGH: u32 = 8;
+        /// After this time a SYN has been repeated, or is not going to be answered.
+        const PATIENCE: u32 = seconds(3);
+        // Whoever is at his limit gets there again with the next packet of a flood.
+        let look_at = if among == Among::Source { 16 } else { 32 };
+        let few = self.source_flows(new.src);
+        let mut unanswered = None;
+        let mut answered = None;
+        for n in 1..=look_at {
+            let i = self.any();
+            let Some(f) = self.get(i) else { continue };
+            let (src, zone) = (f.dirs[0].src, Zone(f.zone));
+            let counts = match among {
+                Among::All => true,
+                Among::Zone(z) => z == zone,
+                Among::Source => src == new.src,
+            };
+            if !counts {
+                continue;
+            }
+            let ended = matches!(f.state, State::Closed | State::Refused);
+            let silent =
+                timeout(f.dirs[0].proto, f.state).saturating_sub(f.expires.saturating_sub(now));
+            let assured = f.assured();
+            if ended || f.expires < now || !assured && silent >= PATIENCE {
+                self.remove(i);
+                return true;
+            }
+            if among == Among::Source {
+                continue;
+            }
+            if !assured {
+                unanswered = unanswered.max(Some((silent, i)));
+            } else if unanswered.is_none()
+                && zone != Zone::SELF
+                // Strangers cannot end what somebody inside has begun.
+                && (new.zone != Zone::WAN || zone == Zone::WAN)
+            {
+                let flows = self.source_flows(src);
+                if flows > Self::MANY && flows / 2 >= few {
+                    answered = answered.max(Some((flows, silent, i)));
+                }
+            }
+            if n >= ENOUGH && unanswered.is_some() {
+                break;
+            }
+        }
+        let found = unanswered.map(|(_, i)| i).or(answered.map(|(.., i)| i));
+        found.inspect(|i| self.remove(*i)).is_some()
+    }
+}
+
+/// Who wants a place in the table.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Newcomer {
+    pub src: u32,
+    pub zone: Zone,
+}
+
+/// Which flows may have to go for a new one.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Among {
+    All,
+    Zone(Zone),
+    /// Those of the same source, but only ones that have ended. Otherwise its limit would
+    /// not stop a flood.
+    Source,
 }
 
 #[cfg(test)]
@@ -960,28 +1034,148 @@ mod tests {
         }
     }
 
-    #[test]
-    fn full_table_gives_up_unanswered_flows() {
-        let mut t: Box<Table<100, 50>> = Box::default();
-        for n in 0..100 {
-            let state = match n {
-                40 => State::Opening,
-                _ => State::Established,
-            };
-            let expires = if n == 90 { 5 } else { 100 };
-            let f = Flow {
-                state,
-                expires,
-                ..flow(n)
-            };
-            t.insert(f, Zone::LAN).unwrap();
+    /// A table with 640 places, so that a source with more than 10 has very many.
+    struct Full640(Box<Table<640, 320>>);
+
+    impl Full640 {
+        const NOW: u32 = 10_000;
+
+        fn new() -> Self {
+            let mut t: Box<Table<640, 320>> = Box::default();
+            t.reset([1, 2]);
+            Self(t)
         }
-        t.make_room(10); // looks at 0 to 63
-        assert_eq!((t.find(&key(40)), t.len()), (None, 99));
-        t.make_room(10); // finds 90
-        assert_eq!((t.find(&key(90)), t.len()), (None, 98));
-        t.make_room(10);
-        t.make_room(10);
-        assert_eq!(t.len(), 98);
+
+        /// Adds flows of a source, silent for so long.
+        fn add(&mut self, src: u32, count: usize, state: State, silent: u32) {
+            for _ in 0..count {
+                let n = self.0.len() as u32 + (self.0.look & 0xffff) * 1000;
+                let k = Key {
+                    src,
+                    dst: 1 << 31 | n,
+                    ports: src * 7 + n,
+                    proto: proto::TCP,
+                };
+                let f = Flow {
+                    dirs: [
+                        Dir::new(k, k, Iface(0), Iface(1)),
+                        Dir::new(k.reversed(), k.reversed(), Iface(1), Iface(0)),
+                    ],
+                    state,
+                    expires: Self::NOW + timeout(proto::TCP, state) - silent,
+                    ..Flow::default()
+                };
+                let zone = Self::zone(src);
+                self.0.insert(f, zone).unwrap();
+            }
+        }
+
+        fn zone(src: u32) -> Zone {
+            match src {
+                0 => Zone::SELF,
+                1000.. => Zone::WAN,
+                _ => Zone::LAN,
+            }
+        }
+
+        fn room(&mut self, src: u32, among: Among) -> bool {
+            let zone = Self::zone(src);
+            self.0.make_room(&Newcomer { src, zone }, among, Self::NOW)
+        }
+
+        /// How many flows a source has in this state.
+        fn count(&self, src: u32, state: State) -> usize {
+            let all = self.0.flows.iter();
+            all.filter(|f| f.dirs[0].src == src && f.state == state)
+                .count()
+        }
+    }
+
+    use State::{Closed, Established, Opening};
+
+    #[test]
+    fn hosts_with_few_flows_find_a_place_and_lose_none() {
+        let mut t = Full640::new();
+        // Side by side, as they are if hosts come one after the other.
+        for (src, count) in [(1, 300), (2, 200), (3, 130), (4, 10)] {
+            t.add(src, count, Established, 0);
+        }
+        for n in 0..150 {
+            assert!(t.room(9 + n / 10, Among::All));
+            t.add(9 + n / 10, 1, Established, 0);
+        }
+        assert_eq!(t.count(4, Established), 10);
+        // Those with the most have lost the most.
+        let left = [1, 2, 3].map(|src| t.count(src, Established));
+        assert!(left[0] < 230 && left[2] > 100, "{left:?}");
+    }
+
+    #[test]
+    fn the_worst_go_first() {
+        let mut t = Full640::new();
+        t.add(1, 300, Established, 2000);
+        t.add(2, 180, Opening, 1);
+        t.add(3, 160, Closed, 0);
+        // Nobody loses an answered one, not even the host with the most, while there are
+        // enough others.
+        for _ in 0..250 {
+            assert!(t.room(9, Among::All));
+        }
+        assert_eq!(t.count(1, Established), 300);
+        assert!(t.count(3, Closed) < 40);
+        // An attempt that was not answered for long is as good as closed.
+        let mut t = Full640::new();
+        t.add(1, 320, Opening, 0);
+        t.add(2, 320, Opening, 5);
+        for _ in 0..100 {
+            assert!(t.room(9, Among::All));
+        }
+        assert!(t.count(1, Opening) >= 315);
+    }
+
+    #[test]
+    fn hosts_with_many_flows_and_strangers_cannot_push_others_out() {
+        let mut t = Full640::new();
+        t.add(1, 320, Established, 0);
+        t.add(2, 300, Established, 0);
+        // As many of the router itself do not count.
+        t.add(0, 20, Established, 0);
+        assert!(!t.room(1, Among::All) && !t.room(2, Among::All));
+        // From the WAN, not even an address with none.
+        assert!(!t.room(1002, Among::All));
+        // Nobody has very many.
+        let mut t = Full640::new();
+        for src in 0..64 {
+            t.add(src, 10, Established, 7000);
+        }
+        assert!(!t.room(99, Among::All));
+        assert_eq!(t.0.len(), 640);
+    }
+
+    #[test]
+    fn a_source_or_zone_at_its_limit_makes_room_itself() {
+        let mut t = Full640::new();
+        t.add(1, 300, Closed, 0);
+        t.add(2, 200, Established, 0);
+        t.add(1001, 140, Opening, 0);
+        assert!(t.room(1, Among::Source));
+        assert_eq!(t.count(1, Closed), 299);
+        // All of its own are in use, or could still be answered.
+        assert!(!t.room(2, Among::Source));
+        assert!(!t.room(1001, Among::Source));
+        assert!(t.room(1002, Among::Zone(Zone::WAN)));
+        assert_eq!(t.count(1001, Opening), 139);
+        assert_eq!(t.0.len(), 638);
+    }
+
+    #[test]
+    fn an_expired_flow_goes_first() {
+        let mut t = Full640::new();
+        t.add(1, 440, Established, 0);
+        t.add(2, 200, Established, timeout(proto::TCP, Established) + 1);
+        for _ in 0..100 {
+            assert!(t.room(3, Among::All));
+        }
+        assert_eq!(t.count(1, Established), 440);
     }
 }

@@ -1,6 +1,6 @@
 //! The packet path.
 
-use crate::conntrack::{Dir, Flow, NO_RULE, SELF, State, Table, ticks};
+use crate::conntrack::{Among, Dir, Flow, NO_RULE, Newcomer, SELF, State, Table, ticks};
 use crate::direct::{Direct, Probe, Traffic};
 use crate::fragment::Fragments;
 use crate::limit::{Bucket, Limit};
@@ -776,12 +776,19 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         }
 
         let zone = self.zone(from).ok_or(Stop::Drop(Reason::Policy))?;
+        let newcomer = Newcomer { src: key.src, zone };
         if from != SELF {
-            if self.table.source_flows(key.src) >= self.policy.source_limit {
+            if self.table.source_flows(key.src) >= self.policy.source_limit
+                && !self.table.make_room(&newcomer, Among::Source, ticks(now))
+            {
                 return Err(Stop::Drop(Reason::SourceLimit));
             }
             let limit = self.policy.zone_limits.get(usize::from(zone.0));
-            if self.table.zone_flows(zone) >= limit.copied().unwrap_or(0) {
+            if self.table.zone_flows(zone) >= limit.copied().unwrap_or(0)
+                && !self
+                    .table
+                    .make_room(&newcomer, Among::Zone(zone), ticks(now))
+            {
                 return Err(Stop::Drop(Reason::ZoneLimit));
             }
         }
@@ -796,8 +803,14 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             ..Flow::default()
         };
         self.approve(&mut flow, &plan);
-        if self.table.len() >= FLOWS {
-            self.table.make_room(ticks(now));
+        let kept = match from == SELF || plan.to == SELF {
+            true => 0,
+            false => Table::<FLOWS, LINES>::KEPT,
+        };
+        if self.table.len() >= FLOWS.saturating_sub(kept)
+            && !self.table.make_room(&newcomer, Among::All, ticks(now))
+        {
+            return Err(Stop::Drop(Reason::TableFull));
         }
         self.table
             .insert(flow, zone)
