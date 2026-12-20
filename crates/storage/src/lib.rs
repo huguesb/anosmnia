@@ -21,6 +21,7 @@ mod area;
 #[cfg(feature = "fetch")]
 mod fetch;
 pub mod keyring;
+mod shelf;
 #[cfg(test)]
 mod tests;
 
@@ -29,10 +30,12 @@ use core::task::Poll;
 use area::Stored;
 use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
 use layout::Layout;
+use shelf::Shelf;
 use store::{ATTEMPTS, BLOCK, Block, BlockDev, Record, Request, StepDev};
 use zeroize::Zeroize;
 
 pub use area::Progress;
+pub use shelf::{Arrival, Kept, Places, Refused};
 
 /// The things that are stored as records, the most urgent first.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -240,6 +243,7 @@ enum Stage {
 enum Job {
     Area(usize),
     Image,
+    Lists,
     #[cfg(feature = "fetch")]
     Fetch,
 }
@@ -269,6 +273,7 @@ pub struct Storage<'m, D> {
     failures: u32,
     failing: bool,
     requests: [u32; 3],
+    shelf: Shelf,
     #[cfg(feature = "fetch")]
     fetch: fetch::Fetch,
 }
@@ -341,6 +346,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             failures: 0,
             failing: false,
             requests: [0; 3],
+            shelf: Shelf::new(layout.lists, writable),
             #[cfg(feature = "fetch")]
             fetch: fetch::Fetch::NONE,
         };
@@ -355,6 +361,43 @@ impl<'m, D: StepDev> Storage<'m, D> {
     /// Whether the partition is large enough for blocklists.
     pub fn has_room_for_lists(&self) -> bool {
         self.layout.lists.is_some()
+    }
+
+    /// Goes on with the blocklists. Call it with each [`Storage::poll`], which has to
+    /// follow it if this returns a time or nothing. It returns when to call again.
+    pub fn work_on_lists(&mut self, places: &mut impl Places, now_us: u64) -> Option<u64> {
+        self.shelf.work(places, now_us)
+    }
+
+    /// Whether blocklists from the disk may still come into use.
+    pub fn is_loading_lists(&self) -> bool {
+        self.shelf.is_loading()
+    }
+
+    /// Begins to take new blocklists, whose file starts with `header`. Unless they are
+    /// `forced`, they must not differ too much from those in use.
+    pub fn begin_lists(
+        &mut self,
+        places: &mut impl Places,
+        header: &Block,
+        forced: bool,
+    ) -> Result<(), Refused> {
+        self.shelf.begin(places, header, forced)
+    }
+
+    /// The next part of the file.
+    pub fn add_to_lists(&mut self, places: &mut impl Places, data: &[u8]) -> Result<(), Refused> {
+        self.shelf.add(places, data)
+    }
+
+    /// There is no other part.
+    pub fn end_lists(&mut self) {
+        self.shelf.end();
+    }
+
+    /// How far the last new ones have got, and whether those in use are on the disk.
+    pub fn lists(&self) -> (Arrival, Kept) {
+        (self.shelf.arrival(), self.shelf.kept())
     }
 
     /// What was stored, or what will be. `None` if there is nothing valid.
@@ -612,6 +655,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             let block = match job {
                 Job::Area(_) => &mut self.area_block,
                 Job::Image => &mut self.image_block,
+                Job::Lists => &mut self.shelf.block,
                 #[cfg(feature = "fetch")]
                 Job::Fetch => &mut self.fetch.block,
             };
@@ -638,12 +682,16 @@ impl<'m, D: StepDev> Storage<'m, D> {
                         }
                     }
                     Job::Image => self.fail_update(Failure::Disk),
+                    Job::Lists => {}
                     #[cfg(feature = "fetch")]
                     Job::Fetch => {
                         self.fetch = fetch::Fetch::NONE;
                         self.abort_update();
                     }
                 }
+            }
+            if job == Job::Lists {
+                self.shelf.finished(!self.failing);
             }
             #[cfg(feature = "fetch")]
             if job == Job::Fetch {
@@ -654,6 +702,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
         let next = self.next(now_us).or_else(|| self.next(now_us));
         #[cfg(feature = "fetch")]
         let next = next.or_else(|| Some((Job::Fetch, self.next_fetch()?)));
+        // Everything else is more urgent.
+        let next = next.or_else(|| Some((Job::Lists, self.shelf.next()?)));
         if let Some((job, request)) = next {
             self.job = Some(job);
             let [reads, writes, flushes] = &mut self.requests;
@@ -666,7 +716,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
             self.dev.start(request);
             return Some(now_us);
         }
-        self.areas.iter().filter_map(Stored::due).min()
+        let lists = self.shelf.is_due().then_some(now_us);
+        self.areas.iter().filter_map(Stored::due).chain(lists).min()
     }
 
     /// The next request, and whose it is.

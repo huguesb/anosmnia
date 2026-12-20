@@ -1967,6 +1967,7 @@ dependencies = [
  "ed25519-dalek",
  "image",
  "layout",
+ "lists",
  "sha2",
  "store",
  "zeroize",

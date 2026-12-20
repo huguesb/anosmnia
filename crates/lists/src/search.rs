@@ -44,6 +44,11 @@ impl<'a> Lists<'a> {
         })
     }
 
+    /// All that follows the header.
+    pub fn words(&self) -> &'a [u32] {
+        self.words
+    }
+
     /// Which of the `active` categories a name has, itself or by one that it is below.
     /// The name is as in a DNS message, in lower case.
     pub fn name(&self, name: &[u8], active: u8) -> u8 {

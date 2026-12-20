@@ -9,6 +9,7 @@ use image::{Check, Loader, SlotState, Start, boot, platform, verify};
 use super::*;
 
 mod damage;
+mod lists;
 
 const FIRST: usize = 512;
 
@@ -134,14 +135,19 @@ struct Disk(Rc<RefCell<Model>>);
 
 impl Disk {
     fn new() -> Self {
+        Self::with(layout::LEAST)
+    }
+
+    /// With a partition of so many blocks.
+    fn with(size: u32) -> Self {
         let mut blocks = Blocks {
-            len: FIRST + layout::LEAST as usize,
+            len: FIRST + size as usize,
             ..Blocks::default()
         };
         let mut table = [0; BLOCK];
         table[450] = layout::KIND;
         table[454..458].copy_from_slice(&(FIRST as u32).to_le_bytes());
-        table[458..462].copy_from_slice(&layout::LEAST.to_le_bytes());
+        table[458..462].copy_from_slice(&size.to_le_bytes());
         table[510..].copy_from_slice(&[0x55, 0xaa]);
         blocks[0] = table;
         Self(Rc::new(RefCell::new(Model {
