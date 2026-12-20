@@ -97,6 +97,7 @@ SAMPLE = 60  # seconds
 ROOM = 1 << 30  # bytes that must be free, or the run stops
 STALL = 1  # seconds without CPU time for a host of the test, after which it cannot blame a router
 NUMBERS = 30  # seconds between two samples of a router's telemetry
+PATIENCE = 90  # seconds that a service of a router may take after a start until it does its work
 CAPTURES = 120  # seconds between looks at what the routers have sent to the WAN
 SILENT = 10  # seconds without an answer that are a fault
 RECOVERY = 150  # seconds that everything may take to work again
@@ -105,11 +106,25 @@ RESTARTS = 18  # times less often than the rest
 WRONG = "samples_bad", "tcp_bad", "udp_bad", "udp_repeated", "checksum_errors"
 # Until the random numbers are ready, the tunnel service cannot answer the kernel, which
 # asks for a handshake again and again when there is traffic for the other site.
-EXPECTED = re.compile(r"last start:|^\[ +\d\.\d+\] queue 0: full, refused")
+EXPECTED = re.compile(r"last start:")
+EARLY = re.compile(r"queue 0: full, refused")  # in the first ten seconds
 DATE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (?=\[)")
 COMPLAINTS = re.compile(r"PANIC|FAULT|DAMAGED|stuck|failed|refused|no CPU time|lines dropped")
 # A dropped packet of this kind means that a table is full.
 FULL = "dropped: table full", "dropped: zone limit", "dropped: source limit"
+
+
+def complaints(lines):
+    """Those of a router's log that are a fault."""
+    start, bad = 0, []
+    for line in lines:
+        at = float((re.match(r"\[ *(\d+\.\d+)\]", line) or [0, 0])[1])
+        if re.search(r"\] kernel \S+ on ", line):
+            start = at  # in QEMU, the clock goes on after a restart
+        early = EARLY.search(line) and at - start < 10
+        if COMPLAINTS.search(line) and not EXPECTED.search(line) and not early:
+            bad.append(line)
+    return bad
 
 
 class Fault(Exception):
@@ -386,7 +401,7 @@ class Soak:
         self.bench, self.routers = self.book["bench"], self.book["routers"]
         self.nodes, self.held, self.boots, self.logs, self.leases, self.plugs = {}, None, {}, {}, {}, {}
         self.moved = time.monotonic()  # when somebody last got a new address
-        self.doubts = {}  # what was wrong at the last look, but may have been bad luck
+        self.doubts = {}  # what has been wrong since when, but may be bad luck
         self.excused, self.waited = 0, (cpu_waits(), time.monotonic())
         self.base = self.book["jobs"]
         self.start, self.before = time.monotonic(), self.book["ran"]
@@ -681,10 +696,11 @@ class Soak:
             return (json.load(f) or {}).get("address")
 
     def doubt(self, what, wrong):
-        """A fault if it is wrong for the second time in a row: a service may just have started again."""
-        if wrong and self.doubts.get(what):
+        """A fault if it is wrong each time for a while: a service may just have started again."""
+        if not wrong:
+            self.doubts.pop(what, None)
+        elif time.monotonic() - self.doubts.setdefault(what, time.monotonic()) > PATIENCE:
             raise Fault(f"{what}: {wrong}")
-        self.doubts[what] = wrong
 
     def judge_time(self, site, now, asked):
         """The routers ask the time servers of the lab, which have the time of this machine."""
@@ -702,7 +718,7 @@ class Soak:
         """Whether the telemetry arrives. Returns what to record of it."""
         latest = self.nodes["a-nas"].jobs["numbers"]["latest"].get(f"{site}-ingress")
         age = asked - latest["t"] if latest else 1e9
-        self.doubt(f"{site}: no telemetry", age > 3 * NUMBERS and f"the last came {age:.0f} s ago")
+        self.doubt(f"{site}: no telemetry", age > 2 * NUMBERS and f"the last came {age:.0f} s ago")
         if not latest or age > now["uptime_secs"]:
             return {}
         wrong = latest["up"] + age - now["uptime_secs"]
@@ -744,7 +760,7 @@ class Soak:
         new = lines[lines.index(last) + 1:] if last in lines else lines
         self.logs[site] = lines[-1] if lines else None
         append(f"{self.out}/{site}-log.txt", "".join(f"{line}\n" for line in new))
-        bad = [line for line in new if COMPLAINTS.search(line) and not EXPECTED.search(line)]
+        bad = [line for line in complaints(lines) if line in new]
         if bad:
             raise Fault(f"{site}: in the log: {bad[:5]}")
 

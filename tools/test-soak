@@ -142,7 +142,9 @@ def doubts():
         latest = {"a-ingress": good["latest"]["a-ingress"] | {"t": asked - 9.5 - age}} if age is not None else {}
         s = types.SimpleNamespace(doubts={}, nodes={"a-nas": types.SimpleNamespace(jobs={"numbers": {"latest": latest}})})
         s.doubt = lambda *a: soak.Soak.doubt(s, *a)
+        soak.PATIENCE = 0.01
         for _ in range(times):
+            time.sleep(0.02)
             soak.time.time, kept = lambda: asked, soak.time.time
             try:
                 soak.Soak.judge_time(s, "a", status(time=known), asked)
@@ -167,6 +169,13 @@ def noticed(what, look):
     except soak.Fault:
         return
     raise AssertionError(f"nobody notices {what}")
+
+
+def logs():
+    early, start = "queue 0: full, refused 1 messages", "[  154.804982] kernel 0.1.0 on virt"
+    assert not soak.complaints([f"[    1.100000] {early}", start, f"[  155.904815] {early}", "[  156.0] last start: a panic: PANIC"])
+    late = [f"[   11.100000] {early}", "[    2.000000] queue 1: full, refused 1 messages", f"[  164.904815] {early}", "[  200.000000] service dns failed: hung"]
+    assert soak.complaints([late[0], start, *late[1:]]) == late
 
 
 def order():
@@ -247,6 +256,6 @@ def short_files():
 
 
 if __name__ == "__main__":
-    for case in (judge, doubts, order, plugs, short_files, space, traffic):
+    for case in (judge, doubts, logs, order, plugs, short_files, space, traffic):
         case()
     print("tools/soak notices all of it")
