@@ -8,12 +8,17 @@ the kernel's own memory protection must work.
 
 Without CASE, all are run, in parallel. Logs are kept in target/test-kernel/.
 
+A busy machine can make the kernel look late. So a case that fails with something that
+this explains, while QEMU had to wait for a CPU, runs again in simulated time, where only
+the kernel's own work counts, and that decides. If QEMU had its CPUs, it has failed.
+
 With --hardware, the same checks run on a real router, one after the other. The
 image is loaded into RAM with tools/hwboot. The cases are then "isolation" (no
 network traffic yet), "kernel-FAULT", and "watchdog", which hangs the kernel and
 expects a reset.
 """
 import argparse
+import collections
 import concurrent.futures
 import contextlib
 import os
@@ -24,6 +29,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 sys.dont_write_bytecode = True
@@ -68,6 +74,10 @@ SECONDS = 45
 # Time passes with each instruction, and at once when nothing is to be done.
 SIMULATED = "-icount", "shift=2,sleep=off"
 
+# QEMU had its CPUs if its threads waited for one no longer than this in any 0.1 s. On a
+# quiet machine it is up to 0.015, and beside 40 busy loops on 12 CPUs from 0.1.
+WITHHELD = 0.04
+
 # Fault provoked in the kernel: what it must report.
 KERNEL_FAULTS = {
     "write-text": "KERNEL FAULT on core 0: permission denied, writing 0x8",
@@ -94,16 +104,65 @@ class Late(Failed):
     """Something took too long. In QEMU, a busy host can be the reason."""
 
 
-def check(condition, message):
+def check(condition, message, kind=Failed):
     if not condition:
-        raise Failed(message)
+        raise kind(message)
+
+
+class Waiting:
+    """Watches how long threads could have run but got no CPU."""
+
+    def __init__(self, process):
+        # The thread that sends and receives counts as well.
+        self.places = f"/proc/{process}/task", f"/proc/self/task/{threading.get_native_id()}"
+        self.worst, self.over = 0.0, threading.Event()
+        self.thread = threading.Thread(target=self.watch, daemon=True)
+        self.thread.start()
+
+    def total(self):
+        paths = [f"{self.places[1]}/schedstat"]
+        with contextlib.suppress(OSError):
+            paths += [f"{self.places[0]}/{t}/schedstat" for t in os.listdir(self.places[0])]
+        total = 0
+        for path in paths:
+            with contextlib.suppress(OSError), open(path) as f:
+                total += int(f.read().split()[1])
+        return total / 1e9
+
+    def watch(self):
+        seen = collections.deque([(time.monotonic(), self.total())])
+        while not self.over.wait(0.01):
+            now, total = time.monotonic(), self.total()
+            seen.append((now, total))
+            while len(seen) > 2 and now - seen[1][0] > 0.1:
+                seen.popleft()
+            # Less if it could not look for longer than that.
+            self.worst = max(self.worst, (total - seen[0][1]) * min(1, 0.1 / (now - seen[0][0])))
+
+    def end(self):
+        self.over.set()
+        self.thread.join()
+
+
+class Attempt:
+    """One run of a case."""
+
+    def __init__(self, name, simulated):
+        self.name, self.simulated = name, simulated
+        # How long QEMU waited for its CPUs in the worst 0.1 s.
+        self.withheld = 0.0
 
 
 class Machine:
     """A running QEMU with its serial log, and optionally two network links.
     Nobody reads from the second, so that its device cannot send."""
 
-    def __init__(self, name, *options, cores=2, net=False, image=IMAGE):
+    def __init__(self, attempt, *options, cores=2, net=False, image=IMAGE):
+        self.attempt, name = attempt, attempt.name
+        # In simulated time, the time here says nothing about the kernel.
+        self.patience = 10 if attempt.simulated else 1
+        if attempt.simulated:
+            options = *options, *SIMULATED
         self.dir = tempfile.mkdtemp(prefix="test-kernel-")
         self.log_path = f"{LOGS}/{name}.log"
         open(self.log_path, "w").close()
@@ -133,11 +192,14 @@ class Machine:
                 "-qmp", f"unix:{self.dir}/qmp,server=on,wait=off",
             ]
         self.process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
+        self.waiting = Waiting(self.process.pid)
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
+        self.waiting.end()
+        self.attempt.withheld = max(self.attempt.withheld, self.waiting.worst)
         self.process.kill()
         self.process.wait()
         shutil.rmtree(self.dir)
@@ -149,25 +211,25 @@ class Machine:
         return text[:text.rfind("\n") + 1]
 
     def wait_log(self, text, timeout):
-        end = time.monotonic() + timeout
+        end = time.monotonic() + timeout * self.patience
         while text not in self.log():
-            check(time.monotonic() < end, f"no {text!r} within {timeout} s")
+            check(time.monotonic() < end, f"no {text!r} within {timeout} s", Late)
             check(self.process.poll() is None, f"QEMU ended before {text!r}")
             time.sleep(0.05)
 
     def wait_uptime(self, seconds, timeout):
         """Wait until the kernel's clock has passed a time."""
-        end = time.monotonic() + timeout
+        end = time.monotonic() + timeout * self.patience
         while uptime(self.log()) < seconds:
-            check(time.monotonic() < end, f"uptime {seconds} s not reached")
+            check(time.monotonic() < end, f"uptime {seconds} s not reached", Late)
             check(self.process.poll() is None, "QEMU ended early")
             time.sleep(0.1)
 
     def wait_failures(self, count, timeout):
         """Wait until every faulty service has failed so many times."""
-        end = time.monotonic() + timeout
+        end = time.monotonic() + timeout * self.patience
         while missing := [n for n in FAILURES if self.log().count(f"service {n} failed") < count]:
-            check(time.monotonic() < end, f"fewer than {count} failures of {', '.join(missing)}")
+            check(time.monotonic() < end, f"fewer than {count} failures of {', '.join(missing)}", Late)
             check(self.process.poll() is None, "QEMU ended early")
             time.sleep(0.1)
 
@@ -181,9 +243,10 @@ class Machine:
                 s.send(command.encode())
             check(b"error" not in s.recv(4096), "set_link failed")
 
-    def count(self, kind, seconds):
+    def count(self, kind, seconds, fresh=True):
         """Frames of an Ethernet type that arrive within a time."""
-        self.drain()
+        if fresh:
+            self.drain()
         self.link.settimeout(0.05)
         count, end = 0, time.monotonic() + seconds
         while time.monotonic() < end:
@@ -191,12 +254,34 @@ class Machine:
                 count += self.link.recv(2048)[12:14] == kind
         return count
 
+    def rate(self, kind):
+        """Frames of an Ethernet type per second, by the kernel's clock."""
+        if not self.attempt.simulated:
+            return self.count(kind, 1)
+        self.drain()
+        count, start, end = 0, uptime(self.log()), time.monotonic() + 10 * self.patience
+        while (passed := uptime(self.log()) - start) < 1:
+            check(time.monotonic() < end, "the kernel's clock stands still", Late)
+            count += self.count(kind, 0.02, False)
+        return int(count / passed)
+
     def check_echo(self, when):
         # The device may hold frames that we did not read in time.
         self.count(b"", 0.5)
-        times = [self.ping(i) for i in range(200)]
-        check(None not in times, f"{times.count(None)} of 200 frames lost {when}")
-        return sorted(times)[100] * 1e6
+        # Not 0, which the frames of the flood seem to have.
+        return self.pings(range(1, 201), when) * 1e6
+
+    def pings(self, numbers, when, before=lambda: None):
+        """Returns the usual time. Ends soon if there are no answers."""
+        times = []
+        for number in numbers:
+            before()
+            times.append(self.ping(number))
+            if times.count(None) == 5:
+                break
+        lost = times.count(None)
+        check(not lost, f"{lost} of {len(times)} frames lost {when}", Late)
+        return sorted(times)[len(times) // 2]
 
     def send(self, frame):
         self.link.sendto(frame, self.guest)
@@ -208,7 +293,7 @@ class Machine:
         start = time.monotonic()
         self.send(it + me + body)
         try:
-            while (left := start + 1 - time.monotonic()) > 0:
+            while (left := start + self.patience - time.monotonic()) > 0:
                 self.link.settimeout(left)
                 frame = self.link.recv(2048)
                 if frame[12:18] == body[:6]:
@@ -233,16 +318,22 @@ def uptime(log):
     return float(times[-1]) if times else 0.0
 
 
+def check_healthy(log):
+    for name in HEALTHY:
+        # Without a CPU, a service seems to hang.
+        for reason in re.findall(rf"service {name} failed: (.*)", log):
+            check(False, f"{name} failed: {reason}", Late if reason.startswith("hung") else Failed)
+
+
 def check_isolation(log, late_limit_us, min_failures):
     check("KERNEL" not in log, "the kernel failed")
-    check("watchdog not serviced" not in log, "the watchdog was withheld")
-    for name in HEALTHY:
-        check(f"service {name} failed" not in log, f"{name} failed")
+    check("watchdog not serviced" not in log, "the watchdog was withheld", Late)
+    check_healthy(log)
 
     # Each failure is reported as expected, with doubling delays.
     for name, reason in FAILURES.items():
         found = re.findall(rf"service {name} failed: (.*)", log)
-        check(len(found) >= min_failures, f"{name}: only {len(found)} failures")
+        check(len(found) >= min_failures, f"{name}: only {len(found)} failures", Late)
         wrong = [f for f in found if not f.startswith(reason)]
         check(not wrong, f"{name}: unexpected {wrong[:1]}")
         delays = [int(d) for d in re.findall(rf"service {name} restarts in (\d+) ms", log)]
@@ -253,31 +344,31 @@ def check_isolation(log, late_limit_us, min_failures):
 
     # The ticker woke up 100 times a second, on time, from start to end.
     reports = re.findall(r"^\[ *(\d+\.\d+)\] ticker: wakes=(\d+) worst_late_us=(\d+)", log, re.M)
-    check(len(reports) >= int(uptime(log)) - 1, f"ticker: {len(reports)} reports")
+    check(len(reports) >= int(uptime(log)) - 1, f"ticker: {len(reports)} reports", Late)
     for i, (_, wakes, _) in enumerate(reports):
-        check(int(wakes) == 100 * (i + 1), f"ticker: missed wakes at {wakes}")
+        check(int(wakes) == 100 * (i + 1), f"ticker: missed wakes at {wakes}", Late)
     worst = max(int(late) for _, _, late in reports)
     if worst > late_limit_us:
         raise Late(f"ticker: {worst} us late")
 
     # So did a service that had used much of its budget.
     reports = re.findall(r"\] burst: worst_late_us=(\d+)", log)
-    check(len(reports) >= uptime(log) // 2, f"burst: {len(reports)} reports")
+    check(len(reports) >= uptime(log) // 2, f"burst: {len(reports)} reports", Late)
     burst = max(map(int, reports))
     if burst > late_limit_us:
         raise Late(f"burst: {burst} us late")
     return f"{uptime(log):.0f} s, ticker at most {worst} us late, burst {burst} us"
 
 
-def isolation(name, cores):
-    """Real time, with traffic, including a flood."""
-    with Machine(name, cores=cores, net=True) as m:
+def isolation(attempt, cores):
+    """With traffic, including a flood."""
+    with Machine(attempt, cores=cores, net=True) as m:
         handler = "core 1" if cores == 2 else "core 0"
         m.wait_log(f"packets are handled by {handler}", 10)
         m.wait_uptime(1, 10)
         m.check_echo("at the start")
-        flood = m.count(b"\x88\xb7", 1)
-        check(FLOOD_RATE * 0.5 < flood < FLOOD_RATE * 1.1, f"service sends {flood}/s")
+        flood = m.rate(b"\x88\xb7")
+        check(FLOOD_RATE * 0.5 < flood < FLOOD_RATE * 1.1, f"service sends {flood}/s", Late)
 
         m.link.setblocking(False)
         sent = 0
@@ -296,25 +387,23 @@ def isolation(name, cores):
         m.drain()
         rtt = m.check_echo("after the flood")
         # Frames for a service that reads none must not push out the others.
-        lost = 0
-        for i in range(200):
+        def crowd():
             for _ in range(20):
                 with contextlib.suppress(BlockingIOError):
                     m.link.setblocking(False)
                     m.send(b"\x52\x54\0\0\0\x01" b"\x52\x54\0\0\0\x02" b"\x88\xb6" + bytes(1400))
-            lost += m.ping(2000 + i) is None
-        check(lost == 0, f"{lost} of 200 frames lost to those for another service")
+        m.pings(range(2000, 2200), "to those for another service", crowd)
         # Three show that the delay doubles. A service that hangs needs a second and more
         # for each, and tools/check waits for that; "timing" sees eight.
         m.wait_failures(3, 40)
-        # Generous, because the host may delay QEMU itself.
-        result = check_isolation(m.log(), 50_000, 3)
+        # Generous in real time, because the host may delay QEMU itself.
+        result = check_isolation(m.log(), 5_000 if attempt.simulated else 50_000, 3)
         return f"{result}; flood of {sent}, then echo in {rtt:.0f} us"
 
 
-def short_frames(name, cores):
+def short_frames(attempt, cores):
     """A service that sends less than an Ethernet header, or nothing at all."""
-    with Machine(name, cores=cores, net=True) as m:
+    with Machine(attempt, cores=cores, net=True) as m:
         m.wait_log("packets are handled by", 10)
         m.wait_uptime(0.3, 10)
         m.check_echo("before")
@@ -322,43 +411,38 @@ def short_frames(name, cores):
         # Time for some 1000 such frames, far more than a queue or a ring holds.
         m.wait_uptime(uptime(m.log()) + 1.5, 10)
         m.drain()
-        after = [m.ping(1 + i) for i in range(20)]
-        check(None not in after, f"{after.count(None)} of 20 frames lost afterwards")
+        m.pings(range(1, 21), "afterwards")
         log = m.log()
         check("KERNEL" not in log and "stuck" not in log, "the kernel was disturbed")
-        for name in HEALTHY:
-            check(f"service {name} failed" not in log, f"{name} failed")
+        check_healthy(log)
         return "network still works"
 
 
-def stuck_line(name, cores):
+def stuck_line(attempt, cores):
     """An interrupt that a device never takes back must not stop the rest."""
-    # The one core is busy with the line until it notices, so a busy host makes it late
-    # too. Its time is simulated, as in `timing`. With two cores that does not work:
-    # QEMU lets them take turns, and each delays the other.
-    simulated = SIMULATED if cores == 1 else ()
-    with Machine(name, "-append", "fault=stuck-line", *simulated, cores=cores, net=True) as m:
+    # In simulated time QEMU lets two cores take turns, so that each delays the other. One
+    # core is busy with the line until it notices.
+    late = (250_000 if cores == 2 else 5_000) if attempt.simulated else 50_000
+    with Machine(attempt, "-append", "fault=stuck-line", cores=cores, net=True) as m:
         m.other.settimeout(0.1)
         while "breaking net1" not in m.log():
             with contextlib.suppress(TimeoutError):
                 m.other.recv(2048)  # until then the device must keep sending
         m.wait_log("interrupt is stuck, polling instead", 5)
         rtt = m.check_echo("while a line is stuck")
-        # Simulated time is slow, and slower when the host is busy.
-        limit = 180 if simulated else 30
-        m.wait_failures(3, limit)
-        m.wait_uptime(3.1, limit)
-        return f"{check_isolation(m.log(), 5_000 if simulated else 50_000, 3)}; echo in {rtt:.0f} us"
+        m.wait_failures(3, 30)
+        m.wait_uptime(3.1, 30)
+        return f"{check_isolation(m.log(), late, 3)}; echo in {rtt:.0f} us"
 
 
-def calls(name, cores):
+def calls(attempt, cores):
     """Random system calls of services with every right, with a disk behind them."""
     with tempfile.TemporaryDirectory(prefix="test-kernel-") as d:
         disk = f"{d}/disk"
         with open(disk, "wb") as f:
             f.write(bytes(446) + struct.pack("<B3xB3xII", 0, 0xda, 2048, 2097152) + bytes(48) + b"\x55\xaa")
             f.truncate(1100 << 20)
-        with Machine(name, "-drive", f"file={disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk",
+        with Machine(attempt, "-drive", f"file={disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk",
                      cores=cores, net=True, image=CALLS_IMAGE) as m:
             m.wait_log("packets are handled by", 10)
             end = time.monotonic() + SECONDS
@@ -389,9 +473,9 @@ def calls(name, cores):
             return f"{uptime(log):.0f} s, {int(made[-1][0]):,} calls, wild-caller stopped {log.count('service wild-caller failed')} times"
 
 
-def link_down(name, cores):
+def link_down(attempt, cores):
     """Frames sent to a device without a link must not use up the buffers."""
-    with Machine(name, cores=cores, net=True) as m:
+    with Machine(attempt, cores=cores, net=True) as m:
         m.wait_uptime(0.3, 10)
         m.set_link(False)
         m.wait_log("net1: link down", 5)
@@ -399,22 +483,22 @@ def link_down(name, cores):
         m.wait_uptime(uptime(m.log()) + 1.5, 20)
         rtt = m.check_echo("while net1 is down")
         m.set_link(True)
-        end = time.monotonic() + 5
+        end = time.monotonic() + 5 * m.patience
         while m.log().count("net1: link up") < 2:
-            check(time.monotonic() < end, "link did not come back")
+            check(time.monotonic() < end, "link did not come back", Late)
             time.sleep(0.05)
         return f"echo in {rtt:.0f} us"
 
 
-def timing(name, cores):
-    """Simulated time, in which only the guest's own work causes delays."""
-    with Machine(name, *SIMULATED, cores=cores) as m:
-        m.wait_uptime(40, 400)
+def timing(attempt, cores):
+    """For longer, always in simulated time."""
+    with Machine(attempt, cores=cores) as m:
+        m.wait_uptime(40, 60)
         return check_isolation(m.log(), 5_000, 8)
 
 
-def kernel_fault(name, fault):
-    with Machine(name, "-append", f"fault={fault}") as m:
+def kernel_fault(attempt, fault):
+    with Machine(attempt, "-append", f"fault={fault}") as m:
         m.wait_log(KERNEL_FAULTS[fault], 20)
         if fault != "hang-second":
             m.process.wait(10)  # The kernel resets, which ends QEMU.
@@ -512,45 +596,53 @@ def hardware(router, case, name):
 
 
 CASES = {
-    "isolation": lambda n: isolation(n, 2),
-    "isolation-one-core": lambda n: isolation(n, 1),
-    "stuck-line": lambda n: stuck_line(n, 2),
-    "stuck-line-one-core": lambda n: stuck_line(n, 1),
-    "link-down": lambda n: link_down(n, 2),
-    "short-frames": lambda n: short_frames(n, 2),
-    "short-frames-one-core": lambda n: short_frames(n, 1),
-    "calls": lambda n: calls(n, 2),
-    "calls-one-core": lambda n: calls(n, 1),
-    "timing": lambda n: timing(n, 2),
-    "timing-one-core": lambda n: timing(n, 1),
-    **{f"kernel-{f}": lambda n, f=f: kernel_fault(n, f) for f in KERNEL_FAULTS},
+    "isolation": lambda a: isolation(a, 2),
+    "isolation-one-core": lambda a: isolation(a, 1),
+    # Always so, which also shows that the second try of a late case works.
+    "isolation-simulated": lambda a: isolation(a, 2),
+    "isolation-simulated-one-core": lambda a: isolation(a, 1),
+    "stuck-line": lambda a: stuck_line(a, 2),
+    "stuck-line-one-core": lambda a: stuck_line(a, 1),
+    "link-down": lambda a: link_down(a, 2),
+    "short-frames": lambda a: short_frames(a, 2),
+    "short-frames-one-core": lambda a: short_frames(a, 1),
+    "calls": lambda a: calls(a, 2),
+    "calls-one-core": lambda a: calls(a, 1),
+    "timing": lambda a: timing(a, 2),
+    "timing-one-core": lambda a: timing(a, 1),
+    **{f"kernel-{f}": lambda a, f=f: kernel_fault(a, f) for f in KERNEL_FAULTS},
 }
 
 
 # These take up to a minute. Started first, so that none runs alone.
-LONG = ["timing", "timing-one-core", "stuck-line-one-core", "calls", "calls-one-core"]
+ALWAYS_SIMULATED = ["timing", "timing-one-core", "stuck-line-one-core", "isolation-simulated", "isolation-simulated-one-core"]
+LONG = [*ALWAYS_SIMULATED, "calls", "calls-one-core"]
 CASES = {c: CASES[c] for c in [*LONG, *(c for c in CASES if c not in LONG)]}
 
 
 HARDWARE_CASES = ["isolation", *(f"kernel-{f}" for f in KERNEL_FAULTS), "watchdog"]
 
 
-def run(case, round_, router, retry=False):
-    """Returns whether it passed, or None if it was late and is worth another try."""
+def run(case, round_, router):
+    """Returns whether it passed, what to say about it, and the seconds."""
     name = case if round_ == 0 else f"{case}.{round_}"
     if router:
         name = f"hw-{router}-{name}"
     start = time.monotonic()
+    attempt, before = Attempt(name, case in ALWAYS_SIMULATED), ""
     try:
-        ok, text = True, hardware(router, case, name) if router else CASES[case](name)
-    except Late as e:
-        if router or retry:
-            ok, text = False, f"{e} (see target/test-kernel/{name}.log)"
-        else:
-            ok, text = None, f"{e}; again when nothing else runs"
+        try:
+            ok, text = True, hardware(router, case, name) if router else CASES[case](attempt)
+        except Late as e:
+            if router or attempt.simulated or attempt.withheld < WITHHELD:
+                raise
+            before = (f", in simulated time; before, {e}, while QEMU's threads waited for a CPU, "
+                      f"up to {attempt.withheld * 1000:.0f} ms in all within 100 ms")
+            attempt = Attempt(f"{name}-again", True)
+            ok, text = True, CASES[case](attempt)
     except (Failed, subprocess.TimeoutExpired) as e:
-        ok, text = False, f"{e} (see target/test-kernel/{name}.log)"
-    return ok, text, time.monotonic() - start
+        ok, text = False, f"{e} (see target/test-kernel/{attempt.name}.log)"
+    return ok, text + before, time.monotonic() - start
 
 
 def main():
@@ -578,24 +670,15 @@ def main():
         subprocess.run([f"{ROOT}/tools/build", "omnia" if router else "virt", "selftest"], check=True)
     os.makedirs(LOGS, exist_ok=True)
 
-    failed, late = 0, []
-
-    def report(job, result):
-        nonlocal failed
-        ok, text, seconds = result
-        if ok is None:
-            late.append(job)
-        failed += ok is False
-        print(f"{'ok    ' if ok else 'late  ' if ok is None else 'FAILED'} {seconds:5.1f} s  {job[0]}: {text}", flush=True)
-
+    failed = 0
     jobs = [(c, r) for r in range(args.repeat) for c in args.cases or cases]
     parallel = 1 if router else max(1, os.cpu_count() // 2)
     with concurrent.futures.ThreadPoolExecutor(parallel) as pool:
         futures = {pool.submit(run, *job, router): job for job in jobs}
         for future in concurrent.futures.as_completed(futures):
-            report(futures[future], future.result())
-    for job in late:
-        report(job, run(*job, router, retry=True))
+            ok, text, seconds = future.result()
+            failed += not ok
+            print(f"{'ok    ' if ok else 'FAILED'} {seconds:5.1f} s  {futures[future][0]}: {text}", flush=True)
     if router:
         subprocess.run([f"{ROOT}/tools/hwboot", router, "--reset-only"], stderr=subprocess.DEVNULL)
     print(f"{len(jobs) - failed} of {len(jobs)} passed")
