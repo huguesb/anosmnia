@@ -13,7 +13,7 @@ use aead::Portable;
 use fw::{Firewall, Table};
 use hal::{Buf, Pool, PoolMemory};
 use route::Iface;
-use wg::{Cidr, Command, DataPath, HEADER_LEN, NewSession, PeerRoutes, Role, Secret};
+use wg::{Cidr, Command, DataPath, HEADER_LEN, NewSession, OpenError, PeerRoutes, Role, Secret};
 
 use crate::input::{Input, random};
 use crate::packets::common::validate;
@@ -92,6 +92,8 @@ struct Peer {
     address: SocketAddrV4,
     data: Box<DataPath<Portable, 1, 4>>,
     networks: &'static [Cidr],
+    /// When it no longer takes messages of the last session.
+    end: u64,
 }
 
 struct World {
@@ -165,6 +167,8 @@ impl World {
                     assert_eq!(validate(&inner[..ip.total_len()]), Ok(()), "in the tunnel");
                 }
             }
+            // It may have waited for its turn at the slow line until the session was over.
+            Err(OpenError::NoSession) if self.now >= peer.end => {}
             Err(e) => assert!(self.renewed, "{e:?} {:02x?}", &u.payload()[..16]),
         }
     }
@@ -310,6 +314,7 @@ impl Site {
         let own = SocketAddrV4::new(OWN[0], TUNNEL_PORT);
         let theirs = session(0, Role::Responder, [ends[1], ends[0]], [2, 1], own);
         other.data.apply(self.io.now, &theirs).unwrap();
+        self.io.peers[usize::from(peer)].end = self.io.now + wg::time::REJECT_AFTER;
     }
 
     /// A peer sends this through its tunnel.
@@ -357,6 +362,7 @@ fn peer(number: u8, address: SocketAddrV4, networks: &'static [Cidr]) -> Peer {
         address,
         data: Box::new(DataPath::new(Portable, 1500, &[everything]).unwrap()),
         networks,
+        end: 0,
     }
 }
 
@@ -487,8 +493,7 @@ fn step(s: &mut Site, i: &mut Input, fixed: &Fixed) {
             return s.frame(from, &frame);
         }
         47..52 => {
-            // What waits for its turn at the slow line may come too late to be opened.
-            s.io.renewed |= s.router.poll(&mut s.io, now) == now + 1;
+            s.router.poll(&mut s.io, now);
             s.io.now += u64::from(i.u16());
             let now = s.io.now;
             s.router.poll(&mut s.io, now);
