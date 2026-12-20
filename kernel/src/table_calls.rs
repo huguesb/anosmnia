@@ -87,6 +87,7 @@ const PLAIN: Service = Service {
     lease: false,
     tunnel: false,
     admin: false,
+    watch: false,
     key: None,
     configured: false,
     saved: 0,

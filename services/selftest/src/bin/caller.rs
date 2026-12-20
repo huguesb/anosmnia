@@ -108,7 +108,7 @@ impl Caller<'_> {
     fn step(&mut self) {
         let any = self.random.next();
         let small = self.random.below(9);
-        let number = self.random.below(sys::BLOCKS_STORED + 1);
+        let number = self.random.below(sys::COUNT + 1);
         let len = self.len();
         let args = match number {
             sys::EXIT | sys::REBOOT => return,
@@ -249,6 +249,10 @@ impl Caller<'_> {
             }
             sys::CHANGE_BLOCK => {
                 let len = self.random.pick(&[len, Command::LEN as u32]);
+                [self.input(len), len, any, any]
+            }
+            sys::COUNT => {
+                let len = 4 * abi::COUNTS as u32;
                 [self.input(len), len, any, any]
             }
             sys::NOW | sys::PUBLISH => [any; 4],
