@@ -228,3 +228,52 @@ fn two_million_names() {
         .count();
     assert!(wrong <= 1, "{wrong} wrong hits, 0.02 expected");
 }
+
+#[test]
+fn a_category_cannot_be_there_twice() {
+    let file = make(&mut Rng(5), &BTreeMap::new(), &[]);
+    let mut header = Header::decode(file.first_chunk().unwrap()).unwrap();
+    header.categories[3] = header.categories[1];
+    assert!(Header::decode(&header.encode()).is_none());
+    // Places without a name are no such thing.
+    header.categories[1..].fill(Category::default());
+    assert!(Header::decode(&header.encode()).is_some());
+}
+
+/// "All" is all, whatever comes later.
+#[test]
+fn categories_are_off_until_their_time_is_over() {
+    let header = |names: [&str; 4]| {
+        let file = make(&mut Rng(5), &BTreeMap::new(), &[]);
+        let mut header = Header::decode(file.first_chunk().unwrap()).unwrap();
+        header.categories = names.map(|n| Category::new(n).unwrap_or_default());
+        header
+    };
+    let until = |off: &Off, name, now| off.until(&Category::new(name).unwrap(), now);
+    let [old, new] = [["ads", "own", "", ""], ["x", "own", "malware", "y"]].map(header);
+    let mut off = Off::default();
+    assert_eq!(until(&off, "ads", 0), None);
+    off.set(&old.categories[0], 50, &old);
+    off.set(&old.categories[1], 60, &old);
+    assert_eq!(until(&off, "ads", 49), Some(50));
+    assert_eq!(until(&off, "ads", 50), None);
+    assert_eq!(until(&off, "malware", 0), None);
+    // Each of those that come has a place.
+    for c in &new.categories {
+        off.set(c, 70, &new);
+    }
+    assert!(new.categories.iter().all(|c| off.until(c, 69) == Some(70)));
+    assert_eq!(until(&off, "ads", 0), None);
+
+    off.set_all(100);
+    for name in ["ads", "own", "malware", "never-seen"] {
+        assert_eq!(until(&off, name, 99), Some(100));
+        assert_eq!(until(&off, name, 100), None);
+    }
+    // One of them is blocked again.
+    off.set(&new.categories[1], 0, &new);
+    assert_eq!(until(&off, "own", 1), None);
+    assert_eq!(until(&off, "x", 1), Some(100));
+    off.set_all(0);
+    assert_eq!(until(&off, "x", 1), None);
+}

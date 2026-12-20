@@ -33,6 +33,7 @@ pub mod build;
 mod check;
 mod hash;
 mod header;
+mod off;
 mod search;
 #[cfg(test)]
 mod tests;
@@ -42,6 +43,7 @@ use core::net::Ipv4Addr;
 pub use check::{Check, Wrong};
 pub use hash::Salt;
 pub use header::{Category, HEADER, Header};
+pub use off::Off;
 pub use search::Lists;
 
 /// The answer to a question for a blocked name. Nothing is there, so whoever connects to

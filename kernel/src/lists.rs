@@ -10,8 +10,7 @@ use abi::{Error, ListCategory, ListsArrival, ListsKept};
 use config::Name;
 use core::cell::UnsafeCell;
 use core::sync::atomic::{AtomicU32, Ordering};
-use heapless::{String, Vec};
-use lists::{CATEGORIES, Header, Lists, MAX_WORDS};
+use lists::{CATEGORIES, Header, Lists, MAX_WORDS, Off};
 use storage::{Arrival, Kept, Places, Refused};
 
 const _: () = assert!(CATEGORIES == abi::LIST_CATEGORIES);
@@ -104,8 +103,8 @@ impl Places for Memory {
 
 pub struct Blocklists {
     memory: Memory,
-    /// Categories that are not blocked for some time, and until when, in microseconds.
-    off: Vec<(String<{ abi::LIST_CATEGORY_NAME }>, u64), CATEGORIES>,
+    /// Categories that are not blocked for some time, in microseconds.
+    off: Off,
     /// What `refresh` has seen.
     number: u32,
     stale: bool,
@@ -117,7 +116,7 @@ impl Blocklists {
     pub unsafe fn new() -> Self {
         Self {
             memory: Memory(()),
-            off: Vec::new(),
+            off: Off::default(),
             number: 0,
             stale: false,
         }
@@ -137,15 +136,9 @@ impl Blocklists {
         self.stale = true;
     }
 
-    fn is_off(&self, category: &str, now: u64) -> bool {
-        let mut off = self.off.iter();
-        off.any(|(name, until)| name == category && *until > now)
-    }
-
     /// Find out which categories count. Returns whether the forwarder has to know.
     pub fn refresh(&mut self, wanted: &[Name], now: u64) -> bool {
         self.stale = false;
-        self.off.retain(|(_, until)| *until > now);
         let state = STATE.load(Ordering::Relaxed);
         let new = core::mem::replace(&mut self.number, state >> 8) != state >> 8;
         let Some(lists) = self.memory.current() else {
@@ -155,7 +148,7 @@ impl Blocklists {
         for (bit, category) in lists.header.categories.iter().enumerate() {
             let name = category.name();
             let is_wanted = !name.is_empty() && wanted.iter().any(|w| w == name);
-            blocked |= u32::from(is_wanted && !self.is_off(name, now)) << bit;
+            blocked |= u32::from(is_wanted && self.off.until(category, now).is_none()) << bit;
         }
         if new {
             let header = lists.header;
@@ -237,29 +230,21 @@ impl Blocklists {
         );
     }
 
-    /// Do not block one category, or none, for some time.
+    /// Do not block one category, or none, for some time. "None" also holds for those that
+    /// new lists bring.
     pub fn switch(&mut self, category: u32, seconds: u32, now: u64) -> Result<(), Error> {
         let lists = self.memory.current().ok_or(Error::Refused)?;
-        let names = lists.header.categories.each_ref().map(|c| c.name());
-        let known = |name: &str| !name.is_empty() && names.contains(&name);
         let until = now + u64::from(seconds) * 1_000_000;
-        // Those of earlier lists would take the places.
-        self.off.retain(|(name, _)| known(name));
-        let mut any = false;
-        for (bit, name) in (0..).zip(names) {
-            if name.is_empty() || (category != u8::MAX.into() && category != bit) {
-                continue;
-            }
-            any = true;
-            self.off.retain(|(n, _)| n != name);
-            if seconds > 0
-                && let Ok(name) = name.try_into()
-            {
-                let _ = self.off.push((name, until)); // one place for each
-            }
+        if category == u8::MAX.into() {
+            self.off.set_all(until);
+        } else {
+            let one = lists.header.categories.get(category as usize);
+            let one = one.filter(|c| !c.name().is_empty());
+            let one = one.ok_or(Error::Refused)?;
+            self.off.set(one, until, lists.header);
         }
         self.stale = true;
-        any.then_some(()).ok_or(Error::Refused)
+        Ok(())
     }
 
     /// Without what only the storage knows.
@@ -270,8 +255,7 @@ impl Blocklists {
         let header = lists.header;
         let categories = header.categories.each_ref().map(|c| {
             let name = c.name();
-            let mut off = self.off.iter().filter(|(n, _)| n == name);
-            let until = off.next().map_or(0, |(_, until)| *until);
+            let until = self.off.until(c, now).unwrap_or(0);
             let mut bytes = [0; abi::LIST_CATEGORY_NAME];
             bytes[..name.len()].copy_from_slice(name.as_bytes());
             ListCategory {
