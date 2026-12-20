@@ -413,6 +413,10 @@ impl StepDev for VirtioBlk {
                 Request::Flush => (FLUSH, 0, 0),
             };
             self.check_range(first, len)?;
+            // Before the block goes there, as this clears the memory.
+            if !self.ready {
+                self.start()?;
+            }
             // SAFETY: the device is idle, so the memory is ours.
             unsafe { own.write_volatile(*block) };
             self.submit(kind, first, (own.expose_provenance(), len))?;
