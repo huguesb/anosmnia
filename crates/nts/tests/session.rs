@@ -281,6 +281,21 @@ fn chains_as_long_as_those_of_real_servers() {
     }
 }
 
+/// How much arrives at once makes no difference.
+#[test]
+fn the_longest_chain() {
+    for piece in [500, 1460, 20_000] {
+        let fits = |zeros: usize| {
+            let (server, authority) = server(Manners {
+                more: vec![vec![0; zeros]],
+                ..Manners::default()
+            });
+            exchange(&server, HOST, authority, piece).is_ok()
+        };
+        assert_eq!([7000, 7500].map(fits), [true, false]);
+    }
+}
+
 #[test]
 fn authorities_have_names_and_roots() {
     for authority in Authority::ALL {

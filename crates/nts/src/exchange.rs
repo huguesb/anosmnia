@@ -29,6 +29,7 @@ pub const PROTOCOL: &[u8] = b"ntske/1";
 /// Memory for what has arrived and cannot be used yet. The longest chain of certificates
 /// from the servers in the defaults has 5.3 KB.
 const MAX_INPUT: usize = 8_000;
+const PIECE: usize = 1024;
 /// Certificates besides the server's own. Real servers have up to three, and each takes
 /// memory, however short it is.
 const MAX_OTHERS: usize = 9;
@@ -91,16 +92,31 @@ impl Exchange {
     /// failure. The session is there when the server has said everything; then this
     /// connection has no more use.
     pub fn receive(&mut self, bytes: &[u8], out: &mut Vec<u8>) -> Result<Option<Session>, Problem> {
+        // In pieces, so that the limit is for one unfinished message, however much arrives
+        // at once.
+        for piece in bytes.chunks(PIECE) {
+            let done = self.receive_piece(piece, out);
+            self.failed |= done.is_err();
+            if let Some(session) = done? {
+                return Ok(Some(session));
+            }
+        }
+        Ok(None)
+    }
+
+    fn receive_piece(
+        &mut self,
+        bytes: &[u8],
+        out: &mut Vec<u8>,
+    ) -> Result<Option<Session>, Problem> {
         self.total = self.total.saturating_add(bytes.len());
         let waiting = self.input.len().saturating_add(bytes.len());
         if self.failed || waiting > MAX_INPUT || self.total > MAX_TOTAL {
-            self.failed = true;
             return Err(Problem::NoHandshake);
         }
         self.input.extend_from_slice(bytes);
-        let done = self.work(out).and_then(|()| self.finish(out));
-        self.failed |= done.is_err();
-        done
+        self.work(out)?;
+        self.finish(out)
     }
 
     fn work(&mut self, out: &mut Vec<u8>) -> Result<(), Problem> {
