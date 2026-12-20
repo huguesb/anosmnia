@@ -46,9 +46,11 @@ const REQUEST: u8 = 1;
 const REPLY: u8 = 2;
 
 const REFRESH_MS: u64 = 30_000;
-const RETRY_MS: u64 = 2_000;
-/// Quick retries after a change, before falling back to the normal interval.
-const RETRIES: u8 = 5;
+/// Without an answer, or while the other site is lost, the first pause is this long, and
+/// each one after it twice as long, up to the normal interval.
+const RETRY_MS: u64 = 1_000;
+/// Peers send something every 25 seconds. After this long another endpoint is worth a try.
+const SILENT_MS: u64 = 40_000;
 
 /// A peer name, padded with zeros.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -124,20 +126,27 @@ fn plausible(endpoint: &SocketAddrV4) -> bool {
         && !ip.is_broadcast()
 }
 
-/// Where the other site was last seen, as reported by the hub.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Peer {
-    pub endpoint: SocketAddrV4,
-    pub age_secs: u32,
+/// What we know about the other site ourselves.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Known {
+    /// Where we send packets for it.
+    pub endpoint: Option<SocketAddrV4>,
+    /// How long ago the last authentic packet came from it.
+    pub heard_ms: Option<u64>,
 }
 
-/// The router's side: decides when to ask, and checks the answers.
+/// The router's side: decides when to ask, and which answers to use.
 pub struct Client {
     peer: Name,
     wan: Option<SocketAddrV4>,
+    /// Since when we have that endpoint.
+    since_ms: u64,
     nonce: Option<[u8; 8]>,
     next_ms: u64,
-    retries: u8,
+    /// The next pause, if things are not as they should be.
+    pause_ms: u64,
+    answered: bool,
+    lost: bool,
 }
 
 impl Client {
@@ -145,9 +154,12 @@ impl Client {
         Self {
             peer,
             wan: None,
+            since_ms: 0,
             nonce: None,
             next_ms: 0,
-            retries: 0,
+            pause_ms: RETRY_MS,
+            answered: false,
+            lost: false,
         }
     }
 
@@ -155,6 +167,14 @@ impl Client {
     /// endpoint changes first.
     pub fn next_poll(&self) -> Option<u64> {
         self.wan.map(|_| self.next_ms)
+    }
+
+    /// Whether the other site may be elsewhere by now. A packet that has come since we
+    /// have our own endpoint shows that both sides know where the other one is. An older
+    /// one does not: it may have moved at the same time as we did.
+    fn is_lost(&self, now_ms: u64, known: &Known) -> bool {
+        let settled = now_ms.saturating_sub(self.since_ms).min(SILENT_MS);
+        known.heard_ms.is_none_or(|age| age > settled)
     }
 
     /// Returns the request to send to the hub now, if one is due.
@@ -165,25 +185,33 @@ impl Client {
         &mut self,
         now_ms: u64,
         wan: Option<SocketAddrV4>,
+        known: &Known,
         nonce: [u8; 8],
     ) -> Option<[u8; MESSAGE_LEN]> {
-        if wan != self.wan {
+        let moved = wan != self.wan;
+        if moved {
             self.wan = wan;
+            self.since_ms = now_ms;
             self.nonce = None;
+            self.answered = false;
+        }
+        let lost = self.is_lost(now_ms, known);
+        let was_lost = core::mem::replace(&mut self.lost, lost);
+        if moved || self.lost && !was_lost {
             self.next_ms = now_ms;
-            self.retries = RETRIES;
+            self.pause_ms = RETRY_MS;
         }
         let endpoint = wan?;
         if now_ms < self.next_ms {
             return None;
         }
-        let wait = if self.retries > 0 {
-            RETRY_MS
-        } else {
+        let pause = if self.answered && !self.lost {
             REFRESH_MS
+        } else {
+            let next = self.pause_ms.saturating_mul(2).min(REFRESH_MS);
+            core::mem::replace(&mut self.pause_ms, next)
         };
-        self.retries = self.retries.saturating_sub(1);
-        self.next_ms = now_ms.saturating_add(wait);
+        self.next_ms = now_ms.saturating_add(pause);
         self.nonce = Some(nonce);
         let request = Message {
             kind: REQUEST,
@@ -197,18 +225,22 @@ impl Client {
     }
 
     /// Handles a datagram that came from the hub's address inside the tunnel.
-    /// Only the first answer to the latest request counts.
-    pub fn receive(&mut self, now_ms: u64, bytes: &[u8]) -> Option<Peer> {
+    /// Only the first answer to the latest request counts. Returns another endpoint for
+    /// the other site, if it is lost and the hub has heard it later than we have.
+    pub fn receive(&mut self, now_ms: u64, bytes: &[u8], known: &Known) -> Option<SocketAddrV4> {
         let reply = Message::parse(bytes)?;
         let expected = reply.kind == REPLY && Some(reply.nonce) == self.nonce;
         (expected && reply.name == self.peer).then_some(())?;
         self.nonce = None;
-        self.retries = 0;
-        self.next_ms = now_ms.saturating_add(REFRESH_MS);
-        (reply.status == 0 && plausible(&reply.endpoint)).then_some(Peer {
-            endpoint: reply.endpoint,
-            age_secs: reply.age_secs,
-        })
+        self.answered = true;
+        if !self.is_lost(now_ms, known) {
+            self.next_ms = now_ms.saturating_add(REFRESH_MS);
+            return None;
+        }
+        let age_ms = u64::from(reply.age_secs).saturating_mul(1000);
+        let news = known.heard_ms.is_none_or(|heard| age_ms < heard);
+        let usable = reply.status == 0 && plausible(&reply.endpoint);
+        (usable && news && known.endpoint != Some(reply.endpoint)).then_some(reply.endpoint)
     }
 }
 
@@ -270,6 +302,19 @@ mod tests {
         Name::new(s).unwrap()
     }
 
+    /// Nothing at all.
+    const NO: Known = Known {
+        endpoint: None,
+        heard_ms: None,
+    };
+
+    fn heard(heard_ms: u64) -> Known {
+        Known {
+            endpoint: Some(WAN_B),
+            heard_ms: Some(heard_ms),
+        }
+    }
+
     fn with_server(
         test: impl FnOnce(&mut dyn FnMut(u64, Ipv4Addr, &[u8]) -> Option<[u8; MESSAGE_LEN]>),
     ) {
@@ -288,46 +333,98 @@ mod tests {
     fn sites_find_each_other() {
         with_server(|server| {
             let (mut a, mut b) = (Client::new(name("b")), Client::new(name("a")));
-            let ask = a.poll(1000, Some(WAN_A), [1; 8]).unwrap();
+            let ask = a.poll(1000, Some(WAN_A), &NO, [1; 8]).unwrap();
             let reply = server(1000, TUN_A, &ask).unwrap();
-            assert_eq!(a.receive(1000, &reply), None); // b is not registered yet
+            assert_eq!(a.receive(1000, &reply, &NO), None); // b is not registered yet
 
-            let ask = b.poll(4000, Some(WAN_B), [2; 8]).unwrap();
+            let ask = b.poll(4000, Some(WAN_B), &NO, [2; 8]).unwrap();
             let reply = server(4000, TUN_B, &ask).unwrap();
-            let peer = Peer {
-                endpoint: WAN_A,
-                age_secs: 3,
-            };
-            assert_eq!(b.receive(4000, &reply), Some(peer));
-            assert_eq!(b.receive(4000, &reply), None); // a replay changes nothing
+            assert_eq!(b.receive(4000, &reply, &NO), Some(WAN_A));
+            assert_eq!(b.receive(4000, &reply, &NO), None); // a replay changes nothing
         });
     }
 
+    /// When it asks, looking every second from `from` on. `heard` says how long ago the
+    /// other site was heard, and with `answers` the hub knows it.
+    fn asks(
+        c: &mut Client,
+        wan: SocketAddrV4,
+        seconds: core::ops::Range<u64>,
+        answers: bool,
+        last_heard: impl Fn(u64) -> u64,
+    ) -> Vec<u64> {
+        let mut times = vec![];
+        for second in seconds {
+            let known = heard((second - last_heard(second)) * 1000);
+            if let Some(request) = c.poll(second * 1000, Some(wan), &known, [1; 8]) {
+                times.push(second);
+                if answers {
+                    let mut reply = Message::parse(&request).unwrap();
+                    (reply.kind, reply.endpoint) = (REPLY, WAN_B);
+                    assert_eq!(c.receive(second * 1000, &reply.encode(), &known), None);
+                }
+            }
+        }
+        times
+    }
+
     #[test]
-    fn asks_on_change_then_retries_then_settles() {
+    fn asks_at_once_after_a_change_and_then_less_and_less() {
         let mut c = Client::new(name("b"));
         assert_eq!(c.next_poll(), None);
-        assert!(c.poll(0, None, [0; 8]).is_none());
-        let sent = |c: &mut Client, wan, from: u64, to: u64| {
-            let due = |&t: &u64| c.poll(t, Some(wan), [0; 8]).is_some();
-            (from..to).step_by(1000).filter(due).collect::<Vec<_>>()
+        assert!(c.poll(0, None, &NO, [0; 8]).is_none());
+        // Nobody answers. Whether the other site is heard makes no difference.
+        let none = asks(&mut c, WAN_A, 5..110, false, |now| now);
+        assert_eq!(none, [5, 6, 8, 12, 20, 36, 66, 96]);
+        // Answers, but the other site is not where the hub says.
+        let lost = asks(&mut c, WAN_B, 110..210, true, |_| 109);
+        assert_eq!(lost, [110, 111, 113, 117, 125, 141, 171, 201]);
+        // It is heard from second 212 on.
+        let found = asks(&mut c, WAN_A, 210..280, true, |now| {
+            if now < 212 { 109 } else { now }
+        });
+        assert_eq!(found, [210, 211, 213, 243, 273]);
+        // Then it falls silent.
+        let silent = asks(&mut c, WAN_A, 280..340, true, |_| 280);
+        assert_eq!(silent, [303, 321, 322, 324, 328, 336]);
+    }
+
+    #[test]
+    fn an_answer_counts_only_if_the_site_is_lost_and_the_hub_heard_it_later() {
+        let place = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 77), 51820);
+        // Our endpoint is 20 seconds old.
+        let used = |known: Known, age_secs, endpoint| {
+            let mut c = Client::new(name("b"));
+            let request = c.poll(1000, Some(WAN_A), &known, [1; 8]).unwrap();
+            let mut reply = Message::parse(&request).unwrap();
+            (reply.kind, reply.endpoint, reply.age_secs) = (REPLY, endpoint, age_secs);
+            c.receive(21_000, &reply.encode(), &known).is_some()
         };
-        let times = sent(&mut c, WAN_A, 5000, 80_000);
-        assert_eq!(
-            times,
-            [5000, 7000, 9000, 11_000, 13_000, 15_000, 45_000, 75_000]
-        );
-        assert_eq!(sent(&mut c, WAN_B, 80_000, 82_000), [80_000]);
+        // Both have moved: the last packet came to our old address.
+        assert!(used(heard(25_000), 10, place));
+        assert!(used(NO, 10, place));
+        // Its packets come here, so it is where we think, whatever the hub says.
+        assert!(!used(heard(19_000), 1, place));
+        // We have heard from a newer place than the hub knows.
+        assert!(!used(heard(25_000), 25, place));
+        // Nothing new.
+        assert!(!used(heard(25_000), 10, WAN_B));
+        let nowhere = SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1);
+        assert!(!used(heard(25_000), 10, nowhere));
     }
 
     #[test]
     fn refuses_strangers_and_unlisted_names() {
         with_server(|server| {
-            let ask = Client::new(name("b")).poll(0, Some(WAN_A), [1; 8]).unwrap();
+            let ask = Client::new(name("b"))
+                .poll(0, Some(WAN_A), &NO, [1; 8])
+                .unwrap();
             assert!(server(0, Ipv4Addr::new(10, 99, 0, 9), &ask).is_none());
             assert!(server(0, TUN_B, &ask).is_none()); // b may not ask for b
             let zero = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 1);
-            let ask = Client::new(name("b")).poll(0, Some(zero), [1; 8]).unwrap();
+            let ask = Client::new(name("b"))
+                .poll(0, Some(zero), &NO, [1; 8])
+                .unwrap();
             assert!(server(0, TUN_A, &ask).is_none());
         });
     }
@@ -337,10 +434,10 @@ mod tests {
         with_server(|server| {
             let mut b = Client::new(name("a"));
             let mut a = Client::new(name("b"));
-            server(0, TUN_A, &a.poll(0, Some(WAN_A), [1; 8]).unwrap());
-            let old = server(0, TUN_B, &b.poll(0, Some(WAN_B), [2; 8]).unwrap()).unwrap();
-            b.poll(2000, Some(WAN_B), [3; 8]).unwrap();
-            assert_eq!(b.receive(2000, &old), None);
+            server(0, TUN_A, &a.poll(0, Some(WAN_A), &NO, [1; 8]).unwrap());
+            let old = server(0, TUN_B, &b.poll(0, Some(WAN_B), &NO, [2; 8]).unwrap()).unwrap();
+            b.poll(2000, Some(WAN_B), &NO, [3; 8]).unwrap();
+            assert_eq!(b.receive(2000, &old, &NO), None);
         });
     }
 
@@ -348,18 +445,18 @@ mod tests {
     fn corrupt_messages_never_panic() {
         with_server(|server| {
             let mut a = Client::new(name("b"));
-            let ask = a.poll(0, Some(WAN_A), [1; 8]).unwrap();
+            let ask = a.poll(0, Some(WAN_A), &NO, [1; 8]).unwrap();
             for len in 0..80 {
                 let mut m = ask.to_vec();
                 m.resize(len, 0);
                 assert_eq!(server(0, TUN_A, &m).is_some(), len == MESSAGE_LEN);
-                assert_eq!(a.receive(0, &m), None);
+                assert_eq!(a.receive(0, &m, &NO), None);
             }
             for i in 0..MESSAGE_LEN {
                 for v in 0..=255 {
                     let mut m = ask;
                     m[i] = v;
-                    let _ = (server(u64::MAX, TUN_A, &m), a.receive(u64::MAX, &m));
+                    let _ = (server(u64::MAX, TUN_A, &m), a.receive(u64::MAX, &m, &NO));
                 }
             }
         });

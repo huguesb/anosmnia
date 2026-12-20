@@ -408,11 +408,15 @@ WireGuard updates a peer's endpoint when an authenticated packet arrives from a 
 
 The hub matters only for the double change and for first contact. In the failing case the routers keep retrying the last endpoint, and `status` shows that the site tunnel is down. Internet access, local DNS and DHCP are unaffected. This assumes WAN addresses are public; the router warns if its lease is in a private or carrier-NAT range.
 
+**How fast.** With a new lease, a router begins a handshake with the hub and the other site at once, and asks the hub where the other site is. A site counts as lost if nothing has come from it since our own lease, or for 40 seconds. Only then an answer of the hub is used, and only if the hub has heard the site later than we have. While the site is lost, or the hub silent, the router asks again after 1, 2, 4, 8 and 16 seconds, then every 30, because the first answer may still be the old address of a site that is about to move. In QEMU the site tunnel works 0.3 seconds after the later of the two leases. Before that, the router has to notice that its old address is gone, which takes until it next renews its lease, or until the cable was out.
+
+This gives strangers nothing: only the hub, inside its tunnel, can name an address, and only an authentic packet proves it. Handshakes keep their usual limit of one in 5 seconds for each peer.
+
 **Last addresses on the disk.** The tunnel service has the kernel store where the other site and the hub last were, each with the public key that it belongs to.
 
 - *What is stored.* Only an address that is proven: the latest handshake came from it, and an authentic data packet in a session too. Somebody who catches one packet and sends it on from elsewhere does not get his address stored. Somebody who passes on everything, handshakes included, does. He could do that before, and still can read nothing.
 - *When.* 30 seconds after a change, so that both tunnels are written together, then at most once in 10 minutes. What still waits for these 10 minutes is written before a planned restart. A change in the last 30 seconds before any restart, or one that waits when power fails, is lost, and the older address remains.
-- *What it is used for.* A first guess after the start, nothing else. The hub's answer replaces it at once as long as nothing was heard from the other site, and so does an authentic packet from elsewhere. In QEMU, when both have new addresses and the hub returns, the site tunnel works after 21 seconds.
+- *What it is used for.* A first guess after the start, nothing else. The hub's answer replaces it at once as long as nothing was heard from the other site, and so does an authentic packet from elsewhere. In QEMU, when both have new addresses and the hub returns, the site tunnel works after about 12 seconds.
 - *If it is wrong.* A record that is damaged, has another version, belongs to another key, or names an address that no host can have, counts as none. If the tunnel service fails three times in a row, the kernel no longer gives it the record, in case that is the reason.
 - *If somebody else has the address by now.* He gets the first message of a handshake every few seconds. It tells him our address and that we speak WireGuard; who we are is encrypted for the other site's key. He cannot answer it, so there is no session, and no data leaves. Packets of the NAS boxes, which bypass the site tunnel, are not sent there or taken from there either (section 6.1.1). Private addresses remain blocked on the WAN.
 
@@ -422,7 +426,7 @@ The hub matters only for the double change and for first contact. In the failing
 
 `hubd` is a small Rust daemon on the hub, listening on UDP on the hub's tunnel address only.
 
-- **Request**, sent every 30 seconds and whenever the WAN lease changes: version, random nonce, the sender's WAN address and port, and the name of the peer it wants.
+- **Request**, sent every 30 seconds, whenever the WAN lease changes, and in growing steps from 1 second while the other site is lost (section 6.3): version, random nonce, the sender's WAN address and port, and the name of the peer it wants.
 - **Reply:** the nonce, the peer's last registered address and port, and the age of that entry.
 - **Authentication** is by tunnel source address, which WireGuard ties to the sender's key. A table on the hub states which address may register and look up which name.
 - **State** is in memory only. After a restart it refills within one interval.
@@ -475,7 +479,7 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 
 ### 8.1 DHCP
 
-The WAN client requests address, mask, router and lease time. It does not request DNS servers, and ignores any it is sent. The LAN server is authoritative: it refuses requests for wrong addresses, supports fixed leases, and stores leases on eMMC. To spare the card there is at most one write in five minutes, except before a planned restart, so a loss of power may forget the newest ones. Client names are reduced to valid DNS labels; fixed names in the config always win over names claimed by clients.
+The WAN client requests address, mask, router and lease time. It does not request DNS servers, and ignores any it is sent. A server that refuses what it has just offered is passed over for two attempts; one that says that our old address is not valid any more is not, since it is usually the one with the new address. The LAN server is authoritative: it refuses requests for wrong addresses, supports fixed leases, and stores leases on eMMC. To spare the card there is at most one write in five minutes, except before a planned restart, so a loss of power may forget the newest ones. Client names are reduced to valid DNS labels; fixed names in the config always win over names claimed by clients.
 
 ### 8.2 DNS
 

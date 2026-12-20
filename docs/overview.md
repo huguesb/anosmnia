@@ -56,7 +56,7 @@ sequenceDiagram
     A->>B: Site tunnel works again
 ```
 
-Each router asks every 30 seconds, and at once when its own address changes. It uses the answer only if it has heard nothing from the other site for 40 seconds. A new address of the hub itself is found by its public name. The hub can only say where a site is: whoever answers there must have the right key.
+Each router asks every 30 seconds, and at once when its own address changes. While it does not hear the other site, it asks more often at first. It uses the answer only if it has heard nothing from the other site since its own address changed, or for 40 seconds. A new address of the hub itself is found by its public name. The hub can only say where a site is: whoever answers there must have the right key.
 
 Each router also has on its disk where the other site and the hub last were. After a restart it tries them there first, so if both routers restart while the hub is down, they still find each other. If both addresses have changed as well, the site tunnel waits for the hub.
 

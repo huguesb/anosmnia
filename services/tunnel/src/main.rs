@@ -14,7 +14,7 @@ use abi::{Env, Port};
 use common::{Datagram, any, random, send};
 use config::{Config, Name as KeyName};
 use core::net::{Ipv4Addr, SocketAddrV4};
-use peerlookup::{Addresses, Client, Name, next_guess};
+use peerlookup::{Addresses, Client, Known, Name, next_guess};
 use wg::{
     Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, PublicKey, Secret, SecretKey,
     Timestamps,
@@ -81,6 +81,8 @@ struct Tunnel {
     met_at: [Option<SocketAddrV4>; 2],
     next_look: u64,
     next_hub_lookup: u64,
+    /// Our address on the WAN.
+    wan: Option<Ipv4Addr>,
     /// Where to ask for the other site, and the state of that.
     lookup: Option<(SocketAddrV4, Client)>,
 }
@@ -117,6 +119,14 @@ fn report(peer: u8) -> Option<PeerReport> {
     let mut bytes = [0; wg::REPORT_LEN];
     abi::tunnel_report(peer, &mut bytes).ok()?;
     PeerReport::decode(&bytes)
+}
+
+/// What the lookup needs to know about the other site.
+fn known_site() -> Known {
+    report(SITE).map_or(Known::default(), |r| Known {
+        endpoint: r.endpoint,
+        heard_ms: r.last_receive,
+    })
 }
 
 /// Set up what the config asks for, if it has a tunnel.
@@ -200,6 +210,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         met_at: [None; 2],
         next_look: 0,
         next_hub_lookup: 0,
+        wan: abi::network().lease.map(|l| l.address),
         lookup: config
             .hub
             .lookup
@@ -359,16 +370,20 @@ impl Tunnel {
         if from != *server {
             return;
         }
-        let Some(found) = client.receive(abi::now_ms(), payload) else {
-            return;
-        };
-        // As long as the site is heard, its packets tell where it is.
-        let silent = report(SITE).is_none_or(|r| {
-            r.endpoint != Some(found.endpoint) && r.last_receive.is_none_or(|age| age > SILENT_MS)
-        });
-        if silent {
+        let now = abi::now_ms();
+        if let Some(endpoint) = client.receive(now, payload, &known_site()) {
             abi::log!("the other site has a new address");
-            self.set_endpoint(SITE, found.endpoint);
+            self.handshaker.begin(now, SITE);
+            self.set_endpoint(SITE, endpoint);
+        }
+    }
+
+    /// With a new address of our own, a handshake tells both peers where we are now,
+    /// before there is traffic for them.
+    fn has_moved(&mut self, now: u64, wan: Option<Ipv4Addr>) {
+        if core::mem::replace(&mut self.wan, wan) != wan && wan.is_some() {
+            self.handshaker.begin(now, HUB);
+            self.handshaker.begin(now, SITE);
         }
     }
 
@@ -403,6 +418,8 @@ impl Tunnel {
             self.next_hub_lookup = now + HUB_LOOKUP_MS;
             let _ = abi::send(HUB_WANTED, &[1]);
         }
+        let wan = abi::network().lease.map(|l| l.address);
+        self.has_moved(now, wan);
         let mut out = [0; HANDSHAKE_MAX];
         while let Some((to, len)) =
             self.handshaker
@@ -413,9 +430,8 @@ impl Tunnel {
         if let Some((server, client)) = &mut self.lookup {
             let mut nonce = [0; 8];
             random(&mut nonce);
-            let lease = abi::network().lease;
-            let wan = lease.map(|l| SocketAddrV4::new(l.address, self.port));
-            if let Some(request) = client.poll(now, wan, nonce) {
+            let wan = wan.map(|address| SocketAddrV4::new(address, self.port));
+            if let Some(request) = client.poll(now, wan, &known_site(), nonce) {
                 send(LOOKUP_OUT, any(LOOKUP_PORT), *server, &request);
             }
         }

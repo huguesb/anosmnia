@@ -1387,6 +1387,33 @@ def stored_addresses(disk):
     return tuple(".".join(map(str, found[1][i:i + 4])) for i in (33, 71))
 
 
+def new_addresses():
+    """Both sites get new addresses, at once or one after the other: the site tunnel is
+    back soon after the later lease, though each heard the other just before."""
+    tunnel = {"a": "10.99.0.2", "b": "10.99.0.3"}
+    logs = {s: open(f"{OUT}/{s}.log", errors="replace") for s in SITES}
+    for gap in (0, 3):
+        far = {s: pc(s) for s in SITES}
+        site_tunnel = lambda: ping("a-pc", far["b"]) and ping("b-pc", far["a"])
+        until("the site tunnel is in use", 30, site_tunnel)
+        for log in logs.values():
+            log.seek(0, 2)
+        lab("fault", "address", "a" if gap else "both")
+        if gap:
+            time.sleep(gap)  # often the first to move is then told an old address
+            lab("fault", "address", "b")
+        said = dict.fromkeys(SITES, "")
+
+        def leased():
+            for s in SITES:
+                said[s] += logs[s].read()
+            return all("dhcpc: lease:" in text for text in said.values())
+
+        until(f"both have new leases, asked for {gap} s apart", 40, leased)
+        until("the site tunnel is back", 5, site_tunnel)
+        until("both hub tunnels are back", 5, lambda: all(ping("hub", tunnel[s]) for s in SITES))
+
+
 def remember():
     """Both routers restart while the hub is down, and find each other where they were.
     What they have stored may be old or damaged, and power may fail while they write."""
@@ -1831,13 +1858,13 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, hosts, telemetry, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
 GROUPS = (
     ("internet", "monitoring", "policy", "throughput", "lossy_tunnel", "baseline", "bad_line", "small_mtu", "wan_closed"),
-    ("services_fail", "one_address", "both_addresses"),
+    ("services_fail", "one_address", "both_addresses", "new_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("tunnel_load",),
     ("hub_moves", "forged_dns", "administration"),

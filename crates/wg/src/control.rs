@@ -216,6 +216,13 @@ impl<const PEERS: usize> Handshaker<PEERS> {
         }
     }
 
+    /// Begins a handshake although nothing asks for one, but not more often than usual.
+    pub fn begin(&mut self, now: u64, peer: u8) {
+        if let Some(peer) = self.peer(peer.into()) {
+            peer.start_trying(now);
+        }
+    }
+
     /// Uses a new address for a peer, from DNS or the lookup service. Pass
     /// `Command::SetEndpoint` to the data path as well.
     pub fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
