@@ -19,7 +19,7 @@ const SELF: Iface = Iface(4);
 /// Shorter than any time after which a flow with answers is forgotten.
 const FRESH_MS: u64 = 20_000;
 /// After this time in units of 1024 ms a question is not worth much any more.
-const PATIENCE: u32 = 2;
+const PATIENCE: u32 = 4;
 
 const HOSTS: [[u8; 4]; 16] = [
     [192, 168, 1, 20],
@@ -113,7 +113,10 @@ fn is_over(p: &Place) -> bool {
     let wait = if p.zone == Zone::SELF { 0 } else { PATIENCE };
     p.expired
         || matches!(p.state, State::Closed | State::Refused)
-        || question && p.state == State::Established && p.silent >= wait
+        || question
+            && p.packets.iter().all(|n| *n <= 2)
+            && p.state == State::Established
+            && p.silent >= wait
         // The router's answer to a question whose place has gone to another.
         || p.zone == Zone::SELF && p.key.3 == proto::UDP && p.key.2 >> 16 == 53
 }
@@ -123,7 +126,8 @@ fn is_over(p: &Place) -> bool {
 fn is_wronged(p: &Place, zone: Zone, few: u32, many: u32) -> bool {
     let strangers = zone == Zone::WAN && p.zone != Zone::WAN;
     let answered = matches!(p.state, State::Established | State::HalfClosed);
-    let has_many = p.flows > many && p.flows / 2 >= few;
+    // The router itself always finds a place.
+    let has_many = p.flows > many && p.flows / 2 >= few || zone == Zone::SELF;
     p.zone == Zone::SELF || strangers || answered && !has_many
 }
 

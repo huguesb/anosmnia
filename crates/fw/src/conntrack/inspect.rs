@@ -20,6 +20,8 @@ pub struct Place {
     pub expired: bool,
     /// For how long nothing has come, in units of 1024 ms.
     pub silent: u32,
+    /// UDP: how many packets each side has sent, up to 3.
+    pub packets: [u32; 2],
     /// It was approved before the last change of the policy, addresses or routes.
     pub outdated: bool,
     /// What the table takes for the number of flows of its source.
@@ -39,6 +41,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
                 state: f.state,
                 expired: f.expires < now,
                 silent: timeout(k.proto, f.state).saturating_sub(left),
+                packets: f.acks,
                 outdated: f.epoch != epoch,
                 flows: self.source_flows(k.src),
             });
