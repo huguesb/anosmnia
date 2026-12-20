@@ -3,7 +3,7 @@
 use core::net::{Ipv4Addr, SocketAddrV4};
 
 use heapless::{String, Vec};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey};
 
@@ -32,6 +32,16 @@ fn confirm_secs() -> u16 {
 fn telemetry_path() -> String<128> {
     // It fits.
     String::try_from("/write").unwrap_or_default()
+}
+
+/// The first version sent the Prometheus format to another path by default. A server would
+/// take our lines there and drop them all without a word.
+fn read_path<'de, D: Deserializer<'de>>(from: D) -> Result<String<128>, D::Error> {
+    let path = String::deserialize(from)?;
+    Ok(match path.as_str() {
+        "/api/v1/import/prometheus" => telemetry_path(),
+        _ => path,
+    })
 }
 
 fn interval_secs() -> u16 {
@@ -226,9 +236,9 @@ impl Default for Time {
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Telemetry {
-    /// In the LAN, or behind a tunnel. It speaks plain HTTP.
+    /// In the LAN, or behind a tunnel.
     pub server: SocketAddrV4,
-    #[serde(default = "telemetry_path")]
+    #[serde(default = "telemetry_path", deserialize_with = "read_path")]
     pub path: String<128>,
     #[serde(default = "interval_secs")]
     pub interval_secs: u16,

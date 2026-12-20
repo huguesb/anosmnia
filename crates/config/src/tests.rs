@@ -396,6 +396,21 @@ fn servers_for_the_time() {
     assert!(toml::from_str::<Config>(&other).is_err());
 }
 
+/// The first version had it as the default, so it is in stored configs.
+#[test]
+fn the_path_for_the_old_format_becomes_the_new_one() {
+    let mut c = example();
+    let old = "/api/v1/import/prometheus";
+    c.telemetry.as_mut().unwrap().path = old.try_into().unwrap();
+    let bytes = postcard::to_allocvec(&c).unwrap();
+    assert!(bytes.windows(old.len()).any(|w| w == old.as_bytes()));
+    let read: Config = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(read, example());
+    let line = format!("interval_secs = 15\npath = \"{old}\"");
+    let text = EXAMPLE.replacen("interval_secs = 15", &line, 1);
+    assert_eq!(toml::from_str::<Config>(&text).unwrap(), example());
+}
+
 #[test]
 fn nothing_strange_gets_into_a_request() {
     let (interval, hosts) = ("interval_secs = 15", "hosts = 0");
@@ -403,6 +418,8 @@ fn nothing_strange_gets_into_a_request() {
         let line = format!("{interval}\npath = \"{path}\"");
         assert!(problem(interval, &line).starts_with("telemetry.path"));
     }
+    let line = format!("{interval}\npath = \"/insert/0/prometheus/api/v1/import/prometheus\"");
+    assert!(problem(interval, &line).contains("such as /write"));
     for path in ["/insert/0/influx/write", "/api/v2/write?org=a%20b&bucket=c"] {
         let line = format!("{interval}\npath = \"{path}\"");
         assert_eq!(problem(interval, &line), "no problem");

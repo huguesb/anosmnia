@@ -202,8 +202,10 @@ enum PskCommand {
 
 #[derive(Subcommand)]
 enum LoginCommand {
-    /// Store a login whose secret is the first line of FILE. Nobody can read it again. To
-    /// replace one, add the new one under a new name and apply a config with that name.
+    /// Store a login whose secret is the first line of FILE. The router never shows it, but
+    /// sends it to the server that the config names. So whoever may apply configs can have
+    /// it sent to a server of his own. To replace one, add the new one under a new name and
+    /// apply a config with that name.
     #[command(group(ArgGroup::new("kind").required(true)))]
     Add {
         name: String,

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::time::Duration;
 
+use base64ct::{Base64, Encoding};
 use simulator::{RATE, Simulator, wait_until};
 
 const EXAMPLE: &str = include_str!("../../../crates/config/example.toml");
@@ -153,6 +154,25 @@ impl Files {
 fn config_text(admin: &str) -> String {
     let old = EXAMPLE.split('"').find(|t| t.starts_with("ssh-ed25519"));
     EXAMPLE.replace(old.unwrap(), admin)
+}
+
+/// The router would only say that the server's certificate is from somebody else.
+#[test]
+fn a_ca_must_be_a_certificate() {
+    let b = Bench::new();
+    let der = [&[0x30, 0x82, 0, 200][..], &[0xaa; 200]].concat();
+    let pem = |der: &[u8]| {
+        let lines: Vec<_> = der.chunks(48).map(Base64::encode_string).collect();
+        let text = lines.join("\n");
+        format!(
+            "ca = \"\"\"\n-----BEGIN CERTIFICATE-----\n{text}\n-----END CERTIFICATE-----\n\"\"\""
+        )
+    };
+    let isrg = "authority = \"isrg\" }\n# Stored";
+    let with = |der| b.config(isrg, &format!("{} }}\n# Stored", pem(der)));
+    b.fails(&["config", "check", &with(&der)], "is not a certificate");
+    let root = include_bytes!("../../../crates/webtls/roots/isrg-x2.der");
+    b.good(&["config", "check", &with(root)]);
 }
 
 #[test]

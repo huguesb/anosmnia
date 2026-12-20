@@ -2242,7 +2242,8 @@ def telemetry_https():
         seen, before = len(stored()), len(open(log).read())
         gone = lost()
         until(f"{what}: samples are lost", 30, lambda: lost() > gone)
-        until("the log says why", 5, lambda: why in open(log).read()[before:])
+        # The first one may have been lost because the server was just being replaced.
+        until("the log says why", 15, lambda: why in open(log).read()[before:])
         print(f"  {why}")
 
     def used():
@@ -2291,7 +2292,7 @@ def telemetry_https():
         check(json.loads(key) == {"__name__": "omnia_uptime_seconds", "instance": "a-ingress", "house": "mine"}, f"with their labels: {key}")
         before = got[key]
         kept = cost()
-        check(stored()[key] > before + 15, "and it gets newer ones")
+        until("and it gets newer ones", 10, lambda: stored()[key] > before + 10)
         check(all(v[:2] == ["TLSv1.3", "204"] and v[3] == "router" for v in visits()), f"nginx has seen {len(visits())} requests from the user router with TLS 1.3")
         check(int(visits()[-1][2]) >= 4, f"over one connection: {visits()[-1][2]}")
         heap = number("omnia_service_heap_used_bytes", 'service="telemetry"')

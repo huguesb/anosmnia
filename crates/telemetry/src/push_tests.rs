@@ -577,3 +577,24 @@ fn a_known_key_is_enough() {
     };
     assert!(run(4 * INTERVAL, &setup, |_| STAY).all_good(3));
 }
+
+/// Or it would outlive the certificate, which was only checked when it began.
+#[test]
+fn no_connection_is_kept_for_days() {
+    let hour = 3_600_000;
+    let secure = Secure {
+        time_s: Some(NOW - 900),
+        ..secure(HOST)
+    };
+    let setup = Setup {
+        interval_ms: 60_000,
+        secure: Some(secure),
+        ..PLAIN
+    };
+    let seen = run(13 * hour, &setup, |_| STAY);
+    assert!(
+        seen.connections == 2 && seen.all_good(770),
+        "{}",
+        seen.connections
+    );
+}

@@ -39,6 +39,12 @@ pub fn read_config(path: &std::path::Path) -> Result<(Config, String)> {
     let text = crate::files::read_text(path, "a config", MAX_DOCUMENT)?;
     let config: Config = toml::from_str(&text).map_err(|e| at(&e))?;
     config.check().map_err(|e| at(&e))?;
+    // The router has no room for this in its own check, and would blame the server.
+    if let Some(config::Trust::Ca(ca)) = config.telemetry_tls.as_ref().map(|t| &t.trust)
+        && !webtls::is_certificate(ca.der())
+    {
+        return Err(at(&"telemetry_tls.trust: \"ca\" is not a certificate").into());
+    }
     for warning in config.warnings() {
         eprintln!("{}: warning: {warning}", path.display());
     }

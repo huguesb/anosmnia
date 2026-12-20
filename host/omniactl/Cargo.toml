@@ -26,6 +26,7 @@ ssh-key = { version = "0.7", default-features = false, features = ["ecdsa", "enc
 store = { path = "../../crates/store" }
 tls = { path = "../../crates/tls", features = ["client"] }
 toml = "0.9"
+webtls = { path = "../../crates/webtls" }
 zeroize = "1.9"
 
 [dev-dependencies]

@@ -25,6 +25,10 @@ const CONNECTIONS: usize = 2;
 /// the way would forget it.
 const KEEP_MS: u64 = 60_000;
 
+/// A connection is not kept for longer, so that a server soon needs a certificate that is
+/// still valid.
+const AGE_MS: u64 = 12 * 3600 * 1000;
+
 const LIMITS: Limits = Limits {
     // As for the time servers. A usual chain of certificates has 2 to 5 KB.
     input: 8_000,
@@ -129,6 +133,7 @@ struct Link {
     waiting: Vec<u8>,
     /// It has carried a sample. The server may end it at any time, and that is no failure.
     used: bool,
+    since_ms: u64,
 }
 
 impl Link {
@@ -379,6 +384,7 @@ impl<'a> Push<'a> {
             tls,
             waiting,
             used: false,
+            since_ms: now_ms,
         });
         Ok(())
     }
@@ -429,7 +435,8 @@ impl<'a> Push<'a> {
             && all_sent
             && link.waiting.is_empty()
             && !link.is_over(&self.stack)
-            && self.server.interval_ms <= KEEP_MS;
+            && self.server.interval_ms <= KEEP_MS
+            && now_ms.saturating_sub(link.since_ms) < AGE_MS;
         match event {
             Ok(()) if stays => link.keep(&mut self.stack, io),
             Ok(()) => self.close(now_ms, io),

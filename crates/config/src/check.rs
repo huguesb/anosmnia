@@ -583,6 +583,11 @@ impl Config {
             "telemetry.path",
             "must begin with / and have only letters, digits and ._~-?=&%",
         )?;
+        need(
+            !path.contains("/import/prometheus"),
+            "telemetry.path",
+            "is for another format: use the one for InfluxDB lines, such as /write",
+        )?;
         let interval_ok = (5..=3600).contains(&telemetry.interval_secs);
         need(
             interval_ok,

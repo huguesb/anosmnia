@@ -827,7 +827,7 @@ The service `telemetry` sends numbers about the router to a [VictoriaMetrics](ht
 ```toml
 [telemetry]
 server = "10.1.0.40:8428"
-# path = "/write"             # or "/api/v2/write", also with "?db=..."
+# path = "/write"             # or "/api/v2/write", also with "?db=..."; not ".../import/prometheus"
 # interval_secs = 15          # 5 to 3600
 # hosts = 0                   # LAN hosts with series of their own, at most 64
 labels = [{ name = "site", value = "a" }]
@@ -851,7 +851,7 @@ login = "metrics-1"
 | `trust` | For | Needs the time of day |
 |---|---|---|
 | `{ authority = "isrg" }` | A public certificate; "isrg" is Let's Encrypt. The other names are those of section 8.4 | Yes |
-| `{ ca = """...""" }` | An authority of one's own: its certificate in PEM, up to 1.5 KB without the PEM | Yes |
+| `{ ca = """...""" }` | An authority of one's own: its certificate in PEM, up to 1.5 KB without the PEM. `omniactl` refuses what is not a certificate | Yes |
 | `{ key = "sha256//..." }` | One public key, as for `curl --pinnedpubkey`, whatever its certificate says | No |
 
 - **Before the clock is set** the first two cannot tell whether a certificate has expired. So the service does not even connect, counts the samples as lost and says why in the log. The time service needs some seconds after a start, if it reaches its servers. A config with one of them and no time servers is refused.
@@ -859,9 +859,10 @@ login = "metrics-1"
 - **No TLS 1.2.** nginx has TLS 1.3 since version 1.13 and switches it on by default since 1.23.4; before that `ssl_protocols` must name it. A server without it is refused, and the log says so.
 - **Kinds of keys.** RSA with 2048 to 4096 bits, P-256 and P-384, with SHA-256 or SHA-384. Neither Ed25519 nor SHA-512, which matters only to an authority of one's own.
 - **When the roots of "isrg" end.** X1 on 2035-06-04, X2 on 2040-09-17, and the next generation, YE and YR, on 2045-09-02. The image has all four, so a system that is never updated loses nothing before 2035.
-- **Revocation** is not checked.
+- **Revocation** is not checked. A connection is not kept for more than 12 hours, so a certificate that has expired is soon noticed.
+- **Work for strangers is limited.** Somebody on the way can send any certificates, and he has not proven anything when we look at them. If all have the public name of a root, there are very many ways to put them in a row. So at most five certificates are accepted, and six signatures checked in them; the servers of today, for the time and of Let's Encrypt, need three certificates and two or three checks. A check with P-384, the slowest, was estimated at 14 ms on the router. So the worst is about 100 ms, instead of 1.4 s with the 100 checks that webpki allows. This holds for the time servers too.
 
-**The login** is a name and a password (Basic) or a token (Bearer). It is a secret, so the config only has its name, as for preshared keys, and the same rules hold (section 6.1.2): `omniactl login add NAME --user USER FILE`, or `--token FILE`, stores it, there is room for four, it is never replaced or shown, and one that a config names cannot be removed. It can only be named in `[telemetry_tls]`, so it never goes over plain HTTP. The kernel gives the service the one that the running config names, and no other. Without it no sample goes out until it is stored. The service's heap erases what it frees, and nothing of it reaches the log or the status. If the server refuses it, the log says `it does not accept the login (status 401)`.
+**The login** is a name and a password (Basic) or a token (Bearer). It is a secret, so the config only has its name, as for preshared keys, and the same rules hold (section 6.1.2): `omniactl login add NAME --user USER FILE`, or `--token FILE`, stores it, there is room for four, it is never replaced, the router never shows it, and one that a config names cannot be removed. **It is not a secret from administrators:** the config says which server gets it, so whoever may apply configs can have it sent to a server of his own and read it there. Use a login that may do nothing but write samples. It can only be named in `[telemetry_tls]`, so it never goes over plain HTTP. The kernel gives the service the one that the running config names, and no other. Without it no sample goes out until it is stored. The service's heap erases what it frees, and nothing of it reaches the log or the status. If the server refuses it, the log says `it does not accept the login (status 401)`.
 
 **What a sample costs.** Measured in QEMU, which says little about the CPU of the Omnia: the service uses 3 to 4 ms of CPU time over a connection that is kept, and 20 to 36 ms over a new one. All of it is on core 0, so the packet path only sees a few packets more. Between samples 9 KB of the heap are in use; a handshake needs some 45 KB, and 131 KB if the server sends all that we accept. The image is 0.9 MB larger than with HTTP only, as each service with TLS has the code for itself.
 
