@@ -244,16 +244,18 @@ class Pulse:
 
 
 def read_numbers(text):
-    """The values in Prometheus's text format, by name with labels. The router's own name
-    comes first."""
+    """The values in the line protocol of InfluxDB, by name with labels as Prometheus has them.
+    The router's own name comes first."""
     router, found = None, {}
     for line in text.splitlines():
-        if line and not line.startswith("#"):
-            name, instance, labels, value = re.fullmatch(r'(\w+)\{instance="([^"]*)",?((?:\w+="[^"]*",?)*)\} (-?[0-9.]+)', line).groups()
-            if instance != (router or instance) or (name, labels) in found:
-                raise ValueError(line)
-            router = instance
-            found[name, labels] = float(value)
+        tag = r"(?:[^\\,= ]|\\.)+"
+        instance, tags, field, value = re.fullmatch(rf"omnia,instance=({tag})((?:,\w+={tag})*) (\w+)=(-?[0-9.]+)", line).groups()
+        tags = re.findall(rf",(\w+)=({tag})", tags)
+        name, labels = f"omnia_{field}", ",".join(k + '="' + re.sub(r"\\(.)", r"\1", v) + '"' for k, v in tags)
+        if instance != (router or instance) or (name, labels) in found:
+            raise ValueError(line)
+        router = instance
+        found[name, labels] = float(value)
     if ("omnia_uptime_seconds", "") not in found:
         raise ValueError("no uptime")
     return router, found

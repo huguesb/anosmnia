@@ -118,10 +118,11 @@ def judge():
 
 def doubts():
     """What the routers say about the time, and their telemetry."""
-    text = ('# TYPE omnia_uptime_seconds gauge\nomnia_uptime_seconds{instance="a-ingress"} 990.5\n'
-            'omnia_service_heap_used_bytes{instance="a-ingress",service="time"} 30000\n'
-            'omnia_telemetry_samples_total{instance="a-ingress",result="sent"} 7\n'
-            'omnia_telemetry_samples_total{instance="a-ingress",result="lost"} 0\n')
+    text = ('omnia,instance=a-ingress uptime_seconds=990.5\n'
+            'omnia,instance=a-ingress,service=time service_heap_used_bytes=30000\n'
+            'omnia,instance=a-ingress,name=a\\ b\\,c time_server_agrees=1\n'
+            'omnia,instance=a-ingress,result=sent telemetry_samples_total=7\n'
+            'omnia,instance=a-ingress,result=lost telemetry_samples_total=0\n')
     with tempfile.TemporaryDirectory() as d:
         with socket.create_server(("127.0.0.1", 0)) as s:
             port = s.getsockname()[1]
@@ -130,7 +131,7 @@ def doubts():
         assert post(text) == 204 and open(f"{d}/a-ingress.txt").read() == text
         good = numbers.report()
         assert (good["samples"], good["samples_bad"]) == (1, 0) and good["latest"]["a-ingress"]["time_heap"] == 30000, good
-        for bad in (text + text, text[:-9], text.replace("990.5", "nan"), text.replace('"a-ingress"} 9', '"b-ingress"} 9'), "", text.replace("uptime", "other")):
+        for bad in (text + text, text[:-9], text.replace("990.5", "nan"), text.replace("a-ingress up", "b-ingress up"), "", text.replace("uptime", "other")):
             before = numbers.report()["samples_bad"]
             post(bad)
             assert numbers.report()["samples_bad"] == before + 1, bad
