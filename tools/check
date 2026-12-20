@@ -30,6 +30,7 @@ import time
 
 sys.dont_write_bytecode = True
 import limit
+import space
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 OUT = f"{ROOT}/target/check"
@@ -37,6 +38,8 @@ STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 TIMES = f"{STATE}/omnia/devloop.tsv"
 ARM = ["--release", "--target", "armv7a-none-eabi"]
 STRICT = ["--", "-D", "warnings"]
+# Cargo never removes what it built from older sources. More than this in target/debug goes.
+MOST = 6_000_000_000
 
 
 def host_packages():
@@ -149,6 +152,17 @@ def cannot_write():
     return not found["kernel-omnia"] and bool(found["kernel-omnia-write"])
 
 
+def make_room():
+    """Builds of tests for this machine are large, and each change adds more of them."""
+    folder = f"{ROOT}/target/debug"
+    if "CARGO_TARGET_DIR" in os.environ or (size := space.size(folder)) <= MOST:
+        return
+    start = time.monotonic()
+    why_not = space.clear(ROOT, folder)
+    result = f"left as it is, because {why_not}" if why_not else f"emptied in {time.monotonic() - start:.1f} s, so this run builds all of it"
+    print(f"target/debug had {size / 1e9:.1f} GB: {result}", flush=True)
+
+
 class Run:
     """Runs steps, some at the same time, and records how long they take."""
 
@@ -223,6 +237,7 @@ def main():
             print(f"{statistics.median(t[-20:]):7.1f} s  last {t[-1]:6.1f} s  best {min(t):6.1f} s  {len(t):4} runs  {name}")
         return
     os.makedirs(OUT, exist_ok=True)
+    make_room()
     commit = subprocess.run(["git", "describe", "--always", "--dirty"], cwd=ROOT, capture_output=True, text=True).stdout.strip()
     host = host_packages()
     # The time of the build is part of the image, so with the real one nothing would stay as it is.

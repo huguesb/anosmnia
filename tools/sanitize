@@ -32,6 +32,7 @@ import time
 
 sys.dont_write_bytecode = True
 import limit
+import space
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NIGHTLY = "nightly-2026-12-10"
@@ -115,7 +116,7 @@ def main():
     what = args.what or ["miri", "asan", "tsan"]
     os.nice(10)
     os.makedirs(OUT, exist_ok=True)
-    if shutil.disk_usage(OUT).free < ROOM:
+    if space.free(OUT) < ROOM:
         sys.exit(f"less than 5 GB are free for {OUT}")
     good = True
     try:

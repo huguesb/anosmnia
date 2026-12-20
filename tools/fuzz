@@ -42,6 +42,7 @@ import time
 
 sys.dont_write_bytecode = True
 import limit
+import space
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 FUZZ = f"{ROOT}/fuzz"
@@ -89,7 +90,7 @@ def program(target):
 
 def room(folder):
     os.makedirs(folder, exist_ok=True)
-    if shutil.disk_usage(folder).free < ROOM:
+    if space.free(folder) < ROOM:
         sys.exit(f"less than 5 GB are free for {folder}")
 
 
@@ -251,7 +252,7 @@ def work(targets, seconds, jobs):
             print("waiting for a test of speed" if still else "going on", flush=True)
         if time.monotonic() - checked > 60:
             checked = time.monotonic()
-            if size(STATE) > ALL_FILES or shutil.disk_usage(STATE).free < FREE:
+            if size(STATE) > ALL_FILES or space.free(STATE) < FREE:
                 print("the disk is too full", flush=True)
                 break
         if not still:
