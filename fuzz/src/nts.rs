@@ -237,7 +237,9 @@ fn visits(i: &mut Input) {
         client.poll(now, &mut io);
         assert!(client.servers().time().is_none(), "a time from nobody");
     }
-    let of_ours = |p: &Vec<u8>| ports.contains(&u16::from_be_bytes([p[20], p[21]]));
+    // Whatever else somebody sends to us is reset. The kernel would not even let it in.
+    let is_reset = |p: &Vec<u8>| p.len() == 40 && p[33] & 4 != 0;
+    let of_ours = |p: &Vec<u8>| ports.contains(&u16::from_be_bytes([p[20], p[21]])) || is_reset(p);
     assert!(io.segments.iter().all(of_ours));
 }
 
