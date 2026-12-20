@@ -166,8 +166,15 @@ pub(crate) fn read(address: usize) -> u32 {
                 } else {
                     1
                 };
-                *plain.entry(address).or_default() += us * 800;
-                std::thread::yield_now();
+                let ticks = plain.entry(address).or_default();
+                *ticks = ticks.wrapping_add(us * 800);
+                // With all CPUs busy, its thread may not run for a while, and is not stuck.
+                match *ticks / 800 % 64 {
+                    0 if d.behaviour == Behaviour::Correct => {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
+                    _ => std::thread::yield_now(),
+                }
             }
             plain.get(&address).copied().unwrap_or(0)
         }),
