@@ -10,6 +10,7 @@
 //! | `POST /config/confirm?hash=H`, `&force=1` | admin | keeps it, over a new connection |
 //! | `POST /config/revert` | admin | returns to the stored one |
 //! | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | changes the preshared keys |
+//! | `PUT /login/NAME`, `DELETE /login/NAME`, `POST /login/discard-damaged` | admin | changes the logins for servers |
 //! | `PUT /hosts/MAC/block`, `?seconds=N`, `&force=1`, `DELETE /hosts/MAC/block` | admin | blocks a host on the LAN |
 //! | `PUT /image`, `?older=1` | admin | installs a system |
 //! | `POST /image/confirm` | admin | keeps the running system |

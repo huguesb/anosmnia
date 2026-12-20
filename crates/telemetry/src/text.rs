@@ -1,11 +1,16 @@
 //! The numbers as text. Names and units follow Prometheus: seconds and bytes, and what
 //! only grows ends in `_total`.
+//!
+//! What is sent has the line protocol of InfluxDB, which more servers and proxies take:
+//! each line has the measurement `omnia` and one field. VictoriaMetrics puts the two
+//! together, so its names are the same as in the other format.
 
 use core::fmt::{self, Display, Write};
 
 use abi::time::{ANSWERS, Clock, FAILURES, HANDSHAKES, HEAP_USED, SERVERS, Server};
 use abi::{
-    COUNTERS, COUNTS, Disk, Lists, ListsKept, Network, SOCKETS, ServiceState, ServiceStatus, System,
+    COUNTERS, COUNTS, Disk, Lists, ListsKept, Network, SOCKETS, ServiceState, ServiceStatus,
+    System, telemetry,
 };
 
 /// The values that belong to [`COUNTERS`].
@@ -78,10 +83,23 @@ pub struct Numbers<'a> {
     pub lists: Lists,
 }
 
+/// What the text is for.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Format {
+    /// For whoever asks the router: the format of Prometheus.
+    Prometheus,
+    /// For the server that gets samples: the line protocol of InfluxDB.
+    Influx,
+}
+
+/// What all names begin with.
+const START: &str = "omnia_";
+
 /// Writes all numbers into `out` and returns the length. Without enough room, the last
 /// ones are missing, but no line is cut.
-pub fn write(numbers: &Numbers, out: &mut [u8]) -> usize {
+pub fn write(numbers: &Numbers, format: Format, out: &mut [u8]) -> usize {
     let mut text = Text {
+        format,
         out,
         len: 0,
         full: false,
@@ -94,6 +112,7 @@ pub fn write(numbers: &Numbers, out: &mut [u8]) -> usize {
 }
 
 struct Text<'a> {
+    format: Format,
     out: &'a mut [u8],
     /// Whole lines.
     len: usize,
@@ -137,28 +156,72 @@ impl Text<'_> {
 
     /// Begins with a number that goes up and down.
     fn gauge(&mut self, name: &'static str, help: &str) -> fmt::Result {
-        self.name = name;
-        self.line(|l| writeln!(l, "# HELP {name} {help}\n# TYPE {name} gauge"))
+        self.begin(name, help, "gauge")
     }
 
     /// Begins with a number that only grows, except when its owner starts again.
     fn counter(&mut self, name: &'static str, help: &str) -> fmt::Result {
+        self.begin(name, help, "counter")
+    }
+
+    fn begin(&mut self, name: &'static str, help: &str, kind: &str) -> fmt::Result {
         self.name = name;
-        self.line(|l| writeln!(l, "# HELP {name} {help}\n# TYPE {name} counter"))
+        match self.format {
+            Format::Prometheus => {
+                self.line(|l| writeln!(l, "# HELP {name} {help}\n# TYPE {name} {kind}"))
+            }
+            Format::Influx => Ok(()),
+        }
     }
 
     fn value(&mut self, labels: Labels, value: impl Display) -> fmt::Result {
         let (name, numbers) = (self.name, self.numbers);
-        self.line(|l| {
-            write!(l, "{name}{{instance=\"{}\"", numbers.instance)?;
-            for (name, value) in numbers.labels {
-                write!(l, ",{name}=\"{value}\"")?;
+        let own = numbers
+            .labels
+            .iter()
+            .map(|(name, value)| (*name, value as _));
+        let labels = own.chain(labels.iter().copied());
+        match self.format {
+            Format::Prometheus => self.line(|l| {
+                write!(l, "{name}{{instance=\"{}\"", numbers.instance)?;
+                for (name, value) in labels {
+                    write!(l, ",{name}=\"{value}\"")?;
+                }
+                writeln!(l, "}} {value}")
+            }),
+            Format::Influx => self.line(|l| {
+                let (measurement, name) = name.split_at_checked(START.len()).unwrap_or_default();
+                let measurement = measurement.trim_end_matches('_');
+                write!(l, "{measurement},instance={}", numbers.instance)?;
+                for (name, value) in labels {
+                    let before = l.len;
+                    write!(l, ",{name}=")?;
+                    let start = l.len;
+                    write!(Escaped(l), "{value}")?;
+                    // A tag may not be empty. Without it, it means the same.
+                    if l.len == start {
+                        l.len = before;
+                    }
+                }
+                writeln!(l, " {name}={value}")
+            }),
+        }
+    }
+}
+
+/// Writes a tag: some characters would end it.
+struct Escaped<'a, 'b>(&'a mut Line<'b>);
+
+impl Write for Escaped<'_, '_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for part in s.split_inclusive([',', '=', ' ']) {
+            let end = part.len().saturating_sub(1);
+            match part.split_at_checked(end) {
+                Some((rest, special @ ("," | "=" | " "))) => write!(self.0, "{rest}\\{special}")?,
+                _ => self.0.write_str(part)?,
             }
-            for (name, value) in labels {
-                write!(l, ",{name}=\"{value}\"")?;
-            }
-            writeln!(l, "}} {value}")
-        })
+        }
+        Ok(())
     }
 }
 
@@ -305,13 +368,15 @@ fn services(t: &mut Text, n: &Numbers) -> fmt::Result {
     }
     let admin = service(n, "admin").map(|s| ("admin", s.published));
     let time = service(n, "time").and_then(|s| Some(("time", *s.counts.get(HEAP_USED)?)));
-    if admin.is_some() || time.is_some() {
+    let own = service(n, "telemetry");
+    let own = own.and_then(|s| Some(("telemetry", *s.counts.get(telemetry::HEAP_USED)?)));
+    if admin.is_some() || time.is_some() || own.is_some() {
         t.gauge(
             "omnia_service_heap_used_bytes",
             "Heap in use, for the services with a heap.",
         )?;
     }
-    for (name, used) in admin.into_iter().chain(time) {
+    for (name, used) in admin.into_iter().chain(time).chain(own) {
         t.value(&[("service", &name)], used)?;
     }
     Ok(())

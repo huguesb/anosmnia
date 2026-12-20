@@ -1,11 +1,12 @@
 //! Asks the kernel for all numbers about the router, for the telemetry and admin
-//! services, which send the same text.
+//! services, which send the same numbers.
 #![no_std]
 
 use abi::ServiceStatus;
 use config::{Document, METRICS_HOSTS};
 use heapless::Vec;
 use hosts::{Census, Report};
+pub use telemetry::Format;
 use telemetry::{Host, Numbers, Time, Tunnel};
 use wg::PeerReport;
 
@@ -29,7 +30,7 @@ pub fn is_alive(peer: &PeerReport) -> bool {
 }
 
 /// Writes the numbers of this moment, and returns the length of the text.
-pub fn write(document: &Document, out: &mut [u8]) -> usize {
+pub fn write(document: &Document, format: Format, out: &mut [u8]) -> usize {
     let config = &document.config;
     let telemetry = config.telemetry.as_ref();
     let labels = telemetry.map_or(&[][..], |t| &t.labels);
@@ -100,5 +101,5 @@ pub fn write(document: &Document, out: &mut [u8]) -> usize {
         },
         lists: abi::lists(),
     };
-    telemetry::write(&numbers, out)
+    telemetry::write(&numbers, format, out)
 }

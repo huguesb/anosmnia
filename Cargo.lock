@@ -2033,7 +2033,13 @@ dependencies = [
  "abi",
  "config",
  "hosts",
+ "p256",
+ "rustls",
+ "sha2",
  "tcp",
+ "telemetry",
+ "tls",
+ "webtls",
  "wire",
 ]
 
@@ -2044,9 +2050,12 @@ dependencies = [
  "abi",
  "common",
  "config",
+ "erase",
+ "linked_list_allocator",
  "numbers",
  "tcp",
  "telemetry",
+ "webtls",
 ]
 
 [[package]]

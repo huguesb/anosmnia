@@ -12,9 +12,10 @@ use crate::net::Host;
 use crate::storage::Keeper;
 use crate::sync::Once;
 use abi::Error;
-use config::{Document, MAX_DOCUMENT};
+use config::{Document, MAX_DOCUMENT, Name};
 use router::Settings;
 use storage::Area;
+use storage::keyring::Kind;
 
 /// The document in the image, for a router that has none stored. May be empty.
 pub static IN_IMAGE: &[u8] = include_bytes!(concat!(env!("SERVICE_DIR"), "/config.bin"));
@@ -137,18 +138,30 @@ impl Store {
         &self.documents[self.running][..self.lengths[self.running]]
     }
 
-    /// Whether a tunnel needs the preshared key with this name, in the config that is
+    /// Whether the secret of this kind with this name is needed, in the config that is
     /// running or in the one to go back to.
     #[inline(never)] // it needs much of the stack
-    pub fn uses(&self, name: &[u8]) -> bool {
+    pub fn uses(&self, kind: Kind, name: &[u8]) -> bool {
         [self.running, self.stored].into_iter().any(|which| {
             let document = Document::parse(&self.documents[which][..self.lengths[which]]);
-            let tunnel = document.ok().and_then(|d| d.config.tunnel);
-            tunnel.is_some_and(|t| {
-                let mut names = t.preshared_keys().into_iter().flatten();
-                names.any(|n| n.as_bytes() == name)
+            document.is_ok_and(|d| match kind {
+                Kind::Preshared => d.config.tunnel.is_some_and(|t| {
+                    let mut names = t.preshared_keys().into_iter().flatten();
+                    names.any(|n| n.as_bytes() == name)
+                }),
+                Kind::Login => d.config.login().is_some_and(|n| n.as_bytes() == name),
             })
         })
+    }
+
+    /// The name of the login that the running config needs.
+    #[inline(never)] // it needs much of the stack
+    pub fn login(&self) -> Option<Name> {
+        Document::parse(self.running())
+            .ok()?
+            .config
+            .login()
+            .cloned()
     }
 
     pub fn is_on_trial(&self) -> bool {

@@ -1,71 +1,72 @@
-//! The preshared keys of the tunnels. The admin service can change them but not read
-//! them; the tunnel service can read one whose name it knows.
+//! The secrets that an administrator brings. The admin service can change them but not read
+//! them. The tunnel service can read a preshared key whose name it knows, and the telemetry
+//! service the login that its config names.
 
 /// Longest name, in bytes. Shorter ones are filled up with zeros.
-pub const PRESHARED_NAME: usize = 32;
-/// Most keys at one time.
-const KEYS: usize = 4;
-/// Length of an encoded [`Preshared`].
-pub const PRESHARED_LEN: usize = 1 + KEYS * PRESHARED_NAME;
+pub const SECRET_NAME: usize = 32;
+/// The size of a login, which is a line of text and filled up with zeros.
+pub const LOGIN_LEN: usize = 192;
+/// Most secrets of one kind at one time.
+const PLACES: usize = 4;
+/// Length of encoded [`SecretNames`].
+pub const SECRET_NAMES_LEN: usize = 1 + PLACES * SECRET_NAME;
 
-/// Which keys there are.
+/// Which secrets of one kind there are.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Preshared {
+pub struct SecretNames {
     /// Something is stored, but it cannot be read.
     pub damaged: bool,
     /// Their names. A free place is all zeros.
-    pub names: [[u8; PRESHARED_NAME]; KEYS],
+    pub names: [[u8; SECRET_NAME]; PLACES],
 }
 
-impl Preshared {
+impl SecretNames {
     /// One byte for the damage, then the names.
-    pub fn encode(&self) -> [u8; PRESHARED_LEN] {
-        let mut out = [0; PRESHARED_LEN];
+    pub fn encode(&self) -> [u8; SECRET_NAMES_LEN] {
+        let mut out = [0; SECRET_NAMES_LEN];
         out[0] = self.damaged.into();
         out[1..].copy_from_slice(self.names.as_flattened());
         out
     }
 
     /// The reverse.
-    pub fn decode(b: &[u8; PRESHARED_LEN]) -> Self {
+    pub fn decode(b: &[u8; SECRET_NAMES_LEN]) -> Self {
         Self {
             damaged: b[0] != 0,
-            names: core::array::from_fn(|i| {
-                core::array::from_fn(|k| b[1 + i * PRESHARED_NAME + k])
-            }),
+            names: core::array::from_fn(|i| core::array::from_fn(|k| b[1 + i * SECRET_NAME + k])),
         }
     }
 }
 
-/// A change of the preshared keys.
+/// A change of the secrets of one kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum PresharedChange {
-    /// Add a key.
+pub enum SecretChange {
+    /// Add one.
     Add = 0,
     /// Remove one that no config uses.
     Remove = 1,
-    /// Give up all keys because they cannot be read.
+    /// Give up all of them because they cannot be read.
     DiscardDamaged = 2,
     /// Ask whether the last change is stored.
     Finish = 3,
 }
 
-/// The answer to a [`PresharedChange`].
+/// The answer to a [`SecretChange`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
-pub enum PresharedAnswer {
+pub enum SecretAnswer {
     /// It is done, and would survive losing power.
     Done = 0,
-    /// It has begun. Ask with [`PresharedChange::Finish`] until it is done.
+    /// It has begun. Ask with [`SecretChange::Finish`] until it is done.
     Wait = 1,
     /// There is no disk, or no code to write to it.
     CannotStore = 2,
-    /// Another key has this name.
+    /// Another one has this name.
     Exists = 3,
     /// There is no room for more.
     Full = 4,
-    /// There is no key with this name.
+    /// There is none with this name.
     Unknown = 5,
     /// The running or the stored config needs it.
     InUse = 6,
@@ -78,11 +79,11 @@ pub enum PresharedAnswer {
     /// The disk failed, or has not finished an earlier change. A change that has begun
     /// may still be made later.
     Disk = 10,
-    /// The key is all zeros, which is the same as none.
-    NoKey = 11,
+    /// It is all zeros, which is the same as none.
+    NoSecret = 11,
 }
 
-impl PresharedAnswer {
+impl SecretAnswer {
     /// The reverse of `as u32`.
     pub fn from_number(n: u32) -> Self {
         match n {
@@ -96,7 +97,7 @@ impl PresharedAnswer {
             7 => Self::Damaged,
             8 => Self::NotDamaged,
             9 => Self::BadName,
-            11 => Self::NoKey,
+            11 => Self::NoSecret,
             _ => Self::Disk,
         }
     }
@@ -108,13 +109,13 @@ mod tests {
 
     #[test]
     fn everything_survives_encoding() {
-        let some = Preshared {
+        let some = SecretNames {
             damaged: true,
-            names: core::array::from_fn(|i| [i as u8; PRESHARED_NAME]),
+            names: core::array::from_fn(|i| [i as u8; SECRET_NAME]),
         };
-        assert_eq!(Preshared::decode(&some.encode()), some);
+        assert_eq!(SecretNames::decode(&some.encode()), some);
         for n in 0..=11 {
-            assert_eq!(PresharedAnswer::from_number(n) as u32, n);
+            assert_eq!(SecretAnswer::from_number(n) as u32, n);
         }
     }
 }

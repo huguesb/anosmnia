@@ -2,13 +2,13 @@
 
 use abi::time::{SERVERS, Server};
 use abi::{
-    ConfigChange, Error, Listed, ListsStep, Network, PresharedAnswer, ServiceState, ServiceStatus,
+    ConfigChange, Error, Listed, ListsStep, Network, SecretAnswer, ServiceState, ServiceStatus,
     UpdateAnswer, UpdateStep,
 };
 use admin::{
     Access, BlockRefusal, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Lists,
-    ListsRefusal, Preshared, PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Sender,
-    Service, Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
+    ListsRefusal, Refusal, Router, SAVED, SecretChange, SecretKind, SecretNames, SecretRefusal,
+    Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, is_label};
@@ -16,7 +16,8 @@ use core::net::Ipv4Addr;
 use heapless::{String, Vec};
 use hosts::{Blocks, Command, Report};
 use image::{Reject, Slot, Version};
-use numbers::{HUB, SITE, report};
+use numbers::{Format, HUB, SITE, report};
+use zeroize::Zeroizing;
 
 /// The disk needs milliseconds for each of these, so a client can wait for it. The
 /// time is only used up if it hangs.
@@ -30,6 +31,8 @@ pub struct Gate {
     pub from_site: bool,
     /// The preshared keys that the tunnels need, by peer.
     preshared: [Option<Name>; 2],
+    /// The login for the server that gets the numbers.
+    login: Option<Name>,
     /// Who is asked for the time, and how many must agree.
     time_servers: Vec<String<63>, SERVERS>,
     time_needed: u8,
@@ -61,6 +64,7 @@ impl Gate {
             access: Access::default(),
             from_site: false,
             preshared: [None, None],
+            login: None,
             time_servers: Vec::new(),
             time_needed: 0,
             generation: 0,
@@ -83,6 +87,7 @@ impl Gate {
         self.from_site = document.config.admin.from_site;
         let tunnel = document.config.tunnel.as_ref();
         self.preshared = tunnel.map_or([None, None], |t| t.preshared_keys().map(|n| n.cloned()));
+        self.login = document.config.login().cloned();
         let time = document.config.time.clone().unwrap_or_default();
         self.time_needed = time.needed() as u8;
         self.time_servers = time.server.into_iter().map(|s| s.host).collect();
@@ -302,7 +307,9 @@ impl Router for Gate {
             blocked_hosts: self.blocks().list().len() as u16,
             hub: tunnel(HUB, self.preshared[0].as_ref()),
             site: tunnel(SITE, self.preshared[1].as_ref()),
-            preshared: self.preshared(),
+            preshared: self.secrets(SecretKind::Preshared),
+            logins: self.secrets(SecretKind::Login),
+            login: self.login.clone(),
             dns_uses_hub: dns,
             time,
             lists: self.lists(),
@@ -338,7 +345,7 @@ impl Router for Gate {
     fn metrics(&mut self) -> &[u8] {
         let len = abi::config(self.document).unwrap_or(0);
         let document = Document::parse(&self.document[..len]);
-        let len = document.map_or(0, |d| numbers::write(&d, self.log));
+        let len = document.map_or(0, |d| numbers::write(&d, Format::Prometheus, self.log));
         &self.log[..len]
     }
 
@@ -426,10 +433,13 @@ impl Router for Gate {
         let _ = self.load();
     }
 
-    fn preshared(&mut self) -> Preshared {
-        let there = abi::preshared();
+    fn secrets(&mut self, kind: SecretKind) -> SecretNames {
+        let there = match kind {
+            SecretKind::Preshared => abi::preshared(),
+            SecretKind::Login => abi::logins(),
+        };
         let names = there.names.iter().map(|n| text(n));
-        Preshared {
+        SecretNames {
             stored: names
                 .filter(|n| !n.is_empty())
                 .filter_map(|n| n.try_into().ok())
@@ -438,42 +448,55 @@ impl Router for Gate {
         }
     }
 
-    fn change_preshared(&mut self, change: PresharedChange<'_>) -> Result<(), Refusal> {
-        let (step, name, key) = match change {
-            PresharedChange::Add { name, key } => (abi::PresharedChange::Add, name, key),
-            PresharedChange::Remove { name } => (abi::PresharedChange::Remove, name, &[0; 32]),
-            PresharedChange::DiscardDamaged => (abi::PresharedChange::DiscardDamaged, "", &[0; 32]),
+    fn change_secret(&mut self, kind: SecretKind, change: SecretChange<'_>) -> Result<(), Refusal> {
+        let (step, name, secret) = match change {
+            SecretChange::Add { name, secret } => (abi::SecretChange::Add, name, secret),
+            SecretChange::Remove { name } => (abi::SecretChange::Remove, name, &[][..]),
+            SecretChange::DiscardDamaged => (abi::SecretChange::DiscardDamaged, "", &[][..]),
         };
-        let mut answer = abi::change_preshared(step, name, key);
-        if answer == PresharedAnswer::Wait {
-            let finished = wait_for(STORE_LIMIT_MS, || {
-                let answer = abi::change_preshared(abi::PresharedChange::Finish, "", &[0; 32]);
-                (answer != PresharedAnswer::Wait).then_some(answer)
-            });
-            answer = finished.unwrap_or(PresharedAnswer::Disk);
-        }
-        Err(Refusal::Preshared(match answer {
-            PresharedAnswer::Done => {
-                match change {
-                    PresharedChange::Add { .. } => abi::log!("preshared key {name} is stored"),
-                    PresharedChange::Remove { .. } => abi::log!("preshared key {name} is gone"),
-                    PresharedChange::DiscardDamaged => {
-                        abi::log!("the damaged preshared keys are gone");
-                    }
-                }
-                return Ok(());
+        let bad = Refusal::Secret(kind, SecretRefusal::BadName);
+        let mut padded = Zeroizing::new([0; abi::LOGIN_LEN]);
+        let place = padded.get_mut(..secret.len()).ok_or(bad)?;
+        place.copy_from_slice(secret);
+        let ask = |step, name| match kind {
+            // The first bytes are the key.
+            SecretKind::Preshared => {
+                abi::change_preshared(step, name, padded.first_chunk().unwrap_or(&[0; 32]))
             }
-            PresharedAnswer::CannotStore => return Err(Refusal::CannotStore),
-            PresharedAnswer::Wait | PresharedAnswer::Disk => return Err(Refusal::Storage),
-            PresharedAnswer::Exists => PresharedRefusal::Exists,
-            PresharedAnswer::Full => PresharedRefusal::Full,
-            PresharedAnswer::Unknown => PresharedRefusal::Unknown,
-            PresharedAnswer::InUse => PresharedRefusal::InUse,
-            PresharedAnswer::Damaged => PresharedRefusal::Damaged,
-            PresharedAnswer::NotDamaged => PresharedRefusal::NotDamaged,
-            PresharedAnswer::BadName => PresharedRefusal::BadName,
-            PresharedAnswer::NoKey => PresharedRefusal::NoKey,
-        }))
+            SecretKind::Login => abi::change_login(step, name, &padded),
+        };
+        let mut answer = ask(step, name);
+        if answer == SecretAnswer::Wait {
+            let finished = wait_for(STORE_LIMIT_MS, || {
+                let answer = ask(abi::SecretChange::Finish, "");
+                (answer != SecretAnswer::Wait).then_some(answer)
+            });
+            answer = finished.unwrap_or(SecretAnswer::Disk);
+        }
+        let what = kind.name();
+        Err(Refusal::Secret(
+            kind,
+            match answer {
+                SecretAnswer::Done => {
+                    match change {
+                        SecretChange::Add { .. } => abi::log!("{what} {name} is stored"),
+                        SecretChange::Remove { .. } => abi::log!("{what} {name} is gone"),
+                        SecretChange::DiscardDamaged => abi::log!("the damaged {what}s are gone"),
+                    }
+                    return Ok(());
+                }
+                SecretAnswer::CannotStore => return Err(Refusal::CannotStore),
+                SecretAnswer::Wait | SecretAnswer::Disk => return Err(Refusal::Storage),
+                SecretAnswer::Exists => SecretRefusal::Exists,
+                SecretAnswer::Full => SecretRefusal::Full,
+                SecretAnswer::Unknown => SecretRefusal::Unknown,
+                SecretAnswer::InUse => SecretRefusal::InUse,
+                SecretAnswer::Damaged => SecretRefusal::Damaged,
+                SecretAnswer::NotDamaged => SecretRefusal::NotDamaged,
+                SecretAnswer::BadName => SecretRefusal::BadName,
+                SecretAnswer::NoSecret => SecretRefusal::NoSecret,
+            },
+        ))
     }
 
     fn flash_begin(&mut self, header: &store::Block, allow_older: bool) -> Result<(), Refusal> {

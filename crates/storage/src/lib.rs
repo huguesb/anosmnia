@@ -30,6 +30,7 @@ use core::task::Poll;
 
 use area::{Pace, Stored};
 use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
+use keyring::{Keyring, Kind};
 use layout::Layout;
 use shelf::Shelf;
 use store::{ATTEMPTS, BLOCK, Block, BlockDev, Record, Request, StepDev};
@@ -53,13 +54,15 @@ pub enum Area {
     Addresses,
     /// The hosts on the LAN that an administrator has blocked.
     Blocks,
-    /// The [`keyring`] for the tunnels; see [`Storage::change_preshared`].
+    /// The [`keyring`] for the tunnels; see [`Storage::change_ring`].
     Preshared,
+    /// The one with the logins for servers.
+    Logins,
     /// The router's own keys. Written once; see [`Storage::create_secrets`].
     Secrets,
 }
 
-const AREAS: usize = 9;
+const AREAS: usize = 10;
 /// Most bytes in each of them.
 const SIZES: [usize; AREAS] = [
     BootState::SIZE,
@@ -69,7 +72,8 @@ const SIZES: [usize; AREAS] = [
     LEASES_SIZE,
     ADDRESSES_SIZE,
     BLOCKS_SIZE,
-    keyring::SIZE,
+    Kind::Preshared.size(),
+    Kind::Login.size(),
     SECRETS_SIZE,
 ];
 pub const CONFIG_SIZE: usize = 64 << 10;
@@ -99,6 +103,7 @@ const PACES: [Pace; AREAS] = [
     AT_ONCE,
     AT_ONCE,
     AT_ONCE,
+    AT_ONCE,
 ];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
@@ -113,6 +118,7 @@ pub const MEMORY: usize = SIZES[0]
     + SIZES[6]
     + SIZES[7]
     + SIZES[8]
+    + SIZES[9]
     + INPUT;
 
 /// How often to look whether the disk has finished, in microseconds.
@@ -166,6 +172,7 @@ pub enum Secrets {
 }
 
 /// Secrets of one kind, which only count as stored once there are two copies.
+#[derive(Clone, Copy)]
 struct Twice {
     state: Secrets,
     /// Copies known to be good, of two.
@@ -281,7 +288,8 @@ pub struct Storage<'m, D> {
     boot: BootState,
     boot_changed: bool,
     secrets: Twice,
-    preshared: Twice,
+    /// As in [`Kind::ALL`].
+    rings: [Twice; 2],
 
     stage: Stage,
     image_block: Block,
@@ -329,10 +337,16 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.addresses,
             layout.blocks,
             layout.preshared,
+            layout.logins,
             layout.secrets,
         ];
         let secrets = Record::copies(&mut disk, layout.secrets, SECRETS_SIZE);
-        let preshared = Record::copies(&mut disk, layout.preshared, keyring::SIZE);
+        let rings = [layout.preshared, layout.logins];
+        let mut kinds = Kind::ALL.into_iter().zip(rings);
+        let rings = [(); 2].map(|()| {
+            let (kind, region) = kinds.next()?;
+            Record::copies(&mut disk, region, kind.size())
+        });
         let mut rest = memory;
         let areas = core::array::from_fn(|i| {
             let size = SIZES.get(i).copied().unwrap_or(0);
@@ -357,7 +371,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             boot: BootState::UNKNOWN,
             boot_changed: false,
             secrets: Twice::NEW,
-            preshared: Twice::NEW,
+            rings: [Twice::NEW; 2],
             stage: Stage::None,
             image_block: [0; BLOCK],
             input: rest,
@@ -376,7 +390,13 @@ impl<'m, D: StepDev> Storage<'m, D> {
             storage.boot = state;
         }
         storage.secrets = Twice::found(secrets, storage.read(Area::Secrets).is_some());
-        storage.preshared = Twice::found(preshared, storage.read(Area::Preshared).is_some());
+        let there = [Area::Preshared, Area::Logins].map(|area| storage.read(area).is_some());
+        let [preshared, logins] = rings;
+        let [has_preshared, has_logins] = there;
+        storage.rings = [
+            Twice::found(preshared, has_preshared),
+            Twice::found(logins, has_logins),
+        ];
         Ok(storage)
     }
 
@@ -439,29 +459,34 @@ impl<'m, D: StepDev> Storage<'m, D> {
         self.secrets.state
     }
 
-    /// About the keyring in [`Area::Preshared`].
-    pub fn preshared(&self) -> Secrets {
-        self.preshared.state
+    /// About the ring of this kind.
+    pub fn ring(&self, kind: Kind) -> Secrets {
+        let [preshared, logins] = &self.rings;
+        match kind {
+            Kind::Preshared => preshared.state,
+            Kind::Login => logins.state,
+        }
     }
 
-    /// Replaces the keyring, twice. Until [`Storage::preshared`] says that it is
+    /// Replaces the ring of the same kind, twice. Until [`Storage::ring`] says that it is
     /// stored, losing power may bring back the one before. One that cannot be read is
     /// only given up if `discard_damaged` says so.
-    pub fn change_preshared(
-        &mut self,
-        data: &[u8; keyring::SIZE],
-        discard_damaged: bool,
-    ) -> Result<(), Refusal> {
+    pub fn change_ring(&mut self, ring: &Keyring, discard_damaged: bool) -> Result<(), Refusal> {
         self.check_writable()?;
-        if self.preshared.state == Secrets::Damaged && !discard_damaged {
+        if self.ring(ring.kind()) == Secrets::Damaged && !discard_damaged {
             return Err(Refusal::ReadOnly);
         }
-        let [.., area, _] = &mut self.areas;
-        if area.data() == Some(data) {
+        let [.., preshared, logins, _] = &mut self.areas;
+        let [preshared_state, logins_state] = &mut self.rings;
+        let (area, state) = match ring.kind() {
+            Kind::Preshared => (preshared, preshared_state),
+            Kind::Login => (logins, logins_state),
+        };
+        if area.data() == Some(ring.bytes()) {
             return Ok(());
         }
-        area.replace(data)?;
-        self.preshared = Twice::NEW;
+        area.replace(ring.bytes())?;
+        *state = Twice::NEW;
         Ok(())
     }
 
@@ -480,8 +505,11 @@ impl<'m, D: StepDev> Storage<'m, D> {
 
     fn look_after_secrets(&mut self) {
         if self.writable {
-            let [.., preshared, secrets] = &mut self.areas;
-            self.preshared.look_after(preshared);
+            let [.., preshared, logins, secrets] = &mut self.areas;
+            let areas = [preshared, logins];
+            for (ring, area) in self.rings.iter_mut().zip(areas) {
+                ring.look_after(area);
+            }
             self.secrets.look_after(secrets);
         }
     }
@@ -490,7 +518,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
     /// they are limited, and only the latest contents are written.
     pub fn write(&mut self, area: Area, data: &[u8]) -> Result<(), Refusal> {
         self.check_writable()?;
-        if matches!(area, Area::Preshared | Area::Secrets) {
+        if matches!(area, Area::Preshared | Area::Logins | Area::Secrets) {
             return Err(Refusal::ReadOnly);
         }
         let area = self.areas.get_mut(area as usize).ok_or(Refusal::TooLong)?;

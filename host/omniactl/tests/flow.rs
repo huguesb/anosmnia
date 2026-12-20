@@ -271,8 +271,47 @@ fn a_preshared_key_is_replaced_by_one_with_another_name() {
     b.good(&["config", "apply", &new]);
     b.good(&["psk", "remove", "hub-1"]);
     let keys = b.router.shared.lock().unwrap().preshared.clone();
-    assert!(keys.contains(&("hub-2".into(), [5; 32])) && keys.len() == 2);
+    assert!(keys.contains(&("hub-2".into(), vec![5; 32])) && keys.len() == 2);
     b.fails(&["psk", "discard-damaged"], "not damaged");
+}
+
+#[test]
+fn a_login_is_a_user_with_a_password_or_a_token() {
+    let b = Bench::new();
+    let file = b.dir.path().join("secret");
+    let path = file.to_str().unwrap();
+    std::fs::write(&file, "pass word:1\nsecond line\n").unwrap();
+    allow(path, 0o644);
+    let user = ["login", "add", "metrics-2", "--user", "router", path];
+    b.fails(&user, "others may read this key");
+    allow(path, 0o600);
+    b.fails(&["login", "add", "metrics-2", path], "--user");
+    b.fails(&["login", "add", "m-2", "--token", path], "no spaces");
+    b.fails(&["login", "add", "m-2", "--user", "a:b", path], "colon");
+    b.fails(
+        &["login", "add", "metrics-1", "--user", "a", path],
+        "under a new name",
+    );
+    b.good(&user);
+    b.status_has("telemetry uses metrics-1");
+    b.status_has("metrics-2 is not used");
+    std::fs::write(&file, "token-1\n").unwrap();
+    b.good(&["login", "add", "metrics-3", "--token", path]);
+    std::fs::write(&file, "x".repeat(200)).unwrap();
+    b.fails(&["login", "add", "m-4", "--token", path], "no room");
+    let new = b.config("\"metrics-1\"", "\"metrics-4\"");
+    b.fails(&["config", "apply", &new], "login metrics-4, which");
+    b.good(&["login", "remove", "metrics-1"]);
+    b.fails(&["login", "discard-damaged"], "not damaged");
+    // "router:pass word:1", by base64(1).
+    let wanted = [
+        (
+            "metrics-2".into(),
+            b"Basic cm91dGVyOnBhc3Mgd29yZDox".to_vec(),
+        ),
+        ("metrics-3".into(), b"Bearer token-1".to_vec()),
+    ];
+    assert_eq!(b.router.shared.lock().unwrap().logins, wanted);
 }
 
 #[test]

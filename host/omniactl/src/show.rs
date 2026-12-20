@@ -102,6 +102,22 @@ pub fn status(s: &Status) -> String {
         };
         line("psk", format!("{peer} uses {name}{note}"));
     }
+    if s.logins.damaged {
+        line("login", "THE LOGINS CANNOT BE READ".into());
+    }
+    if let Some(name) = &s.login {
+        let there = s.logins.stored.contains(name);
+        let note = if there { "" } else { " IS NOT STORED" };
+        line("login", format!("telemetry uses {name}{note}"));
+    }
+    for name in s
+        .logins
+        .stored
+        .iter()
+        .filter(|n| s.login.as_ref() != Some(n))
+    {
+        line("login", format!("{name} is not used"));
+    }
     for name in &unused {
         line("psk", format!("{name} is not used"));
     }

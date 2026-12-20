@@ -2,10 +2,10 @@
 
 use crate::time::{CLOCK_LEN, Clock};
 use crate::{
-    COUNTERS, COUNTS, ConfigChange, Error, LISTS_LEN, Lease, Listed, Lists, ListsArrival,
-    ListsStep, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, PRESHARED_LEN, Preshared,
-    PresharedAnswer, PresharedChange, SERVICE_LEN, SYSTEM_LEN, ServiceStatus, System, UpdateAnswer,
-    UpdateStep, sys,
+    COUNTERS, COUNTS, ConfigChange, Error, LISTS_LEN, LOGIN_LEN, Lease, Listed, Lists,
+    ListsArrival, ListsStep, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SECRET_NAMES_LEN,
+    SERVICE_LEN, SYSTEM_LEN, SecretAnswer, SecretChange, SecretNames, ServiceStatus, System,
+    UpdateAnswer, UpdateStep, sys,
 };
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
@@ -392,20 +392,44 @@ pub fn preshared_key(name: &str, out: &mut [u8; 32]) -> Result<(), Error> {
 }
 
 /// Which preshared keys there are. Only for the admin service.
-pub fn preshared() -> Preshared {
-    let mut bytes = [0; PRESHARED_LEN];
+pub fn preshared() -> SecretNames {
+    secret_names(sys::PRESHARED_NAMES)
+}
+
+/// The same for the logins.
+pub fn logins() -> SecretNames {
+    secret_names(sys::LOGIN_NAMES)
+}
+
+fn secret_names(number: u32) -> SecretNames {
+    let mut bytes = [0; SECRET_NAMES_LEN];
     // Cannot fail: the length is right.
-    let _ = fetch(sys::PRESHARED_NAMES, None, &mut bytes);
-    Preshared::decode(&bytes)
+    let _ = fetch(number, None, &mut bytes);
+    SecretNames::decode(&bytes)
+}
+
+/// Fetch the login that the running config names. `Empty` means that it names none, or
+/// that there is none with this name, and `Unavailable` that the router cannot read them.
+/// Only for the telemetry service.
+pub fn login(out: &mut [u8; LOGIN_LEN]) -> Result<(), Error> {
+    fetch(sys::LOGIN, None, out)
 }
 
 /// Change the preshared keys; `key` is only used to add one. Only for the admin
 /// service.
-pub fn change_preshared(change: PresharedChange, name: &str, key: &[u8; 32]) -> PresharedAnswer {
+pub fn change_preshared(change: SecretChange, name: &str, key: &[u8; 32]) -> SecretAnswer {
     let (name, len) = (name.as_ptr() as u32, name.len() as u32);
     let args = [change as u32, name, len, key.as_ptr() as u32];
     // SAFETY: the kernel only reads the name and the key.
-    PresharedAnswer::from_number(unsafe { call(sys::CHANGE_PRESHARED, args) }.0)
+    SecretAnswer::from_number(unsafe { call(sys::CHANGE_PRESHARED, args) }.0)
+}
+
+/// The same for the logins.
+pub fn change_login(change: SecretChange, name: &str, login: &[u8; LOGIN_LEN]) -> SecretAnswer {
+    let (name, len) = (name.as_ptr() as u32, name.len() as u32);
+    let args = [change as u32, name, len, login.as_ptr() as u32];
+    // SAFETY: the kernel only reads the name and the login.
+    SecretAnswer::from_number(unsafe { call(sys::CHANGE_LOGIN, args) }.0)
 }
 
 /// Carry out a step of an update. Also returns how many bytes of `data` were

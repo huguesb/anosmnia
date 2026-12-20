@@ -9,6 +9,7 @@ use std::task::Poll;
 use ::layout::{BLOCKS, KIND, Layout};
 use ed25519_dalek::SigningKey;
 use image::{BootState, Check, Header, Loader, Slot, Start, Started, Trust, Version, verify};
+use storage::keyring::{Keyring, Kind};
 use storage::{
     ADDRESSES_SIZE, Area, CONFIG_SIZE, LEASES_SIZE, MEMORY, Refusal, SECRETS_SIZE, Secrets,
     Storage, Update,
@@ -254,7 +255,7 @@ pub fn run(data: &[u8]) {
     disk.clone().write(FIXED.layout.slot_a.first, &all).unwrap();
     disk.0.borrow_mut().flush();
 
-    let mut possible: Possible = (0..7).map(|n| (n, vec![None])).collect();
+    let mut possible: Possible = (0..8).map(|n| (n, vec![None])).collect();
     let mut now = 0;
     while !i.is_empty() {
         if disk.0.borrow().power.is_some() {
@@ -266,7 +267,13 @@ pub fn run(data: &[u8]) {
         let mut storage =
             Storage::open(disk.clone(), true, Some(started), &mut memory, || 0).unwrap();
         let areas = AREAS.map(|a| a.0);
-        for (n, area) in (0..).zip(areas.into_iter().chain([Area::Secrets, Area::Preshared])) {
+        for (n, area) in
+            (0..).zip(
+                areas
+                    .into_iter()
+                    .chain([Area::Secrets, Area::Preshared, Area::Logins]),
+            )
+        {
             let found = storage.read(area).map(<[u8]>::to_vec);
             let p = possible.get_mut(&n).unwrap();
             assert!(
@@ -344,21 +351,23 @@ fn use_it(
                 }
             }
             9 => {
-                let mut keys = storage.read(Area::Preshared);
-                let mut keys = keys
-                    .take()
-                    .map_or_else(storage::keyring::Keyring::default, |b| {
-                        storage::keyring::Keyring::parse(b).unwrap()
-                    });
+                let (n, area, kind) = i.pick(&[
+                    (6, Area::Preshared, Kind::Preshared),
+                    (7, Area::Logins, Kind::Login),
+                ]);
+                let mut keys = match storage.read(area) {
+                    Some(ring) => Keyring::parse(kind, ring).unwrap(),
+                    None => Keyring::new(kind),
+                };
                 let name = [b'a' + i.u8() % 6];
                 let _ = match i.u8() % 2 {
-                    0 => keys.add(&name, &[i.u8() | 1; 32]),
+                    0 => keys.add(&name, &vec![i.u8() | 1; kind.secret()]),
                     _ => keys.remove(&name),
                 };
-                match storage.change_preshared(keys.bytes(), false) {
+                match storage.change_ring(&keys, false) {
                     Ok(()) => {
                         let new = Some(keys.bytes().to_vec());
-                        possible.get_mut(&6).unwrap().push(new);
+                        possible.get_mut(&n).unwrap().push(new);
                     }
                     Err(e) => assert_eq!(e, Refusal::Busy),
                 }
@@ -443,7 +452,8 @@ fn keep(storage: &Storage<Disk>, disk: &Disk, possible: &mut Possible) {
     }
     for (n, area, state) in [
         (5, Area::Secrets, storage.secrets()),
-        (6, Area::Preshared, storage.preshared()),
+        (6, Area::Preshared, storage.ring(Kind::Preshared)),
+        (7, Area::Logins, storage.ring(Kind::Login)),
     ] {
         if state == Secrets::Stored {
             let p = possible.get_mut(&n).unwrap();

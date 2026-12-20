@@ -112,14 +112,26 @@ name = "nightly"
 ssh = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUF"
 role = "lists"
 
-# Sends numbers about the router to a VictoriaMetrics server, over plain HTTP. It must
-# be in the LAN or behind a tunnel.
+# Sends numbers about the router to a VictoriaMetrics or InfluxDB server. It must be in
+# the LAN or behind a tunnel.
 [telemetry]
 server = "10.1.0.10:8428"
 interval_secs = 15
 # Up to so many LAN hosts get numbers of their own, which shows who is at home.
 hosts = 0
 labels = [{ name = "site", value = "a" }]
+
+# Over HTTPS, with a check of the server's certificate. Without this section it is plain
+# HTTP. "trust" is one of
+#   { authority = "isrg" }    a public one, such as Let's Encrypt
+#   { ca = """...""" }        the certificate of your own one, in PEM
+#   { key = "sha256//..." }   no authority: only this public key, as curl --pinnedpubkey
+[telemetry_tls]
+name = "metrics.example.org"
+trust = { authority = "isrg" }
+# Stored before with "omniactl login add metrics-1 --user NAME FILE". Leave it out if the
+# server wants none.
+login = "metrics-1"
 
 # Who says what time it is: servers with NTS, each with the authority that signs its
 # certificate. More than half of them must agree. Without this section it is the list in

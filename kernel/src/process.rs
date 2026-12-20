@@ -21,6 +21,7 @@ use abi::{
 use arch_armv7::{cpu, mmu};
 use core::fmt::Write;
 use storage::Area;
+use storage::keyring::Kind;
 
 /// The most CPU time between two waits. The tests have services that hang, and
 /// use much less so that they can run often.
@@ -816,7 +817,8 @@ fn system_call(
         Ok(Outcome::Return(code))
     };
 
-    match p.frame.r[12] {
+    let number = p.frame.r[12];
+    match number {
         sys::LOG => {
             let len = a1.min(MAX_LOG as u32);
             let text = space.readable(a0, len).ok_or(BAD_POINTER)?;
@@ -1033,22 +1035,44 @@ fn system_call(
         }
         sys::PRESHARED_KEY if p.service.tunnel => {
             let name = space.readable(a0, a1).ok_or(BAD_POINTER)?;
-            let key = keeper.preshared_key(name);
+            let key = keeper.secret(Kind::Preshared, name);
             let out = space.writable(a2, a3).ok_or(BAD_POINTER)?;
-            let out: &mut [u8; 32] = out.try_into().map_err(|_| "length")?;
-            done(key.map(|key| *out = *key))
+            (out.len() == Kind::Preshared.secret())
+                .then_some(())
+                .ok_or("length")?;
+            done(key.map(|key| out.copy_from_slice(key)))
         }
-        sys::PRESHARED_NAMES if p.service.admin => {
+        // The service has no say in which one it gets.
+        sys::LOGIN if p.service.login => {
+            let name = store.login().ok_or(Error::Empty);
+            let login = name.and_then(|name| keeper.secret(Kind::Login, name.as_bytes()));
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
-            let out: &mut [u8; abi::PRESHARED_LEN] = out.try_into().map_err(|_| "length")?;
-            *out = keeper.preshared().encode();
+            (out.len() == Kind::Login.secret())
+                .then_some(())
+                .ok_or("length")?;
+            done(login.map(|login| out.copy_from_slice(login)))
+        }
+        sys::PRESHARED_NAMES | sys::LOGIN_NAMES if p.service.admin => {
+            let kind = if number == sys::LOGIN_NAMES {
+                Kind::Login
+            } else {
+                Kind::Preshared
+            };
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; abi::SECRET_NAMES_LEN] = out.try_into().map_err(|_| "length")?;
+            *out = keeper.secret_names(kind).encode();
             Ok(Outcome::Return(0))
         }
-        sys::CHANGE_PRESHARED if p.service.admin => {
+        sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN if p.service.admin => {
+            let kind = if number == sys::CHANGE_LOGIN {
+                Kind::Login
+            } else {
+                Kind::Preshared
+            };
             let name = space.readable(a1, a2).ok_or(BAD_POINTER)?;
-            let key = space.readable(a3, 32).ok_or(BAD_POINTER)?;
-            let key = key.try_into().map_err(|_| "length")?;
-            let answer = keeper.change_preshared(a0, name, key, store.uses(name));
+            let secret = space.readable(a3, kind.secret() as u32);
+            let secret = secret.ok_or(BAD_POINTER)?;
+            let answer = keeper.change_secret(kind, a0, name, secret, store.uses(kind, name));
             Ok(Outcome::Return(answer as u32))
         }
         sys::COUNTERS if p.service.admin || p.service.watch => {

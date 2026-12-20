@@ -1008,54 +1008,69 @@ fn secrets_that_exist_are_never_replaced() {
     assert_eq!(open(&disk, Some(A)).secrets(), Secrets::Damaged);
 }
 
-fn ring(keys: &[(&str, u8)]) -> [u8; keyring::SIZE] {
-    let mut ring = keyring::Keyring::default();
-    for (name, key) in keys {
-        ring.add(name.as_bytes(), &[*key; 32]).unwrap();
+fn ring(kind: Kind, secrets: &[(&str, u8)]) -> Keyring {
+    let mut ring = Keyring::new(kind);
+    for (name, byte) in secrets {
+        let secret = vec![*byte; kind.secret()];
+        ring.add(name.as_bytes(), &secret).unwrap();
     }
-    *ring.bytes()
+    ring
 }
 
-/// The power fails after any request while a preshared key is added. The one in use is
+fn place(kind: Kind, disk: &Disk) -> (Area, store::Region) {
+    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+    match kind {
+        Kind::Preshared => (Area::Preshared, layout.preshared),
+        Kind::Login => (Area::Logins, layout.logins),
+    }
+}
+
+/// The power fails after any request while a secret is added. The one in use is
 /// always there, and one that was reported as stored too, even if a copy is lost later.
 #[test]
-fn preshared_keys_survive_a_change() {
-    let (old, new) = (ring(&[("hub-1", 1)]), ring(&[("hub-1", 1), ("hub-2", 2)]));
+fn stored_secrets_survive_a_change() {
     let (mut kept, mut lost) = (0, 0);
-    for cut in Cut::all() {
+    let cuts = Cut::all;
+    for (kind, cut) in Kind::ALL.iter().flat_map(|k| cuts().map(|c| (*k, c))) {
+        let old = ring(kind, &[("hub-1", 1)]);
+        let new = ring(kind, &[("hub-1", 1), ("hub-2", 2)]);
         for requests in 0.. {
             let disk = installed();
-            let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().preshared;
+            let (area, region) = place(kind, &disk);
             for i in region.first..region.first + region.blocks {
                 disk.0.borrow_mut().blocks[i as usize] = [0; BLOCK];
             }
             let mut storage = open(&disk, Some(A));
-            assert_eq!(storage.preshared(), Secrets::Blank);
-            storage.change_preshared(&old, false).unwrap();
+            assert_eq!(storage.ring(kind), Secrets::Blank);
+            storage.change_ring(&old, false).unwrap();
             run(&mut storage, &disk, &mut 0);
-            assert_eq!(storage.preshared(), Secrets::Stored);
+            assert_eq!(storage.ring(kind), Secrets::Stored);
 
             disk.set_power(requests);
-            storage.change_preshared(&new, false).unwrap();
-            assert_eq!(storage.preshared(), Secrets::Pending);
+            storage.change_ring(&new, false).unwrap();
+            assert_eq!(storage.ring(kind), Secrets::Pending);
             run(&mut storage, &disk, &mut 0);
-            let told = storage.preshared() == Secrets::Stored;
+            let told = storage.ring(kind) == Secrets::Stored;
             let complete = !disk.is_off();
             disk.restart(cut);
 
             let mut storage = open(&disk, Some(A));
-            let found = *storage.read(Area::Preshared).unwrap().as_array().unwrap();
-            assert!(found == new || !told && found == old);
-            *(if found == new { &mut kept } else { &mut lost }) += 1;
+            let found = storage.read(area).unwrap().to_vec();
+            assert!(found == new.bytes() || !told && found == old.bytes());
+            *(if found == new.bytes() {
+                &mut kept
+            } else {
+                &mut lost
+            }) += 1;
             // Afterwards both copies are the same again, so either may be damaged.
             run(&mut storage, &disk, &mut 0);
             assert_eq!(
-                Record::copies(&mut disk.clone(), region, keyring::SIZE),
+                Record::copies(&mut disk.clone(), region, kind.size()),
                 Some(2)
             );
             for copy in [region.first, region.first + region.blocks / 2] {
                 disk.0.borrow_mut().bad = vec![copy];
-                assert_eq!(open(&disk, Some(A)).read(Area::Preshared), Some(&found[..]));
+                assert_eq!(open(&disk, Some(A)).read(area), Some(&found[..]));
             }
             if complete {
                 assert!(told);
@@ -1067,31 +1082,33 @@ fn preshared_keys_survive_a_change() {
 }
 
 #[test]
-fn damaged_preshared_keys_are_only_given_up_on_request() {
-    let disk = installed();
-    let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().preshared;
-    let mut storage = open(&disk, Some(A));
-    storage.change_preshared(&ring(&[("a", 1)]), true).unwrap();
-    run(&mut storage, &disk, &mut 0);
-    let copies = [region.first, region.first + region.blocks / 2];
-    disk.0.borrow_mut().bad = copies.to_vec();
+fn damaged_secrets_are_only_given_up_on_request() {
+    for kind in Kind::ALL {
+        let disk = installed();
+        let (area, region) = place(kind, &disk);
+        let mut storage = open(&disk, Some(A));
+        storage.change_ring(&ring(kind, &[("a", 1)]), true).unwrap();
+        run(&mut storage, &disk, &mut 0);
+        let copies = [region.first, region.first + region.blocks / 2];
+        disk.0.borrow_mut().bad = copies.to_vec();
 
-    let mut storage = open(&disk, Some(A));
-    let writes = disk.0.borrow().writes;
-    assert_eq!(storage.preshared(), Secrets::Damaged);
-    assert_eq!(storage.read(Area::Preshared), None);
-    let new = ring(&[("b", 2)]);
-    assert!(storage.change_preshared(&new, false).is_err());
-    assert!(storage.write(Area::Preshared, &new).is_err());
-    run(&mut storage, &disk, &mut 0);
-    assert_eq!(disk.0.borrow().writes, writes);
+        let mut storage = open(&disk, Some(A));
+        let writes = disk.0.borrow().writes;
+        assert_eq!(storage.ring(kind), Secrets::Damaged);
+        assert_eq!(storage.read(area), None);
+        let new = ring(kind, &[("b", 2)]);
+        assert!(storage.change_ring(&new, false).is_err());
+        assert!(storage.write(area, new.bytes()).is_err());
+        run(&mut storage, &disk, &mut 0);
+        assert_eq!(disk.0.borrow().writes, writes);
 
-    disk.0.borrow_mut().bad.clear();
-    storage.change_preshared(&new, true).unwrap();
-    run(&mut storage, &disk, &mut 0);
-    assert_eq!(storage.preshared(), Secrets::Stored);
-    let storage = open(&disk, Some(A));
-    assert_eq!(storage.read(Area::Preshared), Some(&new[..]));
+        disk.0.borrow_mut().bad.clear();
+        storage.change_ring(&new, true).unwrap();
+        run(&mut storage, &disk, &mut 0);
+        assert_eq!(storage.ring(kind), Secrets::Stored);
+        let storage = open(&disk, Some(A));
+        assert_eq!(storage.read(area), Some(new.bytes()));
+    }
 }
 
 /// A copy that can be read at the second attempt is not given up for an older one,
@@ -1179,51 +1196,52 @@ fn no_key_stays_in_the_buffers() {
 /// one that was reported as gone never returns.
 #[test]
 fn many_changes_and_losses_of_power_keep_what_was_reported() {
-    let mut state = 7u32;
-    let mut random = |below: u32| {
-        state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        (state >> 8) % below
-    };
-    let disk = installed();
-    let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().preshared;
-    for i in region.first..region.first + region.blocks {
-        disk.0.borrow_mut().blocks[i as usize] = [0; BLOCK];
-    }
-    // What may be found: the last one that was reported, and all since then.
-    let mut possible: Vec<Option<[u8; keyring::SIZE]>> = vec![None];
-    let (mut cuts, mut reports) = (0, 0);
-    for _ in 0..3000 {
-        let mut storage = open(&disk, Some(A));
-        let found = storage
-            .read(Area::Preshared)
-            .map(|r| *r.as_array().unwrap());
-        assert!(possible.contains(&found));
-        assert_ne!(storage.preshared(), Secrets::Damaged);
-        possible = vec![found];
-        disk.set_power(random(40));
-        for _ in 0..random(4) {
-            let new = ring(&[("a", 1 + random(200) as u8), ("b", 1 + random(200) as u8)]);
-            if storage.change_preshared(&new, false).is_ok() {
-                possible.push(Some(new));
-            }
-            let mut now = 0;
-            if random(3) > 0 {
-                run(&mut storage, &disk, &mut now);
-            } else {
-                for _ in 0..random(30) {
-                    storage.poll(now);
-                    now += 50;
+    for kind in Kind::ALL {
+        let mut state = 7u32;
+        let mut random = |below: u32| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 8) % below
+        };
+        let disk = installed();
+        let (area, region) = place(kind, &disk);
+        for i in region.first..region.first + region.blocks {
+            disk.0.borrow_mut().blocks[i as usize] = [0; BLOCK];
+        }
+        // What may be found: the last one that was reported, and all since then.
+        let mut possible: Vec<Option<Vec<u8>>> = vec![None];
+        let (mut cuts, mut reports) = (0, 0);
+        for _ in 0..3000 {
+            let mut storage = open(&disk, Some(A));
+            let found = storage.read(area).map(<[u8]>::to_vec);
+            assert!(possible.contains(&found));
+            assert_ne!(storage.ring(kind), Secrets::Damaged);
+            possible = vec![found];
+            disk.set_power(random(40));
+            for _ in 0..random(4) {
+                let new = ring(
+                    kind,
+                    &[("a", 1 + random(200) as u8), ("b", 1 + random(200) as u8)],
+                );
+                if storage.change_ring(&new, false).is_ok() {
+                    possible.push(Some(new.bytes().to_vec()));
+                }
+                let mut now = 0;
+                if random(3) > 0 {
+                    run(&mut storage, &disk, &mut now);
+                } else {
+                    for _ in 0..random(30) {
+                        storage.poll(now);
+                        now += 50;
+                    }
+                }
+                if storage.ring(kind) == Secrets::Stored && possible.len() > 1 {
+                    possible = vec![Some(storage.read(area).unwrap().to_vec())];
+                    reports += 1;
                 }
             }
-            if storage.preshared() == Secrets::Stored && possible.len() > 1 {
-                possible = vec![Some(
-                    *storage.read(Area::Preshared).unwrap().as_array().unwrap(),
-                )];
-                reports += 1;
-            }
+            cuts += u32::from(disk.is_off());
+            disk.restart(if random(2) == 0 { Cut::Kept } else { Cut::Lost });
         }
-        cuts += u32::from(disk.is_off());
-        disk.restart(if random(2) == 0 { Cut::Kept } else { Cut::Lost });
+        assert!(cuts > 100 && reports > 100, "{cuts} {reports}");
     }
-    assert!(cuts > 100 && reports > 100, "{cuts} {reports}");
 }

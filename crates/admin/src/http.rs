@@ -8,7 +8,7 @@ use config::{Hash, Mac, Name, Role};
 
 use crate::lan::BlockRefusal;
 use crate::lists::{CategoryName, LONGEST_OFF, ListsRefusal, Subject};
-use crate::message::{HashText, PresharedRefusal, Refusal};
+use crate::message::{HashText, Refusal, SecretKind, SecretRefusal};
 
 /// Longest head: the first line and the headers, with the empty line at the end.
 pub const MAX_HEAD: usize = 4096;
@@ -167,10 +167,11 @@ pub enum Request {
     },
     ConfirmSystem,
     Reboot,
-    /// Stores the preshared key in the body, as `wg genpsk` prints it.
-    AddPreshared(Name),
-    RemovePreshared(Name),
-    DiscardPreshared,
+    /// Stores the secret in the body: a preshared key as `wg genpsk` prints it, or the
+    /// value of the header `Authorization`.
+    AddSecret(SecretKind, Name),
+    RemoveSecret(SecretKind, Name),
+    DiscardSecrets(SecretKind),
     Lists,
     /// Whether a name or an address is on them.
     WhyListed(Subject),
@@ -226,9 +227,12 @@ impl Request {
             Self::Install { .. } => "install an image",
             Self::ConfirmSystem => "keep this system",
             Self::Reboot => "restart",
-            Self::AddPreshared(_) => "store a preshared key",
-            Self::RemovePreshared(_) => "remove a preshared key",
-            Self::DiscardPreshared => "discard the damaged preshared keys",
+            Self::AddSecret(SecretKind::Preshared, _) => "store a preshared key",
+            Self::RemoveSecret(SecretKind::Preshared, _) => "remove a preshared key",
+            Self::DiscardSecrets(SecretKind::Preshared) => "discard the damaged preshared keys",
+            Self::AddSecret(SecretKind::Login, _) => "store a login",
+            Self::RemoveSecret(SecretKind::Login, _) => "remove a login",
+            Self::DiscardSecrets(SecretKind::Login) => "discard the damaged logins",
             Self::PushLists { force: false } => "use new blocklists",
             Self::PushLists { force: true } => "use new blocklists, however unusual",
             Self::SwitchLists { seconds: 0, .. } => "block again what is on the blocklists",
@@ -241,7 +245,7 @@ impl Request {
             self,
             Self::Apply { .. }
                 | Self::Install { .. }
-                | Self::AddPreshared(_)
+                | Self::AddSecret(..)
                 | Self::PushLists { .. }
         )
     }
@@ -278,9 +282,6 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
         },
         (Post, "/image/confirm") => Request::ConfirmSystem,
         (Post, "/reboot") => Request::Reboot,
-        (Post, "/psk/discard-damaged") => Request::DiscardPreshared,
-        (Put, path) if path.starts_with(PRESHARED) => Request::AddPreshared(name(path)?),
-        (Delete, path) if path.starts_with(PRESHARED) => Request::RemovePreshared(name(path)?),
         (Put, path) if path.starts_with(HOSTS) => Request::Block {
             mac: host(path)?,
             seconds: fields.number("seconds")?,
@@ -314,9 +315,13 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
             | "/config/confirm" | "/config/revert" | "/image" | "/image/confirm" | "/reboot"
             | "/lists" | "/lists/why" | "/lists/off" | "/lists/on",
         ) => return Err(Refusal::WrongMethod),
-        (_, path) if path.starts_with(PRESHARED) || path.starts_with(HOSTS) => {
-            return Err(Refusal::WrongMethod);
-        }
+        (method, path) if let Some((kind, name)) = secret(path) => match (method, name) {
+            (Post, "discard-damaged") => Request::DiscardSecrets(kind),
+            (Put, name) => Request::AddSecret(kind, label(kind, name)?),
+            (Delete, name) => Request::RemoveSecret(kind, label(kind, name)?),
+            _ => return Err(Refusal::WrongMethod),
+        },
+        (_, path) if path.starts_with(HOSTS) => return Err(Refusal::WrongMethod),
         _ => return Err(Refusal::NotFound),
     };
     if fields.0.iter().any(Option::is_some) {
@@ -325,7 +330,6 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
     Ok(request)
 }
 
-const PRESHARED: &str = "/psk/";
 const HOSTS: &str = "/hosts/";
 
 /// The host in "/hosts/MAC/block".
@@ -337,11 +341,20 @@ fn host(path: &str) -> Result<Mac, Refusal> {
     mac.map_err(|_| Refusal::Block(BlockRefusal::BadAddress))
 }
 
-/// The name of a preshared key.
-fn name(path: &str) -> Result<Name, Refusal> {
-    let name = path.strip_prefix(PRESHARED).filter(|n| config::is_label(n));
+/// The secret in "/psk/NAME" or "/login/NAME".
+fn secret(path: &str) -> Option<(SecretKind, &str)> {
+    let kinds = [
+        ("/psk/", SecretKind::Preshared),
+        ("/login/", SecretKind::Login),
+    ];
+    let mut found = kinds.into_iter();
+    found.find_map(|(start, kind)| Some((kind, path.strip_prefix(start)?)))
+}
+
+fn label(kind: SecretKind, name: &str) -> Result<Name, Refusal> {
+    let name = Some(name).filter(|n| config::is_label(n));
     let name = name.and_then(|n| n.try_into().ok());
-    name.ok_or(Refusal::Preshared(PresharedRefusal::BadName))
+    name.ok_or(Refusal::Secret(kind, SecretRefusal::BadName))
 }
 
 /// The category in the query, if there is one.

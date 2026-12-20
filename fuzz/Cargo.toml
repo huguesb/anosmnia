@@ -39,13 +39,15 @@ plat-omnia = { path = "../crates/plat-omnia", features = ["emmc-write"] }
 peerlookup = { path = "../crates/peerlookup" }
 route = { path = "../crates/route" }
 router = { path = "../crates/router" }
+rustls = { version = "0.23.49", default-features = false, features = ["std"] }
 sha2 = { version = "0.11", default-features = false }
 storage = { path = "../crates/storage" }
 store = { path = "../crates/store" }
 tcp = { path = "../crates/tcp" }
-telemetry = { path = "../crates/telemetry" }
+telemetry = { path = "../crates/telemetry", features = ["push"] }
 tls = { path = "../crates/tls", features = ["client"] }
 toml = "0.9"
+webtls = { path = "../crates/webtls", features = ["server"] }
 wg = { path = "../crates/wg" }
 wire = { path = "../crates/wire" }
 

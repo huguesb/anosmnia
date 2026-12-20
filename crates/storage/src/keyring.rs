@@ -1,49 +1,86 @@
-//! The preshared keys of the tunnels, by name. The config says which one a peer needs.
+//! The secrets that an administrator brings, by name: the preshared keys of the tunnels,
+//! and logins for servers. The config says which one is needed where.
 //!
-//! A new key gets a new name and never takes the place of another, so the config that
+//! A new one gets a new name and never takes the place of another, so the config that
 //! runs and the one to go back to both find theirs.
 
 use zeroize::Zeroizing;
 
-/// One for each peer, and one more to change to.
-pub const KEYS: usize = 4;
+/// Places of each kind. That is one key for each peer, and one more to change to.
+pub const PLACES: usize = 4;
 /// Longest name, in bytes.
 pub const NAME: usize = 32;
-pub const SIZE: usize = 1 + KEYS * ENTRY;
+/// Bytes that a ring of any kind needs at most.
+pub const MOST: usize = Kind::Login.size();
 
-const KEY: usize = 32;
-const ENTRY: usize = NAME + KEY;
 const VERSION: u8 = 1;
 
-/// Why a key could not be added or removed.
+/// Each has a ring of its own.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// A key of 32 bytes.
+    Preshared,
+    /// A line of text, which is filled up with zeros.
+    Login,
+}
+
+impl Kind {
+    pub const ALL: [Self; 2] = [Self::Preshared, Self::Login];
+
+    /// Bytes of one secret.
+    pub const fn secret(self) -> usize {
+        match self {
+            Self::Preshared => 32,
+            Self::Login => 192,
+        }
+    }
+
+    /// Bytes of a whole ring.
+    pub const fn size(self) -> usize {
+        let place = NAME.saturating_add(self.secret());
+        PLACES.saturating_mul(place).saturating_add(1)
+    }
+}
+
+/// Why a secret could not be added or removed.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Refused {
     /// The name is empty, too long, or contains a zero.
     BadName,
-    /// It is all zeros, which WireGuard takes for having no preshared key.
-    NoKey,
-    /// Another key has this name.
+    /// It is all zeros, which WireGuard takes for having no preshared key, or does not
+    /// have the right length.
+    NoSecret,
+    /// Another one has this name.
     Exists,
     Full,
     Unknown,
 }
 
-/// A copy that can be changed. As bytes, it is a version, then for each key its name,
-/// filled up with zeros, and the key itself. A place whose key is all zeros is free,
+/// A copy that can be changed. As bytes, it is a version, then for each secret its name,
+/// filled up with zeros, and the secret itself. A place whose secret is all zeros is free,
 /// whatever its name.
-pub struct Keyring(Zeroizing<[u8; SIZE]>);
-
-type Entry = [u8; ENTRY];
-
-fn entries(bytes: &[u8]) -> Option<&[Entry]> {
-    let [VERSION, entries @ ..] = bytes else {
-        return None;
-    };
-    (bytes.len() == SIZE).then_some(entries.as_chunks().0)
+pub struct Keyring {
+    kind: Kind,
+    /// The first ones of them.
+    bytes: Zeroizing<[u8; MOST]>,
 }
 
-fn is_free(entry: &Entry) -> bool {
-    entry.ends_with(&[0; KEY])
+/// The places as pairs of a name and a secret.
+fn places(kind: Kind, bytes: &[u8]) -> Option<impl Iterator<Item = (&[u8; NAME], &[u8])>> {
+    let [VERSION, places @ ..] = bytes else {
+        return None;
+    };
+    let size = NAME.saturating_add(kind.secret());
+    let places = (bytes.len() == kind.size()).then_some(places)?;
+    Some(
+        places
+            .chunks_exact(size)
+            .filter_map(|p| p.split_first_chunk()),
+    )
+}
+
+fn is_free(secret: &[u8]) -> bool {
+    secret.iter().all(|b| *b == 0)
 }
 
 fn padded(name: &[u8]) -> Option<[u8; NAME]> {
@@ -54,65 +91,72 @@ fn padded(name: &[u8]) -> Option<[u8; NAME]> {
     Some(out)
 }
 
-/// The names in use, or `None` if this is not a keyring that we can read.
-pub fn names(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8; NAME]>> {
-    let used = entries(bytes)?.iter().filter(|e| !is_free(e));
-    Some(used.filter_map(|e| e.first_chunk()))
+/// The names in use, or `None` if this is not a ring that we can read.
+pub fn names(kind: Kind, bytes: &[u8]) -> Option<impl Iterator<Item = &[u8; NAME]>> {
+    let used = places(kind, bytes)?.filter(|(_, secret)| !is_free(secret));
+    Some(used.map(|(name, _)| name))
 }
 
-/// The key with this name.
-pub fn find<'a>(bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8; KEY]> {
+/// The secret with this name.
+pub fn find<'a>(kind: Kind, bytes: &'a [u8], name: &[u8]) -> Option<&'a [u8]> {
     let name = padded(name)?;
-    let mut used = entries(bytes)?.iter().filter(|e| !is_free(e));
-    used.find(|e| e.starts_with(&name))?.last_chunk()
-}
-
-impl Default for Keyring {
-    fn default() -> Self {
-        let mut bytes = Zeroizing::new([0; SIZE]);
-        let [version, ..] = &mut *bytes;
-        *version = VERSION;
-        Self(bytes)
-    }
+    let mut used = places(kind, bytes)?.filter(|(_, secret)| !is_free(secret));
+    used.find(|(n, _)| **n == name).map(|(_, secret)| secret)
 }
 
 impl Keyring {
-    pub fn parse(bytes: &[u8]) -> Option<Self> {
-        entries(bytes)?;
-        let mut copy = Zeroizing::new([0; SIZE]);
-        copy.copy_from_slice(bytes);
-        Some(Self(copy))
+    pub fn new(kind: Kind) -> Self {
+        let mut bytes = Zeroizing::new([0; MOST]);
+        let [version, ..] = &mut *bytes;
+        *version = VERSION;
+        Self { kind, bytes }
     }
 
-    pub fn bytes(&self) -> &[u8; SIZE] {
-        &self.0
+    pub fn parse(kind: Kind, bytes: &[u8]) -> Option<Self> {
+        let _ = places(kind, bytes)?;
+        let mut ring = Self::new(kind);
+        ring.bytes.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        Some(ring)
     }
 
-    fn places(&mut self) -> impl Iterator<Item = &mut Entry> {
-        let [_, entries @ ..] = &mut *self.0;
-        entries.as_chunks_mut().0.iter_mut()
+    pub fn kind(&self) -> Kind {
+        self.kind
     }
 
-    /// Adds a key. The same one again changes nothing.
-    pub fn add(&mut self, name: &[u8], key: &[u8; KEY]) -> Result<(), Refused> {
+    pub fn bytes(&self) -> &[u8] {
+        self.bytes.get(..self.kind.size()).unwrap_or_default()
+    }
+
+    /// The first place in use or not, and with this name if one is given.
+    fn place(&mut self, used: bool, name: Option<&[u8; NAME]>) -> Option<&mut [u8]> {
+        let size = NAME.saturating_add(self.kind.secret());
+        let [_, places @ ..] = &mut *self.bytes;
+        let mut places = places.chunks_exact_mut(size).take(PLACES);
+        places.find(|p| {
+            let secret = p.get(NAME..).unwrap_or_default();
+            is_free(secret) != used && name.is_none_or(|name| p.starts_with(name))
+        })
+    }
+
+    /// Adds a secret. The same one again changes nothing.
+    pub fn add(&mut self, name: &[u8], secret: &[u8]) -> Result<(), Refused> {
         let padded = padded(name).ok_or(Refused::BadName)?;
-        if *key == [0; KEY] {
-            return Err(Refused::NoKey);
+        if secret.len() != self.kind.secret() || is_free(secret) {
+            return Err(Refused::NoSecret);
         }
-        if let Some(old) = find(&*self.0, name) {
-            return (old == key).then_some(()).ok_or(Refused::Exists);
+        if let Some(old) = find(self.kind, self.bytes(), name) {
+            return (old == secret).then_some(()).ok_or(Refused::Exists);
         }
-        let place = self.places().find(|e| is_free(e)).ok_or(Refused::Full)?;
-        let bytes = padded.iter().chain(key);
+        let place = self.place(false, None).ok_or(Refused::Full)?;
+        let bytes = padded.iter().chain(secret);
         place.iter_mut().zip(bytes).for_each(|(o, b)| *o = *b);
         Ok(())
     }
 
     pub fn remove(&mut self, name: &[u8]) -> Result<(), Refused> {
         let padded = padded(name).ok_or(Refused::BadName)?;
-        let mut used = self.places().filter(|e| !is_free(e));
-        let place = used.find(|e| e.starts_with(&padded));
-        *place.ok_or(Refused::Unknown)? = [0; ENTRY];
+        let place = self.place(true, Some(&padded));
+        place.ok_or(Refused::Unknown)?.fill(0);
         Ok(())
     }
 }
@@ -121,70 +165,99 @@ impl Keyring {
 mod tests {
     use super::*;
 
-    #[test]
-    fn a_key_is_never_replaced() {
-        let mut ring = Keyring::default();
-        ring.add(b"hub-1", &[1; 32]).unwrap();
-        ring.add(b"hub-1", &[1; 32]).unwrap();
-        assert_eq!(ring.add(b"hub-1", &[2; 32]), Err(Refused::Exists));
-        // One name may be the start of another.
-        ring.add(b"hub-10", &[3; 32]).unwrap();
-        assert_eq!(find(ring.bytes(), b"hub-1"), Some(&[1; 32]));
-        assert_eq!(find(ring.bytes(), b"hub-10"), Some(&[3; 32]));
-        assert_eq!(find(ring.bytes(), b"hub"), None);
-        assert_eq!(names(ring.bytes()).unwrap().count(), 2);
-
-        assert_eq!(ring.remove(b"hub"), Err(Refused::Unknown));
-        ring.remove(b"hub-1").unwrap();
-        assert_eq!(find(ring.bytes(), b"hub-1"), None);
-        assert!(!ring.bytes().contains(&1) || ring.bytes()[1..].iter().all(|b| *b != 1));
-        assert_eq!(find(ring.bytes(), b"hub-10"), Some(&[3; 32]));
+    /// Runs a test with a secret made of one byte, for each kind.
+    fn each(test: impl Fn(Kind, &dyn Fn(u8) -> Vec<u8>)) {
+        for kind in Kind::ALL {
+            test(kind, &|b| vec![b; kind.secret()]);
+        }
     }
 
     #[test]
-    fn a_key_of_zeros_is_none() {
-        let mut ring = Keyring::default();
-        assert_eq!(ring.add(b"hub", &[0; 32]), Err(Refused::NoKey));
-        // Four that got onto the disk all the same.
-        let mut bytes = *ring.bytes();
-        for entry in bytes[1..].as_chunks_mut::<ENTRY>().0 {
-            entry[..3].copy_from_slice(b"hub");
-        }
-        assert_eq!(find(&bytes, b"hub"), None);
-        assert_eq!(names(&bytes).unwrap().count(), 0);
-        let mut ring = Keyring::parse(&bytes).unwrap();
-        assert_eq!(ring.remove(b"hub"), Err(Refused::Unknown));
-        ring.add(b"hub", &[1; 32]).unwrap();
-        assert_eq!(find(ring.bytes(), b"hub"), Some(&[1; 32]));
-        assert_eq!(names(ring.bytes()).unwrap().count(), 1);
+    fn a_secret_is_never_replaced() {
+        each(|kind, secret| {
+            let mut ring = Keyring::new(kind);
+            let [one, two, three] = [1, 2, 3].map(secret);
+            ring.add(b"hub-1", &one).unwrap();
+            ring.add(b"hub-1", &one).unwrap();
+            assert_eq!(ring.add(b"hub-1", &two), Err(Refused::Exists));
+            // One name may be the start of another.
+            ring.add(b"hub-10", &three).unwrap();
+            let look = |ring: &Keyring, name| find(kind, ring.bytes(), name).map(<[u8]>::to_vec);
+            assert_eq!(look(&ring, b"hub-1").as_ref(), Some(&one));
+            assert_eq!(look(&ring, b"hub-10").as_ref(), Some(&three));
+            assert_eq!(look(&ring, b"hub"), None);
+            assert_eq!(names(kind, ring.bytes()).unwrap().count(), 2);
+
+            assert_eq!(ring.remove(b"hub"), Err(Refused::Unknown));
+            ring.remove(b"hub-1").unwrap();
+            assert_eq!(look(&ring, b"hub-1"), None);
+            assert!(ring.bytes()[1..].iter().all(|b| *b != 1));
+            assert_eq!(look(&ring, b"hub-10").as_ref(), Some(&three));
+        });
+    }
+
+    #[test]
+    fn a_secret_of_zeros_is_none() {
+        each(|kind, secret| {
+            let mut ring = Keyring::new(kind);
+            for bad in [
+                secret(0),
+                secret(1)[1..].to_vec(),
+                vec![1; kind.secret() + 1],
+            ] {
+                assert_eq!(ring.add(b"hub", &bad), Err(Refused::NoSecret));
+            }
+            // Four that got onto the disk all the same.
+            let mut bytes = ring.bytes().to_vec();
+            for place in bytes[1..].chunks_exact_mut(NAME + kind.secret()) {
+                place[..3].copy_from_slice(b"hub");
+            }
+            assert_eq!(find(kind, &bytes, b"hub"), None);
+            assert_eq!(names(kind, &bytes).unwrap().count(), 0);
+            let mut ring = Keyring::parse(kind, &bytes).unwrap();
+            assert_eq!(ring.remove(b"hub"), Err(Refused::Unknown));
+            ring.add(b"hub", &secret(1)).unwrap();
+            assert_eq!(find(kind, ring.bytes(), b"hub"), Some(&*secret(1)));
+            assert_eq!(names(kind, ring.bytes()).unwrap().count(), 1);
+        });
     }
 
     #[test]
     fn there_is_room_for_four_with_good_names() {
-        let mut ring = Keyring::default();
-        for name in [&b""[..], &[b'x'; NAME + 1], b"a\0b"] {
-            assert_eq!(ring.add(name, &[1; 32]), Err(Refused::BadName));
-            assert_eq!(ring.remove(name), Err(Refused::BadName));
-            assert_eq!(find(ring.bytes(), name), None);
-        }
-        for name in [&[b'x'; NAME][..], b"a", b"b", b"c"] {
-            ring.add(name, &[1; 32]).unwrap();
-        }
-        assert_eq!(ring.add(b"d", &[1; 32]), Err(Refused::Full));
-        assert_eq!(find(ring.bytes(), &[b'x'; NAME]), Some(&[1; 32]));
+        each(|kind, secret| {
+            let mut ring = Keyring::new(kind);
+            for name in [&b""[..], &[b'x'; NAME + 1], b"a\0b"] {
+                assert_eq!(ring.add(name, &secret(1)), Err(Refused::BadName));
+                assert_eq!(ring.remove(name), Err(Refused::BadName));
+                assert_eq!(find(kind, ring.bytes(), name), None);
+            }
+            for name in [&[b'x'; NAME][..], b"a", b"b", b"c"] {
+                ring.add(name, &secret(1)).unwrap();
+            }
+            assert_eq!(ring.add(b"d", &secret(1)), Err(Refused::Full));
+            assert_eq!(find(kind, ring.bytes(), &[b'x'; NAME]), Some(&*secret(1)));
+        });
     }
 
     #[test]
     fn only_what_we_wrote_is_read() {
-        let mut ring = Keyring::default();
-        ring.add(b"hub", &[1; 32]).unwrap();
-        let bytes = ring.bytes();
-        assert_eq!(Keyring::parse(bytes).unwrap().bytes(), bytes);
-        let mut other = *bytes;
-        other[0] = 2;
-        for bad in [&other[..], &bytes[..SIZE - 1], &[]] {
-            assert!(Keyring::parse(bad).is_none() && names(bad).is_none());
-            assert_eq!(find(bad, b"hub"), None);
-        }
+        each(|kind, secret| {
+            let mut ring = Keyring::new(kind);
+            ring.add(b"hub", &secret(1)).unwrap();
+            let bytes = ring.bytes();
+            assert_eq!(Keyring::parse(kind, bytes).unwrap().bytes(), bytes);
+            let mut other = bytes.to_vec();
+            other[0] = 2;
+            for bad in [&other[..], &bytes[..bytes.len() - 1], &[]] {
+                assert!(Keyring::parse(kind, bad).is_none() && names(kind, bad).is_none());
+                assert_eq!(find(kind, bad, b"hub"), None);
+            }
+        });
+    }
+
+    /// Routers have rings from before there were kinds.
+    #[test]
+    fn a_ring_of_preshared_keys_has_257_bytes() {
+        assert_eq!(Kind::Preshared.size(), 257);
     }
 }

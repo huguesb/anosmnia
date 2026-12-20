@@ -11,12 +11,21 @@ use config::{Hash, Key, Label, Mac, Name, Net, Role};
 use crate::lan::BlockRefusal;
 use crate::lists::{Lists, ListsRefusal};
 
-/// A change of the preshared keys. It takes effect when a config names the key, or at
-/// once if the running one already does and the key was missing.
-pub enum PresharedChange<'a> {
-    /// Stores a key. It never replaces another one.
-    Add { name: &'a str, key: &'a [u8; 32] },
-    /// Removes a key that neither the running nor the stored config names.
+/// The kinds of secrets that an administrator brings.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SecretKind {
+    /// For a tunnel: 32 bytes.
+    Preshared,
+    /// For the server that gets the numbers: what the header `Authorization` says.
+    Login,
+}
+
+/// A change of the secrets of one kind. It takes effect when a config names the secret, or
+/// at once if the running one already does and it was missing.
+pub enum SecretChange<'a> {
+    /// Stores one. It never replaces another one.
+    Add { name: &'a str, secret: &'a [u8] },
+    /// Removes one that neither the running nor the stored config names.
     Remove { name: &'a str },
     /// Gives up all of them. Only possible if they cannot be read.
     DiscardDamaged,
@@ -142,10 +151,10 @@ pub enum Refusal {
     CannotStore,
     /// This system cannot be updated.
     Unsupported,
-    /// The config names a preshared key that is not stored.
-    MissingKey(Name),
-    /// About a change of the preshared keys.
-    Preshared(PresharedRefusal),
+    /// The config names a secret that is not stored.
+    MissingSecret(SecretKind, Name),
+    /// About a change of the secrets.
+    Secret(SecretKind, SecretRefusal),
     /// About a host on the LAN.
     Block(BlockRefusal),
     /// About the blocklists.
@@ -153,38 +162,59 @@ pub enum Refusal {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum PresharedRefusal {
-    /// There is another key with this name.
+pub enum SecretRefusal {
+    /// There is another one with this name.
     Exists,
     InUse,
     Unknown,
     Full,
+    /// Or what it should name has the wrong form.
     BadName,
     /// The key is all zeros.
-    NoKey,
+    NoSecret,
     Damaged,
     NotDamaged,
 }
 
-impl PresharedRefusal {
-    fn text(self) -> &'static str {
+impl SecretKind {
+    pub fn name(self) -> &'static str {
         match self {
-            Self::Exists => {
-                "another preshared key has this name: store this one under a new name, then name it in the config"
-            }
-            Self::InUse => "the running or the stored config needs this preshared key",
-            Self::Unknown => "there is no preshared key with this name",
-            Self::Full => "there is no room for another preshared key: remove one that is not used",
-            Self::BadName => {
-                "a preshared key is 32 bytes in base64, and its name has up to 32 lower-case letters, digits and inner hyphens"
-            }
-            Self::NoKey => {
-                "this key is all zeros, which for WireGuard is the same as no preshared key: make one with \"wg genpsk\""
-            }
-            Self::Damaged => {
-                "the router cannot read its preshared keys, and keeps them as they are: restart it, and if that does not help, use discard-damaged"
-            }
-            Self::NotDamaged => "the preshared keys are not damaged",
+            Self::Preshared => "preshared key",
+            Self::Login => "login",
+        }
+    }
+}
+
+impl SecretRefusal {
+    fn explain(self, kind: SecretKind, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = kind.name();
+        let (form, command) = match kind {
+            SecretKind::Preshared => ("a preshared key is 32 bytes in base64", "psk"),
+            SecretKind::Login => (
+                "a login is \"Basic\" or \"Bearer\", a space and what belongs to it, with 192 characters at most",
+                "login",
+            ),
+        };
+        match self {
+            Self::Exists => write!(
+                f,
+                "another {what} has this name: store this one under a new name, then name it in the config"
+            ),
+            Self::InUse => write!(f, "the running or the stored config needs this {what}"),
+            Self::Unknown => write!(f, "there is no {what} with this name"),
+            Self::Full => write!(f, "there is no room for another {what}: remove one that is not used"),
+            Self::BadName => write!(
+                f,
+                "{form}, and its name has up to 32 lower-case letters, digits and inner hyphens"
+            ),
+            Self::NoSecret => f.write_str(
+                "this key is all zeros, which for WireGuard is the same as no preshared key: make one with \"wg genpsk\"",
+            ),
+            Self::Damaged => write!(
+                f,
+                "the router cannot read its {what}s, and keeps them as they are: restart it, and if that does not help, use \"omniactl {command} discard-damaged\""
+            ),
+            Self::NotDamaged => write!(f, "the {what}s are not damaged"),
         }
     }
 }
@@ -195,7 +225,7 @@ impl Refusal {
         match self {
             Self::Malformed | Self::NoHash => 400,
             Self::Browser | Self::Denied => 403,
-            Self::NotFound | Self::Preshared(PresharedRefusal::Unknown) => 404,
+            Self::NotFound | Self::Secret(_, SecretRefusal::Unknown) => 404,
             Self::WrongMethod => 405,
             Self::Busy
             | Self::SystemOnTrial
@@ -205,10 +235,10 @@ impl Refusal {
             | Self::OldConnection
             | Self::OlderImage
             | Self::OwnKey
-            | Self::MissingKey(_) => 409,
-            Self::Preshared(PresharedRefusal::BadName) => 422,
-            Self::Preshared(PresharedRefusal::Damaged) => 500,
-            Self::Preshared(_) => 409,
+            | Self::MissingSecret(..) => 409,
+            Self::Secret(_, SecretRefusal::BadName) => 422,
+            Self::Secret(_, SecretRefusal::Damaged) => 500,
+            Self::Secret(..) => 409,
             Self::Block(refusal) => refusal.code(),
             Self::Lists(refusal) => refusal.code(),
             Self::NoLength => 411,
@@ -282,10 +312,11 @@ impl fmt::Display for Refusal {
             Self::CannotStore => {
                 "the router cannot store anything (no usable disk, or a build that only reads); a new config is taken back"
             }
-            Self::MissingKey(name) => {
-                return write!(f, "the config needs the preshared key {name}, which the router does not have");
+            Self::MissingSecret(kind, name) => {
+                let kind = kind.name();
+                return write!(f, "the config needs the {kind} {name}, which the router does not have");
             }
-            Self::Preshared(refusal) => refusal.text(),
+            Self::Secret(kind, refusal) => return refusal.explain(*kind, f),
             Self::Block(refusal) => return refusal.fmt(f),
             Self::Lists(refusal) => refusal.text(),
         })
@@ -356,7 +387,12 @@ pub struct Status {
     pub blocked_hosts: u16,
     pub hub: Option<TunnelStatus>,
     pub site: Option<TunnelStatus>,
-    pub preshared: Preshared,
+    pub preshared: SecretNames,
+    #[serde(default)]
+    pub logins: SecretNames,
+    /// The login that the config names.
+    #[serde(default)]
+    pub login: Option<Name>,
     pub dns_uses_hub: bool,
     /// Routers did not always have this.
     #[serde(default)]
@@ -377,9 +413,9 @@ pub struct Connected {
     pub seconds: u32,
 }
 
-/// The names of the preshared keys. The keys themselves cannot be read by anyone.
+/// The names of the secrets of one kind. The secrets themselves cannot be read by anyone.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
-pub struct Preshared {
+pub struct SecretNames {
     pub stored: Vec<Name, 4>,
     /// Something is stored, but it cannot be read.
     pub damaged: bool,

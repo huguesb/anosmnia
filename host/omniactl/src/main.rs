@@ -16,7 +16,7 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use admin::{HashText, Lease};
-use clap::{Args, Parser, Subcommand};
+use clap::{ArgGroup, Args, Parser, Subcommand};
 use config::{Config, Key};
 use image::Version;
 
@@ -100,6 +100,10 @@ enum Command {
     /// Store and remove preshared keys for the tunnels, which the config names.
     #[command(subcommand)]
     Psk(PskCommand),
+    /// Store and remove logins for the server that gets the router's numbers, which the
+    /// config names.
+    #[command(subcommand)]
+    Login(LoginCommand),
     /// Show how the router is doing.
     Status {
         /// For programs.
@@ -197,6 +201,27 @@ enum PskCommand {
 }
 
 #[derive(Subcommand)]
+enum LoginCommand {
+    /// Store a login whose secret is the first line of FILE. Nobody can read it again. To
+    /// replace one, add the new one under a new name and apply a config with that name.
+    #[command(group(ArgGroup::new("kind").required(true)))]
+    Add {
+        name: String,
+        /// The name of the user, whose password is in FILE.
+        #[arg(long, group = "kind")]
+        user: Option<String>,
+        /// FILE has a token, which needs no user.
+        #[arg(long, group = "kind")]
+        token: bool,
+        file: PathBuf,
+    },
+    /// Remove a login that no config needs any more.
+    Remove { name: String },
+    /// Give up all logins, if the router cannot read them any more.
+    DiscardDamaged,
+}
+
+#[derive(Subcommand)]
 enum ConfigCommand {
     /// Check a config file without contacting a router.
     Check { file: PathBuf },
@@ -230,12 +255,12 @@ enum ConfigCommand {
     Revert,
 }
 
-/// Where a router has a preshared key.
-fn preshared(name: &str) -> Result<String> {
+/// Where a router has a secret of this kind.
+fn secret(kind: &str, name: &str) -> Result<String> {
     if !config::is_label(name) {
         return Err("a name has lower-case letters, digits and inner hyphens".into());
     }
-    Ok(format!("/psk/{name}"))
+    Ok(format!("/{kind}/{name}"))
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>> {
@@ -357,18 +382,36 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Psk(PskCommand::Add { name, file }) => {
             let key = keys::preshared(&file)?;
-            let resource = preshared(&name)?;
+            let resource = secret("psk", &name)?;
             target.connect()?.ask("PUT", &resource, key.as_bytes())?;
             println!("{name} is stored");
         }
         Command::Psk(PskCommand::Remove { name }) => {
-            let resource = preshared(&name)?;
+            let resource = secret("psk", &name)?;
             target.connect()?.ask("DELETE", &resource, &[])?;
             println!("{name} is gone");
         }
         Command::Psk(PskCommand::DiscardDamaged) => {
             target.connect()?.post("/psk/discard-damaged")?;
             println!("the router has no preshared keys now");
+        }
+
+        Command::Login(LoginCommand::Add {
+            name, user, file, ..
+        }) => {
+            let login = keys::login(user.as_deref(), &file)?;
+            let resource = secret("login", &name)?;
+            target.connect()?.ask("PUT", &resource, login.as_bytes())?;
+            println!("{name} is stored");
+        }
+        Command::Login(LoginCommand::Remove { name }) => {
+            let resource = secret("login", &name)?;
+            target.connect()?.ask("DELETE", &resource, &[])?;
+            println!("{name} is gone");
+        }
+        Command::Login(LoginCommand::DiscardDamaged) => {
+            target.connect()?.post("/login/discard-damaged")?;
+            println!("the router has no logins now");
         }
 
         Command::Status { json } => {

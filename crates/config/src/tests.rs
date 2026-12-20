@@ -1,3 +1,5 @@
+use base64ct::{Base64, Encoding};
+
 use super::*;
 
 const EXAMPLE: &str = include_str!("../example.toml");
@@ -163,7 +165,11 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     admin.key.retain(|k| k.role != Role::Lists);
     assert_eq!(admin.key.len() + 1, new.config.admin.key.len());
     assert_eq!(old.config.admin, admin);
+    // Without it, the numbers would go over plain HTTP. But they do not go at all.
+    let telemetry_tls = new.config.telemetry_tls.clone();
+    assert!(telemetry_tls.is_some() && old.config.telemetry_tls.is_none());
     let old = Config {
+        telemetry_tls,
         telemetry,
         time,
         blocklists,
@@ -181,6 +187,7 @@ fn schema_1_is_read_and_written_as_it_was() {
     let old = Document::parse(SCHEMA_1).unwrap();
     assert_eq!((&old.config.telemetry, &old.config.time), (&None, &None));
     assert_eq!(old.config.blocklists, None);
+    assert_eq!(old.config.telemetry_tls, None);
     let mut new = old.config.clone();
     let (telemetry, time) = (example().telemetry, example().time);
     for (telemetry, time) in [(None, None), (telemetry, None), (None, time)] {
@@ -199,16 +206,88 @@ fn schema_1_is_read_and_written_as_it_was() {
 #[test]
 fn the_first_form_of_schema_2_is_read() {
     let mut config = example();
-    config.blocklists = None;
+    (config.blocklists, config.telemetry_tls) = (None, None);
     let mut out = vec![0; MAX_DOCUMENT];
-    let len = Document::write(7, &config, "text", &mut out).unwrap();
-    let size = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
-    assert_eq!(out.remove(HEADER + size - 1), 0);
-    out[12..16].copy_from_slice(&(size as u32 - 1).to_le_bytes());
-    let end = len - 1 - HASH;
-    let hash = Sha256::digest(&out[..end]);
-    out[end..end + HASH].copy_from_slice(&hash);
-    assert_eq!(Document::parse(&out[..len - 1]).unwrap().config, config);
+    let mut len = Document::write(7, &config, "text", &mut out).unwrap();
+    for _ in ["telemetry_tls", "blocklists"] {
+        let size = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
+        assert_eq!(out.remove(HEADER + size - 1), 0);
+        out[12..16].copy_from_slice(&(size as u32 - 1).to_le_bytes());
+        len -= 1;
+        let end = len - HASH;
+        let hash = Sha256::digest(&out[..end]);
+        out[end..end + HASH].copy_from_slice(&hash);
+        assert_eq!(Document::parse(&out[..len]).unwrap().config, config);
+    }
+}
+
+#[test]
+fn a_server_is_only_trusted_for_a_reason() {
+    let trust = "trust = { authority = \"isrg\" }";
+    let read = |new: &str| toml::from_str::<Config>(&EXAMPLE.replacen(trust, new, 1));
+    // As openssl writes it, with a length that fits.
+    let der = [&[0x30, 0x82, 5, 0][..], &[7; 1280]].concat();
+    let certificate = |der: &[u8]| {
+        let lines = der.chunks(48).map(Base64::encode_string);
+        let lines = lines.collect::<Vec<_>>().join("\n");
+        format!("-----BEGIN CERTIFICATE-----\n{lines}\n-----END CERTIFICATE-----\n")
+    };
+    let ca = |pem: &str| read(&format!("trust = {{ ca = \"\"\"\n{pem}\"\"\" }}"));
+    let pem = certificate(&der);
+    let config = ca(&pem).unwrap();
+    let Trust::Ca(c) = &config.telemetry_tls.as_ref().unwrap().trust else {
+        panic!("not a certificate");
+    };
+    assert_eq!((c.der(), c.to_string()), (&der[..], pem.clone()));
+    let bytes = document(&config);
+    assert_eq!(Document::parse(&bytes).unwrap().config, config);
+    let pin = format!("sha256//{}", Key([7; 32]));
+    let config = read(&format!("trust = {{ key = \"{pin}\" }}")).unwrap();
+    assert_eq!(
+        config.telemetry_tls.as_ref().unwrap().trust,
+        Trust::Key(ServerKey([7; 32]))
+    );
+    assert_eq!(Document::parse(&document(&config)).unwrap().config, config);
+
+    let mut longer = der.clone();
+    longer.push(7);
+    for bad in [
+        "",
+        "x",
+        &format!("{pem}{pem}"),
+        &certificate(&longer),
+        &certificate(&der[..99]),
+    ] {
+        assert!(ca(bad).is_err(), "{bad}");
+    }
+    let huge = [&[0x30, 0x82, 0x10, 0][..], &[7; 4096]].concat();
+    assert!(ca(&certificate(&huge)).is_err());
+    let key = format!("key = \"{pin}\"");
+    for bad in [
+        "", // it has no default
+        "trust = {}",
+        "trust = \"anybody\"",
+        "trust = { key = \"sha256//AAAA\" }",
+        &format!("trust = {{ key = \"{}\" }}", Key([7; 32])),
+        &format!("trust = {{ authority = \"isrg\", {key} }}"),
+    ] {
+        assert!(read(bad).is_err(), "{bad}");
+    }
+}
+
+/// A certificate says until when it is valid, so somebody has to know what day it is.
+#[test]
+fn a_certificate_needs_the_time() {
+    let mut c = example();
+    c.time.as_mut().unwrap().server.clear();
+    assert_eq!(c.check().unwrap_err().field, "telemetry_tls.trust");
+    c.telemetry_tls.as_mut().unwrap().trust = Trust::Key(ServerKey([1; 32]));
+    assert_eq!(c.check(), Ok(()));
+    c.time = None;
+    c.telemetry_tls = example().telemetry_tls;
+    assert_eq!(c.check(), Ok(()));
+    c.telemetry = None;
+    assert_eq!(c.check().unwrap_err().field, "telemetry_tls");
 }
 
 #[test]
@@ -295,6 +374,7 @@ fn servers_for_the_time() {
     c.time = Some(list.clone());
     assert_eq!((c.check(), c.warnings().count()), (Ok(()), 0));
     c.time.as_mut().unwrap().server.clear();
+    c.telemetry_tls = None;
     assert_eq!((c.check(), c.warnings().count()), (Ok(()), 0));
     c.time.as_mut().unwrap().server = list.server[..2].iter().cloned().collect();
     assert_eq!(c.check().unwrap_err().field, "time.server");
@@ -319,12 +399,19 @@ fn servers_for_the_time() {
 #[test]
 fn nothing_strange_gets_into_a_request() {
     let (interval, hosts) = ("interval_secs = 15", "hosts = 0");
-    for path in ["", "x", "/a b", "/a\\r\\nHost: x", "/a?b=c", "/ä"] {
+    for path in ["", "x", "/a b", "/a\\r\\nHost: x", "/a#b", "/ä"] {
         let line = format!("{interval}\npath = \"{path}\"");
         assert!(problem(interval, &line).starts_with("telemetry.path"));
     }
-    let line = format!("{interval}\npath = \"/insert/0/prometheus\"");
-    assert_eq!(problem(interval, &line), "no problem");
+    for path in ["/insert/0/influx/write", "/api/v2/write?org=a%20b&bucket=c"] {
+        let line = format!("{interval}\npath = \"{path}\"");
+        assert_eq!(problem(interval, &line), "no problem");
+    }
+    for name in ["Metrics.example.org", "metrics_1", "a b", "a\\r\\nX: y", ""] {
+        let found = problem("metrics.example.org", name);
+        assert!(found.starts_with("telemetry_tls.name"), "{found}");
+    }
+    assert!(problem("login = \"metrics-1\"", "login = \"a b\"").starts_with("telemetry_tls.login"));
     assert!(problem(interval, "interval_secs = 4").contains("from 5"));
     assert!(problem(interval, "interval_secs = 3601").contains("from 5"));
     assert!(problem(hosts, "hosts = 65").contains("64"));
@@ -680,6 +767,19 @@ fn sizes_stay_within_their_limits() {
     };
     fill(&mut c.time.as_mut().unwrap().server, server);
 
+    let mut der = heapless::Vec::<u8, 1536>::new();
+    der.extend_from_slice(&[0x30, 0x82, 5, 252]).unwrap();
+    while der.push(1).is_ok() {}
+    let pem = Base64::encode_string(&der);
+    let lines = pem.as_bytes().chunks(64).map(String::from_utf8_lossy);
+    let pem = lines.collect::<Vec<_>>().join("\n");
+    let pem = format!("-----BEGIN CERTIFICATE-----\n{pem}\n-----END CERTIFICATE-----");
+    c.telemetry_tls = Some(TelemetryTls {
+        name: long(),
+        trust: Trust::Ca(pem.parse().unwrap()),
+        login: Some(long()),
+    });
+
     let b = c.blocklists.as_mut().unwrap();
     fill(&mut b.categories, long());
     fill(&mut b.allow_names, long());
@@ -692,8 +792,8 @@ fn sizes_stay_within_their_limits() {
     // The tunnel and shaping parts of the example are not at their limit; they
     // can grow by less than 1 KiB.
     println!("largest binary {binary}, in memory {}", size_of::<Config>());
-    assert!(binary + 1024 <= 34 * 1024);
-    assert!(size_of::<Config>() <= 40 * 1024);
+    assert!(binary + 1024 <= 36 * 1024);
+    assert!(size_of::<Config>() <= 42 * 1024);
 }
 
 #[test]

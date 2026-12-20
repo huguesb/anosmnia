@@ -809,6 +809,7 @@ dependencies = [
  "plat-omnia",
  "route",
  "router",
+ "rustls",
  "sha2",
  "storage",
  "store",
@@ -816,6 +817,7 @@ dependencies = [
  "telemetry",
  "tls",
  "toml",
+ "webtls",
  "wg",
  "wire",
 ]
@@ -1338,7 +1340,9 @@ version = "0.1.0"
 dependencies = [
  "abi",
  "hosts",
+ "rustls",
  "tcp",
+ "webtls",
 ]
 
 [[package]]

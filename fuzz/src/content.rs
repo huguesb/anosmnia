@@ -9,7 +9,7 @@ use ed25519_dalek::SigningKey;
 use image::{BootState, Header, Started, Trust, Version};
 use layout::Layout;
 use peerlookup::Addresses;
-use storage::keyring::{self, Keyring, Refused};
+use storage::keyring::{self, Keyring, Kind, Refused};
 use store::{BLOCK, Block};
 
 use crate::input::{Input, random};
@@ -70,6 +70,7 @@ fn partitions(i: &mut Input) {
         l.time_mark,
         l.leases,
         l.older_config,
+        l.logins,
         l.slot_a,
         l.slot_b,
     ];
@@ -106,18 +107,20 @@ fn boot_state(i: &mut Input) {
 
 /// Keys that are added and removed, beside a map.
 fn keys(i: &mut Input) {
-    if i.u8() < 60 {
-        let mut bytes = Keyring::default().bytes().to_vec();
+    let first = i.u8();
+    let kind = Kind::ALL[usize::from(first & 1)];
+    if first < 60 {
+        let mut bytes = Keyring::new(kind).bytes().to_vec();
         change(i, &mut bytes);
-        let names = keyring::names(&bytes).map(|n| n.copied().collect::<Vec<_>>());
-        assert_eq!(names.is_some(), Keyring::parse(&bytes).is_some());
+        let names = keyring::names(kind, &bytes).map(|n| n.copied().collect::<Vec<_>>());
+        assert_eq!(names.is_some(), Keyring::parse(kind, &bytes).is_some());
         for name in names.into_iter().flatten() {
             let name = name.split(|b| *b == 0).next().unwrap();
-            let _ = keyring::find(&bytes, name);
+            let _ = keyring::find(kind, &bytes, name);
         }
         return;
     }
-    let mut ring = Keyring::default();
+    let mut ring = Keyring::new(kind);
     let mut model = BTreeMap::new();
     while !i.is_empty() {
         let op = i.u8();
@@ -125,22 +128,25 @@ fn keys(i: &mut Input) {
         let name = vec![op >> 3; len];
         let good = (1..=32).contains(&len) && op >> 3 != 0;
         if op & 1 == 0 {
-            let key = [i.u8() % 3; 32];
+            let key = vec![i.u8() % 3; kind.secret()];
             let result = ring.add(&name, &key);
             match result {
-                Ok(()) => assert!(*model.entry(name).or_insert(key) == key && good),
+                Ok(()) => assert!(*model.entry(name).or_insert_with(|| key.clone()) == key && good),
                 Err(Refused::Exists) => assert_ne!(model[&name], key),
                 Err(Refused::Full) => assert!(model.len() >= 4 && !model.contains_key(&name)),
-                Err(Refused::NoKey) => assert_eq!(key, [0; 32]),
+                Err(Refused::NoSecret) => assert_eq!(key[0], 0),
                 Err(e) => assert!(!good, "{e:?}"),
             }
         } else {
             let known = model.remove(&name).is_some();
             assert_eq!(ring.remove(&name).is_ok(), known);
         }
-        assert_eq!(keyring::names(ring.bytes()).unwrap().count(), model.len());
+        assert_eq!(
+            keyring::names(kind, ring.bytes()).unwrap().count(),
+            model.len()
+        );
         for (name, key) in &model {
-            assert_eq!(keyring::find(ring.bytes(), name), Some(key));
+            assert_eq!(keyring::find(kind, ring.bytes(), name), Some(&key[..]));
         }
     }
 }
@@ -315,7 +321,7 @@ fn messages(i: &mut Input) {
         0 => again!(abi::Lease),
         1 => again!(abi::Network),
         2 => again!(abi::ServiceStatus),
-        3 => again!(abi::Preshared),
+        3 => again!(abi::SecretNames),
         4 => {
             let first = wg::Command::decode(&i.array());
             if let Some(c) = first {

@@ -108,7 +108,7 @@ impl Caller<'_> {
     fn step(&mut self) {
         let any = self.random.next();
         let small = self.random.below(9);
-        let number = self.random.below(sys::SWITCH_LISTS + 1);
+        let number = self.random.below(sys::CHANGE_LOGIN + 1);
         let len = self.len();
         let args = match number {
             sys::EXIT | sys::REBOOT => return,
@@ -121,6 +121,9 @@ impl Caller<'_> {
             | sys::KEY
             | sys::PRESHARED_NAMES
             | sys::CHANGE_PRESHARED
+            | sys::LOGIN
+            | sys::LOGIN_NAMES
+            | sys::CHANGE_LOGIN
             | sys::READ_LOG
             | sys::COUNTERS
             | sys::HOST
@@ -205,24 +208,36 @@ impl Caller<'_> {
             sys::KEY => [self.out(32), 32, any, any],
             sys::PRESHARED_KEY if any & 1 != 0 => [self.name(), 1, self.out(32), 32],
             sys::PRESHARED_KEY => [self.input(len), len, self.out(32), 32],
-            sys::PRESHARED_NAMES => [
-                self.out(abi::PRESHARED_LEN as u32),
-                abi::PRESHARED_LEN as u32,
+            sys::LOGIN => [
+                self.out(abi::LOGIN_LEN as u32),
+                abi::LOGIN_LEN as u32,
                 any,
                 any,
             ],
-            sys::CHANGE_PRESHARED if any & 3 != 0 => {
+            sys::PRESHARED_NAMES | sys::LOGIN_NAMES => [
+                self.out(abi::SECRET_NAMES_LEN as u32),
+                abi::SECRET_NAMES_LEN as u32,
+                any,
+                any,
+            ],
+            sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN if any & 3 > 1 => {
                 let name = self.name();
                 let what = self.random.pick(&[0, 0, 1, 3]);
                 [what, name, 1, name]
             }
-            sys::CHANGE_PRESHARED => {
+            // The one that the config names.
+            sys::CHANGE_LOGIN if any & 3 == 1 => {
+                let name = "metrics-1";
+                let what = self.random.pick(&[0, 0, 1, 3]);
+                [what, name.as_ptr() as u32, name.len() as u32, self.name()]
+            }
+            sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN => {
                 let len = self.random.pick(&[len, 5, 6]);
                 [
                     self.random.pick(&[small, any]),
                     self.input(len),
                     len,
-                    self.input(32),
+                    self.input(abi::LOGIN_LEN as u32),
                 ]
             }
             sys::COUNTERS => {
@@ -292,7 +307,7 @@ impl Caller<'_> {
     fn call(&mut self, number: u32, args: [u32; 4]) -> u32 {
         let (result, _) = call(number, args);
         let good = match number {
-            sys::UPDATE | sys::CHANGE_PRESHARED => result <= 1,
+            sys::UPDATE | sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN => result <= 1,
             _ => result as i32 >= 0,
         };
         self.worked |= u64::from(good) << number;

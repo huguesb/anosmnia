@@ -63,7 +63,8 @@ pub struct Shared {
     pub started: Vec<String>,
     /// How many configs were put to the test.
     trials: usize,
-    pub preshared: Vec<(String, [u8; 32])>,
+    pub preshared: Vec<(String, Vec<u8>)>,
+    pub logins: Vec<(String, Vec<u8>)>,
     /// The file with the blocklists in use, and one that arrives.
     lists: Option<Vec<u8>>,
     new_lists: Vec<u8>,
@@ -118,7 +119,8 @@ impl Simulator {
             arrival: Arrival::None,
             off: [0; 4],
             blocks: hosts::Blocks::default(),
-            preshared: ["hub-1", "site-1"].map(|n| (n.into(), [1; 32])).into(),
+            preshared: ["hub-1", "site-1"].map(|n| (n.into(), vec![1; 32])).into(),
+            logins: vec![("metrics-1".into(), b"Bearer x".into())],
             home: Document::parse(document).unwrap().config.lan.address,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -187,6 +189,13 @@ impl Loader for Shared {
 }
 
 impl Shared {
+    fn ring(&mut self, kind: SecretKind) -> &mut Vec<(String, Vec<u8>)> {
+        match kind {
+            SecretKind::Preshared => &mut self.preshared,
+            SecretKind::Login => &mut self.logins,
+        }
+    }
+
     fn state(&mut self) -> Option<BootState> {
         let mut out = [0; BLOCK];
         let record = Record::open(&mut self.disk, STATE, BootState::SIZE);
@@ -277,7 +286,9 @@ impl Router for Kernel {
             blocked_hosts: self.blocks().list().len() as u16,
             hub: None,
             site: None,
-            preshared: self.preshared(),
+            preshared: self.secrets(SecretKind::Preshared),
+            logins: self.secrets(SecretKind::Login),
+            login: self.config.login().cloned(),
             dns_uses_hub: true,
             time: admin::Time {
                 unix_ms: Some(1_797_000_000_000),
@@ -368,27 +379,28 @@ impl Router for Kernel {
         self.config = Document::parse(&document).unwrap().config;
         self.document = document;
     }
-    fn preshared(&mut self) -> admin::Preshared {
-        let shared = self.shared();
-        let names = shared.preshared.iter();
-        admin::Preshared {
+    fn secrets(&mut self, kind: SecretKind) -> admin::SecretNames {
+        let mut shared = self.shared();
+        let names = shared.ring(kind).iter();
+        admin::SecretNames {
             stored: names.map(|(n, _)| n.as_str().try_into().unwrap()).collect(),
             damaged: false,
         }
     }
     /// The real rules are in the kernel.
-    fn change_preshared(&mut self, change: PresharedChange) -> Result<(), Refusal> {
-        let keys = &mut self.shared().preshared;
+    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<(), Refusal> {
+        let mut shared = self.shared();
+        let ring = shared.ring(kind);
         match change {
-            PresharedChange::Add { name, key } => {
-                if keys.iter().any(|(n, _)| n == name) {
-                    return Err(Refusal::Preshared(PresharedRefusal::Exists));
+            SecretChange::Add { name, secret } => {
+                if ring.iter().any(|(n, _)| n == name) {
+                    return Err(Refusal::Secret(kind, SecretRefusal::Exists));
                 }
-                keys.push((name.into(), *key));
+                ring.push((name.into(), secret.to_vec()));
             }
-            PresharedChange::Remove { name } => keys.retain(|(n, _)| n != name),
-            PresharedChange::DiscardDamaged => {
-                return Err(Refusal::Preshared(PresharedRefusal::NotDamaged));
+            SecretChange::Remove { name } => ring.retain(|(n, _)| n != name),
+            SecretChange::DiscardDamaged => {
+                return Err(Refusal::Secret(kind, SecretRefusal::NotDamaged));
             }
         }
         Ok(())

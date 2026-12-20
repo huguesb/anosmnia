@@ -7,6 +7,7 @@ use core::net::Ipv4Addr;
 use core::str::FromStr;
 
 use base64ct::{Base64, Encoding};
+use heapless::Vec;
 use serde::de::{Deserialize, Deserializer, Error, Visitor};
 use serde::ser::{Serialize, Serializer};
 use sha2::{Digest, Sha256};
@@ -321,3 +322,89 @@ impl FromStr for SshKey {
 }
 
 text_and_binary!(SshKey, [u8; 32], |k| k.0, |hash| Some(SshKey(hash)));
+
+/// The public key of a server, as `curl --pinnedpubkey` takes it: the SHA-256 of the form
+/// that certificates have (SubjectPublicKeyInfo).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct ServerKey(pub [u8; 32]);
+
+impl fmt::Display for ServerKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "sha256//{}", Key(self.0))
+    }
+}
+
+impl FromStr for ServerKey {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let hash = text.strip_prefix("sha256//").and_then(|t| t.parse().ok());
+        let Key(hash) = hash.ok_or("expected sha256// and 32 bytes in base64")?;
+        Ok(Self(hash))
+    }
+}
+
+text_and_binary!(ServerKey, [u8; 32], |k| k.0, |hash| Some(ServerKey(hash)));
+
+/// The largest certificate of an authority. One with an RSA key of 4096 bits usually has
+/// 1300 to 1400 bytes.
+pub const CERTIFICATE_MAX: usize = 1536;
+
+/// The certificate of an authority in DER. TOML has it in PEM.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Certificate(Vec<u8, CERTIFICATE_MAX>);
+
+impl Certificate {
+    /// What is inside is only looked at by whoever checks a server with it.
+    fn new(der: Vec<u8, CERTIFICATE_MAX>) -> Option<Self> {
+        // A sequence that has the length of all that follows.
+        let [0x30, 0x82, high, low, rest @ ..] = &*der else {
+            return None;
+        };
+        let len = usize::from(u16::from_be_bytes([*high, *low]));
+        (rest.len() == len).then_some(Self(der))
+    }
+
+    pub fn der(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+const BEGIN: &str = "-----BEGIN CERTIFICATE-----";
+const END: &str = "-----END CERTIFICATE-----";
+
+impl fmt::Display for Certificate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        writeln!(f, "{BEGIN}")?;
+        for line in self.0.chunks(48) {
+            let mut text = [0; 64];
+            let text = Base64::encode(line, &mut text).map_err(|_| fmt::Error)?;
+            writeln!(f, "{text}")?;
+        }
+        writeln!(f, "{END}")
+    }
+}
+
+impl FromStr for Certificate {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const WRONG: &str = "expected one certificate in PEM, of 1536 bytes at most";
+        let text = text.trim().strip_prefix(BEGIN).ok_or(WRONG)?;
+        let text = text.strip_suffix(END).ok_or(WRONG)?;
+        let mut der = Vec::new();
+        for line in text.split_ascii_whitespace() {
+            let mut bytes = [0; 48];
+            let bytes = Base64::decode(line, &mut bytes).map_err(|_| WRONG)?;
+            der.extend_from_slice(bytes).map_err(|_| WRONG)?;
+        }
+        Self::new(der).ok_or(WRONG)
+    }
+}
+
+text_and_binary!(
+    Certificate,
+    Vec<u8, CERTIFICATE_MAX>,
+    |c| c.0.clone(),
+    Certificate::new
+);

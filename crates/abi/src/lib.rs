@@ -226,6 +226,9 @@ pub mod sys {
     pub const LISTS: u32 = 37;
     pub const CHANGE_LISTS: u32 = 38;
     pub const SWITCH_LISTS: u32 = 39;
+    pub const LOGIN: u32 = 40;
+    pub const LOGIN_NAMES: u32 = 41;
+    pub const CHANGE_LOGIN: u32 = 42;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -274,7 +277,7 @@ pub mod admin {
 
 mod lists;
 mod network;
-mod preshared;
+mod secrets;
 mod system;
 pub mod time;
 pub use lists::{
@@ -285,7 +288,9 @@ pub use network::{
     Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
     ServiceStatus,
 };
-pub use preshared::{PRESHARED_LEN, PRESHARED_NAME, Preshared, PresharedAnswer, PresharedChange};
+pub use secrets::{
+    LOGIN_LEN, SECRET_NAME, SECRET_NAMES_LEN, SecretAnswer, SecretChange, SecretNames,
+};
 pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
 
 /// The names of what the kernel counts: how much of the packet path's two tables is in
@@ -347,6 +352,13 @@ pub mod telemetry {
     /// The TCP ports it connects from. The kernel passes its packets on only if they are
     /// for the server in the config.
     pub const PORTS: core::ops::RangeInclusive<u16> = 15_000..=15_999;
+    /// What the service counts: samples that a server has taken, those that were lost, and
+    /// how many bytes of its heap are in use.
+    pub const SENT: usize = 0;
+    /// See [`SENT`].
+    pub const LOST: usize = 1;
+    /// See [`SENT`].
+    pub const HEAP_USED: usize = 2;
 }
 
 /// Bytes in front of a received packet.

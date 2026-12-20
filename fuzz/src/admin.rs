@@ -54,7 +54,7 @@ fn may_change(router: &mut Fake, who: u8) -> bool {
 
 /// All that only an administrator may change.
 fn state(r: &Fake) -> impl PartialEq + std::fmt::Debug + use<> {
-    let sizes = (r.flash.len(), r.preshared.len(), r.restored);
+    let sizes = (r.flash.len(), r.preshared.len(), r.logins.len(), r.restored);
     let lists = (r.pushes.len(), r.lists.clone());
     (sizes, lists, r.stored.clone(), r.running.clone())
 }
@@ -346,6 +346,7 @@ pub fn run(data: &[u8]) {
         b.router.flash.truncate(50);
         // The storage has a limit too.
         b.router.preshared.truncate(4);
+        b.router.logins.truncate(4);
     }
     // Later, nobody has done anything.
     b.now += 100_000_000;

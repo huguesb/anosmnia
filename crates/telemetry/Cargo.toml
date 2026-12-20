@@ -4,13 +4,25 @@ version.workspace = true
 edition.workspace = true
 description = "Numbers about the router as text, and how they get to a server"
 
+[features]
+# How samples get to the server. Needs an allocator.
+push = ["dep:rustls", "dep:tcp", "dep:webtls"]
+
 [dependencies]
 abi = { path = "../abi" }
 hosts = { path = "../hosts" }
-tcp = { path = "../tcp" }
+rustls = { version = "0.23.49", default-features = false, optional = true }
+tcp = { path = "../tcp", optional = true }
+webtls = { path = "../webtls", optional = true }
 
 [dev-dependencies]
 config = { path = "../config" }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa"] }
+rustls = { version = "0.23.49", default-features = false, features = ["std"] }
+sha2 = { version = "0.11", default-features = false }
+telemetry = { path = ".", features = ["push"] }
+tls = { path = "../tls", features = ["client"] }
+webtls = { path = "../webtls", features = ["server"] }
 wire = { path = "../wire" }
 
 [lints]

@@ -80,6 +80,32 @@ pub fn preshared(path: &Path) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.trim().into()))
 }
 
+/// What a client says to a server in the header `Authorization`: a name with the password in
+/// the file, or the token in it.
+pub fn login(user: Option<&str>, path: &Path) -> Result<Zeroizing<String>> {
+    let text = read_secret(path, 1024)?;
+    let secret = text.lines().next().unwrap_or_default();
+    if secret.is_empty() {
+        return Err(format!("{}: the first line is empty", path.display()).into());
+    }
+    let login = match user {
+        Some(user) if user.contains(':') => return Err("a user's name cannot have a colon".into()),
+        Some(user) => {
+            let both = Zeroizing::new(format!("{user}:{secret}"));
+            let both = Zeroizing::new(Base64::encode_string(both.as_bytes()));
+            Zeroizing::new(format!("Basic {}", *both))
+        }
+        None if !secret.bytes().all(|b| b.is_ascii_graphic()) => {
+            return Err("a token has no spaces and only ASCII".into());
+        }
+        None => Zeroizing::new(format!("Bearer {secret}")),
+    };
+    if login.len() > 192 {
+        return Err("the routers have no room for a login of this length".into());
+    }
+    Ok(login)
+}
+
 /// An SSH key of a kind that the routers accept.
 pub struct Identity {
     secret: Secret,

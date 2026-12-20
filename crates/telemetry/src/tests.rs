@@ -1,12 +1,9 @@
 use std::collections::{HashMap, HashSet};
-use std::net::SocketAddrV4;
 
 use abi::time::{self, Clock};
 use abi::{COUNTERS, COUNTS, Disk, Keys, Lease, Network, ServiceState, ServiceStatus, System};
-use tcp::{Io, Stack};
 
 use super::*;
-use crate::push::{NotHttp, status};
 
 fn service(name: &str, published: u32, counts: [u32; COUNTS]) -> ServiceStatus {
     let mut padded = [0; 16];
@@ -119,9 +116,105 @@ fn time_counts() -> [u32; COUNTS] {
 }
 
 fn text(hosts: usize, room: usize) -> String {
+    text_as(Format::Prometheus, hosts, room)
+}
+
+fn text_as(format: Format, hosts: usize, room: usize) -> String {
     let mut out = vec![0; room];
-    let len = with(hosts, |n| write(n, &mut out));
+    let len = with(hosts, |n| write(n, format, &mut out));
     String::from_utf8(out[..len].to_vec()).unwrap()
+}
+
+/// Reads the line protocol as VictoriaMetrics does, and returns each series as the other
+/// format would have it.
+fn read_influx(text: &str) -> HashMap<String, f64> {
+    assert!(text.is_empty() || text.ends_with('\n'));
+    let line = |line: &str| {
+        // What is behind a backslash does not end anything.
+        let (mut parts, mut quoted) = (vec![String::new()], false);
+        let mut name = None;
+        for c in line.chars() {
+            match c {
+                '\\' if !quoted => quoted = true,
+                ' ' | ',' if !quoted => {
+                    assert!(name.is_none() || c == ' ', "{line}");
+                    if c == ' ' {
+                        assert!(name.replace(parts.len()).is_none(), "{line}");
+                    }
+                    parts.push(String::new());
+                }
+                _ => {
+                    parts.last_mut().unwrap().push(c);
+                    quoted = false;
+                }
+            }
+        }
+        assert_eq!(name, Some(parts.len() - 1), "{line}");
+        let (field, value) = parts
+            .pop()
+            .unwrap()
+            .split_once('=')
+            .map(|(a, b)| (a.to_string(), b.to_string()))
+            .unwrap();
+        let labels = parts[1..].iter().map(|l| {
+            let (label, value) = l.split_once('=').unwrap();
+            assert!(!value.is_empty(), "{line}");
+            format!("{label}=\"{value}\"")
+        });
+        let labels: Vec<_> = labels.collect();
+        let id = format!("{}_{field}{{{}}}", parts[0], labels.join(","));
+        (id, value.parse().unwrap())
+    };
+    text.lines().map(line).collect()
+}
+
+/// The telemetry service has room for this much text, see its `TEXT`.
+#[test]
+fn the_largest_sample_fits() {
+    let len = text_as(Format::Influx, 64, 1 << 20).len();
+    println!("{len} bytes with 64 hosts");
+    assert!(len < 80 << 10);
+}
+
+#[test]
+fn both_formats_say_the_same() {
+    let size = 1 << 17;
+    // An empty label is the same as none.
+    let others = read(&text(3, size)).into_iter();
+    let others: HashMap<_, _> = others
+        .map(|(id, n)| (id.replace(",name=\"\"", ""), n))
+        .collect();
+    let whole = text_as(Format::Influx, 3, size);
+    println!("{whole}\n{} bytes", whole.len());
+    assert_eq!(read_influx(&whole), others);
+    for room in 0..whole.len() {
+        let part = text_as(Format::Influx, 3, room);
+        assert!(whole.starts_with(&part) && part.len() <= room);
+        read_influx(&part);
+    }
+    for (value, escaped) in [
+        ("a b", "a\\ b"),
+        ("a,b=c", "a\\,b\\=c"),
+        (" ", "\\ "),
+        ("é", "é"),
+    ] {
+        let line = with(0, |n| {
+            let mut numbers = Numbers {
+                labels: &[("x", value)],
+                ..*n
+            };
+            numbers.hosts = &[];
+            let mut out = vec![0; 200];
+            let len = write(&numbers, Format::Influx, &mut out);
+            String::from_utf8(out[..len].to_vec()).unwrap()
+        });
+        assert!(
+            line.starts_with(&format!(
+                "omnia,instance=ingress,x={escaped},version=1.2.3,slot=B info=1\n"
+            )),
+            "{line}"
+        );
+    }
 }
 
 /// Checks the text against the format, and returns the value of each series.
@@ -291,274 +384,6 @@ fn nothing_personal_is_sent() {
 #[test]
 fn a_sample_for_a_real_server() {
     if let Some(path) = std::env::var_os("TELEMETRY_SAMPLE") {
-        std::fs::write(path, text(2, 1 << 17)).unwrap();
-    }
-}
-
-#[test]
-fn only_the_status_of_an_answer_counts() {
-    let good: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
-    for len in 0..good.len() {
-        let wanted = if len < 13 { Ok(None) } else { Ok(Some(204)) };
-        assert_eq!(status(&good[..len]), wanted, "{len}");
-    }
-    assert_eq!(status(b"HTTP/1.0 400\r\n"), Ok(Some(400)));
-    for bad in [
-        &b"SSH-2.0-OpenSSH"[..],
-        b"H\0",
-        b"HTTP/2 204 ..........",
-        b"HTTP/1.1 2040 ......",
-        b"HTTP/1.1 0204 ......",
-        b"HTTP/1.1 -04 ......",
-        b"HTTP/1.1  204 .....",
-        b"HTTP/1.1 \xff\xff\xff ....",
-    ] {
-        assert_eq!(status(bad), Err(NotHttp), "{bad:?}");
-    }
-    let mut random = 0x9e37_79b9_7f4a_7c15u64;
-    for _ in 0..20_000 {
-        let mut bytes = good.to_vec();
-        for _ in 0..3 {
-            random = random.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(1);
-            let at = (random >> 40) as usize % bytes.len();
-            bytes[at] = (random >> 56) as u8;
-        }
-        if let Ok(Some(status)) = status(&bytes) {
-            assert!((100..1000).contains(&status));
-        }
-    }
-}
-
-struct Wire {
-    out: Vec<Vec<u8>>,
-    random: u64,
-}
-
-impl Io for Wire {
-    fn send(&mut self, packet: &[u8]) {
-        self.out.push(packet.to_vec());
-    }
-    fn random(&mut self) -> u32 {
-        self.random = self
-            .random
-            .wrapping_mul(0x5851_f42d_4c95_7f2d)
-            .wrapping_add(11);
-        (self.random >> 32) as u32
-    }
-}
-
-/// What the router does: replaces the source 0.0.0.0.
-fn with_source(mut p: Vec<u8>) -> Vec<u8> {
-    use wire::checksum::Delta;
-    let mut ip = wire::ipv4::Ipv4Mut::parse(&mut p).unwrap();
-    let (src, dst) = (ip.view().src(), ip.view().dst());
-    if src.is_unspecified() {
-        let own = u32::from_be_bytes([10, 0, 0, 2]);
-        let delta = Delta::NONE.long(src.to_bits(), own);
-        ip.set_addrs(own.into(), dst, delta);
-        let field = ip.payload_mut()[16..].first_chunk_mut::<2>().unwrap();
-        *field = delta.apply(u16::from_be_bytes(*field)).to_be_bytes();
-    }
-    p
-}
-
-#[derive(Clone, Copy, PartialEq, Debug)]
-enum Behaviour {
-    Answer(&'static str),
-    /// The same, but leaves it to the router to end the connection.
-    AnswerAndStay(&'static str),
-    /// Takes the request, and then nothing.
-    Silent,
-    /// Ends the connection instead of an answer.
-    HangUp,
-    /// Nobody listens.
-    Refuse,
-    /// Nobody is there.
-    Gone,
-}
-use Behaviour::*;
-
-const INTERVAL: u64 = 15_000;
-const GOOD: Behaviour = Answer("HTTP/1.1 204 No Content\r\nDate: today\r\n\r\n");
-
-/// Runs for some intervals against a server that behaves like this at each time, on a
-/// line that loses some packets. Returns what became of the samples, and the bodies
-/// that arrived.
-fn run(
-    until: u64,
-    loss: u32,
-    behave: impl Fn(u64) -> Behaviour,
-) -> (Vec<(u64, Event)>, Vec<Vec<u8>>) {
-    run_every(INTERVAL, until, loss, behave)
-}
-
-fn run_every(
-    interval_ms: u64,
-    until: u64,
-    loss: u32,
-    behave: impl Fn(u64) -> Behaviour,
-) -> (Vec<(u64, Event)>, Vec<Vec<u8>>) {
-    let address: SocketAddrV4 = "10.0.0.1:8428".parse().unwrap();
-    let server = Server {
-        address,
-        path: "/api/v1/import/prometheus",
-        interval_ms,
-    };
-    let mut io = Wire {
-        out: vec![],
-        random: 5,
-    };
-    let mut memory = vec![0; 40_000];
-    let ports = abi::telemetry::PORTS;
-    let mut push = Box::new(Push::new(server, ports.clone(), &mut memory, 0, &mut io));
-    let mut other = Box::new(Stack::<8, 60_000, 1000>::new());
-    let mut line: Vec<(u64, bool, Vec<u8>)> = vec![];
-    let (mut events, mut bodies, mut made) = (vec![], vec![], 0u32);
-    let mut answered = HashSet::new();
-    for now in 0..until {
-        let behaviour = behave(now);
-        let (due, later) = line.into_iter().partition(|(at, ..)| *at <= now);
-        line = later;
-        for (_, to_server, p) in due {
-            if io.random() % 100 < loss || behaviour == Gone {
-                continue;
-            }
-            match to_server {
-                true => {
-                    let p = with_source(p);
-                    let tcp = wire::ipv4::Ipv4::parse(&p).unwrap();
-                    let from = u16::from_be_bytes(tcp.payload()[..2].try_into().unwrap());
-                    assert!(ports.contains(&from) && tcp.dst() == *address.ip());
-                    other.receive(now, &p, (behaviour != Refuse).then_some(1), &mut io);
-                    line.extend(io.out.drain(..).map(|p| (now + 3, false, p)));
-                }
-                false => {
-                    push.receive(now, &p, &mut io);
-                    line.extend(io.out.drain(..).map(|p| (now + 3, true, p)));
-                }
-            }
-        }
-        let open: Vec<_> = (0..8).filter_map(|i| other.at(i)).collect();
-        assert!(loss > 0 || open.len() <= 2, "{} connections", open.len());
-        for id in open {
-            let got = other.received(id).to_vec();
-            let head = got.windows(4).position(|w| w == b"\r\n\r\n");
-            let Some(head) = head.map(|at| at + 4) else {
-                continue;
-            };
-            let text = std::str::from_utf8(&got[..head]).unwrap();
-            assert!(
-                text.starts_with(
-                    "POST /api/v1/import/prometheus HTTP/1.1\r\nHost: 10.0.0.1:8428\r\n"
-                )
-            );
-            let len = text.split("Content-Length: ").nth(1).unwrap();
-            let len: usize = len.split_once('\r').unwrap().0.parse().unwrap();
-            if got.len() < head + len || !answered.insert(format!("{id:?}")) {
-                continue;
-            }
-            assert_eq!(got.len(), head + len);
-            match behaviour {
-                Answer(text) => {
-                    bodies.push(got[head..].to_vec());
-                    other.send(id, now, text.as_bytes(), &mut io);
-                    other.close(id, now, &mut io);
-                }
-                AnswerAndStay(text) => {
-                    bodies.push(got[head..].to_vec());
-                    other.send(id, now, text.as_bytes(), &mut io);
-                }
-                HangUp => other.close(id, now, &mut io),
-                _ => {}
-            }
-        }
-        other.poll(now, &mut io);
-        line.extend(io.out.drain(..).map(|p| (now + 3, false, p)));
-        if push.deadline() <= now || now % 5 == 0 {
-            let event = push.poll(
-                now,
-                |out| {
-                    made += 1;
-                    let body = format!("sample {made}\n").repeat(1500);
-                    out[..body.len()].copy_from_slice(body.as_bytes());
-                    body.len()
-                },
-                &mut io,
-            );
-            events.extend(event.map(|e| (now, e)));
-        }
-        line.extend(io.out.drain(..).map(|p| (now + 3, true, p)));
-        assert!(line.len() < 200, "too much on its way");
-    }
-    // One for each interval, whatever happens.
-    assert!(u64::from(made).abs_diff(until / interval_ms) <= 1, "{made}");
-    (events, bodies)
-}
-
-#[test]
-fn samples_arrive_whole_and_on_time() {
-    let (events, bodies) = run(10 * INTERVAL, 0, |_| GOOD);
-    assert!(events.len() >= 9 && events.iter().all(|(_, e)| e.is_ok()));
-    for (i, body) in bodies.iter().enumerate() {
-        let wanted = format!("sample {}\n", i + 1).repeat(1500);
-        assert!(body == wanted.as_bytes());
-    }
-    for pair in events.windows(2) {
-        assert!((pair[1].0 - pair[0].0).abs_diff(INTERVAL) < 100);
-    }
-}
-
-#[test]
-fn a_bad_line_loses_few() {
-    let (events, bodies) = run(40 * INTERVAL, 5, |_| GOOD);
-    let good = events.iter().filter(|(_, e)| e.is_ok()).count();
-    assert!(good >= 35 && bodies.len() >= good, "{good}");
-}
-
-/// It may have little room for connections, and some may be left from a bad line.
-#[test]
-fn a_server_that_never_closes_has_two_connections_at_most() {
-    let stay = AnswerAndStay("HTTP/1.1 204 No Content\r\n\r\n");
-    let (events, _) = run_every(5_000, 100_000, 0, |_| stay);
-    assert!(events.len() >= 19 && events.iter().all(|(_, e)| e.is_ok()));
-}
-
-#[test]
-fn each_failure_has_its_reason() {
-    for (behaviour, failure) in [
-        (
-            Answer("HTTP/1.1 401 Unauthorized\r\n\r\n"),
-            Failure::Refused(401),
-        ),
-        (Answer("HTTP/1.1 302 Found\r\n\r\n"), Failure::Refused(302)),
-        (Answer("220 mail ESMTP\r\n"), Failure::NotHttp),
-        (HangUp, Failure::Closed),
-        (Refuse, Failure::Closed),
-        (Silent, Failure::Silent),
-    ] {
-        let (events, _) = run(4 * INTERVAL, 0, |_| behaviour);
-        assert!(events.len() >= 3, "{behaviour:?}");
-        assert!(
-            events.iter().all(|(_, e)| *e == Err(failure)),
-            "{behaviour:?}: {events:?}"
-        );
-    }
-}
-
-/// What was made while the server was away is lost, and nothing is sent twice.
-#[test]
-fn after_an_outage_only_new_samples_come() {
-    let away = 3 * INTERVAL..9 * INTERVAL;
-    for how in [Gone, Silent, Refuse] {
-        let (events, bodies) = run(14 * INTERVAL, 0, |now| {
-            if away.contains(&now) { how } else { GOOD }
-        });
-        let lost = events.iter().filter(|(_, e)| e.is_err()).count();
-        assert!((5..=7).contains(&lost), "{how:?}: {lost}");
-        assert!(events.last().unwrap().1.is_ok());
-        assert_eq!(bodies.iter().collect::<HashSet<_>>().len(), bodies.len());
-        assert!((7..=9).contains(&bodies.len()), "{how:?}: {}", bodies.len());
-        let first = events.iter().find(|(at, e)| *at >= away.end && e.is_ok());
-        assert!(first.unwrap().0 < away.end + INTERVAL + 1000, "{how:?}");
+        std::fs::write(path, text_as(Format::Influx, 2, 1 << 17)).unwrap();
     }
 }

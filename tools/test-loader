@@ -71,7 +71,7 @@ LEASES = AREA + 13312
 OLDER_CONFIG = AREA + 14336
 # Space behind all partitions, for updates.
 SPARE = 2_400_000
-SPARE_STEP = 8192
+SPARE_STEP = 16_384
 # As in loader/src/platform: where the loader leaves its message, from the start of
 # the memory, and what it says to ask for rescue.
 MESSAGE = 0x3f00000

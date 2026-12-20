@@ -90,6 +90,7 @@ const PLAIN: Service = Service {
     watch: false,
     clock: false,
     names: false,
+    login: false,
     key: None,
     configured: false,
     saved: 0,
@@ -107,6 +108,7 @@ const CALLER: Service = Service {
     admin: true,
     clock: true,
     names: true,
+    login: true,
     key: Some(Key::Tunnel),
     saved: 256,
     ..PLAIN

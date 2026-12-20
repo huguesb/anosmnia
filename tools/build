@@ -80,17 +80,18 @@ if [ -n "${CONFIG:-}" ]; then
 fi
 for f in config.bin tunnel.key admin.key; do put $f; done
 export CARGO_TARGET_DIR="$dir"
-# One cargo run for all: it builds them at the same time. Only the admin and the time
-# service have a heap, and cargo would give the crates that they share with the others the
+# One cargo run for all: it builds them at the same time. Only those for admin, time and
+# telemetry have a heap, and cargo would give the crates that they share with the others the
 # features that need one. So they have runs of their own, with one folder for all variants.
 others=(); admind=; timed=timed; lab=()
 [ -z "${TIME_ROOT:-}" ] || { timed=timed-lab; lab=(--features lab); }
 for package in "${packages[@]}"; do
-  case "$package" in admind|timed) ;; *) others+=("$package") ;; esac
+  case "$package" in admind|timed|telemetryd) ;; *) others+=("$package") ;; esac
 done
 if [ "${packages[-1]}" = timed ]; then
   (export CARGO_TARGET_DIR=target/admind CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
    cargo build --release -p admind --target "$target"
+   cargo build --release -p telemetryd --target "$target"
    cargo build --release -p timed --bin "$timed" "${lab[@]}" --target "$target") & admind=$!
 fi
 cargo build --release "${others[@]/#/-p}" --target "$target"
@@ -103,7 +104,7 @@ for package in "${packages[@]}"; do
     [ "$bin" != main ] || bin=$package
     from=$dir/$target/release/$bin
     case "$bin" in
-      admind) from=target/admind/$target/release/admind ;;
+      admind|telemetryd) from=target/admind/$target/release/$bin ;;
       timed) from=target/admind/$target/release/$timed ;;
     esac
     "$objcopy" -O binary "$from" "$new/$bin.bin"

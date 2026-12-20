@@ -5,7 +5,7 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use heapless::{String, Vec};
 use serde::{Deserialize, Serialize};
 
-use crate::value::{Key, Mac, Net, Ports, SshKey};
+use crate::value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey};
 
 /// Most addresses that the DHCP server can hand out: those of a /22.
 pub const MAX_POOL: usize = 1024;
@@ -31,7 +31,7 @@ fn confirm_secs() -> u16 {
 
 fn telemetry_path() -> String<128> {
     // It fits.
-    String::try_from("/api/v1/import/prometheus").unwrap_or_default()
+    String::try_from("/write").unwrap_or_default()
 }
 
 fn interval_secs() -> u16 {
@@ -67,9 +67,16 @@ pub struct Config {
     pub time: Option<Time>,
     #[serde(default)]
     pub blocklists: Option<Blocklists>,
+    #[serde(default)]
+    pub telemetry_tls: Option<TelemetryTls>,
 }
 
 impl Config {
+    /// The name of the login for the server that gets the numbers.
+    pub fn login(&self) -> Option<&Name> {
+        self.telemetry_tls.as_ref()?.login.as_ref()
+    }
+
     /// Names, with all below them, that no blocklist blocks: those that it allows, and
     /// those without which the router loses the hub or the time. `time` counts if the
     /// config does not say who is asked.
@@ -82,6 +89,31 @@ impl Config {
             .chain(hub)
             .chain(time.server.iter().map(|s| &*s.host))
     }
+}
+
+/// How the server of [`Telemetry`] proves who it is, and who we are to it. Without this,
+/// the numbers go there over plain HTTP, and there can be no login.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TelemetryTls {
+    /// What its certificate has to say. It is also told to the server.
+    pub name: Domain,
+    pub trust: Trust,
+    /// The name of a login that was stored with `omniactl login`.
+    #[serde(default)]
+    pub login: Option<Name>,
+}
+
+/// Who says that a server is the right one.
+#[expect(clippy::large_enum_variant, reason = "there is one, and no allocator")]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Trust {
+    Authority(Authority),
+    /// An authority of one's own.
+    Ca(Certificate),
+    /// No authority: only a server with this key. Its certificate may say anything.
+    Key(ServerKey),
 }
 
 /// How the lists that `omniactl lists push` brings are used (docs/architecture.md,

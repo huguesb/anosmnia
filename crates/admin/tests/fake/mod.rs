@@ -72,16 +72,23 @@ pub fn ssh(who: u8) -> String {
     format!("ssh-ed25519 {}", Base64::encode_string(&fields))
 }
 
-/// The example with these keys, given with their names and roles.
+/// The example with these keys, given with their names and roles, and with nothing about
+/// the time and blocklists.
 pub fn example_with(keys: &[(u8, &str, &str)]) -> String {
-    let start = EXAMPLE.find("[[admin.key]]").unwrap();
-    let end = EXAMPLE.find("# Nothing else with a private").unwrap();
+    let at = |text| EXAMPLE.find(text).unwrap();
+    let telemetry = at("# Sends numbers about")..at("# Who says what time");
     let keys = keys.iter().map(|(who, name, role)| {
         let ssh = ssh(*who);
         format!("[[admin.key]]\nname = \"{name}\"\nssh = \"{ssh}\"\nrole = \"{role}\"\n")
     });
     let keys: String = keys.collect();
-    [&EXAMPLE[..start], &keys, &EXAMPLE[end..]].concat()
+    [
+        &EXAMPLE[..at("[[admin.key]]")],
+        &keys,
+        &EXAMPLE[telemetry],
+        &EXAMPLE[at("# Nothing else with a private")..],
+    ]
+    .concat()
 }
 
 pub const KEYS: [(u8, &str, &str); 2] = [(ADMIN, "laptop", "admin"), (READER, "monitor", "read")];
@@ -116,10 +123,20 @@ pub struct Fake {
     pub leases: usize,
     pub hosts: Vec<Report>,
     pub blocks: Vec<hosts::Block>,
-    pub preshared: Vec<(config::Name, [u8; 32])>,
+    pub preshared: Vec<(config::Name, Vec<u8>)>,
+    pub logins: Vec<(config::Name, Vec<u8>)>,
     pub lists: Lists,
     /// What happened to them.
     pub pushes: Vec<String>,
+}
+
+impl Fake {
+    fn ring(&mut self, kind: SecretKind) -> &mut Vec<(config::Name, Vec<u8>)> {
+        match kind {
+            SecretKind::Preshared => &mut self.preshared,
+            SecretKind::Login => &mut self.logins,
+        }
+    }
 }
 
 impl Default for Fake {
@@ -143,8 +160,9 @@ impl Default for Fake {
             hosts: vec![],
             blocks: vec![],
             preshared: ["hub-1", "site-1"]
-                .map(|n| (n.try_into().unwrap(), [1; 32]))
+                .map(|n| (n.try_into().unwrap(), vec![1; 32]))
                 .into(),
+            logins: vec![("metrics-1".try_into().unwrap(), b"Bearer x".into())],
             lists: Lists {
                 made: Some(1),
                 categories: ["ads", "tracking"]
@@ -198,7 +216,9 @@ impl Router for Fake {
             blocked_hosts: 0,
             hub: None,
             site: None,
-            preshared: Preshared::default(),
+            preshared: SecretNames::default(),
+            logins: SecretNames::default(),
+            login: None,
             dns_uses_hub: true,
             time: Time::default(),
             lists: self.lists.clone(),
@@ -287,20 +307,21 @@ impl Router for Fake {
         let on_trial = self.running != self.stored;
         on_trial.then(|| Small::from_slice(&self.remembered).unwrap())
     }
-    fn preshared(&mut self) -> Preshared {
-        Preshared {
-            stored: self.preshared.iter().map(|(n, _)| n.clone()).collect(),
+    fn secrets(&mut self, kind: SecretKind) -> SecretNames {
+        SecretNames {
+            stored: self.ring(kind).iter().map(|(n, _)| n.clone()).collect(),
             damaged: false,
         }
     }
-    fn change_preshared(&mut self, change: PresharedChange) -> Result<(), Refusal> {
+    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<(), Refusal> {
+        let ring = self.ring(kind);
         match change {
-            PresharedChange::Add { name, key } => {
-                self.preshared.push((name.try_into().unwrap(), *key));
+            SecretChange::Add { name, secret } => {
+                ring.push((name.try_into().unwrap(), secret.to_vec()));
             }
-            PresharedChange::Remove { name } => self.preshared.retain(|(n, _)| n != name),
-            PresharedChange::DiscardDamaged => {
-                return Err(Refusal::Preshared(PresharedRefusal::NotDamaged));
+            SecretChange::Remove { name } => ring.retain(|(n, _)| n != name),
+            SecretChange::DiscardDamaged => {
+                return Err(Refusal::Secret(kind, SecretRefusal::NotDamaged));
             }
         }
         Ok(())

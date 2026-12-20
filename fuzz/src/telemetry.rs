@@ -1,10 +1,17 @@
 //! Samples on their way to a server that answers anything, on a line that loses, doubles
-//! and delays, with somebody who sends packets in the server's name.
-use std::collections::HashMap;
+//! and delays, with somebody who sends packets in the server's name. Some of it over TLS,
+//! with a server that may send damaged records.
+use std::io::{Read, Write};
 use std::net::SocketAddrV4;
+use std::sync::{Arc, OnceLock};
 
+use ::rustls::server::ResolvesServerCert;
+use ::rustls::sign::{CertifiedKey, SingleCertAndKey};
+use ::rustls::{ServerConfig, ServerConnection, version};
 use ::tcp::{Id, Io, Stack};
-use ::telemetry::{Event, Failure, Push, Server};
+use ::telemetry::{Event, Failure, Push, Server, Tls};
+use ::webtls::Trust;
+use ::webtls::testing::TestAuthority;
 use ::wire::checksum;
 use ::wire::ipv4::{Header, Ipv4};
 use ::wire::proto;
@@ -18,10 +25,77 @@ const ROUTER: [u8; 4] = [10, 0, 0, 2];
 const PORT: u16 = 8428;
 /// Few, so that they come around.
 const PORTS: std::ops::RangeInclusive<u16> = 15_000..=15_099;
-const PATH: &str = "/api/v1/import/prometheus";
+const PATH: &str = "/write";
+const HOST: &str = "metrics.example.org";
+const LOGIN: &str = "Bearer secret";
+/// The time of day at the start.
+const DAY: u64 = 1_797_750_000;
 const GOOD: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
 /// The service gives up after this time.
 const PATIENCE: u64 = 10_000;
+
+fn noise(out: &mut [u8]) {
+    out.fill(7);
+}
+
+/// A server that the router trusts, and what the router has to know for that.
+fn secure() -> &'static (Arc<ServerConfig>, Vec<u8>) {
+    static SERVER: OnceLock<(Arc<ServerConfig>, Vec<u8>)> = OnceLock::new();
+    SERVER.get_or_init(|| {
+        let (secret, authority) = ([0x55; 32], TestAuthority::new(1));
+        let chain = authority.chain(HOST, &secret, &(DAY - 1000..DAY + (1 << 28)));
+        let key = Arc::new(::tls::PrivateKey::p256(&secret).unwrap());
+        let own = SingleCertAndKey::from(CertifiedKey::new(chain, key));
+        let own: Arc<dyn ResolvesServerCert> = Arc::new(own);
+        let mut config = ServerConfig::builder_with_provider(::webtls::provider(noise))
+            .with_protocol_versions(&[&version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_cert_resolver(own);
+        config.alpn_protocols = vec![b"http/1.1".to_vec()];
+        (Arc::new(config), authority.root().to_vec())
+    })
+}
+
+/// The server's side of a connection.
+#[derive(Default)]
+struct Session {
+    tls: Option<ServerConnection>,
+    /// What came in, and is not answered.
+    request: Vec<u8>,
+    /// What still has to go out.
+    waiting: Vec<u8>,
+    /// The samples that the router sends here, one after the other.
+    samples: Vec<usize>,
+    /// How many of them have their answer.
+    answered: usize,
+    /// The answer to the next one, and how much of it was said.
+    answer: Option<(Vec<u8>, usize)>,
+    /// The last complete answer.
+    last: Vec<u8>,
+}
+
+impl Session {
+    fn take(&mut self, mut bytes: &[u8]) {
+        let Some(tls) = &mut self.tls else {
+            self.request.extend(bytes);
+            return;
+        };
+        while !bytes.is_empty() && tls.read_tls(&mut bytes).is_ok_and(|n| n > 0) {
+            if tls.process_new_packets().is_err() {
+                return;
+            }
+            let _ = tls.reader().read_to_end(&mut self.request);
+        }
+    }
+
+    fn say(&mut self, text: &[u8]) {
+        match &mut self.tls {
+            Some(tls) => tls.writer().write_all(text).unwrap(),
+            None => self.waiting.extend(text),
+        }
+    }
+}
 
 struct Line {
     out: Vec<Vec<u8>>,
@@ -31,6 +105,7 @@ struct Line {
     /// The next number and the one acknowledged, as last sent by the router.
     seen: (u32, u32),
     is_router: bool,
+    is_secure: bool,
 }
 
 impl Io for Line {
@@ -41,6 +116,11 @@ impl Io for Line {
         if self.is_router {
             assert_eq!((p.dst(), t.dst_port()), (SERVER.into(), PORT), "to another");
             // The kernel lets nothing in for other ports, so a reset does no harm.
+            let clear = |text: &[u8]| t.payload().windows(text.len()).any(|w| w == text);
+            assert!(
+                !self.is_secure || !clear(b"POST") && !clear(LOGIN.as_bytes()),
+                "everybody can read this"
+            );
             let refuses = t.flags() & flags::RST != 0;
             assert!(refuses || PORTS.contains(&t.src_port()), "another port");
             if t.flags() & flags::SYN != 0 {
@@ -95,17 +175,19 @@ struct Bench<'a> {
     made: Vec<(usize, u64)>,
     events: usize,
     last: Option<Event>,
-    /// Which sample a port and first number stand for.
+    /// One for each connection of the router. It uses the last one.
+    sessions: Vec<Session>,
+    /// Which session a port and first number stand for.
     began: Vec<(u16, u32, usize)>,
-    /// Whose connections the server has. It can still have one when, a hundred samples
+    /// Whose connections the server has. It can still have one when, a hundred connections
     /// later, another uses its port.
     owners: Vec<(Id, usize)>,
-    /// What the server has to say to each, and how much it has said.
-    answers: HashMap<usize, (Vec<u8>, usize)>,
-    /// Somebody has sent packets in the server's name.
+    /// Somebody has sent packets in the server's name, or the server damaged ones.
     forged: bool,
     /// The server leaves it to the router to end a connection.
     stays: bool,
+    /// Samples are so rare that the router says that it will end it.
+    closes: bool,
 }
 
 impl Bench<'_> {
@@ -151,17 +233,19 @@ impl Bench<'_> {
                 len
             };
             self.io[0].began = None;
-            let event = self.push.poll(self.now, make, &mut self.io[0]);
+            let time_s = Some(DAY + self.now / 1000);
+            let event = self.push.poll(self.now, time_s, make, &mut self.io[0]);
             assert!(self.made.len() <= before + 1);
-            if self.made.len() > before
-                && let Some((port, seq)) = self.io[0].began
-            {
-                self.began.push((port, seq, before));
-            }
             if let Some(event) = event {
                 self.events += 1;
                 self.last = Some(event);
-                self.check(event, before);
+                self.check(event);
+            }
+            // Not if it only repeats its first packet.
+            let last = self.began.last().map(|b| (b.0, b.1));
+            let new = self.io[0].began.filter(|b| Some(*b) != last);
+            if self.made.len() > before || new.is_some() {
+                self.assign(new);
             }
             // One end for each sample, except for the one on its way.
             let open = self.made.len() - self.events;
@@ -177,42 +261,122 @@ impl Bench<'_> {
         }
     }
 
-    /// The samples before this number were made earlier than the event.
-    fn check(&self, event: Event, before: usize) {
+    /// The last sample goes over the last connection, which may have carried others.
+    fn assign(&mut self, new: Option<(u16, u32)>) {
+        if let Some((port, seq)) = new {
+            self.began.push((port, seq, self.sessions.len()));
+            let tls = self.io[0].is_secure;
+            self.sessions.push(Session {
+                tls: tls.then(|| ServerConnection::new(secure().0.clone()).unwrap()),
+                ..Session::default()
+            });
+        }
+        let Some(session) = self.sessions.last_mut() else {
+            return;
+        };
+        if new.is_none() && !self.forged {
+            // The server may have answered before it had all of the sample.
+            let early = session
+                .answer
+                .as_ref()
+                .filter(|(text, sent)| *sent == text.len());
+            let last = early.map_or(&session.last, |(text, _)| text);
+            assert!(
+                last.starts_with(b"HTTP/1.1 204") && last.ends_with(b"\r\n\r\n"),
+                "nobody knows where the next answer begins"
+            );
+        }
+        session.samples.push(self.made.len() - 1);
+    }
+
+    fn check(&self, event: Event) {
         if self.forged || matches!(event, Err(Failure::Closed | Failure::Silent)) {
             return;
         }
-        let (answer, sent) = &self.answers[&(before - 1)];
-        assert!(*sent > 0, "nobody has said that");
+        let session = self.sessions.last().unwrap();
+        // It may be complete, and was then put away.
+        let answer = match &session.answer {
+            Some((text, sent)) => {
+                assert!(*sent > 0, "nobody has said that");
+                text
+            }
+            None => &session.last,
+        };
         assert_eq!(Some(event), meaning(answer));
     }
 
-    /// The server reads what is there, and says some more of its answer.
-    fn serve(&mut self, id: Id, answer: impl FnOnce() -> Vec<u8>, early: bool, most: usize) {
+    /// The server reads what is there, and says some more of its answer. If `early`, it does
+    /// so before it has the whole request.
+    fn serve(
+        &mut self,
+        id: Id,
+        answer: impl FnOnce() -> Vec<u8>,
+        early: bool,
+        most: usize,
+        damage: impl FnOnce(&mut Vec<u8>),
+    ) {
         let owner = self.owners.iter().find(|(known, _)| *known == id);
-        let sample = owner.unwrap().1;
-        let len = self.made[sample].0;
-        let mut whole = format!(
-            "POST {PATH} HTTP/1.1\r\nHost: 10.0.0.1:{PORT}\r\n\
-             Content-Type: text/plain; version=0.0.4\r\nContent-Length: {len}\r\n\
-             Connection: close\r\n\r\n"
-        )
-        .into_bytes();
-        whole.extend(content(sample, len));
-        let got = self.other.received(id);
-        assert!(whole.starts_with(got), "not what was made");
-        if got.len() < whole.len() && !early {
-            return;
+        let session = &mut self.sessions[owner.unwrap().1];
+        let io = &mut self.io[1];
+        session.take(self.other.received(id));
+        self.other.consume(id, usize::MAX, io);
+        let head = |len: usize| match &session.tls {
+            None => format!(
+                "POST {PATH} HTTP/1.1\r\nHost: 10.0.0.1:{PORT}\r\n\
+                 Content-Type: text/plain; charset=utf-8\r\nContent-Length: {len}\r\n"
+            ),
+            Some(_) => format!(
+                "POST {PATH} HTTP/1.1\r\nHost: {HOST}:{PORT}\r\nAuthorization: {LOGIN}\r\n\
+                 Content-Type: text/plain; charset=utf-8\r\nContent-Length: {len}\r\n"
+            ),
+        };
+        let end = match self.closes {
+            true => "Connection: close\r\n\r\n",
+            false => "\r\n",
+        };
+        let mut stream = vec![];
+        let mut first = usize::MAX;
+        for sample in &session.samples[session.answered..] {
+            let len = self.made[*sample].0;
+            stream.extend((head(len) + end).into_bytes());
+            stream.extend(content(*sample, len));
+            first = first.min(stream.len());
         }
-        let entry = self.answers.entry(sample);
-        let (text, sent) = entry.or_insert_with(|| (answer(), 0));
-        let part = &text[*sent..];
-        let part = &part[..part.len().min(most).min(self.other.room(id))];
-        if !part.is_empty() && self.other.send(id, self.now, part, &mut self.io[1]) {
+        let got = &session.request;
+        assert!(self.forged || stream.starts_with(got), "not what was made");
+        let whole = got.len() >= first;
+        let mut close = false;
+        // A server with TLS cannot say anything before the handshake.
+        let ready = session.tls.as_ref().is_none_or(|t| !t.is_handshaking());
+        if ready && (whole || early && first != usize::MAX) {
+            let (text, sent) = session.answer.get_or_insert_with(|| (answer(), 0));
+            let part = text[*sent..]
+                .iter()
+                .take(most)
+                .copied()
+                .collect::<Vec<u8>>();
             *sent += part.len();
+            let ended = *sent == text.len();
+            session.say(&part);
+            close = ended && !self.stays;
+            if ended && whole {
+                session.request.drain(..first);
+                session.answered += 1;
+                session.last = session.answer.take().unwrap().0;
+            }
         }
-        if *sent == text.len() && !self.stays {
-            self.other.close(id, self.now, &mut self.io[1]);
+        while let Some(tls) = session.tls.as_mut().filter(|t| t.wants_write()) {
+            let mut records = vec![];
+            tls.write_tls(&mut records).unwrap();
+            session.waiting.extend(records);
+        }
+        damage(&mut session.waiting);
+        let part = session.waiting.len().min(self.other.room(id));
+        if part > 0 && self.other.send(id, self.now, &session.waiting[..part], io) {
+            session.waiting.drain(..part);
+        }
+        if close && session.waiting.is_empty() {
+            self.other.close(id, self.now, io);
         }
         self.collect();
     }
@@ -298,14 +462,23 @@ pub fn run(data: &[u8]) {
         began: None,
         seen: (0, 0),
         is_router,
+        is_secure: false,
     };
     let mut io = [line(true, i.u32() | 1), line(false, 77)];
-    let stays = i.u8() & 1 != 0;
+    let mode = i.u8();
+    let (stays, is_secure) = (mode & 1 != 0, mode & 6 == 6);
+    io[0].is_secure = is_secure;
     let interval = i.pick(&[5_000, 15_000, 7_001, 3_600_000]);
     let server = Server {
         address: SocketAddrV4::new(SERVER.into(), PORT),
         path: PATH,
         interval_ms: interval,
+        tls: is_secure.then(|| Tls {
+            provider: ::webtls::provider(noise),
+            name: HOST,
+            trust: Trust::Root(secure().1.clone()),
+            login: LOGIN,
+        }),
     };
     let mut memory = vec![0; 40_000];
     let start = 1000;
@@ -320,11 +493,12 @@ pub fn run(data: &[u8]) {
         made: vec![],
         events: 0,
         last: None,
+        sessions: vec![],
         began: vec![],
         owners: vec![],
-        answers: HashMap::new(),
         forged: false,
         stays,
+        closes: interval > 60_000,
     };
     while !i.is_empty() {
         let op = i.u8();
@@ -353,7 +527,15 @@ pub fn run(data: &[u8]) {
                 let all = b.connections();
                 if let Some(id) = all.get(which % all.len().max(1)) {
                     let (early, most) = (i.u8() < 40, usize::from(i.u8()));
-                    b.serve(*id, || answer(&mut i), early, most);
+                    let damaged = i.u8() > 230 && b.io[0].is_secure;
+                    b.forged |= damaged;
+                    let mut other = Input(&data[data.len() / 2..]);
+                    let damage = |bytes: &mut Vec<u8>| {
+                        if damaged {
+                            other.damage(bytes);
+                        }
+                    };
+                    b.serve(*id, || answer(&mut i), early, most, damage);
                 }
             }
             29 => {
@@ -395,7 +577,7 @@ pub fn run(data: &[u8]) {
             let packet = b.line.remove(0);
             b.deliver(packet);
             for id in b.connections() {
-                b.serve(id, || GOOD.to_vec(), false, 1000);
+                b.serve(id, || GOOD.to_vec(), false, 1000, |_| ());
             }
         }
         b.poll(5000);
@@ -413,10 +595,30 @@ pub fn run(data: &[u8]) {
 pub fn seeds() -> Vec<Vec<u8>> {
     let mut all = random(100, 300);
     // Without anything to disturb them.
-    for n in 0..14 {
-        let mut s = vec![1, 2, 3, 4, n & 1, 0, 19, 0, 19, 40];
+    for n in 0..56 {
+        let mode = n / 14 * 2 + (n & 1);
+        let mut s = vec![1, 2, 3, 4, mode, 0, 19, 0, 19, 40];
         for _ in 0..8 {
-            s.extend([0, 0, 0, 0, 0, 0, 25, 100, 200, n, 100, 0, 0, 0, 0, 24, 0]);
+            s.extend([
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                25,
+                100,
+                200,
+                0,
+                n % 14,
+                100,
+                0,
+                0,
+                0,
+                0,
+                24,
+                0,
+            ]);
         }
         all.push(s);
     }

@@ -16,8 +16,8 @@ use crate::http::{Answer, Request};
 use crate::lan;
 use crate::lists::{self, Lists, Sender, Subject};
 use crate::message::{
-    Applied, Connected, HashText, Health, Lease, Preshared, PresharedChange, PresharedRefusal,
-    Refusal, Status,
+    Applied, Connected, HashText, Health, Lease, Refusal, SecretChange, SecretKind, SecretNames,
+    SecretRefusal, Status,
 };
 use crate::trial::Trial;
 
@@ -73,10 +73,10 @@ pub trait Router {
     /// Returns them if the config that is running is on trial.
     fn remembered(&mut self) -> Option<heapless::Vec<u8, SAVED>>;
 
-    /// Which preshared keys are stored.
-    fn preshared(&mut self) -> Preshared;
+    /// Which secrets of this kind are stored.
+    fn secrets(&mut self, kind: SecretKind) -> SecretNames;
     /// Afterwards it is stored for good.
-    fn change_preshared(&mut self, change: PresharedChange<'_>) -> Result<(), Refusal>;
+    fn change_secret(&mut self, kind: SecretKind, change: SecretChange<'_>) -> Result<(), Refusal>;
 
     /// These follow `image::BootState` and `image::Update`.
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal>;
@@ -139,7 +139,8 @@ enum Upload {
         filled: usize,
         left: usize,
     },
-    Preshared {
+    Secret {
+        kind: SecretKind,
         name: Name,
         len: usize,
         received: usize,
@@ -152,8 +153,21 @@ enum Upload {
     },
 }
 
-/// A preshared key in base64, and the end of its line.
-const PRESHARED_TEXT: core::ops::RangeInclusive<usize> = 44..=46;
+/// Bytes in the body for a secret of this kind, with the end of its line.
+fn secret_text(kind: SecretKind) -> core::ops::RangeInclusive<usize> {
+    match kind {
+        // In base64.
+        SecretKind::Preshared => 44..=46,
+        SecretKind::Login => 1..=194,
+    }
+}
+
+/// Whether this can be the value of the header `Authorization`. It is sent as it is.
+fn is_login(text: &str) -> bool {
+    let kinds = ["Basic ", "Bearer "];
+    let mut values = kinds.iter().filter_map(|kind| text.strip_prefix(kind));
+    text.len() <= 192 && values.any(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_graphic()))
+}
 
 impl Work {
     pub fn new(now_ms: u64, system_on_trial: bool) -> Self {
@@ -187,7 +201,7 @@ impl Work {
 
     /// Nothing is left of a secret, also if only a part of it has arrived.
     fn end_upload(&mut self) {
-        if let Some((_, Upload::Preshared { .. })) = self.upload.take() {
+        if let Some((_, Upload::Secret { .. })) = self.upload.take() {
             self.buffer.zeroize();
         }
     }
@@ -284,11 +298,11 @@ impl Work {
                 self.system_deadline_ms = None;
             }
             Request::Reboot => {}
-            Request::RemovePreshared(name) => {
-                router.change_preshared(PresharedChange::Remove { name })?;
+            Request::RemoveSecret(kind, name) => {
+                router.change_secret(*kind, SecretChange::Remove { name })?;
             }
-            Request::DiscardPreshared => {
-                router.change_preshared(PresharedChange::DiscardDamaged)?
+            Request::DiscardSecrets(kind) => {
+                router.change_secret(*kind, SecretChange::DiscardDamaged)?;
             }
             Request::Lists => return Ok(Answer::json(200, &router.lists())),
             Request::WhyListed(subject) => {
@@ -300,7 +314,7 @@ impl Work {
             }
             Request::Apply { .. }
             | Request::Install { .. }
-            | Request::AddPreshared(_)
+            | Request::AddSecret(..)
             | Request::PushLists { .. } => {
                 return Err(Refusal::Malformed);
             }
@@ -317,10 +331,10 @@ impl Work {
         request: &Request,
         len: usize,
     ) -> Result<(), Refusal> {
-        // A preshared key may be what is missing while something is on trial. Blocklists
+        // A secret may be what is missing while something is on trial. Blocklists
         // have nothing to do with it.
         let is_lists = matches!(request, Request::PushLists { .. });
-        let apart = is_lists || matches!(request, Request::AddPreshared(_));
+        let apart = is_lists || matches!(request, Request::AddSecret(..));
         if !apart && self.system_deadline_ms.is_some() {
             return Err(Refusal::SystemOnTrial);
         }
@@ -336,13 +350,14 @@ impl Work {
             return Err(Refusal::Busy);
         }
         let upload = match request {
-            Request::AddPreshared(name) if PRESHARED_TEXT.contains(&len) => Upload::Preshared {
+            Request::AddSecret(kind, name) if secret_text(*kind).contains(&len) => Upload::Secret {
+                kind: *kind,
                 name: name.clone(),
                 len,
                 received: 0,
             },
-            Request::AddPreshared(_) => {
-                return Err(Refusal::Preshared(PresharedRefusal::BadName));
+            Request::AddSecret(kind, _) => {
+                return Err(Refusal::Secret(*kind, SecretRefusal::BadName));
             }
             Request::Apply {
                 seconds,
@@ -435,7 +450,8 @@ impl Work {
             }
             Some((
                 _,
-                Upload::Preshared {
+                Upload::Secret {
+                    kind,
                     name,
                     len,
                     received,
@@ -445,10 +461,18 @@ impl Work {
                     return Ok(None);
                 }
                 let text = self.buffer.get(..*len).unwrap_or_default();
-                let key = core::str::from_utf8(text);
-                let key = key.ok().and_then(|k| k.trim_end().parse::<Key>().ok());
-                let mut key = key.ok_or(Refusal::Preshared(PresharedRefusal::BadName))?;
-                let result = router.change_preshared(PresharedChange::Add { name, key: &key.0 });
+                let text = core::str::from_utf8(text).unwrap_or_default().trim_end();
+                let bad = Refusal::Secret(*kind, SecretRefusal::BadName);
+                let mut key = Key([0; 32]);
+                let secret = match kind {
+                    SecretKind::Preshared => {
+                        key = text.parse().map_err(|_| bad)?;
+                        &key.0[..]
+                    }
+                    SecretKind::Login if is_login(text) => text.as_bytes(),
+                    SecretKind::Login => return Err(bad),
+                };
+                let result = router.change_secret(*kind, SecretChange::Add { name, secret });
                 key.0.zeroize();
                 result.map(|()| Some(Answer::json(200, &Done {})))
             }
@@ -533,9 +557,14 @@ impl Work {
             .clamp(*TRIAL_SECONDS.start(), *TRIAL_SECONDS.end());
         let tunnel = document.config.tunnel.as_ref();
         let mut needed = tunnel.into_iter().flat_map(|t| t.preshared_keys());
-        let stored = router.preshared().stored;
+        let stored = router.secrets(SecretKind::Preshared).stored;
         if let Some(name) = needed.find_map(|n| n.filter(|n| !stored.contains(n))) {
-            return Err(Refusal::MissingKey(name.clone()));
+            return Err(Refusal::MissingSecret(SecretKind::Preshared, name.clone()));
+        }
+        if let Some(name) = document.config.login()
+            && !router.secrets(SecretKind::Login).stored.contains(name)
+        {
+            return Err(Refusal::MissingSecret(SecretKind::Login, name.clone()));
         }
         let baseline = router.health();
         let trial = Trial::new(&context, seconds, document.hash, baseline);

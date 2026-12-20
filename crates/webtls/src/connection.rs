@@ -138,11 +138,13 @@ impl Connection {
                 Ok(ConnectionState::TransmitTlsData(message)) => message.done(),
                 Ok(ConnectionState::ReadTraffic(mut records)) => {
                     while let Some(Ok(record)) = records.next_record() {
-                        if self.data.len().saturating_add(record.payload.len()) > self.limits.data {
+                        let room = self.limits.data.saturating_sub(self.data.len());
+                        let part = record.payload.get(..room);
+                        self.data.extend_from_slice(part.unwrap_or(record.payload));
+                        if part.is_some_and(|p| p.len() < record.payload.len()) {
                             result = Err(Failure::TooMuch);
                             break;
                         }
-                        self.data.extend_from_slice(record.payload);
                     }
                 }
                 Ok(ConnectionState::WriteTraffic(_)) => {

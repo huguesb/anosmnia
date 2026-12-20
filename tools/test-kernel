@@ -501,7 +501,7 @@ def calls(attempt, cores):
             made = re.findall(r"\] caller: calls=(\d+) worked=(\w+)", log)
             check(made, "no system calls")
             # All but EXIT, REBOOT and SET_LEASE, which that service does not call.
-            check(made[-1][1] == "0x7ffffffe9f", f"only these calls ever worked: {made[-1][1]}")
+            check(made[-1][1] == "0x77ffffffe9f", f"only these calls ever worked: {made[-1][1]}")
             return f"{uptime(log):.0f} s, {int(made[-1][0]):,} calls, wild-caller stopped {log.count('service wild-caller failed')} times"
 
 

@@ -47,6 +47,7 @@ fn region(layout: &Layout, area: Area) -> store::Region {
         Area::Addresses => layout.addresses,
         Area::Blocks => layout.blocks,
         Area::Preshared => layout.preshared,
+        Area::Logins => layout.logins,
         Area::Secrets => layout.secrets,
     }
 }

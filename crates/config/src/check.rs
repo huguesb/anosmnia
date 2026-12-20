@@ -148,6 +148,9 @@ impl Config {
         if let Some(telemetry) = &self.telemetry {
             self.check_telemetry(telemetry)?;
         }
+        if let Some(tls) = &self.telemetry_tls {
+            self.check_telemetry_tls(tls)?;
+        }
         if let Some(time) = &self.time {
             check_time(time)?;
         }
@@ -533,6 +536,25 @@ impl Config {
             .any(|p| ports.contains(p))
     }
 
+    fn check_telemetry_tls(&self, tls: &TelemetryTls) -> Check {
+        let used = self.telemetry.is_some();
+        need(used, "telemetry_tls", "there is no section telemetry")?;
+        need(is_domain(&tls.name), "telemetry_tls.name", DOMAIN)?;
+        // Without the section, there is a list of servers.
+        let has_time = self.time.as_ref().is_none_or(|t| !t.server.is_empty());
+        need(
+            has_time || matches!(tls.trust, Trust::Key(_)),
+            "telemetry_tls.trust",
+            "a certificate has dates, so the router must know the time: name servers in time.server, or trust a key",
+        )?;
+        let login = tls.login.as_ref();
+        need(
+            login.is_none_or(|n| is_label(n)),
+            "telemetry_tls.login",
+            LABEL,
+        )
+    }
+
     /// The numbers must never leave through the WAN.
     fn check_telemetry(&self, telemetry: &Telemetry) -> Check {
         let server = *telemetry.server.ip();
@@ -554,12 +576,12 @@ impl Config {
             "the port must not be 0",
         )?;
         // It goes into the request as it is.
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._~-".contains(&b);
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._~-?=&%".contains(&b);
         let path = &telemetry.path;
         need(
             path.starts_with('/') && path.bytes().all(plain),
             "telemetry.path",
-            "must begin with / and have only letters, digits and ._~-",
+            "must begin with / and have only letters, digits and ._~-?=&%",
         )?;
         let interval_ok = (5..=3600).contains(&telemetry.interval_secs);
         need(

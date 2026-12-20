@@ -8,9 +8,12 @@ build = "../link.rs"
 abi = { path = "../../crates/abi", features = ["runtime"] }
 common = { path = "../common" }
 config = { path = "../../crates/config" }
+erase = { path = "../../crates/erase" }
+linked_list_allocator = "0.10.6"
 numbers = { path = "../numbers" }
 tcp = { path = "../../crates/tcp" }
-telemetry = { path = "../../crates/telemetry" }
+telemetry = { path = "../../crates/telemetry", features = ["push"] }
+webtls = { path = "../../crates/webtls" }
 
 [lints]
 workspace = true

@@ -45,6 +45,8 @@ pub struct Service {
     pub clock: bool,
     /// Whether it may ask about names on the blocklists.
     pub names: bool,
+    /// May fetch the login that the config names.
+    pub login: bool,
     /// The private key of the router that it may read.
     pub key: Option<Key>,
     /// Whether it starts again when the configuration changes.

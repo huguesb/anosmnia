@@ -197,6 +197,9 @@ fn roles_are_enforced_and_strangers_refused() {
         "PUT /psk/hub-2",
         "DELETE /psk/hub-1",
         "POST /psk/discard-damaged",
+        "PUT /login/metrics-2",
+        "DELETE /login/metrics-1",
+        "POST /login/discard-damaged",
         "PUT /lists",
         "POST /lists/off?seconds=60",
         "POST /lists/on",
@@ -214,7 +217,7 @@ fn roles_are_enforced_and_strangers_refused() {
         assert!(!reader.reboot);
     }
     assert!(b.router.flash.is_empty() && b.router.restored == 0);
-    assert_eq!(b.router.preshared.len(), 2);
+    assert_eq!((b.router.preshared.len(), b.router.logins.len()), (2, 1));
 }
 
 /// With the key of a computer that only brings lists.
@@ -256,6 +259,7 @@ fn a_key_for_lists_can_do_nothing_else() {
         "PUT /config",
         "PUT /image",
         "PUT /psk/a",
+        "PUT /login/a",
     ] {
         let mut c = b.connect(STRANGER).unwrap();
         assert_eq!(b.fails(&mut c, what, &[7; 600]).0, 403, "{what}");
@@ -481,6 +485,62 @@ fn preshared_keys_are_stored_under_a_name_that_the_config_may_use() {
     let mut c = b.connect(ADMIN).unwrap();
     assert_eq!(b.fails(&mut c, "POST /psk/discard-damaged", b"").0, 409);
     assert_eq!(b.fails(&mut c, "POST /psk/hub-2", b"").0, 405);
+}
+
+/// The same for a login, which is text and not base64.
+#[test]
+fn a_login_is_stored_and_never_repeated() {
+    let mut b = Bench::new();
+    let secret = "cm91dGVyOnBhc3N3b3Jk";
+    let good = format!("Basic {secret}");
+    let long = format!("Bearer {}", secret.repeat(10));
+    let mut c = b.connect(ADMIN).unwrap();
+    for (name, body) in [
+        ("metrics_2", &good[..]),
+        ("", &good),
+        ("a/b", &good),
+        (secret, &good),
+        ("metrics-2", secret),
+        ("metrics-2", "Basic "),
+        ("metrics-2", &format!("Digest {secret}")),
+        ("metrics-2", &format!("{good} x")),
+        ("metrics-2", &format!("{good}\r\nX: y")),
+        ("metrics-2", &format!("{good}\n\0")),
+        ("metrics-2", &format!("{good}ä")),
+        ("metrics-2", &long[..193]),
+        ("metrics-2", &long),
+    ] {
+        let (code, why) = b.fails(&mut c, &format!("PUT /login/{name}"), body.as_bytes());
+        assert!(code == 422 && why.contains("a login is"), "{body}: {why}");
+        assert!(!why.contains(secret), "{why}");
+        if !b.server.is_open(c.id) {
+            c = b.connect(ADMIN).unwrap();
+        }
+    }
+    let line = format!("{good}\n");
+    assert_eq!(
+        b.ask(&mut c, "PUT /login/metrics-2", line.as_bytes()).0,
+        200
+    );
+    assert_eq!(b.router.logins[1].1, good.as_bytes());
+    assert_eq!(
+        b.ask(&mut c, "PUT /login/m-3", &long.as_bytes()[..192]).0,
+        200
+    );
+    assert_eq!(b.ask(&mut c, "DELETE /login/metrics-1", b"").0, 200);
+    let (code, why) = b.fails(&mut c, "PUT /config", &document(2).0);
+    assert!(
+        code == 409 && why.contains("login metrics-1, which"),
+        "{why}"
+    );
+    assert_eq!((b.router.runs(), b.router.restored), (1, 0));
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.fails(&mut c, "POST /login/discard-damaged", b"").0, 409);
+    assert_eq!(b.fails(&mut c, "GET /login/metrics-2", b"").0, 405);
+    let (_, status) = b.ask(&mut c, "GET /status", b"");
+    let log = b.router.lines.concat();
+    assert!(!status.contains(secret) && !log.contains(secret));
+    assert!(log.contains("laptop asks to store a login"));
 }
 
 #[test]

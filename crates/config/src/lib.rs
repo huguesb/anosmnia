@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
 pub use schema::*;
-pub use value::{Key, Mac, Net, Ports, SshKey, public_key};
+pub use value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey, public_key};
 
 /// The schema this code writes. It also reads the previous one, and can write it for
 /// an older system in the other slot.
@@ -35,13 +35,13 @@ pub use value::{Key, Mac, Net, Ports, SshKey, public_key};
 /// | Schema | New |
 /// |---|---|
 /// | 1 | |
-/// | 2 | `telemetry`, `time`, `blocklists`, the role `lists` |
+/// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, the role `lists` |
 pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
 const PREVIOUS: u16 = SCHEMA - 1;
 /// Builds for a test pretend that there is a newer schema. It has the same contents.
 const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
 /// Upper limit for a whole document. The binary part alone cannot exceed
-/// 34 KiB, whatever the config contains.
+/// 36 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
 
 pub type Hash = [u8; 32];
@@ -147,8 +147,8 @@ impl<'a> Document<'a> {
             return Err(Error::Malformed);
         }
         // What is new is at the end, and a zero for each says that it is absent. The first
-        // systems with schema 2 did not have the last one.
-        let absent = if schema < 2 { &[0, 0, 0][..] } else { &[0] };
+        // systems with schema 2 did not have the last two.
+        let absent = if schema < 2 { &[0; 4][..] } else { &[0; 2] };
         let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
         let config = Config::deserialize(&mut reader).map_err(|_| Error::Malformed)?;
         reader.finalize().map_err(|_| Error::Malformed)?;
@@ -241,6 +241,7 @@ fn write_schema_1(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
         telemetry: _,
         time: _,
         blocklists: _,
+        telemetry_tls: _,
     } = config;
     let Admin {
         key,
