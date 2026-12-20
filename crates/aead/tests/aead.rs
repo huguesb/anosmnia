@@ -201,6 +201,107 @@ mod neon {
         }
     }
 
+    /// Memory between two pages that nobody may touch, not even to read.
+    struct Fenced(*mut u8);
+
+    const PAGE: usize = 4096;
+    const ROOM: usize = 4 * PAGE;
+
+    impl Fenced {
+        fn new() -> Self {
+            use std::ffi::{c_int, c_long, c_void};
+            unsafe extern "C" {
+                fn mmap(
+                    at: *mut c_void,
+                    len: usize,
+                    rights: c_int,
+                    flags: c_int,
+                    file: c_int,
+                    offset: c_long,
+                ) -> *mut c_void;
+                fn mprotect(at: *mut c_void, len: usize, rights: c_int) -> c_int;
+            }
+            const READ_WRITE: c_int = 3;
+            const PRIVATE_ANONYMOUS: c_int = 0x22;
+            let len = ROOM + 2 * PAGE;
+            // SAFETY: new memory, whose first and last page nobody uses.
+            unsafe {
+                let null = std::ptr::null_mut();
+                let start = mmap(null, len, 0, PRIVATE_ANONYMOUS, -1, 0);
+                assert!(start.addr() as isize != -1);
+                let inner = start.byte_add(PAGE);
+                assert_eq!(mprotect(inner, ROOM, READ_WRITE), 0);
+                Self(inner.cast())
+            }
+        }
+
+        /// A part that touches the end, or else the start.
+        fn part(&mut self, len: usize, end: bool) -> &mut [u8] {
+            assert!(len <= ROOM);
+            let at = if end { ROOM - len } else { 0 };
+            // SAFETY: inside the memory, which starts as zeros and is borrowed.
+            unsafe { std::slice::from_raw_parts_mut(self.0.add(at), len) }
+        }
+    }
+
+    /// Both versions do the same with whatever they get, and the fast one does not even
+    /// read outside of it. Run longer with FUZZ_ITERATIONS, and others with FUZZ_SEED.
+    #[test]
+    fn random_messages() {
+        let setting = |name, default| {
+            let value = std::env::var(name).ok().and_then(|v| v.parse().ok());
+            value.unwrap_or(default)
+        };
+        let mut rng = Rng(setting("FUZZ_SEED", 6));
+        let (mut message, mut extra) = (Fenced::new(), Fenced::new());
+        for round in 0..setting("FUZZ_ITERATIONS", 20_000) {
+            // Mostly near the end of a block, a batch or both.
+            let len = match rng.next() % 4 {
+                0 => rng.next() as usize % 2000,
+                1 => (rng.next() as usize % 100 * 16 + 1).saturating_sub(rng.next() as usize % 3),
+                2 => (rng.next() as usize % 30 * 64 + 1).saturating_sub(rng.next() as usize % 3),
+                _ => (rng.next() as usize % 60 * 256 + 193).saturating_sub(rng.next() as usize % 3),
+            };
+            let aad = extra.part(rng.next() as usize % 80, rng.next() & 1 == 0);
+            let buf = message.part(len, rng.next() & 3 != 0);
+            rng.fill(aad);
+            match rng.next() % 4 {
+                0 => buf.fill(rng.next() as u8),
+                _ => rng.fill(buf),
+            }
+            let plain = buf.to_vec();
+            let (key, nonce) = (rng.key(), counter_nonce(rng.next()));
+            let mut want = plain.clone();
+            let tag = Portable.seal(&key, &nonce, aad, &mut want);
+            let what = format!("round {round}, length {len}, {} before", aad.len());
+            assert_eq!(NEON.seal(&key, &nonce, aad, buf), tag, "{what}");
+            assert!(*buf == want, "{what}");
+
+            // Sometimes it is damaged on the way.
+            let mut bad = tag;
+            let hurt = rng.next() % 3;
+            let at = rng.next() as usize;
+            match hurt {
+                0 => bad[at % 16] ^= 1 << (at >> 8 & 7),
+                1 if len > 0 => {
+                    buf[at % len] ^= 1 << (at >> 24 & 7);
+                    want.copy_from_slice(buf);
+                }
+                _ => {}
+            }
+            let result = NEON.open(&key, &nonce, aad, buf, &bad);
+            assert_eq!(
+                result,
+                Portable.open(&key, &nonce, aad, &mut want, &bad),
+                "{what}"
+            );
+            assert!(*buf == want, "{what}");
+            let good = hurt == 2 || hurt == 1 && len == 0;
+            assert_eq!(result.is_ok(), good, "{what}");
+            assert!(!good || *buf == plain, "{what}");
+        }
+    }
+
     /// Many batches in one message.
     #[test]
     fn long_message() {

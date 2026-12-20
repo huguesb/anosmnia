@@ -237,6 +237,7 @@ def main():
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
         [orders("owner_and_one_worker")],
+        [("NEON in an emulator", ["crates/aead/test-arm"], {"CARGO_TARGET_DIR": f"{ROOT}/target/neon"})],
         # With the ordinary compiler, only what tools/fuzz has found so far.
         [("format fuzz", ["cargo", "fmt", *fuzz, "--", "--check"]),
          ("lint fuzz", ["cargo", "clippy", *fuzz, "--all-targets", *STRICT]),
