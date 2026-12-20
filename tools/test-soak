@@ -159,8 +159,12 @@ def doubts():
         noticed(what, lambda: look(**what))
     noticed("a wrong time", lambda: look(1, clock=3))
     noticed("a time that is behind", lambda: look(1, clock=-3))
-    good["latest"]["a-ingress"]["up"] = 700
-    noticed("another uptime", lambda: look(1))
+    # It came 9.5 seconds ago, so 990.5 means that it came at once.
+    good["latest"]["a-ingress"]["up"] = 980
+    look(1)  # it was on its way for ten seconds
+    for up in 700, 970, 1000:
+        good["latest"]["a-ingress"]["up"] = up
+        noticed("another uptime", lambda: look(1))
 
 
 def noticed(what, look):

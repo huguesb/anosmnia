@@ -722,7 +722,8 @@ class Soak:
         if not latest or age > now["uptime_secs"]:
             return {}
         wrong = latest["up"] + age - now["uptime_secs"]
-        if abs(wrong) > 4:
+        # The router tries for 10 seconds to bring a sample, such as while a tunnel comes back.
+        if not -14 < wrong < 4:
             raise Fault(f"{site}: the telemetry has another uptime, by {wrong:+.0f} s: {latest}")
         return {"numbers": {k: v for k, v in latest.items() if k not in ("t", "up")}}
 
