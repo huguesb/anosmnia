@@ -274,6 +274,9 @@ fn agreement(i: &mut Input) {
             && found.last_us <= s.ahead_us + error(s) as i64
     });
     assert!(near, "liars have moved the time");
+    let result = found.sample(now);
+    let honest = truth.abs_diff(result.ahead_us);
+    assert!(honest <= result.error_us, "the error is too small");
 }
 
 pub fn run(data: &[u8]) {

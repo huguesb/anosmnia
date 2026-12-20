@@ -34,24 +34,34 @@ impl Sample {
 /// What enough servers say.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Agreement {
+    /// What all of them allow.
     pub first_us: i64,
     pub last_us: i64,
+    /// What at least one of them allows. The right time is in here if one of them is
+    /// honest. It need not be in the first range: liars can choose theirs so that this
+    /// is a small part at the edge of what the honest ones allow.
+    pub widest_us: (i64, i64),
 }
 
 impl Agreement {
-    /// The middle, with half the width as error.
+    /// The middle of what all allow. The error covers what any of them allows.
     pub fn sample(&self, now_us: u64) -> Sample {
         let width = self.last_us.abs_diff(self.first_us);
+        let ahead_us = self.first_us.saturating_add_unsigned(width / 2);
+        let (first, last) = self.widest_us;
         Sample {
-            ahead_us: self.first_us.saturating_add_unsigned(width / 2),
-            error_us: width / 2,
+            ahead_us,
+            error_us: ahead_us.abs_diff(first).max(ahead_us.abs_diff(last)),
             at_us: now_us,
         }
     }
 
     /// Whether a server could mean the same time.
     pub fn allows(&self, sample: &Sample, now_us: u64) -> bool {
-        let (first, last) = sample.range(now_us);
+        self.overlaps(sample.range(now_us))
+    }
+
+    fn overlaps(&self, (first, last): (i64, i64)) -> bool {
         first <= self.last_us && last >= self.first_us
     }
 }
@@ -69,10 +79,18 @@ pub fn agree(
     let candidates = ranges.clone().map(|(first_us, _)| {
         let around = ranges.clone().filter(|r| (r.0..=r.1).contains(&first_us));
         let last_us = around.clone().map(|r| r.1).min().unwrap_or(first_us);
-        (around.count(), Agreement { first_us, last_us })
+        let widest_us = (first_us, last_us);
+        let found = Agreement {
+            first_us,
+            last_us,
+            widest_us,
+        };
+        (around.count(), found)
     });
-    let best = candidates.max_by_key(|(count, _)| *count)?;
-    (best.0 >= needed).then_some(best.1)
+    let (count, mut best) = candidates.max_by_key(|(count, _)| *count)?;
+    let agreeing = ranges.filter(|r| best.overlaps(*r));
+    best.widest_us = agreeing.fold(best.widest_us, |w, r| (w.0.min(r.0), w.1.max(r.1)));
+    (count >= needed).then_some(best)
 }
 
 #[cfg(test)]
@@ -101,6 +119,32 @@ mod tests {
             }
             let liar = samples(&all).find(|s| s.ahead_us == lie).unwrap();
             assert!(!alone.allows(&liar, 0));
+        }
+    }
+
+    /// Two servers that know what the others say put the time wherever these allow it.
+    /// The error that we state has to cover that.
+    #[test]
+    fn the_error_covers_what_liars_can_do() {
+        let honest = [(0, 20_000), (0, 20_000), (-15_000, 20_000)];
+        for now in [0, 5_400_000_000, 10_700_000_000] {
+            let mut worst = 0;
+            for lie in (-3_000_000..3_000_000).step_by(5000) {
+                for unsure in [0, 50_000, 1_000_000] {
+                    let liar = Sample {
+                        ahead_us: lie,
+                        error_us: unsure,
+                        at_us: now,
+                    };
+                    let all = samples(&honest).chain([liar, liar]);
+                    let found = agree(all, 3, now).unwrap().sample(now);
+                    let off = found.ahead_us.unsigned_abs();
+                    assert!(off <= found.error_us, "{found:?}");
+                    worst = worst.max(off);
+                }
+            }
+            // It is no more than what the honest ones allow.
+            assert!((25_000..1_120_000).contains(&worst), "{worst}");
         }
     }
 
