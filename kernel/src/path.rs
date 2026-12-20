@@ -6,7 +6,7 @@ use aead::Neon;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use fw::Firewall;
-use router::{JOBS, Jobs, PEERS, Router, Settings, Tunnel};
+use router::{JOBS, Jobs, PEERS, Queues, Router, Settings, Tunnel};
 use wg::PeerRoutes;
 
 /// Connections at a time, 144 bytes each.
@@ -24,6 +24,7 @@ static TABLE: Once<fw::Table<FLOWS, LINES>> = Once::new(fw::Table::new());
 /// The tunnels in use, and a place to build others.
 static TUNNELS: [Place; 2] = [const { Place(UnsafeCell::new(MaybeUninit::uninit())) }; 2];
 static CREW: Once<Jobs<Neon>> = Once::new(Jobs::new());
+static QUEUES: Once<Queues> = Once::new(Queues::new());
 static PATH: Once<MaybeUninit<Path>> = Once::new(MaybeUninit::uninit());
 
 struct Place(UnsafeCell<MaybeUninit<Tunnels>>);
@@ -78,7 +79,8 @@ pub unsafe fn make(
     hosts: &'static hosts::Table,
 ) -> Option<&'static mut Path> {
     // SAFETY: called once.
-    let (table, crew, path) = unsafe { (TABLE.take(), CREW.take(), PATH.take()) };
+    let (table, crew, queues, path) =
+        unsafe { (TABLE.take(), CREW.take(), QUEUES.take(), PATH.take()) };
     // Without random numbers the router still works, but others could guess
     // ports and slow it down with chosen addresses. It gets a new key when there
     // are some.
@@ -89,6 +91,7 @@ pub unsafe fn make(
         settings,
         tunnels,
         crew,
+        queues,
         hosts::Watch::new(hosts, key),
     ) else {
         log!("config: the router cannot use it");

@@ -10,7 +10,9 @@ use config::Config;
 use fw::{Firewall, Table};
 use hal::{Buf, Pool, PoolMemory};
 use route::Iface;
-use router::{HUB, HUB_PEER, Io, Jobs, LAN, Lease, Router, SITE_PEER, Settings, Tunnels, WAN};
+use router::{
+    HUB, HUB_PEER, Io, Jobs, LAN, Lease, Queues, Router, SITE_PEER, Settings, Tunnels, WAN,
+};
 use std::collections::HashSet;
 use std::net::Ipv4Addr;
 use wg::{Cidr, Command, NewSession, PeerRoutes, Role, Secret};
@@ -144,10 +146,11 @@ fn build(n: u8, config: &Config) -> Site {
     let fw = Firewall::new(table, [1, n.into()]);
     let macs = [mac(n, WAN).0, mac(n, LAN).0];
     let jobs = Box::leak(Box::<Jobs<aead::Portable>>::default());
+    let queues = Box::leak(Box::<Queues>::default());
     let hosts: &'static hosts::Table = Box::leak(Box::default());
     let watch = hosts::Watch::new(hosts, [1, n.into()]);
     let mut router =
-        Box::new(Router::new(fw, macs, &settings, Some(tunnels), jobs, watch).unwrap());
+        Box::new(Router::new(fw, macs, &settings, Some(tunnels), jobs, queues, watch).unwrap());
     let address = ip([WAN_A, WAN_B][usize::from(n) - 1]);
     let [a, b, c, _] = address.octets();
     router.set_lease(Some(Lease {
@@ -1377,9 +1380,9 @@ fn who_waits_for_the_tunnel_does_not_come_too_late() {
     let (mut next, mut last, mut small) = (0, None, 0);
     let mut given = 0;
     for ms in 0..2000 {
-        // More than fits, of 40 connections and a large one that comes at times.
-        for n in 0..9 {
-            a.input(LAN, &packet(1000 + (ms * 9 + n) % 40, 10));
+        // As many as fit, of 40 connections, and some large ones that wait for what is left.
+        for n in 0..7 {
+            a.input(LAN, &packet(1000 + (ms * 7 + n) % 40, 10));
         }
         if ms == 100 {
             for _ in 0..20 {
@@ -1444,6 +1447,135 @@ fn shaping_and_a_tunnel_that_ends() {
     }
     a.input(LAN, &to(INTERNET));
     a.output(WAN);
+}
+
+/// A packet of a LAN host, or of one behind the other site, for its connection from `port`.
+fn upload(from: &str, to: &str, port: u16, len: usize) -> Vec<u8> {
+    udp(&format!("{from}:{port}"), &format!("{to}:9"), &vec![0; len])
+}
+
+/// One host floods with tiny packets of 600 connections, inside or beside the tunnel. The
+/// others get what they want, up to their share. At 8 Mbit/s half of the line is 0.4 large
+/// packets in a millisecond.
+#[test]
+fn a_flood_takes_nothing_from_other_hosts() {
+    let sent = |victim: (&str, usize, u32), flood: &str, per_ms: u32| {
+        let [mut a, _] = slow_sites();
+        let (to, len, every) = victim;
+        let (mut n, mut got) = (0u32, 0);
+        for ms in 0..2000 {
+            a.now += 1;
+            if ms % every == 0 {
+                a.input(LAN, &upload("10.1.0.60", to, 5000, len));
+            }
+            for _ in 0..per_ms {
+                n += 1;
+                a.input(LAN, &upload(HOST, flood, 10_000 + (n % 600) as u16, 40));
+            }
+            a.poll();
+            let (out, tunnel) = a.on_the_wan();
+            // Those of the flood have 68 bytes, or 128 with the tunnel around them.
+            let lengths = out.iter().chain(tunnel.iter().map(|t| &t.1)).map(Vec::len);
+            got += lengths.filter(|l| ![68, 128].contains(l)).count();
+        }
+        got
+    };
+    for to in [INTERNET, REMOTE] {
+        for flood in [INTERNET, REMOTE] {
+            let got = sent((to, 1200, 1), flood, 40);
+            assert!(
+                got >= 740,
+                "{to} beside {flood}: {got} of 2000 large packets"
+            );
+            for len in [30, 160, 1200] {
+                let got = sent((to, len, 20), flood, 40);
+                assert!(got >= 99, "{to} beside {flood}: {got} of 100, {len} bytes");
+            }
+        }
+    }
+}
+
+/// The answers of the router itself to pings from many places count as one host.
+#[test]
+fn pings_from_the_internet_leave_the_line_to_others() {
+    let [mut a, _] = slow_sites();
+    let (mut n, mut got) = (0u32, 0);
+    for _ in 0..2000 {
+        a.now += 1;
+        a.input(LAN, &upload(HOST, INTERNET, 5000, 1200));
+        for _ in 0..40 {
+            n += 1;
+            let from = Ipv4Addr::from(0x0808_0000 + n % 5000).to_string();
+            a.input(WAN, &echo(&from, WAN_A, icmp::kind::ECHO_REQUEST, 7));
+        }
+        a.poll();
+        got += a.on_the_wan().0.iter().filter(|p| p.len() > 1000).count();
+    }
+    assert!(got >= 740, "{got}");
+}
+
+/// Shaping goes on and off while packets wait: nothing stays behind, and the counters of the
+/// messages stay in order.
+#[test]
+fn shaping_goes_on_and_off() {
+    let settings = |shaped: bool| {
+        let mut c = config(1);
+        if shaped {
+            slow_line(&mut c);
+        }
+        let mut s = Settings::NONE;
+        s.translate(&c).unwrap();
+        s
+    };
+    let [mut a, _] = slow_sites();
+    a.input(LAN, &upload(HOST, INTERNET, 1, 10));
+    a.input(LAN, &upload(HOST, REMOTE, 1, 10));
+    let mut next = a.on_the_wan().1.len() as u64;
+    let free = a.io.pool.available();
+    for round in 0..50u16 {
+        for n in 0..30 {
+            a.input(LAN, &upload(HOST, REMOTE, 100 + n, 1000));
+            a.input(LAN, &upload(HOST, INTERNET, 100 + n, 1000));
+        }
+        for shaped in [round % 3 == 0, true] {
+            let s = settings(shaped);
+            assert!(a.router.configure(&mut a.io, &s, Some(a.tunnels), a.now));
+            if !shaped {
+                a.input(LAN, &upload(HOST, REMOTE, 1, 10));
+            }
+        }
+        for _ in 0..200 {
+            a.now += 1;
+            a.poll();
+        }
+        for (counter, _) in a.on_the_wan().1 {
+            assert_eq!(counter, next);
+            next += 1;
+        }
+        assert_eq!(a.io.pool.available(), free, "round {round}");
+    }
+    assert!(next > 50);
+}
+
+/// What a change of the settings has dropped takes nothing from the line.
+#[test]
+fn the_line_is_free_after_a_change() {
+    let [mut a, _] = slow_sites();
+    for n in 0..100 {
+        a.input(LAN, &upload(HOST, REMOTE, n + 1, 1000));
+    }
+    a.on_the_wan();
+    let mut c = config(1);
+    slow_line(&mut c);
+    let mut s = Settings::NONE;
+    s.translate(&c).unwrap();
+    assert!(a.router.configure(&mut a.io, &s, Some(a.tunnels), a.now));
+    a.input(LAN, &upload(HOST, REMOTE, 1, 1000));
+    for _ in 0..3 {
+        a.now += 1;
+        a.poll();
+    }
+    assert_eq!(a.on_the_wan().1.len(), 1);
 }
 
 /// Damaged and random frames from all sides must not cause a panic, nor get

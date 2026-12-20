@@ -392,15 +392,16 @@ def tunnel_load():
 
 def shaping():
     """The WAN of router a is held to 20 Mbit/s. Whatever fills it, small packets do not wait,
-    also inside the tunnels, and every connection gets the same."""
+    also inside the tunnels, and every connection gets the same. A host that floods the line
+    over many connections gets no more than another with one."""
     lan, far, own = SITES["a"]["lan"] + ".1", pc("b"), pc("a")
     slow = '[shaping]\nrate_kbit = 20000\ndefault = "all"\n\n[[shaping.class]]\nname = "all"\nguaranteed_kbit = 10000\n\n[tunnel]'
     ok, out = admin("a-pc", lan, "config", "apply", changed("shaping", ("[tunnel]", slow)))
     check(ok, f"the line has 20 Mbit/s{'' if ok else ': ' + out}")
 
-    def together(*targets, seconds=8):
-        """Four uploads to each of them. Returns their speeds and the pings meanwhile."""
-        loads = [subprocess.Popen([*LAB, "exec", "a-pc", "iperf3", "-J", "-P", "4", "-t", str(seconds), "-c", to],
+    def together(*targets, seconds=8, streams=4):
+        """So many uploads to each of them. Returns their speeds and the pings meanwhile."""
+        loads = [subprocess.Popen([*LAB, "exec", "a-pc", "iperf3", "-J", "-P", str(streams), "-t", str(seconds), "-c", to],
                                   stdout=subprocess.PIPE, text=True) for to in targets]
         time.sleep(2)  # TCP fills the queue
         pings = {to: subprocess.Popen([*LAB, "exec", node, "ping", "-n", "-i", "0.05", "-c", "100", to], stdout=subprocess.PIPE, text=True)
@@ -416,6 +417,21 @@ def shaping():
             middle = found[len(found) // 2] if found else 1000
             check(len(found) >= 98 and middle < 5, f"meanwhile {len(found)} of 100 pings to {name} come back, in {middle:.1f} ms")
     check(0.75 < speeds[0] / speeds[1] < 1.33, "they share the line")
+
+    flood = ("import socket, sys, time\nsockets = [socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(600)]\n"
+             "for s in sockets: s.connect((sys.argv[1], 9))\nend, n = time.monotonic() + 9, 0\n"
+             "while time.monotonic() < end:\n for _ in range(30):\n  n += 1\n  try: sockets[n % 600].send(bytes(12))\n"
+             "  except OSError: pass\n time.sleep(0.001)\nprint(n)")
+    for to, name in ((WEB, "the internet"), (far, "the other site")):
+        other = subprocess.Popen([*LAB, "exec", "a-nas", "python3", "-c", flood, to], stdout=subprocess.PIPE, text=True)
+        speeds, times = together(WEB, far, seconds=7, streams=1)
+        sent = int(other.communicate()[0])
+        check(sent > 50000, f"another host sends {sent} tiny packets over 600 connections to {name}")
+        # Half of the line, of which some goes to the pings.
+        check(sum(speeds) > 7.5, f"meanwhile two uploads have {' and '.join(f'{s:.1f}' for s in speeds)} Mbit/s")
+        for to, found in times.items():
+            middle = found[len(found) // 2] if found else 1000
+            check(len(found) >= 98 and middle < 6, f"and {len(found)} of 100 pings to {to} come back, in {middle:.1f} ms")
     ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
     check(ok, "the old config is back")
 

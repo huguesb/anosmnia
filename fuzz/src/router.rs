@@ -4,7 +4,7 @@
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::LazyLock;
 
-use ::router::{HUB_PEER, Io, Jobs, LAN, Lease, Router, SITE_PEER, Settings, Tunnels, WAN};
+use ::router::{HUB_PEER, Io, Jobs, LAN, Lease, Queues, Router, SITE_PEER, Settings, Tunnels, WAN};
 use ::wire::arp::{Arp, Op};
 use ::wire::eth::{self, Frame, ethertype};
 use ::wire::ipv4::{Header, Ipv4};
@@ -402,13 +402,15 @@ pub fn run(data: &[u8]) {
     let tunnels = Box::into_raw(Box::new(tunnels));
     let table = Box::into_raw(Box::<Table<256, 128>>::default());
     let jobs = Box::into_raw(Box::<Jobs<Portable>>::default());
+    let queues = Box::into_raw(Box::<Queues>::default());
     let hosts = Box::into_raw(Box::<hosts::Table>::default());
-    // SAFETY: all four are freed at the end, after the router that uses them.
+    // SAFETY: all five are freed at the end, after the router that uses them.
     let router = unsafe {
         let fw = Firewall::new(&mut *table, [1, 2]);
         let macs = [mac(WAN).0, mac(LAN).0];
         let watch = hosts::Watch::new(&*hosts, [3, 4]);
-        Router::new(fw, macs, settings, Some(&*tunnels), &mut *jobs, watch).unwrap()
+        let (jobs, queues) = (&mut *jobs, &mut *queues);
+        Router::new(fw, macs, settings, Some(&*tunnels), jobs, queues, watch).unwrap()
     };
     let hub = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 80), 51820);
     let site = SocketAddrV4::new(Ipv4Addr::new(203, 0, 113, 10), TUNNEL_PORT);
@@ -447,6 +449,7 @@ pub fn run(data: &[u8]) {
     // SAFETY: made above, and the router is gone.
     unsafe {
         drop(Box::from_raw(hosts));
+        drop(Box::from_raw(queues));
         drop(Box::from_raw(jobs));
         drop(Box::from_raw(tunnels));
         drop(Box::from_raw(table));

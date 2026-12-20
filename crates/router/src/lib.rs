@@ -35,7 +35,7 @@
 mod path;
 mod settings;
 
-pub use path::{Helper, Io, JOBS, Job, Jobs, Lease, Router, Tunnels};
+pub use path::{Helper, Io, JOBS, Job, Jobs, Lease, Queues, Router, Tunnels};
 pub use settings::{Error, Settings, Tunnel};
 
 use route::Iface;

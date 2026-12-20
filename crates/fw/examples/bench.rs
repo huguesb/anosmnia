@@ -7,7 +7,7 @@
 mod common;
 
 use common::*;
-use fw::shape::{Shape, Shaper};
+use fw::shape::{Owner, Shape, Shaper};
 use fw::{Egress, Firewall, Table, Verdict};
 use route::{Iface, Neighbours, Prefix};
 use std::hint::black_box;
@@ -32,7 +32,7 @@ struct Bench {
     frames: Vec<(Iface, Vec<u8>)>,
     lan: Neighbours<u32, 64>,
     wan: Neighbours<u32, 64>,
-    shaper: Shaper<u32, 1024, 64>,
+    shaper: Shaper<u32, 1024>,
 }
 
 fn frame(packet: &[u8]) -> Vec<u8> {
@@ -156,7 +156,12 @@ impl Bench {
         };
         let mac = neighbours.lookup(hop.addr).unwrap();
         eth::write(f, mac, ROUTER, ethertype::IPV4).unwrap();
-        self.shaper.enqueue(n as u32, len as u16, class, flow);
+        let owner = Owner {
+            class,
+            host: 1,
+            flow,
+        };
+        self.shaper.enqueue(n as u32, len as u16, owner);
         // A new millisecond each time, so that the rate allows it.
         black_box(self.shaper.dequeue(i as u64 + 1).unwrap());
         *f.first_chunk_mut().unwrap() = saved;

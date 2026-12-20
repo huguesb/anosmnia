@@ -7,7 +7,7 @@ use config::Config;
 use fw::{Firewall, Table};
 use hal::{Buf, Pool, PoolMemory};
 use route::Iface;
-use router::{Io, Jobs, LAN, Lease, Router, SITE_PEER, Settings, Tunnels, WAN};
+use router::{Io, Jobs, LAN, Lease, Queues, Router, SITE_PEER, Settings, Tunnels, WAN};
 use std::net::{Ipv4Addr, SocketAddrV4};
 use wg::{Command, NewSession, PeerRoutes, Role, Secret};
 use wire::Mac;
@@ -16,7 +16,7 @@ use wire::eth::{self, ethertype};
 use wire::ipv4::{self, Header, Ipv4};
 use wire::{proto, udp};
 
-struct Ports(&'static Pool<256>, u64);
+struct Ports(&'static Pool<2048>, u64);
 
 impl Io for Ports {
     fn alloc(&mut self) -> Option<Buf> {
@@ -58,16 +58,19 @@ fn leak<T>(value: Box<T>) -> &'static mut T {
     Box::leak(value)
 }
 
-fn make(shaped: bool) -> (Box<Site>, Ports) {
+/// With the rate of the WAN in kbit/s, if it is shaped.
+fn make(rate: Option<u32>) -> (Box<Site>, Ports) {
     let mut config: Config = toml::from_str(include_str!("../../config/ingress.toml")).unwrap();
-    if shaped {
-        let shaping = "rate_kbit = 10000000\ndefault = 'all'\n[[class]]\nname = 'all'\nguaranteed_kbit = 1000000\n";
-        config.shaping = Some(toml::from_str(shaping).unwrap());
+    if let Some(rate) = rate {
+        let class = "[[class]]\nname = 'all'\nguaranteed_kbit = 20000\n";
+        let shaping = format!("rate_kbit = {rate}\ndefault = 'all'\n{class}");
+        config.shaping = Some(toml::from_str(&shaping).unwrap());
     }
     let mut settings = Box::new(Settings::NONE);
     settings.translate(&config).unwrap();
     let fw = Firewall::new(leak(Box::<Table<1024, 512>>::default()), [1, 2]);
     let jobs = leak(Box::<Jobs<Plain>>::default());
+    let queues = leak(Box::<Queues>::default());
     let watch = hosts::Watch::new(leak(Box::<hosts::Table>::default()), [1, 2]);
     let macs = OWN.map(|m| m.0);
     let t = settings.tunnel.as_ref().unwrap();
@@ -89,14 +92,15 @@ fn make(shaped: bool) -> (Box<Site>, Ports) {
     });
     tunnels.apply(0, &session).unwrap();
     let tunnels: &'static Tunnel = leak(Box::new(tunnels));
-    let mut router = Box::new(Site::new(fw, macs, &settings, Some(tunnels), jobs, watch).unwrap());
+    let mut router =
+        Box::new(Site::new(fw, macs, &settings, Some(tunnels), jobs, queues, watch).unwrap());
     router.set_lease(Some(Lease {
         address: WAN_ADDRESS,
         prefix: 24,
         gateway: GATEWAY,
     }));
     // SAFETY: fresh memory, filled once.
-    let pool: &'static Pool<256> = unsafe {
+    let pool: &'static Pool<2048> = unsafe {
         let pool = leak(Box::new(Pool::new(leak(Box::new(PoolMemory::new())))));
         pool.fill();
         pool
@@ -125,17 +129,16 @@ fn make(shaped: bool) -> (Box<Site>, Ports) {
     (router, io)
 }
 
-fn packet(from: Iface, src: Mac, a: (Ipv4Addr, u16), b: (Ipv4Addr, u16)) -> Vec<u8> {
-    const DATA: usize = 1380;
-    let mut frame = vec![0; eth::HEADER_LEN + ipv4::HEADER_LEN + udp::HEADER_LEN + DATA];
+fn packet(from: Iface, src: Mac, a: (Ipv4Addr, u16), b: (Ipv4Addr, u16), data: usize) -> Vec<u8> {
+    let mut frame = vec![0; eth::HEADER_LEN + ipv4::HEADER_LEN + udp::HEADER_LEN + data];
     eth::write(&mut frame, OWN[usize::from(from.0)], src, ethertype::IPV4).unwrap();
     let ip = &mut frame[eth::HEADER_LEN..];
     let header = Header::new(a.0, b.0, proto::UDP);
-    header.write(ip, udp::HEADER_LEN + DATA).unwrap();
+    header.write(ip, udp::HEADER_LEN + data).unwrap();
     let segment = &mut ip[ipv4::HEADER_LEN..];
     segment[..2].copy_from_slice(&a.1.to_be_bytes());
     segment[2..4].copy_from_slice(&b.1.to_be_bytes());
-    segment[4..6].copy_from_slice(&((udp::HEADER_LEN + DATA) as u16).to_be_bytes());
+    segment[4..6].copy_from_slice(&((udp::HEADER_LEN + data) as u16).to_be_bytes());
     assert!(Ipv4::parse(&frame[eth::HEADER_LEN..]).is_some());
     frame
 }
@@ -146,34 +149,48 @@ fn main() {
     let count: u32 = args.next().and_then(|n| n.parse().ok()).expect("a number");
     // The large parts need more stack than a program has.
     let run = move || {
-        let (mut router, mut io) = make(scenario.ends_with("-shaped"));
-        let to_site = packet(LAN, HOST_MAC, (HOST, 4000), (REMOTE, 443));
-        let up = packet(LAN, HOST_MAC, (HOST, 4000), (SERVER, 443));
+        let (mut router, mut io) = make(match &*scenario {
+            "to-site-shaped" => Some(10_000_000),
+            "full" => Some(20_000),
+            _ => None,
+        });
+        let to_site = packet(LAN, HOST_MAC, (HOST, 4000), (REMOTE, 443), 1380);
+        let up = packet(LAN, HOST_MAC, (HOST, 4000), (SERVER, 443), 1380);
         let gateway = Mac([2, 0, 0, 0, 2, 1]);
-        let down = packet(WAN, gateway, (SERVER, 443), (WAN_ADDRESS, 4000));
-        let mut give = |from, frame: &[u8]| {
+        let down = packet(WAN, gateway, (SERVER, 443), (WAN_ADDRESS, 4000), 1380);
+        let mut now = 5;
+        let mut give = |from, frame: &[u8], now| {
             let mut buf = io.alloc().unwrap();
             buf.set_len(frame.len()).unwrap();
             buf.copy_from_slice(frame);
-            router.receive(&mut io, from, buf, 5);
-            assert!(!router.work(&mut io, 5));
+            router.receive(&mut io, from, buf, now);
+            assert!(!router.work(&mut io, now));
         };
-        give(LAN, &up);
-        for i in 0..count {
+        give(LAN, &up, now);
+        // The queue has to fill first.
+        let before = if scenario == "full" { 2000 } else { 0 };
+        for i in 0..count + before {
             match &*scenario {
-                "up" => give(LAN, &up),
-                "down" => give(WAN, &down),
-                "to-site" | "to-site-shaped" => give(LAN, &to_site),
+                "up" => give(LAN, &up, now),
+                "down" => give(WAN, &down, now),
+                "to-site" | "to-site-shaped" => give(LAN, &to_site, now),
                 // Each from another address.
                 "flood" => {
                     let mut frame = up[..64].to_vec();
                     frame[8..12].copy_from_slice(&i.to_be_bytes());
-                    give(LAN, &frame);
+                    give(LAN, &frame, now);
+                }
+                // Tiny ones of 600 connections, 40 in a millisecond, into a full queue.
+                "full" => {
+                    let from = (HOST, 4000 + (i % 600) as u16);
+                    let frame = packet(LAN, HOST_MAC, from, (REMOTE, 443), 12);
+                    now = 5 + u64::from(i / 40);
+                    give(LAN, &frame, now);
                 }
                 _ => panic!("no such scenario"),
             }
         }
-        assert!(scenario == "flood" || io.1 == u64::from(count) + 1);
+        assert!(scenario == "flood" || scenario == "full" || io.1 == u64::from(count) + 1);
     };
     let thread = std::thread::Builder::new().stack_size(64 << 20);
     thread.spawn(run).unwrap().join().unwrap();

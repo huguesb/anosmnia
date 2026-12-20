@@ -17,7 +17,7 @@ count() {
         target/count/$target/release/examples/bench "$1" "$2" | grep -c '^Trace'
 }
 
-for scenario in ${@:-up down flood to-site to-site-shaped}; do
+for scenario in ${@:-up down flood to-site to-site-shaped full}; do
     # The difference between two runs leaves out the start of the program.
     few=$(count "$scenario" 1000)
     many=$(count "$scenario" 3000)
