@@ -125,6 +125,8 @@ impl Device {
 struct Bench {
     card: NetDevice,
     device: Device,
+    /// Frames and bytes, received and sent.
+    traffic: [(u64, u64); 2],
 }
 
 impl Bench {
@@ -147,6 +149,8 @@ impl Bench {
                 "another frame"
             );
             got += 1;
+            self.traffic[0].0 += 1;
+            self.traffic[0].1 += frame.len() as u64;
         });
         assert_eq!(n, count);
         assert!(wanted.next().is_none(), "a frame is missing after {got}");
@@ -177,6 +181,8 @@ impl Bench {
         match self.card.transmit(buf) {
             Ok(()) => {
                 assert!(good);
+                self.traffic[1].0 += 1;
+                self.traffic[1].1 += len as u64;
                 self.device.accepted.push_back(vec![fill; len]);
             }
             Err(buf) => {
@@ -240,7 +246,11 @@ pub fn run(mut input: Input) {
         };
         device.look();
         assert_eq!(device.empty.len(), SIZE);
-        let mut bench = Bench { card, device };
+        let mut bench = Bench {
+            card,
+            device,
+            traffic: [(0, 0); 2],
+        };
         assert_eq!(bench.card.mac(), mac);
         assert_eq!(bench.card.link_up(), link != 0);
         work(&mut bench, input, mode);
@@ -292,6 +302,7 @@ fn work(b: &mut Bench, mut input: Input, mode: u8) {
             _ => held.extend((0..n).map_while(|_| POOL.0.alloc(0))),
         }
     }
+    assert_eq!(b.card.traffic().map(|t| (t.frames, t.bytes)), b.traffic);
     let base = b.device.base();
     set(base + 0x60, 3);
     b.card.ack_interrupt();

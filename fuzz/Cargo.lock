@@ -816,6 +816,7 @@ dependencies = [
  "storage",
  "store",
  "tcp",
+ "telemetry",
  "tls",
  "toml",
  "wg",
@@ -1332,6 +1333,15 @@ version = "0.1.0"
 dependencies = [
  "sha2",
  "wire",
+]
+
+[[package]]
+name = "telemetry"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "hosts",
+ "tcp",
 ]
 
 [[package]]

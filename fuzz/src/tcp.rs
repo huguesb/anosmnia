@@ -45,7 +45,7 @@ impl Io for Line {
 }
 
 /// Puts in the source that a router adds.
-fn with_source(mut p: Vec<u8>, a: [u8; 4]) -> Vec<u8> {
+pub fn with_source(mut p: Vec<u8>, a: [u8; 4]) -> Vec<u8> {
     let mut ip = Ipv4Mut::parse(&mut p).unwrap();
     let (src, dst) = (ip.view().src(), ip.view().dst());
     if src.is_unspecified() {
