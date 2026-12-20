@@ -756,24 +756,16 @@ impl Host {
     /// Nothing is left to do before the next interrupt. Until then, encrypt and
     /// decrypt for the other core, or sleep. One packet takes about 11 us, and
     /// an interrupt has to wait that long at most.
-    pub fn idle(&mut self) {
-        let start = platform::now_us();
-        let slept = self.help_or_sleep();
-        self.slept_us += slept;
-        self.helped_us += (platform::now_us() - start).saturating_sub(slept);
-    }
-
-    /// Returns for how long it has slept.
-    fn help_or_sleep(&self) -> u64 {
-        let sleep = || {
-            let start = platform::now_us();
-            cpu::wait_for_interrupt();
-            platform::now_us() - start
-        };
+    ///
+    /// `now` is the time. It is read again only after sleep or work, so that a packet
+    /// that wakes us does not wait for that more than once.
+    pub fn idle(&mut self, now: u64) {
         let Some(helper) = &self.helper else {
-            return sleep();
+            cpu::wait_for_interrupt();
+            self.slept_us += platform::now_us() - now;
+            return;
         };
-        let mut slept = 0;
+        let (mut last, mut helped) = (now, false);
         while !cpu::interrupt_pending() {
             #[cfg(feature = "dev")]
             if HANG_IN_JOB.load(Ordering::Relaxed) && helper.abandon() {
@@ -782,6 +774,7 @@ impl Host {
                 }
             }
             if helper.help() {
+                helped = true;
                 continue;
             }
             // Either we see the new packets, or the other core sees that we sleep
@@ -789,11 +782,21 @@ impl Host {
             HELPER_SLEEPS.store(true, Ordering::Relaxed);
             fence(Ordering::SeqCst);
             if helper.waiting() == 0 {
-                slept += sleep();
+                if core::mem::take(&mut helped) {
+                    let now = platform::now_us();
+                    self.helped_us += now - last;
+                    last = now;
+                }
+                cpu::wait_for_interrupt();
+                let now = platform::now_us();
+                self.slept_us += now - last;
+                last = now;
             }
             HELPER_SLEEPS.store(false, Ordering::Relaxed);
         }
-        slept
+        if helped {
+            self.helped_us += platform::now_us() - last;
+        }
     }
 
     /// An interrupt other than the timer: look for frames right away.

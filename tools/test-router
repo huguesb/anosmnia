@@ -1794,7 +1794,8 @@ def telemetry():
 
         stop_service("a", "telemetry")
         text = new("after a failure of the service, another sample comes", 15)[4]
-        check(read(text)['omnia_service_failures_total{service="telemetry"}'] == 1, "it says so")
+        failures = 'omnia_service_failures_total{service="telemetry"}'
+        check(read(text)[failures] == last[failures] + 1, "it says so")
         stop_service("a", "telemetry", "busy")
         new("the same after it has used all the time that it could get", 25)
         check(tcp("a-pc", lan, 15500) != "open", "nobody can connect to the service")

@@ -524,7 +524,7 @@ impl Kernel {
             self.current = None;
             if event > now {
                 platform::timer_start(event - now);
-                self.net.idle();
+                self.net.idle(now);
             }
             self.interrupts();
         }
