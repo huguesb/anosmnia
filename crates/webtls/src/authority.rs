@@ -2,14 +2,19 @@
 
 use core::fmt;
 use core::str::FromStr;
+use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
 
 use alloc::vec::Vec;
 
 use rustls::CertificateError;
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
+use rustls::pki_types::{
+    AlgorithmIdentifier, CertificateDer, InvalidSignature, ServerName,
+    SignatureVerificationAlgorithm, UnixTime,
+};
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
+use crate::connection::MAX_OTHERS;
 use crate::provider::ALGORITHMS;
 
 macro_rules! authorities {
@@ -20,7 +25,7 @@ macro_rules! authorities {
         pub enum Authority {
             $($name,)*
             /// A root of our own, in DER.
-            #[cfg(feature = "server")]
+            #[cfg(any(test, feature = "server"))]
             Test(&'static [u8]),
         }
 
@@ -31,7 +36,7 @@ macro_rules! authorities {
             pub fn name(self) -> &'static str {
                 match self {
                     $(Self::$name => $text,)*
-                    #[cfg(feature = "server")]
+                    #[cfg(any(test, feature = "server"))]
                     Self::Test(_) => "test",
                 }
             }
@@ -46,7 +51,7 @@ macro_rules! authorities {
                     $(Self::$name => [
                         $(&include_bytes!(concat!("../roots/", $root, ".der"))[..]),*
                     ].to_vec(),)*
-                    #[cfg(feature = "server")]
+                    #[cfg(any(test, feature = "server"))]
                     Self::Test(root) => [root].to_vec(),
                 }
             }
@@ -91,8 +96,40 @@ impl FromStr for Authority {
     }
 }
 
-/// How many certificates we look at. Usual are two to four.
-const MAX_CHAIN: usize = 8;
+/// So many signatures are checked for one chain. Real ones need two or three. One takes a
+/// core of the router some 14 ms, and webpki would allow 100: enough for somebody who sends
+/// certificates that all have the name of a root.
+const MAX_CHECKS: u32 = 6;
+
+/// An algorithm that fails without any work once the checks are used up.
+#[derive(Debug)]
+struct Limited<'a> {
+    algorithm: &'static dyn SignatureVerificationAlgorithm,
+    left: &'a AtomicU32,
+}
+
+impl SignatureVerificationAlgorithm for Limited<'_> {
+    fn verify_signature(
+        &self,
+        key: &[u8],
+        message: &[u8],
+        signature: &[u8],
+    ) -> Result<(), InvalidSignature> {
+        // Only one thread has this counter. The trait asks for more than we need.
+        let left = self.left.load(Ordering::Relaxed);
+        let left = left.checked_sub(1).ok_or(InvalidSignature)?;
+        self.left.store(left, Ordering::Relaxed);
+        self.algorithm.verify_signature(key, message, signature)
+    }
+
+    fn public_key_alg_id(&self) -> AlgorithmIdentifier {
+        self.algorithm.public_key_alg_id()
+    }
+
+    fn signature_alg_id(&self) -> AlgorithmIdentifier {
+        self.algorithm.signature_alg_id()
+    }
+}
 
 /// Why a certificate proves nothing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -159,15 +196,31 @@ impl Authority {
     }
 }
 
-/// The same for these roots, each a certificate in DER.
+/// Whether this is a certificate, in DER, that can be a root.
+pub fn is_certificate(der: &[u8]) -> bool {
+    anchor_from_trusted_cert(&CertificateDer::from(der)).is_ok()
+}
+
+/// The same as [`Authority::check`] for these roots, each a certificate in DER.
 pub fn check(
     roots: &[&[u8]],
     name: &str,
     chain: &[CertificateDer<'_>],
     time_s: u64,
 ) -> Result<(), Untrusted> {
+    check_within(&AtomicU32::new(MAX_CHECKS), roots, name, chain, time_s)
+}
+
+/// Takes one from `left` for each signature that it checks.
+fn check_within(
+    left: &AtomicU32,
+    roots: &[&[u8]],
+    name: &str,
+    chain: &[CertificateDer<'_>],
+    time_s: u64,
+) -> Result<(), Untrusted> {
     let (own, others) = chain.split_first().ok_or(Untrusted::Bad)?;
-    if others.len() >= MAX_CHAIN {
+    if others.len() > MAX_OTHERS {
         return Err(Untrusted::Bad);
     }
     let roots: Vec<_> = roots.iter().map(|r| CertificateDer::from(*r)).collect();
@@ -178,8 +231,15 @@ pub fn check(
     let certificate = EndEntityCert::try_from(own)?;
     let name = ServerName::try_from(name).map_err(|_| Untrusted::OtherName)?;
     certificate.verify_is_valid_for_subject_name(&name)?;
+    let limited = |algorithm: &&'static dyn SignatureVerificationAlgorithm| Limited {
+        algorithm: *algorithm,
+        left,
+    };
+    let algorithms: Vec<_> = ALGORITHMS.all.iter().map(limited).collect();
+    let algorithms: Vec<&dyn SignatureVerificationAlgorithm> =
+        algorithms.iter().map(|a| a as _).collect();
     certificate.verify_for_usage(
-        ALGORITHMS.all,
+        &algorithms,
         &roots,
         others,
         UnixTime::since_unix_epoch(Duration::from_secs(time_s)),
@@ -193,6 +253,83 @@ pub fn check(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::testing::TestAuthority;
+    use rustls::pki_types::pem::PemObject;
+    use std::string::String;
+
+    /// How many signatures a check looks at, if it may look at so many.
+    fn checks(
+        most: u32,
+        authority: Authority,
+        host: &str,
+        chain: &[CertificateDer<'_>],
+    ) -> (u32, Result<(), Untrusted>) {
+        let left = AtomicU32::new(most);
+        let result = check_within(&left, &authority.roots(), host, chain, 1_797_750_000);
+        (most - left.into_inner(), result)
+    }
+
+    /// Of our time servers and of Let's Encrypt.
+    #[test]
+    fn real_chains_are_well_within_the_limits() {
+        let mut names = 0;
+        for folder in ["tests/chains", "../nts/tests/chains"] {
+            let folder = std::format!("{}/{folder}", env!("CARGO_MANIFEST_DIR"));
+            for file in std::fs::read_dir(folder).unwrap() {
+                let path = file.unwrap().path();
+                let chain: Vec<_> = CertificateDer::pem_file_iter(&path)
+                    .unwrap()
+                    .map(|c| c.unwrap())
+                    .collect();
+                assert!(chain.len() - 1 < MAX_OTHERS, "{path:?}");
+                let name = path.file_stem().unwrap().to_str().unwrap();
+                let host = match name.contains('.') {
+                    true => String::from(name),
+                    false => std::format!("valid.{name}.test-certs.letsencrypt.org"),
+                };
+                let mut good = 0;
+                for authority in Authority::ALL {
+                    let (count, result) = checks(100, *authority, &host, &chain);
+                    assert!(count <= MAX_CHECKS / 2, "{name}: {count}");
+                    good += u32::from(result.is_ok());
+                }
+                assert_eq!(good, 1, "{name}");
+                names += 1;
+            }
+        }
+        assert_eq!(names, 9);
+    }
+
+    /// Whoever makes certificates with the names of the root gives us many ways to try.
+    #[test]
+    fn strangers_cannot_keep_us_busy() {
+        let own = TestAuthority::new(1);
+        let mut most = 0;
+        for others in 0..=MAX_OTHERS {
+            let chain = own.imitated("a.example", others);
+            let (count, result) = checks(1000, own.authority(), "a.example", &chain);
+            assert!(result.is_err());
+            most = most.max(count);
+            let (count, result) = checks(MAX_CHECKS, own.authority(), "a.example", &chain);
+            assert!(count <= MAX_CHECKS && result.is_err());
+            let result = own.authority().check("a.example", &chain, 1_797_750_000);
+            assert!(result.is_err());
+        }
+        assert!(most > 5 * MAX_CHECKS, "that was no attack: {most}");
+        let more = own.imitated("a.example", MAX_OTHERS + 1);
+        let (count, result) = checks(1000, own.authority(), "a.example", &more);
+        assert_eq!((count, result), (0, Err(Untrusted::Bad)));
+    }
+
+    #[test]
+    fn what_is_no_certificate() {
+        let own = TestAuthority::new(1);
+        assert!(is_certificate(own.root()));
+        assert!(!is_certificate(&own.root()[..100]));
+        assert!(!is_certificate(
+            &[&[0x30, 0x82, 0, 200][..], &[0xaa; 200]].concat()
+        ));
+    }
 
     #[test]
     fn all_roots_can_be_used() {

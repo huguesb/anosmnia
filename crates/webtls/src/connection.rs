@@ -17,9 +17,9 @@ use tls::Provider;
 
 use crate::authority::Untrusted;
 
-/// Certificates besides the server's own. Real servers have up to three, and each takes
-/// memory, however short it is.
-pub const MAX_OTHERS: usize = 9;
+/// Certificates besides the server's own. Ours have one or two, and each takes memory and
+/// gives more ways to look for a root.
+pub const MAX_OTHERS: usize = 4;
 const PIECE: usize = 1024;
 
 /// How much a server can make us keep or read, in bytes.

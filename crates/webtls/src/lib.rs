@@ -24,7 +24,7 @@ extern crate alloc;
 mod authority;
 mod connection;
 mod provider;
-#[cfg(feature = "server")]
+#[cfg(any(test, feature = "server"))]
 #[allow(
     clippy::arithmetic_side_effects,
     clippy::indexing_slicing,
@@ -33,7 +33,7 @@ mod provider;
 pub mod testing;
 mod trust;
 
-pub use authority::{Authority, Unknown, Untrusted, check};
+pub use authority::{Authority, Unknown, Untrusted, check, is_certificate};
 pub use connection::{Connection, Failure, Limits, MAX_OTHERS};
 pub use provider::{ALGORITHMS, provider};
 pub use tls::{Provider, Random};

@@ -271,8 +271,13 @@ fn chains_as_long_as_those_of_real_servers() {
     for (host, _) in REAL {
         let path = format!("{}/tests/chains/{host}.pem", env!("CARGO_MANIFEST_DIR"));
         let real = CertificateDer::pem_file_iter(path).unwrap();
-        let mut more: Vec<Vec<u8>> = real.map(|c| c.unwrap().to_vec()).collect();
-        more.push(vec![0; 300]); // our own two have some 700 bytes
+        // In one piece, since no more certificates would be accepted.
+        let mut more = real
+            .map(|c| c.unwrap().to_vec())
+            .collect::<Vec<_>>()
+            .concat();
+        more.extend([0; 300]); // our own two have some 700 bytes
+        let more = vec![more];
         let (server, authority) = server(Manners {
             more,
             ..Manners::default()

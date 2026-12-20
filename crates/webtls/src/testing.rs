@@ -135,6 +135,26 @@ impl TestAuthority {
         self.root
     }
 
+    /// A chain by somebody who has none of our keys, but gives all certificates the name of
+    /// the root, so that each could be the issuer of each.
+    pub fn imitated(&self, host: &str, others: usize) -> Vec<CertificateDer<'static>> {
+        let valid = 0x5000_0000..0x9000_0000;
+        let false_root = [99; 32];
+        let mut chain = vec![certificate(
+            &false_root,
+            "root",
+            host,
+            &[98; 32],
+            false,
+            &valid,
+        )];
+        for n in 0..others {
+            let key = [100 + n as u8; 32];
+            chain.push(certificate(&false_root, "root", "root", &key, true, &valid));
+        }
+        chain.into_iter().map(CertificateDer::from).collect()
+    }
+
     pub fn authority(&self) -> Authority {
         Authority::Test(self.root)
     }
