@@ -230,7 +230,8 @@ pub fn run(data: &[u8]) {
     // All of it goes out in the end.
     config.rate = config.rate.map(|r| r.max(1000));
     s.configure(config);
-    for _ in 0..3000 {
+    // The largest packets, 24 and one in advance, are 3.3 MB on the line.
+    for _ in 0..4000 {
         now += 1000;
         while let Some(p) = s.dequeue(now) {
             m.gone(p);

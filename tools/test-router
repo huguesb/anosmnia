@@ -304,7 +304,10 @@ def throughput():
 def lossy_tunnel():
     lab("fault", "netem", "wan-a", "loss", "5%", "delay", "10ms", "reorder", "10%")
     try:
-        rate = speed("a-pc", pc("b"), seconds=6)
+        # The server of iperf3 closes its port for a moment after each test. If a lost packet
+        # brings the next one there too early, that ends at once, also without a router.
+        rates = (speed("a-pc", pc("b"), seconds=6) for _ in range(3))
+        rate = next(filter(None, rates), 0)
         check(rate > 0.2, f"TCP between sites on a bad line: {rate:.1f} Mbit/s")
     finally:
         lab("fault", "clear")
