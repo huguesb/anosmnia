@@ -163,7 +163,10 @@ struct Busy {
     /// Whole periods. The one in which it began is not one.
     periods: Option<u32>,
     /// The least CPU time it had in one.
-    least_us: u32,
+    least_us: u64,
+    /// All that it had used when this period began. Not the count that the budget goes by,
+    /// which would hide a fault in that.
+    before_us: u64,
 }
 
 impl Process {
@@ -286,7 +289,8 @@ impl Process {
             self.state = State::Ready;
             self.busy = Some(Busy {
                 periods: None,
-                least_us: u32::MAX,
+                least_us: u64::MAX,
+                before_us: 0,
             });
         }
     }
@@ -557,8 +561,9 @@ impl Kernel {
                 #[cfg(feature = "dev")]
                 if let Some(busy) = &mut p.busy {
                     if busy.periods.is_some() {
-                        busy.least_us = busy.least_us.min(p.used);
+                        busy.least_us = busy.least_us.min(p.used_ever - busy.before_us);
                     }
+                    busy.before_us = p.used_ever;
                     busy.periods = Some(busy.periods.map_or(0, |n| n + 1));
                 }
                 p.used = 0;

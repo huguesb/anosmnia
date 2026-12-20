@@ -157,7 +157,7 @@ class Machine:
     """A running QEMU with its serial log, and optionally two network links.
     Nobody reads from the second, so that its device cannot send."""
 
-    def __init__(self, attempt, *options, cores=2, net=False, image=IMAGE):
+    def __init__(self, attempt, *options, cores=2, net=False, image=IMAGE, console=False):
         self.attempt, name = attempt, attempt.name
         # In simulated time, the time here says nothing about the kernel.
         self.patience = 10 if attempt.simulated else 1
@@ -166,10 +166,14 @@ class Machine:
         self.dir = tempfile.mkdtemp(prefix="test-kernel-")
         self.log_path = f"{LOGS}/{name}.log"
         open(self.log_path, "w").close()
+        serial = ["-serial", f"file:{self.log_path}"]
+        if console:
+            serial = ["-chardev", f"socket,id=c,path={self.dir}/console,server=on,wait=off,logfile={self.log_path}",
+                      "-serial", "chardev:c"]
         command = [
             "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-m", "256M",
             "-smp", str(cores), "-display", "none", "-monitor", "none",
-            "-serial", f"file:{self.log_path}", "-no-reboot",
+            *serial, "-no-reboot",
             "-global", "virtio-mmio.force-legacy=false", "-kernel", image, *options,
         ]
         if net:
@@ -193,6 +197,13 @@ class Machine:
             ]
         self.process = subprocess.Popen(command, stderr=subprocess.PIPE, text=True)
         self.waiting = Waiting(self.process.pid)
+        if console:
+            self.console = socket.socket(socket.AF_UNIX)
+            end = time.monotonic() + 10 * self.patience
+            while self.console.connect_ex(f"{self.dir}/console"):
+                check(time.monotonic() < end and self.process.poll() is None, "QEMU did not start")
+                time.sleep(0.01)
+            threading.Thread(target=self.discard, daemon=True).start()
 
     def __enter__(self):
         return self
@@ -232,6 +243,16 @@ class Machine:
             check(time.monotonic() < end, f"fewer than {count} failures of {', '.join(missing)}", Late)
             check(self.process.poll() is None, "QEMU ended early")
             time.sleep(0.1)
+
+    def type(self, line):
+        """On the console."""
+        self.console.sendall(line.encode() + b"\n")
+
+    def discard(self):
+        """What the console says is in the log, but a few unread bytes stop the machine."""
+        with contextlib.suppress(OSError):
+            while self.console.recv(4096):
+                pass
 
     def set_link(self, up):
         with socket.socket(socket.AF_UNIX) as s:
@@ -501,6 +522,35 @@ def link_down(attempt, cores):
         return f"echo in {rtt:.0f} us"
 
 
+def budgets(attempt, cores):
+    """When all services want to run all the time, each gets its budget in every period of
+    100 ms, and only what is left over is shared equally. Those with the largest budgets
+    would get less if budgets did not count, or were not given again."""
+    with Machine(attempt, cores=cores, console=True) as m:
+        m.wait_uptime(0.5, 10)
+        start = uptime(m.log())
+        m.type("busy")
+        # The kernel says it when it stops them.
+        pattern = (r"^\[ *(\d+\.\d+)\] service ([\w-]+) was busy: at least (\d+) of (\d+) us "
+                   r"in each of (\d+) periods$")
+        large, end = ("burst", "rival", "echo", "ticker"), time.monotonic() + 20 * m.patience
+        found, said = [], []
+        while missing := set(large) - {service for _, service, *_ in found}:
+            check(time.monotonic() < end, f"{', '.join(sorted(missing))}: not stopped", Late)
+            time.sleep(0.05)
+            found = re.findall(pattern, m.log(), re.M)
+        for when, service, least, budget, periods in found:
+            if service not in large:
+                continue
+            said.append(f"{service} {least} of {budget}")
+            text = f"{service} got {least} us, and its budget is {budget} us, in one of {periods} periods"
+            check(int(least) >= int(budget), text, Late)
+            # Else a period would be too long, and that much for all of it too little.
+            passed = float(when) - start
+            check(int(periods) > 5 and int(periods) >= 10 * passed - 3, f"{text}, within {passed:.1f} s", Late)
+        return f"at least, in us: {', '.join(said)}"
+
+
 def timing(attempt, cores):
     """For longer, always in simulated time."""
     with Machine(attempt, cores=cores) as m:
@@ -615,6 +665,8 @@ CASES = {
     "stuck-line": lambda a: stuck_line(a, 2),
     "stuck-line-one-core": lambda a: stuck_line(a, 1),
     "link-down": lambda a: link_down(a, 2),
+    "budgets": lambda a: budgets(a, 2),
+    "budgets-one-core": lambda a: budgets(a, 1),
     "short-frames": lambda a: short_frames(a, 2),
     "short-frames-one-core": lambda a: short_frames(a, 1),
     "calls": lambda a: calls(a, 2),
