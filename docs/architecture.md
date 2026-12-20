@@ -73,7 +73,7 @@ flowchart TB
 
 - The process set is fixed at build time. There is no dynamic loading.
 - Each process has a fixed memory budget, fixed-size message queues and a CPU budget enforced by a timer interrupt. A full queue drops messages from its sender only.
-- A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` can read WireGuard keys, and hands session keys to the kernel. `admin` passes new preshared keys on, but cannot read stored ones.
+- A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` can read WireGuard keys, and hands session keys to the kernel. `admin` passes new preshared keys and logins on, but cannot read stored ones.
 - The kernel restarts a failed process with increasing delays and never gives up. A process that keeps failing does **not** reset the router.
 - Services must rebuild their state from storage or the kernel after a restart.
 - Messages to a failed process are lost. Messages it sent before are still delivered, so receivers treat every message as untrusted and complete in itself.
@@ -105,7 +105,7 @@ Without a valid config the router does nothing for the network: it forwards no p
 
 - The WireGuard and admin identity keys are generated on the router and never leave it. No answer contains them; `omniactl keys` and the console show the public keys. The kernel gives each key only to the one service that uses it.
 - They are made at the first start, once the random generator is seeded, and are not used before both copies are on the eMMC. They are only made if the area was never written: if it is damaged or cannot be read, after three attempts, the router works without tunnels and admin access, says so on the console, and leaves the area alone. If only one copy is good, the other is written again.
-- The preshared keys of the tunnels come from an administrator, and are the only secrets that he can change (section 6.1.2).
+- The preshared keys of the tunnels come from an administrator, and are, with the logins for servers (section 9.6), the only secrets that he can change (section 6.1.2).
 - So one image fits every router. Only builds for tests, and for a router that must not store anything, may contain keys; `RELEASE=1` refuses that.
 - Secrets live in a separate store on eMMC, in plain text. Encrypting them would need a key held on the same board, which gives little against the only attacker it concerns.
 - Key types erase themselves on drop (`zeroize`) and compare in constant time (`subtle`).
@@ -698,6 +698,7 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 | `GET /hosts` | read | Who is on the LAN, with traffic and blocks (section 5.6), as JSON |
 | `PUT /hosts/MAC/block?seconds=N`, `&force=1`, `DELETE /hosts/MAC/block` | admin | Block a host, for a time or for good, and unblock it |
 | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2) |
+| `PUT /login/NAME`, `DELETE /login/NAME`, `POST /login/discard-damaged` | admin | Logins for servers (section 9.6). The body is what the header `Authorization` will say |
 | `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). The header block is checked before the rest is taken. The answer comes when the image has been read back |
 | `POST /image/confirm`, `/reboot` | admin | |
 
@@ -778,10 +779,10 @@ Signatures stay classical, because SSH keys are. That matters only once an attac
 - **Connections.** Eight, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read` or `lists`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
 - **Time.** A handshake with a stranger costs milliseconds, and the service does one thing at a time. So it serves all known clients first, and then does one step of one stranger before it looks again. The directions take turns. Whoever is logged in thus waits for one stranger at most, and whoever comes through the hub for one or two.
 - **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is his plus a hash of who he is, with a secret that changes every minute (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
-- **Memory.** The admin service has a heap of 1280 KiB in its own memory; only the time service has one too. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
-- **Stack.** 1 MB. A config takes 37 KB in memory, and reading one some 300 KB of stack. The connections take 213 KB, for as long as the service runs.
+- **Memory.** The admin service has a heap of 1280 KiB in its own memory; only the time and telemetry services have one too. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
+- **Stack.** 1 MB. A config takes 41 KB in memory, and reading one some 300 KB of stack. The connections take 213 KB, for as long as the service runs.
 - **Long requests.** Only one client at a time can send a body. It must be complete after a minute, and an image after ten. An answer must have been taken after two minutes, also by a client whose key was removed in the meantime. The role counts for each part of a body, not only when the request begins.
-- **Secrets in memory.** The libraries erase their keys, but not every copy: rustls leaves one secret of its key schedule in memory that it has freed. So the heap of this service erases whatever is freed (`crates/erase`), some 60 KB for each login, which should cost about 1% of its time (estimated, not measured), and a body with a preshared key is erased however it ends. Copies on the stack last until something else is written there. Only this service could read any of it.
+- **Secrets in memory.** The libraries erase their keys, but not every copy: rustls leaves one secret of its key schedule in memory that it has freed. So the heap of this service erases whatever is freed (`crates/erase`), some 60 KB for each login, which should cost about 1% of its time (estimated, not measured), and a body with a preshared key or a login is erased however it ends. Copies on the stack last until something else is written there. Only this service could read any of it.
 - **Failures.** If the heap is full or anything panics, only this service starts again, which takes 0.1 s. A config on trial goes on: the kernel keeps its deadline and restores the old one when that has passed. The service does not confirm it either; that takes an administrator with a new connection. If the service fails three times in a row, the kernel restores the old config at once, as it may be the reason.
 
 Measured in QEMU, which says little about the CPU of the Omnia. A LAN host with 20 addresses attacks, and an administrator logs in ten times with `omniactl status`, a new connection each time:
@@ -821,33 +822,57 @@ The last row is as expected: nothing helps the LAN against that, and the way thr
 
 ### 9.6 Telemetry
 
-The service `telemetry` sends numbers about the router to a [VictoriaMetrics](https://docs.victoriametrics.com/victoriametrics/) server: `POST /api/v1/import/prometheus`, in the Prometheus text format, every 15 seconds. `GET /metrics` and `omniactl metrics` show the same text. It is off until the config has a section for it:
+The service `telemetry` sends numbers about the router to a [VictoriaMetrics](https://docs.victoriametrics.com/victoriametrics/) server: `POST /write`, in the InfluxDB line protocol, every 15 seconds. `GET /metrics` and `omniactl metrics` show the same numbers in the Prometheus text format; the names in VictoriaMetrics are the same too. It is off until the config has a section for it:
 
 ```toml
 [telemetry]
 server = "10.1.0.40:8428"
-# path = "/api/v1/import/prometheus"
+# path = "/write"             # or "/api/v2/write", also with "?db=..."
 # interval_secs = 15          # 5 to 3600
 # hosts = 0                   # LAN hosts with series of their own, at most 64
 labels = [{ name = "site", value = "a" }]
+
+[telemetry_tls]               # without it: plain HTTP, and no login
+name = "metrics.example.org"
+trust = { authority = "isrg" }
+login = "metrics-1"
 ```
 
-**A failure domain of its own.** The service has fixed memory, no heap, and 2 ms of CPU time promised in each 100 ms. It is in no hurry: a sample may take a second. It can read numbers and send TCP packets from its own ports to one port of one address, and nothing else: no keys, no log, no changes. The kernel takes that address from the config and holds the service to it, in both directions. Nobody waits for it, and nobody receives messages from it. If it hangs or panics, only the numbers are missing.
+**A failure domain of its own.** The service has 336 KB of its own memory, 80 of them for the text of a sample and the rest for TLS, and 2 ms of CPU time promised in each 100 ms. It is in no hurry: a sample may take a second. It can read numbers and send TCP packets from its own ports to one port of one address, and nothing else: no keys but the one login that the config names, no log, no changes. The kernel takes that address from the config and holds the service to it, in both directions. Nobody waits for it, and nobody receives messages from it. If it hangs or panics, only the numbers are missing.
 
-**Sending.** One connection for each sample, which is closed afterwards. A sample is made when it is sent. If the server does not answer within 10 seconds, or before the next sample is due, the connection is dropped and the sample with it. Nothing is queued, so an absent server costs a few packets per interval. Counters go on counting meanwhile, so rates over a gap are still right; only the detail is lost. The log says when sending begins to fail and when it works again, not each time. Of the answer, only the status in the first line is read.
+**Sending.** A sample is made when it is sent. The connection stays open for the next one if the interval is a minute or less and the server answers with status 204, which has no body, as VictoriaMetrics does. A server may end it at any time; then the sample goes over a new one, and is not lost. If the server does not answer within 10 seconds, or before the next sample is due, the connection is dropped and the sample with it. Nothing is queued, so an absent server costs a few packets per interval. Counters go on counting meanwhile, so rates over a gap are still right; only the detail is lost. The log says when sending begins to fail and when it works again, not each time. Of the answer only the status counts, and at most 2 KB of it are read.
 
 **Time.** Samples have no timestamp, since the router may not know the time. The server uses the time of arrival. The router's own time is a number like the others.
 
 **Where it may go.** The server must be in the LAN, in a network of the other site, or in one of the hub's. `omniactl` and the router refuse any other address. Networks behind a tunnel are routed into that tunnel even while it is down, so nothing falls back to the WAN.
 
-**What plain HTTP means.** There is no TLS and no password in the first version. Inside the tunnels the text is encrypted up to the hub or the other router. In a LAN, whoever can listen on the way can read it, and whoever can answer in the server's place can swallow it; anyone who reaches the server can also send it false numbers in our name. The text has no keys, addresses or names, except with `hosts`. So it is good for watching, and no decision should rest on it alone. A password would have to be kept like a preshared key (section 6.1.2), as the config must not contain secrets. That can follow if a server needs it.
+**HTTPS.** TLS 1.3, with the same code as for the time servers (section 8.4), in the crate `webtls`. The address is always in the config and `name` is only what the certificate must say, so the service needs no DNS. Nothing of a sample or a login is sent before the certificate is checked, during the handshake. `trust` is one of:
 
-**What is sent.** About 125 series, 15 KB of text. All names begin with `omnia_`, units are seconds and bytes, and what only grows ends in `_total`:
+| `trust` | For | Needs the time of day |
+|---|---|---|
+| `{ authority = "isrg" }` | A public certificate; "isrg" is Let's Encrypt. The other names are those of section 8.4 | Yes |
+| `{ ca = """...""" }` | An authority of one's own: its certificate in PEM, up to 1.5 KB without the PEM | Yes |
+| `{ key = "sha256//..." }` | One public key, as for `curl --pinnedpubkey`, whatever its certificate says | No |
+
+- **Before the clock is set** the first two cannot tell whether a certificate has expired. So the service does not even connect, counts the samples as lost and says why in the log. The time service needs some seconds after a start, if it reaches its servers. A config with one of them and no time servers is refused.
+- **With `key`** the server has to keep its key. Let's Encrypt's client makes a new one at each renewal, unless it is told `--reuse-key`.
+- **No TLS 1.2.** nginx has TLS 1.3 since version 1.13 and switches it on by default since 1.23.4; before that `ssl_protocols` must name it. A server without it is refused, and the log says so.
+- **Kinds of keys.** RSA with 2048 to 4096 bits, P-256 and P-384, with SHA-256 or SHA-384. Neither Ed25519 nor SHA-512, which matters only to an authority of one's own.
+- **When the roots of "isrg" end.** X1 on 2035-06-04, X2 on 2040-09-17, and the next generation, YE and YR, on 2045-09-02. The image has all four, so a system that is never updated loses nothing before 2035.
+- **Revocation** is not checked.
+
+**The login** is a name and a password (Basic) or a token (Bearer). It is a secret, so the config only has its name, as for preshared keys, and the same rules hold (section 6.1.2): `omniactl login add NAME --user USER FILE`, or `--token FILE`, stores it, there is room for four, it is never replaced or shown, and one that a config names cannot be removed. It can only be named in `[telemetry_tls]`, so it never goes over plain HTTP. The kernel gives the service the one that the running config names, and no other. Without it no sample goes out until it is stored. The service's heap erases what it frees, and nothing of it reaches the log or the status. If the server refuses it, the log says `it does not accept the login (status 401)`.
+
+**What a sample costs.** Measured in QEMU, which says little about the CPU of the Omnia: the service uses 3 to 4 ms of CPU time over a connection that is kept, and 20 to 36 ms over a new one. All of it is on core 0, so the packet path only sees a few packets more. Between samples 9 KB of the heap are in use; a handshake needs some 45 KB, and 131 KB if the server sends all that we accept. The image is 0.9 MB larger than with HTTP only, as each service with TLS has the code for itself.
+
+**What plain HTTP means.** Without `[telemetry_tls]` there is no TLS and no login. Inside the tunnels the text is encrypted up to the hub or the other router. In a LAN, whoever can listen on the way can read it, and whoever can answer in the server's place can swallow it; anyone who reaches the server can also send it false numbers in our name. The text has no keys, addresses or names, except with `hosts`. So it is good for watching, and no decision should rest on it alone.
+
+**What is sent.** About 125 series, some 10 KB of text. All names begin with `omnia_`, units are seconds and bytes, and what only grows ends in `_total`:
 
 | About | Series |
 |---|---|
 | CPU | Seconds of core 0 for each service, for the tunnels' cipher and idle; of core 1 idle. The rest of core 0 is the kernel, the rest of core 1 the packet path |
-| Memory | What each service has; heap in use of `admin` and `time`, the only ones with a heap; free packet buffers |
+| Memory | What each service has; heap in use of `admin`, `time` and `telemetry`, the only ones with a heap; free packet buffers |
 | Disk | Blocks read and written, flushes, errors, state |
 | Ports | For WAN and LAN: bytes, frames, errors, frames dropped for want of room, and received frames for others that the port refused, which are no loss; link speed of each socket |
 | Packet path | Connections in the table, and dropped packets for each reason |
@@ -866,11 +891,11 @@ labels = [{ name = "site", value = "a" }]
 - **Lost or refused.** The Ethernet controller has one counter for frames that found no free descriptor and for those that its address filter refuses. The driver reads it once a second. It takes them for lost if the receive ring was seen full since the last time, or the controller has set its bit for a missing descriptor, and else for refused. So a refused frame can count as lost in a second with a full ring, but hardly the other way round. The bit has its meaning from the headers of the BSD drivers and is not yet tested on a router; the full ring is seen without it.
 - **Dropped as "no address".** Packets that arrive on the WAN before the ISP has given an address used to count as spoofed, since no route led back to anyone. This was the case for some two seconds after each start, while the other site kept sending. They are still dropped, but have the reason that applies.
 - **No temperature yet.** The chip has a sensor, which U-Boot starts when it sets up the memory, so the kernel would only have to read a register (0xe4078, with a bit that says whether the value is valid). It is left out until the value has been compared on a router; QEMU has no such sensor.
-- **Tested with VictoriaMetrics 1.158.0**, once and by hand: a sample with made-up numbers was imported, and every series came back with its value. The router itself has only talked to a small server of our own, in `tools/test-router`. VictoriaMetrics answers 204 even to lines that it cannot read, so "sent" means that the server took the sample, not that it understood it.
+- **Tested** by `tools/test-router telemetry_https` with a VictoriaMetrics 1.158.0 behind an nginx 1.30.9 with TLS and a password, which `tools/get-telemetry-server` fetches without installing them: every name of `GET /metrics` arrives. Certificates of another authority, for another name or expired, TLS 1.2, a wrong key and a wrong password are refused, and none of them gets a login; servers that send nonsense, too slowly or without end do no harm. The case `telemetry` does the rest with a small server of our own. VictoriaMetrics answers 204 even to lines that it cannot read, so "sent" means that the server took the sample, not that it understood it.
 
 **LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Hosts with a name in the config come first, then the others in the order of the router's table, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
 
-**Config schema.** This section and `time` (section 8.4) are the first new fields since schema 1, so they make schema 2. Without them a router sends nothing and asks nobody for the time, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out. That system finds a config that it can use, with everything else in it.
+**Config schema.** These sections and `time` (section 8.4) are the first new fields since schema 1, so they make schema 2. Without them a router sends nothing and asks nobody for the time, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out. That system finds a config that it can use, with everything else in it.
 
 ## 10. Storage, boot and rollback
 
@@ -891,7 +916,8 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Older config | 4 MB | Two alternating records: the config in the previous schema, section 7 |
 | Last addresses | 0.5 MB | Two alternating records, section 6.3 |
 | Blocked hosts | 0.5 MB | Two alternating records, section 5.6 |
-| Free | 10 MB | Not used |
+| Logins | 0.5 MB | Two records with the same contents, section 9.6 |
+| Free | 9.5 MB | Not used |
 | Slot A, slot B | 32 MB each | Signed images |
 | Blocklists | 64 MB | Two alternating copies |
 | Free | 874 MB | Not used |

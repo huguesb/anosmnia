@@ -135,7 +135,7 @@ wg set INTERFACE peer OLD-KEY preshared-key OLD-PSK-FILE allowed-ips ROUTER-TUNN
 - [ ] The other site's key in it: if that site still has its old router, the old router's key.
 - [ ] Install as in [install.md](install.md), with the image in **both** slots (`mkdisk ... --slot-a IMAGE --slot-b IMAGE --config FILE`). Make a disk of its own for each router.
 - [ ] At the first start copy both public keys from the serial console to the site sheet, and check them with `omniactl keys`. The tunnel key is NEW-KEY above.
-- [ ] From a LAN port: `omniactl psk add NAME FILE` for both names in the config. `omniactl status` then shows "hub uses" and "site uses" with these names, and not "IS NOT STORED".
+- [ ] From a LAN port: `omniactl psk add NAME FILE` for both names in the config. `omniactl status` then shows "hub uses" and "site uses" with these names, and not "IS NOT STORED". If the config has a login in `[telemetry_tls]`, also `omniactl login add NAME --user USER FILE`.
 - [ ] A computer on a LAN port gets an address in the right range, reaches the internet through the bench network and resolves names. Fixed addresses and forwards work, as far as they can be tried.
 - [ ] Pull the plug and start it again. `omniactl status` still shows a good disk and every service running. Its keys are the same.
 - [ ] Install the same image once with `omniactl flash`, to see that updates work.
@@ -233,6 +233,7 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 | Internet, but the hub is down | `forward-SITE` not run, wrong key, or the hub's provisioning has put the old key back | `wg show` on the hub: is there a handshake for NEW-KEY? |
 | The hub loses the old router while the new one is on the bench | The new key was added early and took the addresses | `back-SITE` |
 | `status` shows "IS NOT STORED", or "PRESHARED KEYS CANNOT BE READ" | The preshared key was never stored, or the disk is damaged | From the LAN: `omniactl psk add`; [install.md](install.md), "The first start" |
+| No numbers arrive | `omniactl logs` says why: the login is not stored or not accepted, the certificate does not fit, no answer | Architecture, section 9.6 |
 | `status` shows the right names, but the hub or the site never answers a handshake | The preshared keys differ. WireGuard does not say so | `omniactl psk add` under a new name, and a config with that name |
 | Hub up, site down | The other site has the old key; between the moves: OpenWrt's endpoint is wrong; after them: `hubd` does not run, or names differ | Step 6; log of `hubd` |
 | Hub up, but `status` shows "PUBLIC RESOLVERS" | The hub's DNS does not answer through the tunnel | Check its DNS and firewall. Until then names of the hub do not resolve |
