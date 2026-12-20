@@ -514,59 +514,69 @@ fn bad_updates_leave_the_other_slot_empty() {
 /// addresses. Whatever is left must boot, with old or new contents.
 #[test]
 fn power_may_fail_at_any_time() {
-    let new = sample(2, 3000);
-    let mut results = Vec::new();
-    for cut in Cut::all() {
-        for requests in 0.. {
-            let disk = installed();
-            let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
-            for region in [layout.boot_state, layout.config] {
-                for at in region.first..region.first + region.blocks {
-                    disk.0.borrow_mut().blocks[at as usize] = [0; BLOCK];
-                }
-            }
-            load(&disk);
-            let now = &mut 0;
-            let mut storage = open(&disk, Some(A));
-            storage.write(Area::Config, &[1; 700]).unwrap();
-            storage.write(Area::Addresses, &[4; 77]).unwrap();
-            run(&mut storage, &disk, now);
-            storage.write(Area::Config, &[2; 900]).unwrap();
-            storage.write(Area::Leases, &[3; 100]).unwrap();
-            storage.write(Area::Addresses, &[5; 77]).unwrap();
-            storage.finish();
-            disk.set_power(requests);
-            update(&mut storage, &disk, now, &new).unwrap();
-            let complete = !disk.is_off();
-            disk.restart(cut);
+    let new = &sample(2, 3000);
+    // This is the longest test of all, so there are a few threads.
+    let cuts: Vec<Cut> = Cut::all().collect();
+    let results: Vec<u32> = std::thread::scope(|s| {
+        let find = move |cut| (0..).find(|n| power_fails_after(*n, cut, new)).unwrap();
+        let work = move |some: &[Cut]| some.iter().map(|cut| find(*cut)).collect::<Vec<_>>();
+        let all: Vec<_> = cuts
+            .chunks(8)
+            .map(|some| s.spawn(move || work(some)))
+            .collect();
+        all.into_iter().flat_map(|t| t.join().unwrap()).collect()
+    });
+    assert!(results.iter().all(|n| *n > 30), "{results:?}");
+}
 
-            let started = load(&disk);
-            let updated = started.slot == Slot::B;
-            assert_eq!(updated, started.trial);
-            let storage = open(&disk, Some(started));
-            let outdated = |area| storage.is_outdated(area);
-            assert!(![Area::Boot, Area::Config].into_iter().any(outdated));
-            let config = storage.read(Area::Config).unwrap();
-            let is_new = config == [2; 900];
-            assert!(is_new || config == [1; 700]);
-            let leases = storage.read(Area::Leases);
-            assert!(leases.is_none() || leases == Some(&[3; 100]));
-            let addresses = storage.read(Area::Addresses).unwrap();
-            assert!([[4; 77], [5; 77]].iter().any(|a| a == addresses));
-            assert_eq!(
-                storage.status().version,
-                Some(version(1 + u16::from(updated)))
-            );
-            if complete {
-                assert!(updated && is_new && leases.is_some());
-                results.push(requests);
-                break;
-            }
-            // It was not confirmed.
-            assert_eq!(load(&disk), A);
+/// Whether so many requests were enough for all of it.
+fn power_fails_after(requests: u32, cut: Cut, new: &(Block, Vec<u8>)) -> bool {
+    let disk = installed();
+    let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
+    for region in [layout.boot_state, layout.config] {
+        for at in region.first..region.first + region.blocks {
+            disk.0.borrow_mut().blocks[at as usize] = [0; BLOCK];
         }
     }
-    assert!(results.iter().all(|n| *n > 30), "{results:?}");
+    load(&disk);
+    let now = &mut 0;
+    let mut storage = open(&disk, Some(A));
+    storage.write(Area::Config, &[1; 700]).unwrap();
+    storage.write(Area::Addresses, &[4; 77]).unwrap();
+    run(&mut storage, &disk, now);
+    storage.write(Area::Config, &[2; 900]).unwrap();
+    storage.write(Area::Leases, &[3; 100]).unwrap();
+    storage.write(Area::Addresses, &[5; 77]).unwrap();
+    storage.finish();
+    disk.set_power(requests);
+    update(&mut storage, &disk, now, new).unwrap();
+    let complete = !disk.is_off();
+    disk.restart(cut);
+
+    let started = load(&disk);
+    let updated = started.slot == Slot::B;
+    assert_eq!(updated, started.trial);
+    let storage = open(&disk, Some(started));
+    let outdated = |area| storage.is_outdated(area);
+    assert!(![Area::Boot, Area::Config].into_iter().any(outdated));
+    let config = storage.read(Area::Config).unwrap();
+    let is_new = config == [2; 900];
+    assert!(is_new || config == [1; 700]);
+    let leases = storage.read(Area::Leases);
+    assert!(leases.is_none() || leases == Some(&[3; 100]));
+    let addresses = storage.read(Area::Addresses).unwrap();
+    assert!([[4; 77], [5; 77]].iter().any(|a| a == addresses));
+    assert_eq!(
+        storage.status().version,
+        Some(version(1 + u16::from(updated)))
+    );
+    if complete {
+        assert!(updated && is_new && leases.is_some());
+        return true;
+    }
+    // It was not confirmed.
+    assert_eq!(load(&disk), A);
+    false
 }
 
 /// The same during the first start of a new image and just after it. An image that hangs
