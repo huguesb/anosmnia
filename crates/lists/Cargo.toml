@@ -1,0 +1,15 @@
+[package]
+name = "lists"
+version.workspace = true
+edition.workspace = true
+description = "Blocklists: a compact file of names and addresses, and how to search it"
+
+[lints]
+workspace = true
+
+[features]
+# Making such a file, which needs std.
+build = []
+
+[dependencies]
+sha2 = { version = "0.11", default-features = false }
