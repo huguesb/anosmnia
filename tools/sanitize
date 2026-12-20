@@ -18,8 +18,9 @@ where NIGHTLY is the version below. The product and tools/check do not need it.
 None of these reaches the code for the router's CPU, which is most of the unsafe
 code: page tables, caches, exceptions, system calls (crates/arch-armv7, kernel,
 loader, crates/abi) and assembly (crates/aead has a test of its own for that,
-crates/aead/test-arm). Of the drivers, only the Ethernet controller of the Turris
-Omnia runs here, against the made-up one in crates/plat-omnia/src/model.rs.
+crates/aead/test-arm). Of the drivers, only the two of the Turris Omnia run here: the
+Ethernet controller against the made-up one in crates/plat-omnia/src/model.rs, and
+the eMMC controller with the kept inputs of tools/fuzz.
 """
 import argparse
 import os

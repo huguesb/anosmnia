@@ -884,7 +884,9 @@ QEMU limits: the `virt` machine offers the Cortex-A15 but not the A9 ([virt.c](h
 
 After a longer run `tools/fuzz pack` renews the kept inputs, and `tools/fuzz coverage` shows what no input reaches. Every finding becomes an ordinary test.
 
-`tools/sanitize` runs Miri on the unsafe code of `hal`, `aead` and the Ethernet driver, which works there against a made-up controller, AddressSanitizer on all host tests and kept inputs, and ThreadSanitizer on the code with threads. Neither reaches page tables, caches, exceptions, the drivers of the disk and of QEMU, the NEON code, or the loader: that code only runs in QEMU and on the router. The checks of the pointers in system calls run on the PC too.
+`tools/sanitize` runs Miri on the unsafe code of `hal`, `aead` and the Ethernet driver, which works there against a made-up controller, AddressSanitizer on all host tests and kept inputs, and ThreadSanitizer on the code with threads. None of them reaches caches, exceptions, the drivers for QEMU, or the loader: that code only runs in QEMU and on the router. The checks of the pointers in system calls run on the PC too.
+
+Three parts have tests of their own with random inputs. The eMMC driver is a target of the fuzzer, against a made-up controller and card that lose commands, damage blocks and answer late. The page tables that `arch-armv7` builds are walked on the PC and compared with a plain list of what was asked for. The NEON code is compared with the portable code in an emulator of the CPU (`crates/aead/test-arm`, also in `tools/check`), with messages that end where memory ends. `FUZZ_ITERATIONS` and `FUZZ_SEED` make that run longer.
 
 ## 12. Milestones
 

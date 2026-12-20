@@ -33,6 +33,7 @@ image = { path = "../crates/image" }
 layout = { path = "../crates/layout" }
 libfuzzer-sys = { version = "0.4", optional = true }
 nts = { path = "../crates/nts", features = ["server"] }
+plat-omnia = { path = "../crates/plat-omnia", features = ["emmc-write"] }
 peerlookup = { path = "../crates/peerlookup" }
 route = { path = "../crates/route" }
 router = { path = "../crates/router" }
@@ -146,6 +147,13 @@ doc = false
 [[bin]]
 name = "disk"
 path = "fuzz_targets/disk.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "emmc"
+path = "fuzz_targets/emmc.rs"
 required-features = ["fuzz"]
 test = false
 doc = false

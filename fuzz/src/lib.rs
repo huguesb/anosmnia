@@ -9,6 +9,7 @@ mod content;
 mod dhcp;
 mod disk;
 mod dns;
+mod emmc;
 mod firewall;
 mod input;
 mod nts;
@@ -50,6 +51,7 @@ pub const TARGETS: &[Target] = targets! {
     "admin" admin::run, admin::seeds;
     "config" config::run, config::seeds;
     "disk" disk::run, disk::seeds;
+    "emmc" emmc::run, emmc::seeds;
     "content" content::run, content::seeds;
 };
 
