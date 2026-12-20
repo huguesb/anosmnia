@@ -12,6 +12,7 @@ Consoles are logged in target/test-router/.
 import argparse
 import binascii
 import concurrent.futures
+import contextlib
 import fcntl
 import hashlib
 import importlib.machinery
@@ -216,8 +217,16 @@ def stop_service(site, name, how="stop"):
     with socket.socket(socket.AF_UNIX) as s:
         s.connect(f"{OUT}/{site}.sock")
         s.sendall(f"{how} {name}\n".encode())
-        until(f"{site}: {name} is stopped", 10,
-              lambda: open(log).read().count(f"service {name} failed") > before)
+        s.setblocking(False)
+
+        def stopped():
+            # QEMU stands still if nobody takes the output: there is room for a few lines.
+            with contextlib.suppress(BlockingIOError):
+                while s.recv(1 << 16):
+                    pass
+            return open(log).read().count(f"service {name} failed") > before
+
+        until(f"{site}: {name} is stopped", 10, stopped)
 
 
 def hub_peer(site, info):
@@ -1879,6 +1888,7 @@ def telemetry():
 
     try:
         apply("10.1.0.10", "hosts = 8\n")
+        until("the time service has started again and knows all servers", 60, lambda: metrics().get("omnia_time_servers_agreeing{}") == 5)
         at, _, path, _, text = new("a sample comes")
         check(path == "/api/v1/import/prometheus" and 'instance="a-ingress",house="mine"' in text, "at the right path, with its labels")
         first, asked = read(text), metrics()
