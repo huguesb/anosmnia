@@ -264,6 +264,23 @@ fn real_certificates_and_only_their_own_authority() {
     }
 }
 
+/// The largest chains fit, with 1000 bytes to spare, also if all arrives at once.
+#[test]
+fn chains_as_long_as_those_of_real_servers() {
+    for (host, _) in REAL {
+        let path = format!("{}/tests/chains/{host}.pem", env!("CARGO_MANIFEST_DIR"));
+        let real = CertificateDer::pem_file_iter(path).unwrap();
+        let mut more: Vec<Vec<u8>> = real.map(|c| c.unwrap().to_vec()).collect();
+        more.push(vec![0; 300]); // our own two have some 700 bytes
+        let (server, authority) = server(Manners {
+            more,
+            ..Manners::default()
+        });
+        let (mut session, _) = exchange(&server, HOST, authority, 20_000).unwrap();
+        visit(&server, &mut session, NOW).unwrap();
+    }
+}
+
 #[test]
 fn authorities_have_names_and_roots() {
     for authority in Authority::ALL {

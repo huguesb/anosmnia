@@ -26,9 +26,12 @@ use crate::session::Session;
 use crate::{record, siv};
 
 pub const PROTOCOL: &[u8] = b"ntske/1";
-/// Memory for what has arrived and cannot be used yet. A chain of certificates has
-/// some 5 KB.
-const MAX_INPUT: usize = 20_000;
+/// Memory for what has arrived and cannot be used yet. The longest chain of certificates
+/// from the servers in the defaults has 5.3 KB.
+const MAX_INPUT: usize = 8_000;
+/// Certificates besides the server's own. Real servers have up to three, and each takes
+/// memory, however short it is.
+const MAX_OTHERS: usize = 9;
 /// All that a server may send in one connection.
 const MAX_TOTAL: usize = 60_000;
 /// All that it may say. Eight cookies have less than 1 KB.
@@ -292,11 +295,14 @@ impl ServerCertVerifier for Later {
     fn verify_server_cert(
         &self,
         _: &CertificateDer<'_>,
-        _: &[CertificateDer<'_>],
+        others: &[CertificateDer<'_>],
         _: &ServerName<'_>,
         _: &[u8],
         _: UnixTime,
     ) -> Result<ServerCertVerified, Error> {
+        if others.len() > MAX_OTHERS {
+            return Err(Error::General("too many certificates".into()));
+        }
         Ok(ServerCertVerified::assertion())
     }
 

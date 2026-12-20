@@ -165,6 +165,8 @@ pub struct Manners {
     pub lost: bool,
     /// Another place to ask for the time.
     pub host: Option<(String, u16)>,
+    /// More certificates after its own.
+    pub more: Vec<Vec<u8>>,
 }
 
 pub struct Server {
@@ -182,10 +184,9 @@ impl Server {
         manners: Manners,
     ) -> Self {
         let key = [0x55; 32];
-        let own = CertifiedKey::new(
-            authority.chain(host, &key, valid),
-            Arc::new(PrivateKey::p256(&key).unwrap()),
-        );
+        let mut chain = authority.chain(host, &key, valid);
+        chain.extend(manners.more.iter().map(|c| c.clone().into()));
+        let own = CertifiedKey::new(chain, Arc::new(PrivateKey::p256(&key).unwrap()));
         let mut provider = Provider::unwrap_or_clone(provider(random));
         if manners.classical {
             provider

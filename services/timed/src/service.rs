@@ -21,8 +21,9 @@ const ADDRESSES: Port = Port(1);
 const PACKETS_OUT: Port = Port(2);
 const NAMES: Port = Port(3);
 
-/// What a TLS handshake and the cookies of all servers need, with room to spare.
-const LEAST_HEAP: usize = 128 << 10;
+/// A TLS handshake and the cookies of all servers need up to 45 KB, and 117 KB if somebody
+/// sends as many tiny certificates as fit. The rest is room to spare.
+const LEAST_HEAP: usize = 180 << 10;
 /// Packets taken per round.
 const BATCH: usize = 16;
 /// Look this often whether the WAN has an address.
