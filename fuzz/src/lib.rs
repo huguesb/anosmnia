@@ -11,6 +11,7 @@ mod disk;
 mod dns;
 mod firewall;
 mod input;
+mod nts;
 mod packets;
 mod router;
 mod rules;
@@ -45,6 +46,7 @@ pub const TARGETS: &[Target] = targets! {
     "dns" dns::run, dns::seeds;
     "tcp" tcp::run, tcp::seeds;
     "tls" tls::run, tls::seeds;
+    "nts" nts::run, nts::seeds;
     "admin" admin::run, admin::seeds;
     "config" config::run, config::seeds;
     "disk" disk::run, disk::seeds;

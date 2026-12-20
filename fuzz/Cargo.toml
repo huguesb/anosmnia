@@ -31,6 +31,7 @@ heapless = { version = "0.9", features = ["serde"] }
 image = { path = "../crates/image" }
 layout = { path = "../crates/layout" }
 libfuzzer-sys = { version = "0.4", optional = true }
+nts = { path = "../crates/nts", features = ["server"] }
 peerlookup = { path = "../crates/peerlookup" }
 route = { path = "../crates/route" }
 router = { path = "../crates/router" }
@@ -109,6 +110,13 @@ doc = false
 [[bin]]
 name = "tcp"
 path = "fuzz_targets/tcp.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "nts"
+path = "fuzz_targets/nts.rs"
 required-features = ["fuzz"]
 test = false
 doc = false

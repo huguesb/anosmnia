@@ -1,0 +1,59 @@
+//! Why there is no time from a server, for the status and the log.
+
+use core::fmt;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Problem {
+    /// Its name was not found.
+    NoName,
+    /// It does not accept a connection.
+    NoConnection,
+    /// It did not finish the TLS handshake, or not as we want it.
+    NoHandshake,
+    /// It has proven nothing with its certificate.
+    BadCertificate,
+    /// The certificate is for another name.
+    OtherName,
+    /// The certificate comes from another authority than the config says.
+    OtherAuthority,
+    /// The certificate has expired at the time that the server claims.
+    Expired,
+    /// The certificate is not valid yet at the time that the server claims.
+    NotValidYet,
+    /// It did not keep to NTS.
+    BadExchange,
+    /// It wants no more questions, or not from us.
+    Refused,
+    /// It does not know its own cookie any more. The next attempt gets new ones.
+    OldCookie,
+    /// No answer to a question about the time.
+    NoAnswer,
+    /// The answer took so long that it says little.
+    Late,
+    /// It does not know the time itself.
+    NotSynchronized,
+    /// Most other servers say something else.
+    Disagrees,
+}
+
+impl fmt::Display for Problem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::NoName => "its name was not found",
+            Self::NoConnection => "no connection",
+            Self::NoHandshake => "the TLS handshake failed",
+            Self::BadCertificate => "its certificate proves nothing",
+            Self::OtherName => "its certificate is for another name",
+            Self::OtherAuthority => "its certificate is from another authority",
+            Self::Expired => "its certificate had expired at the time it claims",
+            Self::NotValidYet => "its certificate was not valid yet at the time it claims",
+            Self::BadExchange => "it does not keep to NTS",
+            Self::Refused => "it refuses to answer us",
+            Self::OldCookie => "it does not accept its own cookie any more",
+            Self::NoAnswer => "no answer",
+            Self::Late => "its answers take too long",
+            Self::NotSynchronized => "it does not know the time",
+            Self::Disagrees => "most others say another time",
+        })
+    }
+}

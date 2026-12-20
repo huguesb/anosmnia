@@ -61,7 +61,7 @@ ROOM = 5_000_000_000
 TURN = 600
 STEP = 2
 # What the internet reaches with state behind it, and what holds secrets, gets more.
-CRITICAL = {"firewall", "rules", "router", "wg", "tcp", "tls", "admin"}
+CRITICAL = {"firewall", "rules", "router", "wg", "tcp", "tls", "nts", "admin"}
 WEIGHT = 3
 # Longest inputs. Longer ones are only slower.
 LENGTHS = {"wire": 1600, "dhcp_client": 3200, "dhcp_server": 3200, "dns": 1600}

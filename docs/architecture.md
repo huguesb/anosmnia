@@ -472,7 +472,37 @@ WireGuard rejects a handshake whose timestamp is not greater than the last one f
 
 The hardware clock is not used for this. If it once jumped far ahead, the other end would remember that timestamp and reject every later, correct one. The two routers' clocks appeared to differ by about two hours in the inventory, and the chip has a documented fault where register writes can fail ([rtc-armada38x.c](https://github.com/torvalds/linux/blob/v6.12/drivers/rtc/rtc-armada38x.c)). Whether it keeps time without power is unverified **[assumption]**.
 
-The log counts seconds since the start; the router does not know the time of day. SNTP through the hub tunnel could give it readable time later, kept separate from WireGuard. (Not done yet.) If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
+The log counts seconds since the start. The time of day (section 8.4) is kept separate and never used here. If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
+
+### 8.4 Time of day
+
+The router takes the time from public servers with NTS ([RFC 8915](https://www.rfc-editor.org/rfc/rfc8915)), which proves who says it. The crate `nts` does this without input or output. (The service that uses it is not done yet.)
+
+**What it is for.** Dates in logs, status and telemetry. Nothing may need it, and nothing that protects the router uses it. WireGuard keeps its own rule (section 8.3), as a wrong time in the future would make the other end reject every later, correct one. Hosts that are blocked for some time count running time.
+
+**Servers.** Five operators, each tied to the authority that signs its certificates. Three of them must say the same: more than half of all in the list, not of those that answer.
+
+| Server | Operator | Authority | Leap seconds |
+|---|---|---|---|
+| `time.cloudflare.com` | Cloudflare | SSL.com | At once |
+| `nts.netnod.se` | Netnod | ISRG | Not known to us |
+| `ptbtime1.ptb.de` | PTB | ISRG | Not known to us |
+| `any.time.nl` | TimeNL | HARICA | At once |
+| `nts.meta.com` | Meta | DigiCert | Spread over some 18 hours afterwards |
+
+As no authority signs for three of them, none can set our time alone. If an operator changes its authority, its server fails until the config says so. The image has roots of these four, of Google and of Sectigo.
+
+**Leap seconds.** After one, Meta differs from the others by up to a second for those hours. The status then says that it disagrees, and the other four still suffice if they do not spread it too. Until the servers have been asked again, up to 90 minutes, our clock is a second off, or there is no new agreement and the old time goes on. None is due at the end of 2026.
+
+**Certificates without a clock.** At the start we do not know the time, but certificates are valid for some time only. So the order is: finish the TLS handshake, get the time with proof, and then check the certificates at the time that the server claims. That may not be before our build. The high-water mark of section 8.3 is no lower limit, because every start moves it up to an hour ahead of the truth. Revocation is not checked.
+
+**What an attacker can do.** On the way he can hold back answers. One that takes more than a second does not count, so he can shift the time by half a second at most. To set a wrong date he must speak for three servers: with their keys, from certificates that were valid at some time since our build, or by forging signatures of their authorities at the time of the connection. Those are RSA and ECDSA, since public servers have nothing else, so somebody with a quantum computer could do it one day. He gains a wrong date in our logs, and nothing else. The key exchange offers X25519MLKEM768 first and accepts X25519; nothing secret is sent.
+
+**Politeness.** Each server gets a question every 60 to 90 minutes, by chance. TimeNL asks for one an hour at most, and not at the full hour. After failures the pauses grow from ten seconds to five days (RFC 8915, section 4.2), or to 15 minutes if the server never heard of it. Answers bring new cookies, so TLS is rare.
+
+**A slow handshake fails.** Measured on 2026-12-20 with a client that waits before it goes on after the server's first bytes: with one second all five servers accept it. With two or more, Cloudflare, PTB and TimeNL hang up, while Netnod and Meta wait even ten. This is one reason to check certificates only afterwards, as that work is not under this limit.
+
+**Algorithms.** RSA with 2048 to 4096 bits, P-256 and P-384 are in this crate only. The admin interface does not accept them.
 
 ## 9. Admin interface
 
