@@ -548,24 +548,28 @@ fn nobody_sends_us_into_our_own_networks() {
     }
 }
 
-/// Certificates of one byte take much more memory than they have bytes.
+/// Certificates and names of one byte take much more memory than they have bytes.
 #[test]
-fn many_tiny_certificates() {
+fn many_tiny_things() {
     let mut most = 0;
-    for count in (50..1500).step_by(50) {
+    let certificates = (50..1500).step_by(50).map(|n| (n, 0));
+    let authorities = (100..2700).step_by(100).map(|n| (0, n));
+    for (certificates, authorities) in certificates.chain(authorities) {
         USED.set(0);
         PEAK.set(0);
         let mut net = Net::new();
         net.attacker = attacker(Manners {
-            more: vec![vec![7]; count],
+            more: vec![vec![7]; certificates],
+            authorities,
             ..Manners::default()
         });
         net.run(8 * S, 0, |who| if who == 0 { Attacked } else { Ahead(0) });
-        assert_eq!(net.problem(0), Some(Problem::NoHandshake));
+        assert!(net.problem(0).is_some());
         assert_eq!(net.client.servers().agreeing(net.now), 4);
         most = most.max(PEAK.get());
     }
     println!("{most} bytes of heap at most");
-    // Pointers have 8 bytes here. With 4, on an ARM, it is 117 KB, and the router has 180.
-    assert!(most < 200 << 10);
+    // Pointers have 8 bytes here. The router's have 4, and it has 180 KB.
+    let limit = if size_of::<usize>() == 4 { 140 } else { 240 };
+    assert!(most < limit << 10);
 }

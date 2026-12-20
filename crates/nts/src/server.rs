@@ -5,9 +5,14 @@ use std::sync::Arc;
 
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use rustls::pki_types::CertificateDer;
+use rustls::client::danger::HandshakeSignatureValid;
+use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::sign::{CertifiedKey, SingleCertAndKey};
-use rustls::{NamedGroup, ServerConfig, ServerConnection, version};
+use rustls::{
+    DigitallySignedStruct, DistinguishedName, NamedGroup, ServerConfig, ServerConnection,
+    SignatureScheme, version,
+};
 use tls::{PrivateKey, Provider, Random};
 
 use crate::authority::Authority;
@@ -167,6 +172,53 @@ pub struct Manners {
     pub host: Option<(String, u16)>,
     /// More certificates after its own.
     pub more: Vec<Vec<u8>>,
+    /// It wants a certificate from us, by one of so many authorities.
+    pub authorities: usize,
+}
+
+/// Asks for a certificate, and does without.
+#[derive(Debug)]
+struct Asks(Vec<DistinguishedName>);
+
+impl ClientCertVerifier for Asks {
+    fn client_auth_mandatory(&self) -> bool {
+        false
+    }
+
+    fn root_hint_subjects(&self) -> &[DistinguishedName] {
+        &self.0
+    }
+
+    fn verify_client_cert(
+        &self,
+        _: &CertificateDer<'_>,
+        _: &[CertificateDer<'_>],
+        _: UnixTime,
+    ) -> Result<ClientCertVerified, rustls::Error> {
+        unreachable!("we have none")
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        unreachable!("we have none")
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        _: &[u8],
+        _: &CertificateDer<'_>,
+        _: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        unreachable!("we have none")
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ECDSA_NISTP256_SHA256]
+    }
 }
 
 pub struct Server {
@@ -193,11 +245,14 @@ impl Server {
                 .kx_groups
                 .retain(|g| g.name() == NamedGroup::X25519);
         }
-        let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
+        let builder = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&version::TLS13])
-            .unwrap()
-            .with_no_client_auth()
-            .with_cert_resolver(Arc::new(SingleCertAndKey::from(own)));
+            .unwrap();
+        let builder = match manners.authorities {
+            0 => builder.with_no_client_auth(),
+            n => builder.with_client_cert_verifier(Arc::new(Asks(vec![vec![7].into(); n]))),
+        };
+        let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(own)));
         config.alpn_protocols = vec![PROTOCOL.to_vec()];
         Self {
             config: Arc::new(config),
