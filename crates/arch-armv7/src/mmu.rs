@@ -297,6 +297,113 @@ mod tests {
         }
     }
 
+    /// Many mappings in one table. What the CPU finds is what was asked for, no more and
+    /// no less, and a mapping that does not fit is refused.
+    #[test]
+    fn random_layouts_are_as_asked_for() {
+        use std::collections::BTreeMap;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        /// The first 16 MiB are looked at as a whole.
+        const PAGES: usize = 16 << 8;
+        const TABLES: usize = 6;
+        let mut x = 1u32;
+        let mut random = |below: usize| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            (x >> 4) as usize % below
+        };
+        std::panic::set_hook(Box::new(|_| ()));
+        let (mut refused, mut mapped) = (0, 0);
+        for round in 0..400 {
+            let mut complete = true;
+            let mut l1 = [0u32; 4096];
+            let mut tables = vec![L2([0; 256]); TABLES];
+            let mut pool = TablePool::new(&mut tables, POOL);
+            let mut wanted: BTreeMap<usize, (usize, Kind)> = BTreeMap::new();
+            for _ in 0..12 {
+                // Pages, large pages and sections, or nearly.
+                let unit = [1, 16, 256][random(3)];
+                let first = (random(PAGES / unit) * unit + random(4) / 3).min(PAGES - 1);
+                let len = (1 + random(4)) * unit - random(4) / 3 * usize::from(unit > 1);
+                let len = len.min(PAGES - first);
+                let phys = random(1 << 12) * 256 + [first % 256, random(256)][random(4) / 3];
+                let kind = ALL[random(8)];
+                let new = |n: usize| (first + n, (phys + n, kind));
+
+                // As the CPU sees it, a section has one domain, and one table or none.
+                let whole = |page: usize| {
+                    let start = page / 256 * 256;
+                    first <= start
+                        && start + 256 <= first + len
+                        && (phys + (start - first.min(start))).is_multiple_of(256)
+                };
+                let is_section = |l1: &[u32; 4096], page: usize| l1[page / 256] & 3 == 2;
+                let ends = first + len;
+                let sections = first / 256..ends.div_ceil(256);
+                let is_free = (first..ends).all(|p| !wanted.contains_key(&p));
+                let is_split = sections
+                    .clone()
+                    .all(|s| whole(s * 256) || !is_section(&l1, s * 256));
+                let fits = sections.clone().all(|s| {
+                    let entry = l1[s];
+                    if whole(s * 256) {
+                        entry == 0
+                    } else {
+                        entry == 0 || entry >> 5 & 0xf == kind.domain()
+                    }
+                });
+                let more = sections.filter(|s| !whole(s * 256) && l1[*s] == 0).count();
+                let good = is_free && is_split && fits && pool.used + more <= TABLES;
+
+                let bytes = |pages: usize| pages * PAGE;
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    let (virt, phys) = (bytes(first), bytes(phys));
+                    map(&mut l1, &mut pool, virt, phys, bytes(len), kind);
+                }));
+                assert_eq!(
+                    result.is_ok(),
+                    good,
+                    "{round}: {first} {len} {phys} {kind:?}"
+                );
+                if !good {
+                    refused += 1;
+                    complete = false; // some of it may be there
+                    break; // the kernel stops here, too
+                }
+                wanted.extend((0..len).map(new));
+                mapped += 1;
+            }
+            for page in 0..PAGES + 256 {
+                let found = walk(&l1, &tables, page * PAGE);
+                if let Some((phys, kind)) = wanted.get(&page) {
+                    let found = found.expect("nothing is mapped");
+                    let user = matches!(kind, Kind::UserText | Kind::UserRodata | Kind::UserData);
+                    let exec = matches!(kind, Kind::KernelText | Kind::UserText);
+                    let expected = Page {
+                        phys: phys * PAGE,
+                        kernel_write: matches!(
+                            kind,
+                            Kind::KernelData | Kind::Registers | Kind::Uncached | Kind::UserData
+                        ),
+                        user_read: user,
+                        user_write: *kind == Kind::UserData,
+                        exec,
+                        cached: !matches!(kind, Kind::Registers | Kind::Uncached),
+                        global: !user,
+                    };
+                    assert_eq!(found, expected, "{round}: page {page} {kind:?}");
+                    assert_eq!(l1[page / 256] >> 5 & 0xf, u32::from(user), "its domain");
+                } else if complete {
+                    assert_eq!(found, None, "{round}: page {page} is too much");
+                }
+            }
+        }
+        let _ = std::panic::take_hook();
+        assert!(refused > 100 && mapped > 400, "{refused} {mapped}");
+    }
+
     #[test]
     #[should_panic(expected = "already mapped")]
     fn overlap_is_refused() {
