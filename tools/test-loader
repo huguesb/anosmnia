@@ -767,8 +767,9 @@ def cut_everywhere(writes, points, after):
     """The results of after(steps, lost) for a cut after every step, or some of them."""
     chosen = range(len(writes) + 1)
     if points and points < len(chosen):
-        # Always near the ends, where the boot state changes.
+        # Always near the ends, where the boot state changes, and before and after each flush.
         near = {*chosen[:14], *chosen[-14:]}
+        near |= {n for i, write in enumerate(writes) if write is None for n in (i, i + 1)}
         chosen = sorted(near | set(random.sample(chosen, max(points - len(near), 0))))
     # Right after a flush there is nothing to lose.
     jobs = [(n, lost) for n in chosen for lost in (False, True)
@@ -880,8 +881,10 @@ def k_cut(t, points):
     results = cut_everywhere(writes, points or 150, after)
     check(results[0][1:] == ("1.0.0", "from the image", False), f"at first {results[0]}")
     check(results[-1][1:] == ("2.0.0", "stored", False), f"in the end {results[-1]}")
-    stored = [r[2] == "stored" for r in results]
-    check(stored == sorted(stored), "a stored config was lost")
+    # Until the flush, it may be there after one cut and not after the next.
+    flushed = min(n for n, _, origin, _ in results if origin == "stored" and writes[n - 1] is None)
+    gone = [n for n, _, origin, _ in results if n >= flushed and origin != "stored"]
+    check(not gone, f"a stored config was lost after steps {gone}")
     new = [r for r in results if r[1] == "2.0.0"]
     return (f"{len(results)} cuts in {len(writes)} writes and flushes: {len(new)} times the new version, "
             f"{sum(r[3] for r in new)} of them on trial; always booted, with a config")
