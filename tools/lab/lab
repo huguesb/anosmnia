@@ -25,6 +25,8 @@
   lab fault hub-address ADDRESS         the hub moves, and its public name follows
   lab fault dns off|intercept|blind     forged answers to queries sent to the internet
   lab fault mtu SIZE|off [blackhole]    a smaller path MTU, with or without ICMP errors
+  lab fault time NAME good|silent|SECONDS
+                                        a time server is that much ahead; NAME can be "all"
   lab fault clear                       remove every fault
 
   lab hw status                  who uses the routers' WAN segment
@@ -54,7 +56,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import hw
 import scenarios
 from net import load, run
-from topology import NODES, QEMU_PORTS, SITES, Lab
+from topology import NODES, QEMU_PORTS, SITES, TIME, Lab
 
 
 def me():
@@ -98,6 +100,9 @@ def fault(lab, args):
             lab.hub_address(address)
         case ["dns", ("off" | "intercept" | "blind") as mode]:
             lab.forge(mode)
+        case ["time", name, how] if name in ("all", *TIME):
+            now = load(f"{lab.dir}/state.json")["time"]
+            lab.time_servers({n: how if name in (n, "all") else old for n, old in now.items()})
         case ["mtu", "off"]:
             lab.apply_isp_rules(mtu=0)
         case ["mtu", size] if size.isdigit():

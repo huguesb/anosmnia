@@ -48,7 +48,7 @@ HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
 ROUTER_KEYS = {}
 ROUTERS = {}
-SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "telemetry", "tunnel")
+SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "telemetry", "time", "tunnel")
 SITES = {
     "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
     "b": {"lan": "10.2.0", "wan": "203.0.113", "tunnel": "10.99.0.3"},
@@ -67,6 +67,17 @@ def check(ok, text):
 
 def sh(*args, **kw):
     return subprocess.run([str(a) for a in args], **{"text": True, "capture_output": True} | kw)
+
+
+def time_servers():
+    """Builds the time servers of the lab, and has routers that are built later trust them."""
+    root = f"{ROOT}/target/time.root"
+    done = sh("cargo", "run", "--release", "-p", "nts", "--features", "server", "--example", "time-servers", "--", "root", f"{root}.{os.getpid()}", cwd=ROOT)
+    if done.returncode:
+        sys.exit(f"the time servers do not build: {done.stderr}")
+    # It is always the same, and others may be reading it.
+    os.replace(f"{root}.{os.getpid()}", root)
+    os.environ["TIME_ROOT"] = root
 
 
 def lab(*args):
@@ -1716,6 +1727,96 @@ http.server.ThreadingHTTPServer(("0.0.0.0", 8428), Handler).serve_forever()
 """
 
 
+def time_of_day():
+    """Router a asks five servers, of which some lie or are silent. Its tunnels do not
+    care."""
+    lan, log = "10.1.0.1", f"{OUT}/a.log"
+    names = ("time.cloudflare.com", "nts.netnod.se", "ptbtime1.ptb.de", "any.time.nl", "nts.meta.com")
+    curl_key("curl", "laptop")
+
+    def status():
+        return admin("a-pc", lan, "status")[1]
+
+    def has(what, limit=90):
+        until(f"status: {what}", limit, lambda: re.search(what, status()))
+
+    def metrics():
+        text = curl("a-pc", lan, "/metrics")[2]
+        found = re.findall(r'^(\w+)\{instance="a-ingress",?(.*)\} (\S+)$', text, re.M)
+        return {(name, labels): float(value) for name, labels, value in found}
+
+    def off():
+        """By how many seconds the router is wrong."""
+        before = time.time()
+        now = metrics()["omnia_time_seconds", ""]
+        middle = (before + time.time()) / 2
+        return now - middle
+
+    def right(ahead=0):
+        wrong = off() - ahead
+        check(abs(wrong) < 1, f"the time is right{f' for a lie of {ahead} s' if ahead else ''}, within {wrong * 1000:.0f} ms and what the question takes")
+
+    def works(what):
+        check(ping("hub", "10.99.0.2") and dns("hub", "10.99.0.2") and ping("a-pc", pc("b")), f"the tunnels and DNS work {what}")
+
+    has("5 of 5 servers agree")
+    right()
+    found = metrics()
+    heap = found["omnia_service_heap_used_bytes", 'service="time"']
+    check(found["omnia_time_handshakes_total", ""] == 5, f"with one handshake each; {heap:.0f} bytes of the heap are in use")
+    cpu = found["omnia_cpu_seconds_total", 'core="0",use="time"']
+    print(f"  the service has used {cpu * 1000:.0f} ms of CPU time")
+    check(re.search("time: it is 20.* UTC, say [345] of 5 servers", open(log).read()), "the log has the time")
+    lines = admin("a-pc", lan, "logs")[1].splitlines()
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    check(any(l.startswith(f"{today} ") for l in lines), f"omniactl logs has dates: {lines[-1]}")
+
+    lab("fault", "time", names[0], "3600")
+    lab("fault", "time", names[3], "silent")
+    stop_service("a", "time")
+    check(re.search(r"time +20.*UTC", status()), "the time outlives its service")
+    has("3 of 5 servers agree")
+    has(f"{re.escape(names[3])} NOT USED: the TLS handshake did not succeed")
+    out = status()
+    check(re.search(f"{re.escape(names[0])} NOT USED: most others say another time, 3[56].* ms ahead|{re.escape(names[0])} NOT USED: most others say another time, 838860 ms ahead", out),
+          f"the liar is named" if names[0] in out else out)
+    right()
+    found = metrics()
+    check(found["omnia_time_server_good", f'server="{names[0]}"'] == 0 and found["omnia_time_server_good", f'server="{names[1]}"'] == 1
+          and found["omnia_time_servers_agreeing", ""] == 3, "telemetry names it too")
+    works("with two bad servers")
+
+    lab("fault", "time", names[1], "silent")
+    stop_service("a", "time")
+    has(f"{re.escape(names[1])} NOT USED")
+    has(f"{re.escape(names[3])} NOT USED")
+    has("FEWER THAN 3 OF 5 SERVERS AGREE")
+    right()
+
+    # All of them say the same wrong time, and the handshakes begin anew.
+    lab("fault", "time", "all", str(20 * 86400))
+    stop_service("a", "time")
+    has("5 of 5 servers agree")
+    right(20 * 86400)
+    before = open(log).read().count("service tunnel failed")
+    stop_service("a", "tunnel")
+    until("the tunnels are back with a wrong time", 40, lambda: ping("hub", "10.99.0.2") and ping("a-pc", pc("b")))
+    works("with a wrong time")
+    check(open(log).read().count("service tunnel failed") == before + 1, "the tunnel service failed only when it was told to")
+
+    lab("fault", "time", "all", "good")
+    ok, text = admin("a-pc", lan, "config", "apply", changed("time", ("[tunnel]", "[time]\nserver = []\n\n[tunnel]")))
+    check(ok, f"a config without servers{'' if ok else ': ' + text}")
+    try:
+        has("nobody is asked", 5)
+        works("without servers")
+    finally:
+        ok, text = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+        check(ok, "the old config is back")
+    has("5 of 5 servers agree")
+    right()
+
+
 def telemetry():
     """Router a sends numbers to a server in the LAN, at the hub or at the other site,
     and does its other work as before when that fails."""
@@ -1753,7 +1854,7 @@ def telemetry():
         found = {}
         for line in text.splitlines():
             if line and not line.startswith("#"):
-                name, value = re.fullmatch(r'(\w+\{(?:\w+="[^"\\]*",?)*\}) ([0-9.]+)', line).groups()
+                name, value = re.fullmatch(r'(\w+\{(?:\w+="[^"\\]*",?)*\}) (-?[0-9.]+)', line).groups()
                 assert name not in found, name
                 found[name.replace('instance="a-ingress",', "").replace('instance="a-ingress"', "").replace('house="mine",', "").replace('house="mine"', "")] = float(value)
         return found
@@ -1859,7 +1960,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -1879,6 +1980,7 @@ GROUPS = (
     ("https",),
     ("hosts",),
     ("telemetry",),
+    ("time_of_day",),
 )
 
 
@@ -1887,7 +1989,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmno'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmnop'[i]}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:
@@ -1914,6 +2016,7 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     if sh("cargo", "build", "--release", "-p", "hubd", "-p", "omniactl", cwd=ROOT).returncode:
         sys.exit("hubd or omniactl does not build")
+    time_servers()
     if not args.case and not args.keep:
         return run_all()
     lab("down")

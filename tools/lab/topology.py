@@ -28,6 +28,9 @@ from net import *
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 SITES = ("a", "b")
+# The router's default servers. The lab has them with an authority of its own.
+TIME = {name: f"192.0.2.{n}" for n, name in enumerate(
+    ("time.cloudflare.com", "nts.netnod.se", "ptbtime1.ptb.de", "any.time.nl", "nts.meta.com"), 91)}
 SEGMENTS = ("wan-a", "wan-b", "lan-a", "lan-b", "core")
 NODES = ("sw", "isp", "hub", "pub", "inet", "a-rt", "a-pc", "a-nas", "b-rt", "b-pc", "b-nas")
 WAN = {"a": "198.51.100", "b": "203.0.113"}
@@ -62,7 +65,8 @@ def default_state():
         "isp_dns": ISP_DNS,
         "forge": "off",
         "hub_dns": True,
-        "names": {"hub.example.net": HUB["address"], "www.example.net": "192.0.2.80"},
+        "names": {"hub.example.net": HUB["address"], "www.example.net": "192.0.2.80"} | TIME,
+        "time": {name: "good" for name in TIME},
         "hub_names": {"status.vpn.example": "10.99.0.1"},
     }
 
@@ -229,6 +233,20 @@ class Lab:
         self.service("pub", "pub-dns", "dns", self.dir, "public", *PUBLIC)
         self.service("inet", "inet-web", "web", "192.0.2.80")
         self.spawn("inet", "inet-iperf", "iperf3", "-s")
+        servers = f"{REPO}/target/release/examples/time-servers"
+        if os.path.exists(servers):
+            for address in TIME.values():
+                self.ip("inet", "addr", "add", f"{address}/24", "dev", "core")
+            self.time_servers(load(f"{self.dir}/state.json")["time"])
+            self.spawn("inet", "inet-time", servers, "serve", f"{self.dir}/time")
+
+    def time_servers(self, manners):
+        """Each is "good", "silent", or so many seconds ahead."""
+        self.state(time=manners)
+        new = f"{self.dir}/time.new"
+        with open(new, "w") as f:
+            f.writelines(f"{name} {address} {manners[name]}\n" for name, address in TIME.items())
+        os.rename(new, f"{self.dir}/time")
 
     def build_hub(self, sites, hubd):
         self.ip("hub", "link", "add", "wg0", "type", "wireguard")
