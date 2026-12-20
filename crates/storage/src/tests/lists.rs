@@ -268,3 +268,25 @@ fn lists_do_without_the_disk() {
         assert_eq!((m.made(), s.lists()), (Some(1), (Arrival::Used, kept)));
     }
 }
+
+/// Copies that cannot be read when the router starts must not come back later instead of
+/// newer ones.
+#[test]
+fn unreadable_lists_do_not_come_back() {
+    let disk = large();
+    let (mut s, mut m) = start(&disk);
+    for made in 1..5 {
+        push(&mut s, &mut m, &file(made, 500, END), false).unwrap();
+        settle(&mut s, &mut m, &disk, &mut 0);
+    }
+    let first = (FIRST + layout::LEAST as usize) as u32;
+    // The first blocks of both copies, and only this time.
+    disk.0.borrow_mut().bad = vec![first, first + 65_536];
+    let (mut s, mut m) = start(&disk);
+    assert_eq!(m.made(), None);
+    disk.0.borrow_mut().bad.clear();
+    push(&mut s, &mut m, &file(9, 500, END), false).unwrap();
+    settle(&mut s, &mut m, &disk, &mut 0);
+    assert_eq!(s.lists().1, Kept::Yes);
+    assert_eq!(start(&disk).1.made(), Some(9));
+}

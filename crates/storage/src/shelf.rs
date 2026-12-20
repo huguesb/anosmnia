@@ -103,6 +103,8 @@ pub(crate) struct Shelf {
     on_disk: Option<usize>,
     /// The highest number of a copy.
     last: u64,
+    /// Copies that could not be read, so that their number may be higher.
+    unknown: [bool; 2],
     pub block: Block,
     /// The request for `block`, whether it is with the disk, and the result.
     request: Option<Request>,
@@ -127,6 +129,7 @@ impl Shelf {
             copies: [None; 2],
             on_disk: None,
             last: 0,
+            unknown: [false; 2],
             block: [0; BLOCK],
             request: None,
             started: false,
@@ -244,6 +247,9 @@ impl Shelf {
         let mut next = n;
         if let Some(good) = result {
             let known = self.copies.get(copy).copied().flatten();
+            if let Some(unknown) = self.unknown.get_mut(copy) {
+                *unknown |= !good;
+            }
             let found = match (good, block) {
                 (true, 0) => Header::decode(&self.block).map(|header| Copy { number: 0, header }),
                 (true, _) => known.and_then(|copy| {
@@ -387,33 +393,41 @@ impl Shelf {
         let count = blocks(lists.header);
         let number = self.last.saturating_add(1);
         // First the mark goes away, for good. Then everything else is there for good
-        // before the new mark comes.
+        // before the new mark comes. Lists that nobody could read must not win later.
+        let other = usize::from(copy == 0);
+        let is_other_unknown = self.unknown.get(other) == Some(&true);
         let write = match step.checked_sub(FRONT) {
             None if step == 0 => {
                 self.block = [0; BLOCK];
-                Some(1)
+                Some((copy, 1))
             }
             None => None,
             Some(n) if n < count => {
                 self.block = take(lists.words(), n);
-                Some(n.saturating_add(FRONT))
+                Some((copy, n.saturating_add(FRONT)))
             }
             Some(n) => match n.saturating_sub(count) {
                 0 => {
                     self.block = lists.header.encode();
-                    Some(0)
+                    Some((copy, 0))
                 }
                 2 => {
                     self.block = mark(number, lists.header);
-                    Some(1)
+                    Some((copy, 1))
+                }
+                4 if is_other_unknown => {
+                    self.block = [0; BLOCK];
+                    Some((other, 1))
                 }
                 1 | 3 => None,
+                5 if is_other_unknown => None,
                 _ => {
                     let header = *lists.header;
                     if let Some(copy) = self.copies.get_mut(copy) {
                         *copy = Some(Copy { number, header });
                     }
                     self.last = number;
+                    self.unknown = [false; 2];
                     self.on_disk = Some(copy);
                     self.kept = Kept::Yes;
                     self.stage = Stage::Idle;
@@ -421,7 +435,7 @@ impl Shelf {
                 }
             },
         };
-        match write.map(|block| self.at(copy, block)) {
+        match write.map(|(copy, block)| self.at(copy, block)) {
             None => self.ask(Request::Flush),
             Some(Some(at)) => self.ask(Request::Write(at)),
             Some(None) => {

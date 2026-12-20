@@ -103,18 +103,6 @@ fn finds_what_a_simple_model_finds() {
         for address in window.clone().chain([0x0a02_0000, u32::MAX]) {
             assert_eq!(lists.address(address), set(address), "{address:#x}");
         }
-        for _ in 0..50 {
-            let first = window.start + rng.below(230) as u32;
-            let last = first + rng.below(20) as u32;
-            let active = 1 + rng.below(15) as u8;
-            let any = (first..=last).find(|a| set(*a) & active != 0);
-            let found = lists.overlap(first, last, active);
-            assert_eq!(found.is_some(), any.is_some());
-            if let Some((from, to, found)) = found {
-                let at = any.unwrap();
-                assert!((from..=to).contains(&at) && found == set(at) & active);
-            }
-        }
         let total = window.filter(|a| set(*a) != 0).count() as u32;
         assert_eq!(check(&header, &words), Ok(total));
     }
@@ -167,7 +155,6 @@ fn any_change_is_noticed() {
         for _ in 0..50 {
             lists.entry(rng.next());
             lists.address(rng.next() as u32);
-            lists.overlap(rng.next() as u32, u32::MAX, 15);
         }
     }
     assert!(seen.len() >= 3, "{seen:?}");

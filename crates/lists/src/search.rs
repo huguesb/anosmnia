@@ -96,24 +96,6 @@ impl<'a> Lists<'a> {
         let word = self.sets.get(word).copied().unwrap_or(0);
         (word.checked_shr(shift).unwrap_or(0) & 15) as u8
     }
-
-    /// The first range with one of the `active` categories that has an address from
-    /// `first` to `last`: its first and last address, and its categories.
-    pub fn overlap(&self, first: u32, last: u32, active: u8) -> Option<(u32, u32, u8)> {
-        let from = self.range(first).unwrap_or(0);
-        for (at, start) in (from..).zip(self.starts.get(from..)?) {
-            if *start > last {
-                break;
-            }
-            let set = self.set(at) & active;
-            let next = at.checked_add(1).and_then(|n| self.starts.get(n));
-            let end = next.map_or(u32::MAX, |n| n.wrapping_sub(1));
-            if set != 0 && end >= first {
-                return Some((*start, end, set));
-            }
-        }
-        None
-    }
 }
 
 /// The bucket of a hash, and what an entry has of it.
