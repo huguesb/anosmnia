@@ -358,6 +358,14 @@ pub fn run(data: &[u8]) {
     let mut good = 0;
     while b.now < end {
         let events = b.events;
+        // Ends that were lost would otherwise use up the places for one address.
+        for id in b.connections() {
+            let last = b.other.last_receive_ms(id).unwrap();
+            if b.now - last > 15_000 {
+                b.other.abort(id, &mut b.io[1]);
+                b.collect();
+            }
+        }
         b.other.poll(b.now, &mut b.io[1]);
         b.poll(5000);
         for _ in 0..1000 {
