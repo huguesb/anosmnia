@@ -1683,6 +1683,8 @@ def keep_address():
         until(f"{way.__name__}: without the hub, the site tunnel works", 30, site_tunnel)
         check(not any(ping("hub", tunnel[s]) for s in SITES), "and the hub is really down")
         lab("fault", "hub", "up")
+    # The next case may need the hub at once.
+    until("all tunnels work", 60, lambda: hub_tunnels() and site_tunnel())
 
 
 # As any device on the LAN can. "ask" looks for a DHCP server and prints how many answer.
