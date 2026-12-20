@@ -539,6 +539,10 @@ class Soak:
             time.sleep(1)
             self.write_config(s)
             self.must(s, "config", "apply", f"{self.out}/{s}.toml", "--allow-loss")
+        # The installation gave out addresses for two minutes, in a network that is private.
+        # Whoever got one rightly keeps it for as long.
+        for s in SITES:
+            self.until(f"{s} has an address of the lab", 180, lambda: "10.77.0." not in self.must(s, "status"))
         self.book["paired"] = True
         self.save()
         self.down()
