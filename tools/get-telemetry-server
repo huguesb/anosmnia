@@ -1,0 +1,28 @@
+#!/bin/bash
+# Bring what the case telemetry_https of tools/test-router needs into a folder, without
+# installing anything:
+#
+#   tools/get-telemetry-server FOLDER
+#
+# nginx comes from the packages of Arch Linux, whose signature is checked, and VictoriaMetrics
+# from the release of its authors, with a fixed checksum.
+set -euo pipefail
+[ $# = 1 ] || { sed -n '2,8s/^# \?//p' "$0"; exit 2; }
+mkdir -p "$1"/{dl,nginx,victoria}
+cd "$1"
+
+url=$(pacman -Sp --print-format %l nginx | grep -E '/nginx-[0-9]')
+package=dl/$(basename "$url")
+curl -sSfL -o "$package" "$url"
+curl -sSfL -o "$package.sig" "$url.sig"
+# Fully trusted, as pacman wants it.
+pacman-key --verify "$package.sig" "$package" 2>&1 | grep -E 'Good signature .*\[(full|ultimate)\]' ||
+    { echo "$package: no good signature"; exit 1; }
+bsdtar -xf "$package" -C nginx usr/bin/nginx
+
+version=v1.158.0 sum=e79ed8a7f4c83d5ec11f14e701120ed79d6724a8d613b82c3bcc1505edb0c311
+file=dl/victoria-metrics-linux-amd64-$version.tar.gz
+curl -sSfL -o "$file" "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/$version/$(basename "$file")"
+echo "$sum  $file" | sha256sum -c
+bsdtar -xf "$file" -C victoria victoria-metrics-prod
+echo "now set TELEMETRY_SERVER=$PWD"

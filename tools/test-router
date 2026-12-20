@@ -10,6 +10,7 @@ Without CASE, all are run, on several networks at once. Those of
 Consoles are logged in target/test-router/.
 """
 import argparse
+import base64
 import binascii
 import concurrent.futures
 import contextlib
@@ -2002,10 +2003,18 @@ def telemetry():
         return read(text)
 
     def read(text):
+        """Either format: both have the same names and numbers."""
         found = {}
         for line in text.splitlines():
             if line and not line.startswith("#"):
-                name, value = re.fullmatch(r'(\w+\{(?:\w+="[^"\\]*",?)*\}) (-?[0-9.]+)', line).groups()
+                if line.startswith("omnia,"):
+                    labels, field, value = re.fullmatch(r"omnia((?:,\w+=(?:\\.|[^\\, ])+)*) (\w+)=(-?[0-9.]+)", line).groups()
+                    labels = re.findall(r",(\w+)=((?:\\.|[^\\, ])+)", labels)
+                    labels = ",".join(f'{k}="{re.sub(chr(92) * 2 + "(.)", chr(92) + "1", v)}"' for k, v in labels)
+                    name = f"omnia_{field}{{{labels}}}"
+                else:
+                    name, value = re.fullmatch(r'(\w+\{(?:\w+="[^"\\]*",?)*\}) (-?[0-9.]+)', line).groups()
+                    name = re.sub(',\\w+=""', "", name)
                 assert name not in found, name
                 found[name.replace('instance="a-ingress",', "").replace('instance="a-ingress"', "").replace('house="mine",', "").replace('house="mine"', "")] = float(value)
         return found
@@ -2025,7 +2034,8 @@ def telemetry():
     # Each server has one more series as soon as it has answered.
     until("all time servers have answered", 60, lambda: metrics().get("omnia_time_servers_agreeing{}") == 5)
     idle = metrics()
-    check(idle["omnia_wan_up{}"] == 1 and idle['omnia_tunnel_up{tunnel="site"}'] == 1, f"GET /metrics has {len(idle)} series without a server")
+    up = [k for k, v in idle.items() if v == 1 and k in ("omnia_wan_up{}", 'omnia_tunnel_up{tunnel="site"}')]
+    check(len(up) == 2, f"GET /metrics has {len(idle)} series without a server, and says {up}")
     check("telemetry: idle: not configured" in open(log).read(), "nothing is sent without a section in the config")
     ok, text = admin("a-pc", lan, "metrics")
     check(ok and set(read(text)) == set(idle), "omniactl prints the same")
@@ -2034,9 +2044,9 @@ def telemetry():
         apply("10.1.0.10", "hosts = 8\n")
         until("the time service has started again and knows all servers", 60, lambda: metrics().get("omnia_time_servers_agreeing{}") == 5)
         at, _, path, _, text = new("a sample comes")
-        check(path == "/api/v1/import/prometheus" and 'instance="a-ingress",house="mine"' in text, "at the right path, with its labels")
+        check(path == "/write" and "omnia,instance=a-ingress,house=mine," in text, "at the right path, with its labels")
         first, asked = read(text), metrics()
-        check(set(first) == set(asked), f"with the same {len(first)} series as GET /metrics")
+        check(set(first) == set(asked), f"with the same {len(first)} series as GET /metrics, in {len(text)} bytes")
         nas = [k for k in first if 'name="nas"' in k]
         check(len(nas) == 4 and sum(k.startswith("omnia_host") for k in first) <= 32, "the NAS has numbers of its own")
         check(ping("a-pc", WEB) and speed("a-pc", pc("b"), seconds=2) > 5 and dns("a-pc", lan), "the LAN is busy")
@@ -2100,6 +2110,257 @@ def telemetry():
     finally:
         for server in servers:
             server.terminate()
+
+
+NGINX = """
+daemon off; master_process off; pid {0}/pid; error_log {0}/error.log;
+events {{ }}
+http {{
+  log_format line '$ssl_protocol $status $connection_requests $remote_user';
+  access_log {0}/access.log line;
+  client_body_temp_path {0}/body; proxy_temp_path {0}/proxy; fastcgi_temp_path {0}/f; uwsgi_temp_path {0}/u; scgi_temp_path {0}/s;
+  server {{
+    listen 8443 ssl; ssl_certificate {0}/{1}.crt; ssl_certificate_key {0}/{1}.key; {2}
+    auth_basic "metrics"; auth_basic_user_file {0}/users;
+    location / {{ proxy_pass http://127.0.0.1:18428; }}
+  }}
+}}
+"""
+
+# A server that says what it wants, over TLS and after it has read some of the request.
+STRANGE = """
+import socket, ssl, sys, time
+how, folder = sys.argv[1:]
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(f"{folder}/good.crt", f"{folder}/good.key")
+s = socket.create_server(("0.0.0.0", 8443))
+while True:
+    c = s.accept()[0]
+    try:
+        if how != "plain":
+            c = tls.wrap_socket(c, server_side=True)
+        c.recv(1000)
+        text = {"nonsense": b"220 mail ESMTP\\r\\n", "plain": b"HTTP/1.1 400 Bad Request\\r\\n\\r\\n"}.get(how, b"HTTP/1.1 100 Go on\\r\\nX: " + b"y" * 60)
+        for n in range(1 << 30):
+            c.sendall(text if how != "slow" else text[n : n + 1])
+            if how == "slow":
+                time.sleep(1)
+            elif how != "endless":
+                time.sleep(5)
+                break
+    except OSError:
+        pass
+    c.close()
+"""
+
+
+def telemetry_https():
+    """Router a sends numbers over HTTPS with a login to the real nginx, which has the real
+    VictoriaMetrics behind it. tools/get-telemetry-server brings both."""
+    tools = os.environ.get("TELEMETRY_SERVER", "")
+    if not os.path.exists(f"{tools}/nginx/usr/bin/nginx"):
+        return print("  NOT RUN: TELEMETRY_SERVER is not the folder of tools/get-telemetry-server")
+    lan, log, folder = "10.1.0.1", f"{OUT}/a.log", f"{OUT}/https"
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    curl_key("curl", "laptop")
+    running, name = {}, "metrics.example.org"
+    password = "a secret of this test"
+    authorization = base64.b64encode(f"router:{password}".encode()).decode()
+
+    def openssl(*args):
+        done = sh("openssl", *args, cwd=folder)
+        if done.returncode:
+            raise Failed(f"openssl {args}: {done.stderr}")
+        return done.stdout
+
+    def write(file, text):
+        with open(f"{folder}/{file}", "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text)
+        return f"{folder}/{file}"
+
+    def certificate(file, host=name, by="ca", kind=("rsa:2048",), dates=("-days", "30")):
+        openssl("req", "-newkey", *kind, "-nodes", "-keyout", f"{file}.key", "-out", f"{file}.csr", "-subj", f"/CN={host}")
+        write(f"{file}.ext", f"subjectAltName = DNS:{host}\n")
+        openssl("x509", "-req", "-in", f"{file}.csr", "-CA", f"{by}.crt", "-CAkey", f"{by}.key", "-extfile", f"{file}.ext", *dates, "-out", f"{file}.crt")
+
+    def start_server(what, *command):
+        stop_server(what)
+        with open(f"{folder}/{what}.log", "a") as f:
+            running[what] = subprocess.Popen([*LAB, "exec", "a-nas", *command], stdout=f, stderr=f)
+
+    def stop_server(what):
+        if server := running.pop(what, None):
+            server.terminate()
+            server.wait()
+
+    def nginx(certificate="good", more="", until_open=True):
+        write("nginx.conf", NGINX.format(folder, certificate, more))
+        start_server("server", f"{tools}/nginx/usr/bin/nginx", "-p", folder, "-e", f"{folder}/error.log", "-c", f"{folder}/nginx.conf")
+        until(f"nginx listens with the certificate {certificate} {more}", 5, lambda: tcp("a-nas", "127.0.0.1", 8443) == "open")
+
+    def victoria(path):
+        return on("a-nas", "curl", "-sS", "-m", 5, f"http://127.0.0.1:18428{path}") or ""
+
+    def stored():
+        """The numbers that the server has now."""
+        victoria("/internal/force_flush")
+        found = [json.loads(line) for line in victoria("/api/v1/export?match[]=%7B__name__=~%22omnia_.*%22%7D").splitlines()]
+        return {json.dumps(m["metric"], sort_keys=True): m["values"][-1] for m in found}
+
+    def visits():
+        path = f"{folder}/access.log"
+        return [l.split(" ") for l in open(path).read().splitlines() if l] if os.path.exists(path) else []
+
+    def metrics():
+        text = curl("a-pc", lan, "/metrics")[2]
+        return {k: float(v) for k, v in re.findall(r'^(\w+\{.*\}) (\S+)$', text, re.M)}
+
+    def number(start, *labels):
+        [value] = [v for k, v in metrics().items() if k.startswith(start + "{") and all(l in k for l in labels)]
+        return value
+
+    def lost():
+        return number("omnia_telemetry_samples_total", 'result="lost"')
+
+    def sent():
+        return number("omnia_telemetry_samples_total", 'result="sent"')
+
+    def config(trust, login="metrics-1", port=8443):
+        login = f'login = "{login}"\n' if login else ""
+        section = (f'[telemetry]\nserver = "10.1.0.10:{port}"\ninterval_secs = 5\n{LABELS}\n\n'
+                   f'[telemetry_tls]\nname = "{name}"\ntrust = {trust}\n{login}\n[tunnel]')
+        return changed("https", ("[tunnel]", section))
+
+    def apply(what, *args, **more):
+        ok, text = admin("a-pc", lan, "config", "apply", config(*args, **more))
+        check(ok, f"a config with {what}{'' if ok else ': ' + text}")
+
+    def fails(what, why):
+        """Samples are lost for this reason, and nobody has got anything."""
+        seen, before = len(stored()), len(open(log).read())
+        gone = lost()
+        until(f"{what}: samples are lost", 30, lambda: lost() > gone)
+        until("the log says why", 5, lambda: why in open(log).read()[before:])
+        print(f"  {why}")
+
+    def used():
+        return number("omnia_cpu_seconds_total", 'use="telemetry"')
+
+    def cost(samples=4):
+        """CPU time of one sample in ms."""
+        begin, cpu = sent(), used()
+        until(f"{samples} samples are sent", 5 * samples + 15, lambda: sent() >= begin + samples)
+        return 1000 * (used() - cpu) / (sent() - begin)
+
+    for ca in ("ca", "other"):
+        openssl("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", f"{ca}.key", "-out", f"{ca}.crt",
+                "-days", "30", "-subj", f"/CN=test {ca}")
+    certificate("good")
+    certificate("good-p256", kind=("ec", "-pkeyopt", "ec_paramgen_curve:P-256"))
+    certificate("wrong-name", host="www.example.org")
+    certificate("wrong-ca", by="other")
+    certificate("expired", dates=("-not_before", "20260101000000Z", "-not_after", "20260201000000Z"))
+    write("users", f"router:{openssl('passwd', '-apr1', password)}")
+    ca = open(f"{folder}/ca.crt").read()
+    trust = f'{{ ca = """\n{ca}""" }}'
+    pin = openssl("x509", "-in", "good.crt", "-pubkey", "-noout")
+    der = subprocess.run(["openssl", "pkey", "-pubin", "-outform", "der"], input=pin.encode(), capture_output=True).stdout
+    pin = "sha256//" + base64.b64encode(hashlib.sha256(der).digest()).decode()
+
+    try:
+        start_server("victoria", f"{tools}/victoria/victoria-metrics-prod", "-httpListenAddr=127.0.0.1:18428", f"-storageDataPath={folder}/data",
+                     "-retentionPeriod=1d", "-memory.allowedBytes=200MB", "-search.latencyOffset=0s")
+        until("VictoriaMetrics listens", 20, lambda: "OK" in victoria("/health"))
+        nginx()
+
+        ok, out = admin("a-pc", lan, "config", "apply", config(trust))
+        check(not ok and "login metrics-1, which the router does not have" in out, "a config that needs a missing login is refused")
+        said, secret = out, write("password", password + "\n")
+        ok, out = admin("a-pc", lan, "login", "add", "metrics-1", "--user", "router", secret)
+        check(ok, f"the login is stored{'' if ok else ': ' + out}")
+        said += out
+        apply("the login and an authority of one's own", trust)
+        until("a sample is in VictoriaMetrics", 30, lambda: len(stored()) > 100)
+        # The router counts the first sample only once it has gone out.
+        names = lambda: {json.loads(k)["__name__"] for k in stored()}
+        until("it has the same names as GET /metrics", 15, lambda: names() == {k.split("{")[0] for k in metrics()})
+        got = stored()
+        [key] = [k for k in got if json.loads(k)["__name__"] == "omnia_uptime_seconds"]
+        check(json.loads(key) == {"__name__": "omnia_uptime_seconds", "instance": "a-ingress", "house": "mine"}, f"with their labels: {key}")
+        before = got[key]
+        kept = cost()
+        check(stored()[key] > before + 15, "and it gets newer ones")
+        check(all(v[:2] == ["TLSv1.3", "204"] and v[3] == "router" for v in visits()), f"nginx has seen {len(visits())} requests from the user router with TLS 1.3")
+        check(int(visits()[-1][2]) >= 4, f"over one connection: {visits()[-1][2]}")
+        heap = number("omnia_service_heap_used_bytes", 'service="telemetry"')
+        nginx(more="keepalive_timeout 0;")
+        fresh = cost()
+        check(visits()[-1][2] == "1", f"a sample takes {kept:.1f} ms of CPU time over a kept connection, and {fresh:.1f} ms over a new one; {heap:.0f} bytes of heap")
+        check(lost() == 0, "no sample was lost, although the server has restarted")
+        nginx("good-p256")
+        begin = sent()
+        until("a certificate with a P-256 key is good too", 15, lambda: sent() > begin)
+
+        ok, out = admin("a-pc", lan, "login", "remove", "metrics-1")
+        check(not ok and "needs this login" in out, "a login in use cannot be removed")
+        ok, status = admin("a-pc", lan, "status")
+        check("telemetry uses metrics-1" in status, "status shows its name")
+        said += out + status
+
+        for certificate_, why in (("wrong-ca", "from another authority"), ("wrong-name", "for another name"), ("expired", "has expired")):
+            nginx(certificate_)
+            fails(certificate_, f"its certificate {'is ' if 'has' not in why else ''}{why}")
+        seen = len(visits())
+        nginx(more="ssl_protocols TLSv1.2;")
+        fails("TLS 1.2", "the TLS handshake did not succeed")
+        check(len(visits()) == seen, "none of these has got a request")
+        write("users", f"router:{openssl('passwd', '-apr1', 'another')}")
+        nginx()
+        fails("another password", "does not accept the login (status 401)")
+        for how, why in (("nonsense", "the answer is not HTTP"), ("slow", "no answer in time"), ("endless", "it answers with status 100"), ("plain", "the TLS handshake did not succeed")):
+            start_server("server", sys.executable, "-c", STRANGE, how, folder)
+            fails(f"a server that is {how}", why)
+        check(ping("a-pc", WEB) and ping("a-pc", pc("b")) and dns("a-pc", lan), "everything else works")
+        check("service telemetry failed" not in open(log).read(), "the service has never failed")
+
+        write("users", f"router:{openssl('passwd', '-apr1', password)}")
+        nginx()
+        begin = sent()
+        until("with the right server, samples arrive again", 20, lambda: sent() > begin)
+        apply("a public authority", '{ authority = "isrg" }')
+        fails("our own certificate", "is from another authority")
+        apply("the key of the server", f'{{ key = "{pin}" }}')
+        begin = len(visits())
+        until("the server with this key gets samples", 20, lambda: len(visits()) > begin and visits()[-1][1] == "204")
+        apply("another key", f'{{ key = "sha256//{"A" * 43}=" }}')
+        fails("the wrong key", "it has another key")
+
+        # Nobody knows the time after a restart, if the time servers are silent.
+        apply("the authority again", trust)
+        lab("fault", "time", "all", "silent")
+        cut_power("a")
+        os.rename(log, f"{OUT}/a-before.log")
+        said += open(f"{OUT}/a-before.log", errors="replace").read()
+        begin = len(visits())
+        ROUTERS["a"] = start("a", json.loads(lab("info")))
+        until("without the time, nothing is sent", 40, lambda: os.path.exists(log) and "can only be checked once the time is known" in open(log).read())
+        check(len(visits()) == begin, "and nobody was asked")
+        lab("fault", "time", "all", "good")
+        stop_service("a", "time")
+        until("with the time, the stored login works after a restart", 60, lambda: len(visits()) > begin and visits()[-1][1] == "204")
+
+        ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+        check(ok, "a config without telemetry")
+        ok, out = admin("a-pc", lan, "login", "remove", "metrics-1")
+        check(ok and "metrics-1" not in admin("a-pc", lan, "status")[1], "then the login can be removed")
+        said += open(log, errors="replace").read() + admin("a-pc", lan, "logs")[1] + curl("a-pc", lan, "/metrics")[2]
+        check(authorization not in said and password not in said, "nothing has ever repeated the password")
+    finally:
+        lab("fault", "time", "all", "good")
+        for what in list(running):
+            stop_server(what)
 
 
 def make_lists(folder, names, addresses):
@@ -2261,7 +2522,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, keep_address, new_addresses, hosts, telemetry, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -2282,6 +2543,7 @@ GROUPS = (
     ("https",),
     ("hosts",),
     ("telemetry",),
+    ("telemetry_https",),
     ("time_of_day",),
     ("blocklists",),
 )
