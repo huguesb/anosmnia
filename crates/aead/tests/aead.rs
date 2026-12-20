@@ -209,7 +209,7 @@ mod neon {
 
     impl Fenced {
         fn new() -> Self {
-            use std::ffi::{c_int, c_long, c_void};
+            use std::ffi::{c_int, c_void};
             unsafe extern "C" {
                 fn mmap(
                     at: *mut c_void,
@@ -217,7 +217,8 @@ mod neon {
                     rights: c_int,
                     flags: c_int,
                     file: c_int,
-                    offset: c_long,
+                    // In musl it has 64 bits everywhere.
+                    offset: i64,
                 ) -> *mut c_void;
                 fn mprotect(at: *mut c_void, len: usize, rights: c_int) -> c_int;
             }
@@ -228,7 +229,8 @@ mod neon {
             unsafe {
                 let null = std::ptr::null_mut();
                 let start = mmap(null, len, 0, PRIVATE_ANONYMOUS, -1, 0);
-                assert!(start.addr() as isize != -1);
+                let error = std::io::Error::last_os_error();
+                assert!(start.addr() as isize != -1, "{error}");
                 let inner = start.byte_add(PAGE);
                 assert_eq!(mprotect(inner, ROOM, READ_WRITE), 0);
                 Self(inner.cast())
