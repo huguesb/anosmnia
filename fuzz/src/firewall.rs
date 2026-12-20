@@ -440,7 +440,7 @@ fn attack<const FLOWS: usize, const LINES: usize>(
                 m.now += 1000 * u64::from(i.u16());
                 None
             }
-            49 if m.fills < 100 => {
+            49 if m.fills < 40 => {
                 // Fill the table. More often than that only takes time.
                 let many = i.u8();
                 m.fills += 1;
