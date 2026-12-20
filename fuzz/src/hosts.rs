@@ -435,12 +435,12 @@ fn bytes(i: &mut Input) {
         }
     }
     // Mistakes that chance would hardly make.
-    let count = bytes.len() / 80;
+    let count = bytes.len().saturating_sub(2) / 80;
     let which = 2 + 80 * (which % count.max(1));
     match mistake {
         0..20 if count > 0 => {
             bytes.extend_from_within(which..which + 80);
-            bytes[1] += 1;
+            bytes[1] = bytes[1].wrapping_add(1);
         }
         20..40 => bytes.extend(&extra[..usize::from(place) % 90]),
         40..80 if count > 0 => {
