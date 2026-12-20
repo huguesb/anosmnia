@@ -290,7 +290,9 @@ def start(targets, hours, jobs):
     for t in targets:
         unpack(t)
         # Another build must not change the program while it runs.
-        shutil.copy2(program(t), f"{STATE}/{t}/program")
+        # Without what a debugger needs, which is most of it, since all targets together
+        # have little room. "replay" has that.
+        subprocess.run(["strip", "--strip-debug", "-o", f"{STATE}/{t}/program", program(t)], check=True)
     subprocess.run(["systemctl", "--user", "reset-failed", UNIT], stderr=subprocess.DEVNULL)
     subprocess.run(["systemd-run", "--user", "-q", f"--unit={UNIT}", "--description=Fuzzing of Omnia",
                     "-p", "Nice=19", "-p", "CPUWeight=1", "-p", f"CPUAffinity={cpus(jobs)}",
