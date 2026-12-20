@@ -6,6 +6,9 @@
   tools/check --router a|b   also the kernel tests on a real router
   tools/check --times    show how long each step usually takes
 
+A step that depends on a few files only is left out if it passed with the same ones
+before. "--full" leaves out nothing.
+
 Host tests, the builds for the router and the tests in QEMU run at the same time.
 After a failure no new step is started. Output of a step is in target/check/, and after
 a failure also in target/check/failed-N, with the logs of its test, for the last ten. Every
@@ -15,6 +18,7 @@ longer than usual is pointed out: the edit and test cycle must stay fast.
 import argparse
 import concurrent.futures
 import glob
+import hashlib
 import json
 import os
 import shutil
@@ -58,11 +62,29 @@ def history():
     return times
 
 
+def contents(paths):
+    """Stands for all files there, for the tools, and for how the steps are run."""
+    files = subprocess.run(["git", "ls-files", "-coz", "--exclude-standard", "--", "tools/check", *paths],
+                           cwd=ROOT, check=True, capture_output=True, text=True).stdout.split("\0")
+    compiler = subprocess.run(["rustc", "-vV"], cwd=ROOT, check=True, capture_output=True, text=True).stdout
+    whole = hashlib.sha256(f"{compiler}{sys.version}".encode())
+    for name in sorted(set(filter(None, files))):
+        path = f"{ROOT}/{name}"
+        data = b"none"
+        if os.path.exists(path):
+            with open(path, "rb") as f:
+                data = b"%d " % os.stat(path).st_mode + hashlib.sha256(f.read()).digest()
+        whole.update(name.encode() + b"\0" + data)
+    return whole.hexdigest()
+
+
 def step(name, command, env=None):
     log = f"{OUT}/{name.replace(' ', '-')}.log"
     start, since = time.monotonic(), time.time()
+    # In QEMU real time counts, so what runs at the same time gives way.
+    polite = [] if command[0] in ("tools/test-kernel", "tools/test-loader") else ["nice"]
     with open(log, "w") as f:
-        done = subprocess.run(command, cwd=ROOT, stdout=f, stderr=f, env={**os.environ, **(env or {})})
+        done = subprocess.run([*polite, *command], cwd=ROOT, stdout=f, stderr=f, env={**os.environ, **(env or {})})
     seconds = time.monotonic() - start
     if done.returncode:
         log = f"{keep(command, log, since)}/{os.path.basename(log)}"
@@ -130,15 +152,27 @@ def cannot_write():
 class Run:
     """Runs steps, some at the same time, and records how long they take."""
 
-    def __init__(self, usual, commit):
-        self.usual, self.commit = usual, commit
+    def __init__(self, usual, commit, everything):
+        self.usual, self.commit, self.everything = usual, commit, everything
         self.good = True
         self.lock = threading.Lock()
 
-    def one(self, *what):
+    def one(self, name, command, env=None, needs=None):
+        """`needs`: all files that the result depends on, if they are few."""
         if not self.good:
             return
-        name, seconds, ok, log = step(*what)
+        passed = f"{OUT}/passed-{name.replace(' ', '-')}"
+        # Before the step, in case somebody changes a file meanwhile.
+        now = needs and contents(needs)
+        if needs and not self.everything and os.path.exists(passed):
+            with open(passed) as f:
+                if f.read() == now:
+                    print(f"same            {name}", flush=True)
+                    return
+        name, seconds, ok, log = step(name, command, env)
+        if needs and ok:
+            with open(passed, "w") as f:
+                f.write(now)
         with self.lock:
             self.good &= ok
             note = ""
@@ -197,6 +231,8 @@ def main():
     # The same as in the builds, for the same reason.
     keys = {"IMAGE_KEYS": subprocess.run([f"{ROOT}/tools/test-keys"], check=True, capture_output=True, text=True).stdout.strip()}
 
+    common = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo"]
+
     def build(name, **env):
         return f"build {name}{', writing' if env else ''}", ["tools/build", *name.split()], {"BUILD_TIME": built, **env}
 
@@ -209,7 +245,8 @@ def main():
     def orders(test):
         """See crates/hal/src/crew.rs."""
         env = {"RUSTFLAGS": "--cfg loom", "CARGO_TARGET_DIR": f"{ROOT}/target/loom"}
-        return f"all orders of the cores, {test}", ["cargo", "test", "--release", "-p", "hal", "--lib", f"model::{test}"], env
+        command = ["cargo", "test", "--release", "-p", "hal", "--lib", f"model::{test}"]
+        return f"all orders of the cores, {test}", command, env, ["crates/hal", *common]
 
     fuzz = ["--manifest-path", "fuzz/Cargo.toml"]
     programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}") and s not in ("admind", "timed")]
@@ -218,8 +255,6 @@ def main():
         [("format", ["cargo", "fmt", "--all", "--", "--check"]),
          ("lint host", ["cargo", "clippy", *host, "--all-targets", *STRICT]),
          ("host tests", ["tools/check", "--host-tests"]),
-         ("power cuts, made up", ["tools/test-plug"]),
-         ("faults in a long run, made up", ["tools/test-soak"]),
          ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
         [lint("loader omnia", "loader", "-p", "loader", "--features", "omnia"),
          lint("loader omnia, writing", "loader", "-p", "loader", "--features", "omnia,write"),
@@ -238,7 +273,11 @@ def main():
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
         [orders("owner_and_one_worker")],
-        [("NEON in an emulator", ["crates/aead/test-arm"], {"CARGO_TARGET_DIR": f"{ROOT}/target/neon"})],
+        [("NEON in an emulator", ["crates/aead/test-arm"], {"CARGO_TARGET_DIR": f"{ROOT}/target/neon"},
+          ["crates/aead", *common])],
+        # They mostly wait.
+        [("power cuts, made up", ["tools/test-plug"], None, ["tools"])],
+        [("faults in a long run, made up", ["tools/test-soak"], None, ["tools"])],
         # With the ordinary compiler, only what tools/fuzz has found so far.
         [("format fuzz", ["cargo", "fmt", *fuzz, "--", "--check"]),
          ("lint fuzz", ["cargo", "clippy", *fuzz, "--all-targets", *STRICT]),
@@ -256,7 +295,7 @@ def main():
     if args.router:
         alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))
     start = time.monotonic()
-    run = Run(usual, commit)
+    run = Run(usual, commit, args.full)
     run.lane([lanes, *alone])
     good = run.good
     print(f"{'all good' if good else 'FAILED'} after {time.monotonic() - start:.1f} s")
