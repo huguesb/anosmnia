@@ -13,9 +13,10 @@ const USUAL_US: u64 = 3600 * SECOND;
 const SPREAD_US: u64 = 1800 * SECOND;
 /// A sample is good until the next one should have come, and an attempt after it.
 const FRESH_US: u64 = 3 * USUAL_US;
-/// Attempts after failures: section 4.2 of RFC 8915.
+/// Attempts after failures: section 4.2 of RFC 8915. It allows pauses of up to five days,
+/// but then somebody on the line could take the time from us for as long after he has gone.
 const RETRY_US: u64 = 10 * SECOND;
-const MAX_RETRY_US: u64 = 5 * 24 * 3600 * SECOND;
+const MAX_RETRY_US: u64 = 4 * 3600 * SECOND;
 /// The same if the server never heard of it, since our own network may be the reason.
 const MAX_LOCAL_US: u64 = 900 * SECOND;
 
@@ -260,9 +261,20 @@ mod tests {
             simulate(&mut servers, 10 * day, |_| says).len()
         };
         assert_eq!(visits(Ok(1)), 192); // every 75 minutes
-        assert!((20..30).contains(&visits(Err(Problem::Refused))));
+        assert!((60..80).contains(&visits(Err(Problem::Refused))));
         // The own network may be at fault, so that it must go on soon.
         assert!((700..900).contains(&visits(Err(Problem::NoConnection))));
+    }
+
+    #[test]
+    fn long_trouble_does_not_keep_us_away_for_long() {
+        for hours in [1, 24, 240] {
+            let end = hours * 3600 * SECOND;
+            let mut servers = Servers::new(1, 0, half);
+            simulate(&mut servers, end, |_| Err(Problem::OldCookie));
+            let (_, next) = servers.next().unwrap();
+            assert!(next - end <= 5 * 3600 * SECOND);
+        }
     }
 
     #[test]
