@@ -9,6 +9,13 @@ pub mod mmu;
 pub mod a9;
 #[cfg(target_arch = "arm")]
 pub mod cpu;
+/// What drivers need of it when tests run them on a PC.
+#[cfg(not(target_arch = "arm"))]
+pub mod cpu {
+    pub fn dmb() {
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
+}
 #[cfg(target_arch = "arm")]
 pub mod gic;
 

@@ -19,8 +19,12 @@ mod rules;
 mod shape;
 mod tcp;
 mod tls;
+mod virtio;
 mod wg;
 mod wire;
+
+/// Where the drivers for QEMU look for the rest of the kernel.
+use virtio::{barrier, mem, net, sync, timer};
 
 pub struct Target {
     pub name: &'static str,
@@ -52,6 +56,7 @@ pub const TARGETS: &[Target] = targets! {
     "config" config::run, config::seeds;
     "disk" disk::run, disk::seeds;
     "emmc" emmc::run, emmc::seeds;
+    "virtio" virtio::run, virtio::seeds;
     "content" content::run, content::seeds;
 };
 

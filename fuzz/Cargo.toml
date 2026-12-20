@@ -17,6 +17,7 @@ fuzz = ["dep:libfuzzer-sys"]
 [dependencies]
 abi = { path = "../crates/abi" }
 admin = { path = "../crates/admin" }
+arch-armv7 = { path = "../crates/arch-armv7" }
 aead = { package = "omnia-aead", path = "../crates/aead" }
 blake2 = "0.11"
 config = { path = "../crates/config" }
@@ -154,6 +155,13 @@ doc = false
 [[bin]]
 name = "emmc"
 path = "fuzz_targets/emmc.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "virtio"
+path = "fuzz_targets/virtio.rs"
 required-features = ["fuzz"]
 test = false
 doc = false
