@@ -13,6 +13,7 @@ dependencies = [
  "abi",
  "config",
  "heapless",
+ "hosts",
  "image",
  "postcard",
  "serde",
@@ -535,6 +536,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "hosts"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+]
+
+[[package]]
 name = "hybrid-array"
 version = "0.4.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -776,6 +784,7 @@ dependencies = [
  "fw",
  "hal",
  "heapless",
+ "hosts",
  "image",
  "layout",
  "libfuzzer-sys",
@@ -998,6 +1007,7 @@ dependencies = [
  "fw",
  "hal",
  "heapless",
+ "hosts",
  "omnia-aead",
  "route",
  "wg",

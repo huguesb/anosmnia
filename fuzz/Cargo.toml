@@ -27,6 +27,7 @@ dns = { path = "../crates/dns" }
 fdt = { path = "../crates/fdt" }
 fw = { path = "../crates/fw" }
 hal = { path = "../crates/hal" }
+hosts = { path = "../crates/hosts" }
 heapless = { version = "0.9", features = ["serde"] }
 image = { path = "../crates/image" }
 layout = { path = "../crates/layout" }

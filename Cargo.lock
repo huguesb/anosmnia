@@ -1684,6 +1684,7 @@ name = "selftest"
 version = "0.1.0"
 dependencies = [
  "abi",
+ "hosts",
  "linked_list_allocator",
 ]
 

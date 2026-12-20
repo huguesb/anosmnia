@@ -6,6 +6,7 @@
 
 use abi::{Env, sys};
 use core::arch::asm;
+use hosts::{Block, Command, Text};
 
 abi::entry!(main);
 
@@ -53,7 +54,7 @@ struct Caller<'m> {
     ram_end: u32,
     wild: bool,
     /// The calls that have worked, a bit for each.
-    worked: u32,
+    worked: u64,
 }
 
 impl Caller<'_> {
@@ -107,7 +108,7 @@ impl Caller<'_> {
     fn step(&mut self) {
         let any = self.random.next();
         let small = self.random.below(9);
-        let number = self.random.below(sys::REMEMBERED + 1);
+        let number = self.random.below(sys::BLOCKS_STORED + 1);
         let len = self.len();
         let args = match number {
             sys::EXIT | sys::REBOOT => return,
@@ -121,6 +122,11 @@ impl Caller<'_> {
             | sys::PRESHARED_NAMES
             | sys::CHANGE_PRESHARED
             | sys::READ_LOG
+            | sys::COUNTERS
+            | sys::HOST
+            | sys::BLOCKS
+            | sys::CHANGE_BLOCK
+            | sys::BLOCKS_STORED
                 if self.wild =>
             {
                 return;
@@ -215,6 +221,36 @@ impl Caller<'_> {
                     self.input(32),
                 ]
             }
+            sys::COUNTERS => {
+                let len = 8 * abi::COUNTERS.len() as u32;
+                [self.out(len), len, any, any]
+            }
+            sys::HOST => {
+                let len = hosts::Report::LEN as u32;
+                let n = self.random.pick(&[small, 256, 320, 321, any]);
+                [n, self.out(len), len, any]
+            }
+            sys::CHANGE_BLOCK if any & 3 != 0 => {
+                // Of few hosts, so that some are blocked already.
+                let mac = [2, 0, 0, 0, 1, small as u8];
+                let command = match any & 4 {
+                    0 => Command::Unblock(mac),
+                    _ => Command::Block(Block {
+                        mac,
+                        left: (any & 8 != 0).then_some(self.random.below(20)),
+                        age: 0,
+                        by: Text::new(),
+                        name: Text::new(),
+                    }),
+                };
+                let command = command.encode();
+                self.buffer[..command.len()].copy_from_slice(&command);
+                [self.buffer.as_ptr() as u32, command.len() as u32, any, any]
+            }
+            sys::CHANGE_BLOCK => {
+                let len = self.random.pick(&[len, Command::LEN as u32]);
+                [self.input(len), len, any, any]
+            }
             sys::NOW | sys::PUBLISH => [any; 4],
             sys::LOG => [self.input(len), len, any, any],
             // Those that fill what they get as far as they can.
@@ -229,7 +265,7 @@ impl Caller<'_> {
             sys::UPDATE | sys::CHANGE_PRESHARED => result <= 1,
             _ => result as i32 >= 0,
         };
-        self.worked |= u32::from(good) << number;
+        self.worked |= u64::from(good) << number;
         result
     }
 

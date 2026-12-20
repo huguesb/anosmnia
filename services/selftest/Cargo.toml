@@ -6,6 +6,7 @@ build = "../link.rs"
 
 [dependencies]
 abi = { path = "../../crates/abi", features = ["runtime"] }
+hosts = { path = "../../crates/hosts" }
 linked_list_allocator = "0.10.6"
 
 [lints]
