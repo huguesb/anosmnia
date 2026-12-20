@@ -372,7 +372,7 @@ def beside(what, seconds):
     sent, done = (int(re.search(rf"Queries {w}:\s+(\d+)", found)[1]) for w in ("sent", "completed"))
     row(f"{what}: DNS for a LAN host", f"{100 * done / max(1, sent):.0f} % of {sent} questions answered")
     for name, ns in (("LAN", m.PC), ("hub", m.HUB)):
-        row(f"{what}: admin from the {name}", f"{len(times[ns])} of {tries} times" + (f", {max(times[ns]):.2f} s at most" if times[ns] else ""))
+        row(f"{what}: admin from the {name}", f"{len(times[ns])} of {tries} times" + (f", {max(times[ns]):.2f} s at most" if times[ns] else "") if tries else "not measured, no time was left")
 
 
 def recovers(what, since):
@@ -550,7 +550,7 @@ def connections(bench, address, seconds, most):
 
     out = next(p for p in paths(address) if p.name == "NAT, LAN to internet")
     into = next(p for p in paths(address) if p.name == "NAT, internet to LAN")
-    lasting = 10
+    lasting = 30  # with half of the packets lost, the new connections alone take 10
     for what, path, config in (
             ("SYN flood from the LAN", out, syns("lan-syns", out.frame, ("10.1.0.130", "10.1.0.190"), NOBODY)),
             ("SYN flood from the WAN", into, syns("wan-syns", into.frame, ("198.51.100.1", "198.51.100.254"), address))):
