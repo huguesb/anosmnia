@@ -97,6 +97,9 @@ struct Bench<'a> {
     last: Option<Event>,
     /// Which sample a port stands for.
     ports: HashMap<u16, usize>,
+    /// Whose connections the server has. It can still have one when, a hundred samples
+    /// later, another uses its port.
+    owners: Vec<(Id, usize)>,
     /// What the server has to say to each, and how much it has said.
     answers: HashMap<usize, (Vec<u8>, usize)>,
     /// Somebody has sent packets in the server's name.
@@ -116,6 +119,14 @@ impl Bench<'_> {
     fn deliver(&mut self, (to_server, p): (bool, Vec<u8>)) {
         if to_server {
             self.other.receive(self.now, &p, Some(1), &mut self.io[1]);
+            let open = self.connections();
+            self.owners.retain(|(id, _)| open.contains(id));
+            for id in open {
+                if !self.owners.iter().any(|(known, _)| *known == id) {
+                    let port = self.other.remote(id).unwrap().port();
+                    self.owners.push((id, self.ports[&port]));
+                }
+            }
         } else {
             self.push.receive(self.now, &p, &mut self.io[0]);
         }
@@ -172,7 +183,8 @@ impl Bench<'_> {
 
     /// The server reads what is there, and says some more of its answer.
     fn serve(&mut self, id: Id, answer: impl FnOnce() -> Vec<u8>, early: bool, most: usize) {
-        let sample = self.ports[&self.other.remote(id).unwrap().port()];
+        let owner = self.owners.iter().find(|(known, _)| *known == id);
+        let sample = owner.unwrap().1;
         let len = self.made[sample].0;
         let mut whole = format!(
             "POST {PATH} HTTP/1.1\r\nHost: 10.0.0.1:{PORT}\r\n\
@@ -303,6 +315,7 @@ pub fn run(data: &[u8]) {
         events: 0,
         last: None,
         ports: HashMap::new(),
+        owners: vec![],
         answers: HashMap::new(),
         forged: false,
         stays,
