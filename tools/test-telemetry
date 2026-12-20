@@ -1,0 +1,322 @@
+#!/usr/bin/env python3
+"""Measure what telemetry over HTTPS costs a real router.
+
+  tools/test-telemetry b|qemu [ecdsa|rsa] [--samples N]
+
+For a server with an ECDSA chain (P-384, and P-256 for the server, as from Let's Encrypt)
+and one with an RSA chain (4096 bits, then 2048), or only one of them, it shows
+
+  - the CPU time of the service for a sample over a new connection and over a kept one,
+  - how long it runs without a break when a stranger shows certificates that all have the
+    name of the root, and whether DNS and pings through the router go on meanwhile,
+  - the most of its heap that was in use, also with a stranger who sends very many tiny
+    names and certificates.
+
+The CPU time is that which the kernel charges to the service, with its system calls. The
+work of the kernel and of core 1 on the few packets is not in it.
+
+Each chain has an image of its own, which runs from RAM (tools/hwboot) and has no code to
+write to the eMMC. So there is no login, as the router could not store it: a real request
+is a header line longer. The router gets the time of day over the console. The network is
+that of tools/measure-router, and the server is in the LAN. The board is left at the
+prompt of U-Boot. With qemu, all runs on a copy of that network. This only shows that the
+test works: the times mean nothing there.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+import limit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+loader = importlib.machinery.SourceFileLoader("test_lists", f"{ROOT}/tools/test-lists")
+lists = importlib.util.module_from_spec(importlib.util.spec_from_loader("test_lists", loader))
+loader.exec_module(lists)
+t, m = lists.t, lists.m
+test, OUT = m.test, m.OUT
+check, until, Failed = test.check, test.until, test.Failed
+HOST, PORT = "metrics.example.org", 8443
+FOLDER = f"{OUT}/telemetry"
+CROWDED = f"{ROOT}/target/release/examples/crowded"
+# The kernel ends a service after 1 s without a break.
+LONGEST_MS = 200
+# As in crates/webtls: so many certificates besides the server's own.
+OTHERS = 4
+KINDS = {
+    # The options for the keys of the root, the one below it, and the server, and the hash.
+    "ecdsa": (*(("ec", "-pkeyopt", f"ec_paramgen_curve:P-{n}") for n in (384, 384, 256)), "-sha384"),
+    "rsa": (("rsa:4096",), ("rsa:2048",), ("rsa:2048",), "-sha256"),
+}
+
+# Takes samples, and says so for each. With "close" it ends the connection after each.
+SERVER = r"""
+import socket, ssl, sys
+chain, key, how = sys.argv[1:]
+tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+tls.load_cert_chain(chain, key)
+tls.set_alpn_protocols(["http/1.1"])
+s = socket.create_server(("0.0.0.0", %d))
+print("listening", flush=True)
+while True:
+    c = s.accept()[0]
+    c.settimeout(20)
+    try:
+        c = tls.wrap_socket(c, server_side=True)
+        f = c.makefile("rb")
+        while line := f.readline():
+            length = 0
+            while line.strip():
+                if line.lower().startswith(b"content-length:"):
+                    length = int(line.split(b":")[1])
+                line = f.readline()
+            text = f.read(length)
+            c.sendall(b"HTTP/1.1 204 No Content\r\n%%s\r\n" %% (b"Connection: close\r\n" if how == "close" else b""))
+            print("sample", len(text), flush=True)
+            if how == "close":
+                break
+        f.close()
+    except OSError:  # the router does not want us
+        pass
+    c.close()
+""" % PORT
+
+
+def openssl(*args):
+    done = m.sh("openssl", *args, cwd=FOLDER)
+    if done.returncode:
+        raise Failed(f"openssl {args}: {done.stderr}")
+
+
+def certificate(file, name, by, key, digest, authority=True):
+    """Signed by the certificate and key in the files `by`, or by itself."""
+    openssl("req", "-newkey", *key, "-nodes", "-keyout", f"{file}.key", "-out", f"{file}.csr", "-subj", f"/CN={name}")
+    with open(f"{FOLDER}/{file}.ext", "w") as f:
+        f.write("basicConstraints = critical,CA:TRUE\n" if authority else f"subjectAltName = DNS:{name}\n")
+    signer = ("-CA", f"{by}.crt", "-CAkey", f"{by}.key") if by else ("-key", f"{file}.key")
+    openssl("x509", "-req", "-in", f"{file}.csr", *signer, digest, "-extfile", f"{file}.ext", "-days", "30", "-out", f"{file}.crt")
+
+
+def together(file, *parts):
+    with open(f"{FOLDER}/{file}", "w") as out:
+        for part in parts:
+            with open(f"{FOLDER}/{part}.crt") as f:
+                out.write(f.read())
+
+
+def certificates(kind):
+    shutil.rmtree(FOLDER, ignore_errors=True)
+    os.makedirs(FOLDER)
+    root, below, server, digest = KINDS[kind]
+    certificate("root", "test root", None, root, digest)
+    certificate("below", "test below", "root", below, digest)
+    certificate("good", HOST, "below", server, digest, authority=False)
+    together("good.pem", "good", "below")
+    # All with the name of the root, which is public, but by somebody without its key.
+    certificate("false", "test root", None, root, digest)
+    others = [f"other-{n}" for n in range(OTHERS)]
+    for other in others:
+        certificate(other, "test root", "false", KINDS["ecdsa"][2], digest)
+    certificate("stranger", HOST, "false", KINDS["ecdsa"][2], digest, authority=False)
+    together("stranger.pem", "stranger", *others)
+
+
+class Server:
+    def __init__(self, *command):
+        self.log = f"{FOLDER}/server.log"
+        with open(self.log, "w") as f:
+            self.process = subprocess.Popen(["sudo", "ip", "netns", "exec", m.LAN, *command], stdout=f, stderr=f)
+        until("the server listens", 10, lambda: "listening" in self.said())
+
+    def said(self):
+        with open(self.log) as f:
+            return f.read()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        m.sh("sudo", "pkill", "-P", self.process.pid)
+        self.process.wait()
+
+
+def server(name, how="keep"):
+    return Server(sys.executable, "-c", SERVER, f"{FOLDER}/{name}.pem", f"{FOLDER}/{name}.key", how)
+
+
+class Usage:
+    """What the service has done, as the kernel says on the console."""
+
+    def __init__(self, bench):
+        pattern = r"service telemetry used (\d+) us, at most (\d+) us without a wait, and counts \[([\d, ]+)\]"
+        since, end = bench.type("usage telemetry"), time.monotonic() + 10
+        while not (found := re.search(pattern, bench.log(since))):
+            if time.monotonic() > end:
+                raise Failed("the kernel does not say what the service has used")
+            time.sleep(0.05)
+        self.used, self.longest = int(found[1]), int(found[2])
+        # As in crates/abi, telemetry.
+        self.sent, self.lost, self.kept, self.heap = map(int, found[3].split(", ")[:4])
+
+
+def follow(bench, what, limit, enough):
+    """Waits for the number of samples. Returns the usage then, with the longest run."""
+    begin, end = Usage(bench), time.monotonic() + limit
+    longest = 0
+    while True:
+        time.sleep(0.5)
+        now = Usage(bench)
+        longest = max(longest, now.longest)
+        if enough(begin, now):
+            now.longest = longest
+            return begin, now
+        if time.monotonic() > end:
+            raise Failed(f"not within {limit} s: {what}\n{bench.log()[-1500:]}")
+
+
+def cost(bench, what, samples):
+    follow(bench, f"{what}: the first sample", 40, lambda a, b: b.sent > a.sent)
+    begin, end = follow(bench, f"{what}: {samples} samples", 5 * samples + 20, lambda a, b: b.sent >= a.sent + samples)
+    count = end.sent - begin.sent
+    check(end.lost == begin.lost, f"{what}: {count} samples, none lost")
+    print(f"  {what}: {(end.used - begin.used) / count / 1000:.2f} ms of CPU time for a sample, "
+          f"at most {end.longest / 1000:.2f} ms without a break; {end.kept} bytes of heap afterwards, at most {end.heap} so far")
+
+
+class Probes:
+    """DNS from the router, and pings through it, for as long as something else happens."""
+
+    def __init__(self):
+        self.dns = t.in_ns(m.LAN, sys.executable, "-c", lists.PROBE, "nas.a.home.arpa", stdin=subprocess.PIPE)
+        check(self.dns.stdout.readline() == "answers\n", "DNS answers")
+        self.ping = t.in_ns(m.LAN, "ping", "-n", "-i", "0.005", m.FAR)
+
+    def end(self, bench, what):
+        dns = self.dns.communicate("\n")[0].strip()
+        m.sh("sudo", "pkill", "-INT", "-P", self.ping.pid)
+        out = self.ping.communicate()[0]
+        times = sorted(float(x) for x in re.findall(r"time=([\d.]+)", out))
+        found = re.search(r"(\d+) packets transmitted, (\d+) received", out)
+        check(times, "pings come back")
+        # The last one may still be on its way.
+        lost = max(0, int(found[1]) - int(found[2]) - 1)
+        at = lambda part: times[int(part * (len(times) - 1))]
+        print(f"  {what}: DNS, {dns}")
+        print(f"  {what}: {len(times)} pings, ms: median {at(0.5):.2f}, 99% {at(0.99):.2f}, longest {at(1):.2f}; {lost} unanswered")
+        judge(bench, lost == 0 and dns.endswith(" 0 unanswered"), f"{what}: all is answered")
+
+
+def judge(bench, good, text):
+    """Only a real router has to be fast."""
+    if bench.real:
+        check(good, text)
+    else:
+        print(f"  {'' if good else 'NOT '}{text}, not judged in QEMU")
+
+
+def strangers(bench, what, samples):
+    since, probes = os.path.getsize(bench.path), Probes()
+    _, end = follow(bench, f"{what}: samples are lost", 5 * samples + 20, lambda a, b: b.lost >= a.lost + samples)
+    probes.end(bench, what)
+    said = re.findall(r"samples for \S+ are lost: (.*)", bench.log(since))
+    print(f"  {what}: {said[-1] if said else 'refused'}; at most {end.heap} bytes of heap so far")
+    judge(bench, end.longest < LONGEST_MS * 1000, f"{what}: at most {end.longest / 1000:.1f} ms without a break, wanted {LONGEST_MS}")
+    return end
+
+
+def measure(bench, samples):
+    bench.type(f"clock {int(time.time())}")
+    until("the router knows the time", 5, lambda: "the clock is set" in bench.log())
+    probes = Probes()
+    time.sleep(5)
+    probes.end(bench, "idle")
+    with server("good", "close"):
+        cost(bench, "new connections", samples)
+    with server("good") as s:
+        cost(bench, "a kept connection", samples)
+        print(f"  a sample has {s.said().split()[-1]} bytes")
+    with server("stranger"):
+        strangers(bench, "false certificates", 3)
+    with Server(CROWDED, f"0.0.0.0:{PORT}", HOST):
+        end = strangers(bench, "tiny names and certificates", 5)
+    print(f"  THE MOST HEAP: {end.heap} bytes")
+    with server("good"):
+        follow(bench, "samples arrive again", 40, lambda a, b: b.sent > a.sent)
+    log = "\n".join(line for line in bench.log().splitlines() if "last start:" not in line)
+    bad = re.findall(r".*(?:PANIC|FAULT|stuck|service \w+ failed|no CPU time).*", log)
+    check(not bad, f"the router has no complaints{': NOT ' if bad else ''}{'; '.join(bad)}")
+
+
+def inside(router, kind, since, samples):
+    """Runs in the namespace that has the interface."""
+    sys.stdout.reconfigure(line_buffering=True)
+    bench = t.Bench(router, since)
+    try:
+        address = m.lease(bench.path, since)
+        with m.network(address):
+            check(m.lan(address), "a LAN port is on this network")
+            print(f"{kind}:")
+            measure(bench, samples)
+        check(not bench.resets, "the board did not reset by itself")
+        return 0
+    except (Failed, RuntimeError) as e:
+        print(f"FAILED: {e}")
+        return 1
+    finally:
+        bench.close()
+
+
+def run(router, kind, samples):
+    certificates(kind)
+    with open(f"{FOLDER}/root.crt") as f:
+        section = (f'\n[telemetry]\nserver = "{t.LAN_PC}:{PORT}"\ninterval_secs = 5\n\n'
+                   f'[telemetry_tls]\nname = "{HOST}"\ntrust = {{ ca = """\n{f.read()}""" }}\n')
+    simulated = router == "qemu"
+    m.build("virt" if simulated else "omnia", more=section)
+    lab = [f"{ROOT}/tools/lab/lab", "--name", test.NAME, "hw", "run", "--wait", "300", "--timeout", str(20 * samples + 400)]
+    command = ["--", sys.executable, "-B", os.path.abspath(__file__), router, kind, "--samples", str(samples), "--inside"]
+    if simulated:
+        return subprocess.run([*lab, "--simulate", *command, "0"]).returncode
+    since = os.path.getsize(m.console_of(router))
+    # The router first: the network interface is shared with others.
+    return subprocess.run([
+        f"{ROOT}/tools/hwboot", router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
+        "--quiet", "--wait", "handled by core", "--", *lab, *command, str(since)]).returncode
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("router", choices=["b", "qemu"])
+    p.add_argument("kind", choices=KINDS, nargs="?")
+    p.add_argument("--samples", type=int, default=5, help="how many each figure is the average of")
+    p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
+    args = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that the board is stopped
+    if args.router == "qemu":  # may run beside others, and beside a real one
+        m.HOSTS = m.HOST, m.SITE, m.LAN = [f"{test.NAME}-{n}" for n in ("host", "site", "lan")]
+    if args.inside is not None:
+        return inside(args.router, args.kind, args.inside, args.samples)
+    os.makedirs(OUT, exist_ok=True)
+    subprocess.run(["cargo", "build", "-q", "--release", "-p", "telemetry", "--example", "crowded"], cwd=ROOT, check=True)
+    for kind in [args.kind] if args.kind else KINDS:
+        if failed := run(args.router, kind, args.samples):
+            print("FAILED")
+            return failed
+    print("passed")
+    return 0
+
+
+if __name__ == "__main__":
+    limit.memory()
+    try:
+        sys.exit(main())
+    except Failed as e:
+        print(f"FAILED: {e}")
+        sys.exit(1)

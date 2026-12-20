@@ -359,6 +359,8 @@ pub mod telemetry {
     pub const LOST: usize = 1;
     /// See [`SENT`].
     pub const HEAP_USED: usize = 2;
+    /// The most bytes of its heap that were in use since it started.
+    pub const HEAP_MOST: usize = 3;
 }
 
 /// Bytes in front of a received packet.

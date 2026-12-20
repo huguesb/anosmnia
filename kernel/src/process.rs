@@ -136,6 +136,9 @@ struct Process {
     used_ever: u64,
     /// CPU time used since the last `wait`.
     run: u32,
+    /// The most of that since somebody asked on the console.
+    #[cfg(feature = "dev")]
+    longest: u32,
     /// Place in the line of ready processes; the lowest number is first.
     ticket: u64,
     /// CPU time used since it got its ticket.
@@ -201,6 +204,8 @@ impl Process {
             used: 0,
             used_ever: 0,
             run: 0,
+            #[cfg(feature = "dev")]
+            longest: 0,
             ticket: 0,
             turn: 0,
             last_ran: 0,
@@ -548,6 +553,10 @@ impl Kernel {
         let spent = u32::try_from(spent).unwrap_or(u32::MAX);
         p.used = p.used.saturating_add(spent);
         p.run = p.run.saturating_add(spent);
+        #[cfg(feature = "dev")]
+        {
+            p.longest = p.longest.max(p.run);
+        }
         p.turn = p.turn.saturating_add(spent);
         if p.turn >= TURN_US {
             p.queue_up(&mut self.tickets);
@@ -696,8 +705,25 @@ impl Kernel {
                 log!("watching the ports");
                 crate::net::WATCH_PORTS.store(true, relaxed);
             }
+            // For a network without time servers.
+            if let Some(Ok(seconds)) = line.strip_prefix("clock ").map(str::parse::<u32>) {
+                let started_us = (u64::from(seconds) * 1_000_000).saturating_sub(now);
+                self.clock = Some(Clock {
+                    started_us,
+                    error_us: 1_000_000,
+                    set_us: now,
+                });
+                log!("the clock is set");
+            }
             for p in &mut self.processes {
                 match line.strip_suffix(p.service.name) {
+                    Some("usage ") => log!(
+                        "service {} used {} us, at most {} us without a wait, and counts {:?}",
+                        p.service.name,
+                        p.used_ever,
+                        core::mem::take(&mut p.longest),
+                        p.counts
+                    ),
                     Some("stop ") => p.fail(Failure::Exit(b"stopped on the console"), now),
                     Some("busy ") => p.keep_busy(),
                     _ => {}

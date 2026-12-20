@@ -4,10 +4,10 @@
 #![no_std]
 #![no_main]
 
-use abi::telemetry::{HEAP_USED, LOST, SENT};
+use abi::telemetry::{HEAP_MOST, HEAP_USED, LOST, SENT};
 use abi::{COUNTS, Env, Error, LOGIN_LEN, PACKET_HEADER, Port};
 use config::TelemetryTls;
-use erase::Erasing;
+use erase::{Erasing, Measured};
 use linked_list_allocator::LockedHeap;
 use numbers::Format;
 use telemetry::{Push, Server, Tls};
@@ -15,7 +15,7 @@ use webtls::Trust;
 
 /// For the connection. If it is ever full, this service starts again.
 #[global_allocator]
-static ALLOCATOR: Erasing<LockedHeap> = Erasing(LockedHeap::empty());
+static ALLOCATOR: Measured<Erasing<LockedHeap>> = Measured::new(Erasing(LockedHeap::empty()));
 
 /// Room for the text of a sample.
 const TEXT: usize = 80 << 10;
@@ -58,6 +58,7 @@ fn main(mut env: Env) -> ! {
     // SAFETY: nobody else has this memory, now or later, and this happens once.
     unsafe {
         ALLOCATOR
+            .inner
             .0
             .lock()
             .init(env.heap.as_mut_ptr(), env.heap.len())
@@ -103,7 +104,8 @@ fn main(mut env: Env) -> ! {
         if let Some(event) = push.poll(now / 1000, time_s, make, &mut io) {
             let count = &mut counts[if event.is_ok() { SENT } else { LOST }];
             *count = count.wrapping_add(1);
-            counts[HEAP_USED] = ALLOCATOR.0.lock().used() as u32;
+            counts[HEAP_USED] = ALLOCATOR.inner.0.lock().used() as u32;
+            counts[HEAP_MOST] = ALLOCATOR.most() as u32;
             abi::count(&counts);
             // Not each time, or an outage would fill the log.
             if last.replace(event) != Some(event) {
