@@ -404,7 +404,7 @@ fn contents_survive_a_restart() {
 
 #[test]
 fn leases_and_addresses_are_written_rarely() {
-    for (area, expected) in [(Area::Leases, 22..=26), (Area::Addresses, 10..=14)] {
+    for (area, expected) in [(Area::Leases, 24..=28), (Area::Addresses, 14..=18)] {
         written_rarely(area, expected);
     }
 }
@@ -434,6 +434,61 @@ fn written_rarely(area: Area, expected: std::ops::RangeInclusive<u32>) {
         now += 10;
     }
     assert!(storage.is_stored(area, &3599u32.to_le_bytes()));
+}
+
+/// A disk that fails does not get more attempts because the contents change meanwhile.
+#[test]
+fn a_failing_disk_is_left_alone() {
+    for changing in [false, true] {
+        let disk = installed();
+        let (mut storage, mut now) = (open(&disk, Some(A)), 0);
+        run(&mut storage, &disk, &mut now);
+        disk.0.borrow_mut().broken = true;
+        let before = storage.status().failures;
+        storage.write(Area::Addresses, b"start").unwrap();
+        for second in 0..3600u32 {
+            let end = now + 1_000_000;
+            while storage.poll(now).is_some_and(|next| next < end) {
+                now += 10;
+            }
+            now = end;
+            if changing {
+                _ = storage.write(Area::Addresses, &second.to_le_bytes());
+            }
+        }
+        let attempts = storage.status().failures - before;
+        assert!((6..=9).contains(&attempts), "{changing}: {attempts}");
+        // When it works again, the address gets there.
+        disk.0.borrow_mut().broken = false;
+        storage.write(Area::Addresses, b"end").unwrap();
+        run(&mut storage, &disk, &mut now);
+        assert!(storage.is_stored(Area::Addresses, b"end"));
+    }
+}
+
+/// A wrong address does not stay on the disk for long once the right one is known. Who
+/// repeats that uses up the reserve, and it comes back.
+#[test]
+fn a_wrong_address_is_soon_replaced() {
+    let disk = installed();
+    let (mut storage, mut now) = (open(&disk, Some(A)), 0);
+    run(&mut storage, &disk, &mut now);
+    let mut replace = |now: &mut u64, address: &[u8]| {
+        let start = *now;
+        storage.write(Area::Addresses, address).unwrap();
+        while let Some(next) = storage.poll(*now) {
+            *now = next.max(*now + 1);
+        }
+        assert!(storage.is_stored(Area::Addresses, address));
+        (*now - start) / 1_000_000
+    };
+    assert_eq!(replace(&mut now, b"wrong"), 30);
+    assert_eq!(replace(&mut now, b"right"), 30);
+    assert_eq!(replace(&mut now, b"other"), 30);
+    assert!(replace(&mut now, b"again") > 400, "the reserve is used up");
+    now += 1_300_000_000;
+    assert_eq!(replace(&mut now, b"wrong"), 30);
+    assert_eq!(replace(&mut now, b"right"), 30);
 }
 
 /// The first new address waits a while for others, but not longer because of them. Until

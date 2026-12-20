@@ -203,6 +203,13 @@ struct Peer {
     endpoint: AtomicU64,
     /// Where the latest handshake came from, or zero.
     met: AtomicU64,
+    /// Another endpoint has come into use since the last check.
+    moved: AtomicBool,
+    /// How many checks in a row have found new data from an endpoint that is still the same,
+    /// when the next one is, and what the last one has seen of `last_receive`.
+    checks: AtomicU32,
+    next_check: Moment,
+    checked: Moment,
     persistent_ms: u64,
     timestamp: [AtomicU32; 3],
     /// Ask for a handshake if nothing is received by then.
@@ -221,6 +228,10 @@ struct Peer {
 /// Next to an endpoint: no data packet has come from there yet. As one bit of the same
 /// number, it costs nothing for each packet.
 const GUESS: u64 = 1 << 48;
+
+/// An endpoint is firm after so many checks in a row, so long apart.
+const FIRM_CHECKS: u32 = 5;
+const CHECK_MS: u64 = 1_000;
 
 fn endpoint_bits(e: SocketAddrV4) -> u64 {
     u64::from(u32::from(*e.ip())) << 16 | u64::from(e.port())
@@ -245,6 +256,10 @@ impl Peer {
             busy: AtomicBool::new(false),
             endpoint: AtomicU64::new(0),
             met: AtomicU64::new(0),
+            moved: AtomicBool::new(false),
+            checks: AtomicU32::new(0),
+            next_check: Moment::unset(),
+            checked: Moment::unset(),
             persistent_ms: 0,
             timestamp: core::array::from_fn(|_| AtomicU32::new(0)),
             silence: Moment::unset(),
@@ -267,6 +282,7 @@ impl Peer {
         let bits = endpoint_bits(endpoint);
         if self.endpoint.load(Ordering::Relaxed) != bits {
             self.endpoint.store(bits | GUESS, Ordering::Relaxed);
+            self.moved.store(true, Ordering::Relaxed);
         }
     }
 
@@ -276,8 +292,42 @@ impl Peer {
         let differs = self.endpoint.load(Ordering::Relaxed) != bits;
         if differs {
             self.endpoint.store(bits, Ordering::Relaxed);
+            self.moved.store(true, Ordering::Relaxed);
         }
         differs
+    }
+
+    /// Whether data and the latest handshake have come from this endpoint.
+    fn has_both(&self, bits: u64) -> bool {
+        bits != 0 && bits == self.met.load(Ordering::Relaxed)
+    }
+
+    /// Looks once in a while whether the peer is still where it was. A check without new
+    /// data says nothing.
+    fn check_endpoint(&self, now: u64) {
+        if self.next_check.get().is_some_and(|t| t > now) {
+            return;
+        }
+        self.next_check.set(now.saturating_add(CHECK_MS));
+        let moved = self.moved.swap(false, Ordering::Relaxed);
+        let last = self.last_receive.get();
+        let is_new = last.is_some() && last != self.checked.get();
+        if let Some(last) = last {
+            self.checked.set(last);
+        }
+        let checks = self.checks.load(Ordering::Relaxed);
+        let checks = if moved || !self.has_both(self.endpoint.load(Ordering::Relaxed)) {
+            0
+        } else {
+            checks.saturating_add(is_new.into()).min(FIRM_CHECKS)
+        };
+        self.checks.store(checks, Ordering::Relaxed);
+    }
+
+    fn is_firm(&self, bits: u64) -> bool {
+        self.checks.load(Ordering::Relaxed) >= FIRM_CHECKS
+            && !self.moved.load(Ordering::Relaxed)
+            && self.has_both(bits)
     }
 
     fn roles(&self) -> Roles {
@@ -417,7 +467,7 @@ impl Peer {
             handshake_wanted,
             endpoint: endpoint_from(bits),
             proven: bits != 0 && bits & GUESS == 0,
-            met: bits != 0 && bits & !GUESS == self.met.load(Ordering::Relaxed),
+            firm: self.is_firm(bits),
             session_age: self.sending(now).map(|(.., view)| view.age(now)),
             timestamp,
             last_receive: self.last_receive.get().map(|t| now.saturating_sub(t)),
@@ -427,6 +477,7 @@ impl Peer {
     }
 
     fn poll(&self, now: u64, id: u8) -> Due {
+        self.check_endpoint(now);
         for (slot_id, slot) in (0u8..).zip(&self.slots) {
             let expired = slot
                 .view()

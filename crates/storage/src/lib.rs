@@ -28,7 +28,7 @@ mod tests;
 
 use core::task::Poll;
 
-use area::Stored;
+use area::{Pace, Stored};
 use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
 use layout::Layout;
 use shelf::Shelf;
@@ -77,12 +77,29 @@ pub const LEASES_SIZE: usize = 96 << 10;
 pub const ADDRESSES_SIZE: usize = 128;
 pub const BLOCKS_SIZE: usize = 5122;
 pub const SECRETS_SIZE: usize = 65;
-/// Shortest time between two writes in microseconds. Leases change often, addresses may
-/// go back and forth, and writes wear out the card.
-const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 0, 300_000_000, 600_000_000, 0, 0, 0];
-/// How long a change waits for others. When one tunnel has a new address, the other one
-/// should be up too after this time, so that both are written at once.
-const GATHER: [u64; AREAS] = [0, 0, 0, 0, 0, 30_000_000, 0, 0, 0];
+const fn pace(gather_s: u64, interval_s: u64, reserve: u8) -> Pace {
+    Pace {
+        gather: gather_s.saturating_mul(1_000_000),
+        interval: interval_s.saturating_mul(1_000_000),
+        reserve,
+    }
+}
+const AT_ONCE: Pace = pace(0, 0, 0);
+/// Leases change often, addresses may go back and forth, and writes wear out the card. When
+/// one tunnel has a new address, the other one should be up too after the time that it
+/// waits, so that both are written at once. With the reserve, a right address soon replaces
+/// a wrong one, and a disk that has failed once gets another try.
+const PACES: [Pace; AREAS] = [
+    AT_ONCE,
+    pace(0, 1, 0),
+    AT_ONCE,
+    AT_ONCE,
+    pace(0, 300, 1),
+    pace(30, 600, 2),
+    AT_ONCE,
+    AT_ONCE,
+    AT_ONCE,
+];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
 
@@ -680,7 +697,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
                 match job {
                     Job::Area(i) => {
                         if let Some(area) = self.areas.get_mut(i) {
-                            area.failed(now_us);
+                            area.failed(now_us, PACES.get(i).copied().unwrap_or(AT_ONCE));
                         }
                         // The update cannot go on without the loader's state.
                         if i == Area::Boot as usize
@@ -744,9 +761,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
                 if area.is_writing() != writing {
                     continue;
                 }
-                let interval = INTERVALS.get(i).copied().unwrap_or(0);
-                let gather = GATHER.get(i).copied().unwrap_or(0);
-                let request = area.next(&mut self.area_block, now_us, gather, interval);
+                let pace = PACES.get(i).copied().unwrap_or(AT_ONCE);
+                let request = area.next(&mut self.area_block, now_us, pace);
                 if let Some(request) = request {
                     return Some((Job::Area(i), request));
                 }

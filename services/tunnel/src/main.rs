@@ -267,10 +267,10 @@ impl Tunnel {
         }
     }
 
-    /// Hands an address to the kernel once the peer has proven its key there twice: with
-    /// a handshake, and with a data packet in a session. Somebody who has caught a single
-    /// packet and sends it on from elsewhere can do neither for long. The kernel knows both,
-    /// and gets the address at once, so nothing is lost if this service has to start again.
+    /// Hands an address to the kernel once the peer has proven its key there with a handshake
+    /// and with data, again and again for some seconds. Somebody who overtakes a few packets
+    /// with copies of them cannot do that. The kernel keeps count, and gets the address at
+    /// once, so nothing is lost if this service has to start again.
     fn remember(&mut self, now: u64) {
         if self.next_look > now {
             return;
@@ -279,7 +279,7 @@ impl Tunnel {
         let mut addresses = self.addresses.clone();
         for (peer, key) in (0..).zip(self.keys) {
             if let Some(key) = key
-                && let Some(report) = report(peer).filter(|r| r.proven && r.met)
+                && let Some(report) = report(peer).filter(|r| r.firm)
                 && let Some(endpoint) = report.endpoint
             {
                 addresses.set(peer.into(), key, endpoint);

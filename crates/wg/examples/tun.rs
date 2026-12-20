@@ -345,7 +345,7 @@ fn flood(args: &[String]) {
         peer: 0,
         handshake_wanted: true,
         proven: false,
-        met: false,
+        firm: false,
         endpoint: Some(target),
         session_age: None,
         timestamp: [0; 12],

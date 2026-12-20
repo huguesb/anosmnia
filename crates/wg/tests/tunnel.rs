@@ -420,7 +420,7 @@ fn a_flood_does_not_keep_the_real_peer_out() {
         peer: 0,
         handshake_wanted: true,
         proven: false,
-        met: false,
+        firm: false,
         endpoint: None,
         session_age: None,
         timestamp: [0; 12],
@@ -549,14 +549,20 @@ fn an_endpoint_is_proven_by_data() {
         let report = net.nodes[node].data.report(net.time, 0).unwrap();
         report.proven.then_some(report.endpoint.unwrap())
     };
-    let met = |net: &Net| net.nodes[0].data.report(net.time, 0).unwrap().met;
+    let firm = |net: &Net| net.nodes[0].data.report(net.time, 0).unwrap().firm;
+    let flow = |net: &mut Net, ms| net.run_with(ms, 200, |n| _ = n.send(1, 100));
     assert_eq!((proven(&net, 0), proven(&net, 1)), (None, None));
-    assert!(!met(&net), "there was no handshake");
     net.connect();
     net.expect_flow();
     let [a, b] = [net.nodes[0].address, net.nodes[1].address];
     assert_eq!((proven(&net, 0), proven(&net, 1)), (Some(b), Some(a)));
-    assert!(met(&net));
+    assert!(!firm(&net), "not yet");
+    flow(&mut net, 3000);
+    assert!(!firm(&net), "not yet");
+    flow(&mut net, 4000);
+    assert!(firm(&net));
+    net.run(60_000);
+    assert!(firm(&net), "silence proves nothing else");
 
     let guess = |net: &Net, endpoint| {
         let command = Command::SetEndpoint { peer: 0, endpoint };
@@ -565,11 +571,13 @@ fn an_endpoint_is_proven_by_data() {
     guess(&net, b);
     assert_eq!(proven(&net, 0), Some(b), "that was known");
     guess(&net, "203.0.113.99:7".parse().unwrap());
-    assert_eq!((proven(&net, 0), met(&net)), (None, false));
+    assert_eq!((proven(&net, 0), firm(&net)), (None, false));
     net.send(1, 100).unwrap();
     net.run(1000);
     assert_eq!(proven(&net, 0), Some(b), "it is not there but here");
-    assert!(met(&net));
+    assert!(!firm(&net));
+    flow(&mut net, 7000);
+    assert!(firm(&net));
     let session = Command::Install(wg::NewSession {
         peer: 0,
         role: wg::Role::Responder,
@@ -581,11 +589,10 @@ fn an_endpoint_is_proven_by_data() {
         timestamp: [1; 12],
     });
     net.nodes[0].data.apply(net.time, &session).unwrap();
-    assert_eq!((proven(&net, 0), met(&net)), (None, true));
-    net.send(1, 100).unwrap();
-    net.run(1000);
+    assert_eq!((proven(&net, 0), firm(&net)), (None, false));
+    flow(&mut net, 20_000);
     // Data comes from here, but the latest handshake came from elsewhere.
-    assert_eq!((proven(&net, 0), met(&net)), (Some(b), false));
+    assert_eq!((proven(&net, 0), firm(&net)), (Some(b), false));
 }
 
 #[test]
@@ -831,4 +838,73 @@ fn frantic_replacement_breaks_no_promise() {
         rounds > enough && got > 0,
         "{got} of {sealed}, {rounds} rounds"
     );
+}
+
+/// Somebody on the path sends copies that arrive first: of a handshake, of the answer to it,
+/// and of the first data. For a while the peer seems to be there, but that is not firm, and
+/// the right address was and will be.
+#[test]
+fn a_few_copies_that_come_first_are_not_firm() {
+    let evil = addr("192.0.2.66:666");
+    for gap in [100u64, 1000, 3000] {
+        let mut net = Net::new(77, Setup::default());
+        net.keep_log = true;
+        net.connect();
+        let real = net.nodes[0].address;
+        let (mut seen, mut copies) = (net.log.len(), 0);
+        let (mut seemed, mut was_firm) = (false, 0);
+        net.run_with(600_000, 1, |n| {
+            while seen < n.log.len() {
+                let p = &n.log[seen];
+                let (from, to, bytes) = (p.from, p.to, p.bytes.clone());
+                seen += 1;
+                if from == real && (bytes[0], copies) == (1, 0)
+                    || from == real && (bytes[0], copies) == (4, 2)
+                {
+                    copies += 1;
+                    n.deliver(1, evil, bytes);
+                } else if to == evil && bytes[0] == 2 && copies == 1 {
+                    copies += 1;
+                    let b = n.nodes[1].address;
+                    n.transmit(b, real, &bytes);
+                }
+            }
+            let report = n.nodes[1].data.report(n.time, 0).unwrap();
+            seemed |= report.proven && report.endpoint == Some(evil);
+            if report.firm {
+                assert_eq!(report.endpoint, Some(real));
+                was_firm = n.time;
+            }
+            if n.time % gap == 0 {
+                n.send(0, 100);
+                n.send(1, 100);
+            }
+        });
+        assert!(copies == 3 && seemed, "{copies}");
+        assert!(net.time - was_firm < 10, "{gap}");
+    }
+}
+
+/// Everything that was sent once comes again from elsewhere, as it was and damaged.
+#[test]
+fn old_packets_do_not_move_an_endpoint() {
+    let mut net = Net::new(78, Setup::default());
+    net.keep_log = true;
+    net.connect();
+    net.run_with(400_000, 100, |n| {
+        n.send(0, 100);
+        n.send(1, 100);
+    });
+    net.run(100);
+    let old: Vec<_> = net.log.drain(..).map(|p| (p.to, p.bytes)).collect();
+    for (to, mut bytes) in old {
+        let i = net.nodes.iter().position(|n| n.address == to).unwrap();
+        net.deliver(i, addr("192.0.2.66:666"), bytes.clone());
+        *bytes.last_mut().unwrap() ^= 1;
+        net.deliver(i, addr("192.0.2.66:666"), bytes);
+        for i in 0..2 {
+            let report = net.nodes[i].data.report(net.time, 0).unwrap();
+            assert!(report.firm && report.endpoint == Some(net.nodes[1 - i].address));
+        }
+    }
 }

@@ -55,8 +55,9 @@ pub struct PeerReport {
     /// The peer has sent an authentic data packet from there. Otherwise it is only what
     /// somebody said, or where a handshake came from.
     pub proven: bool,
-    /// The latest handshake came from there.
-    pub met: bool,
+    /// So it has been for some seconds, with new data in each, and the latest handshake came
+    /// from there too. Somebody who overtakes a few packets with copies does not get this.
+    pub firm: bool,
     /// Age in milliseconds of the session used for sending.
     pub session_age: Option<u64>,
     pub timestamp: [u8; 12],
@@ -175,7 +176,7 @@ impl PeerReport {
             | u8::from(self.session_age.is_some()) << 1
             | u8::from(self.last_receive.is_some()) << 2
             | u8::from(self.proven) << 3
-            | u8::from(self.met) << 4;
+            | u8::from(self.firm) << 4;
         put(&mut out, &[self.peer, flags]);
         put(&mut out, &endpoint_bytes(self.endpoint));
         put(&mut out, &self.timestamp);
@@ -203,7 +204,7 @@ impl PeerReport {
             handshake_wanted: flags & 1 != 0,
             endpoint,
             proven: flags & 8 != 0,
-            met: flags & 16 != 0,
+            firm: flags & 16 != 0,
             session_age: (flags & 2 != 0).then_some(age),
             timestamp,
             last_receive: (flags & 4 != 0).then_some(last),
@@ -259,7 +260,7 @@ mod tests {
             handshake_wanted: true,
             endpoint: Some("192.0.2.7:51820".parse().unwrap()),
             proven: true,
-            met: false,
+            firm: false,
             session_age: Some(5),
             timestamp: [1; 12],
             last_receive: None,
@@ -269,7 +270,7 @@ mod tests {
         assert_eq!(PeerReport::decode(&report.encode()), Some(report));
         report.endpoint = None;
         report.proven = false;
-        report.met = true;
+        report.firm = true;
         report.session_age = None;
         report.last_receive = Some(0);
         assert_eq!(PeerReport::decode(&report.encode()), Some(report));

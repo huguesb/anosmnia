@@ -42,6 +42,7 @@ impl Attack {
     fn check(&mut self) {
         for (n, heard) in self.net.nodes.iter().zip(&self.heard) {
             let report = n.data.report(self.net.time, 0).unwrap();
+            assert!(report.proven || !report.firm, "firm, but not proven");
             let at = report.endpoint.filter(|_| report.proven);
             assert!(
                 at.is_none_or(|at| heard.contains(&at)),

@@ -1458,6 +1458,16 @@ def stored_addresses(disk):
     return tuple(".".join(map(str, found[1][i:i + 4])) for i in (33, 71))
 
 
+def use_tunnels(seconds):
+    """An address is only stored when data has come from there again and again. A tunnel with
+    nothing but keepalives needs two minutes for that."""
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        for start, to in (("a-pc", pc("b")), ("b-pc", pc("a")), ("hub", "10.99.0.2"), ("hub", "10.99.0.3")):
+            ping(start, to)
+        time.sleep(0.5)
+
+
 def is_stored(address):
     """Whether both know where the hub is, and the other site at one of these addresses."""
     return all(stored_addresses(f"{OUT}/{s}.disk") == ("192.0.2.10", address[o]) for s, o in (("a", "b"), ("b", "a")))
@@ -1484,7 +1494,8 @@ def new_addresses():
     for gap in (0, 3):
         far = {s: pc(s) for s in SITES}
         site_tunnel = lambda: ping("a-pc", far["b"]) and ping("b-pc", far["a"])
-        until("the site tunnel is in use", 30, site_tunnel)
+        # The case before may have had the hub down until now.
+        until("all tunnels are in use", 60, lambda: site_tunnel() and all(ping("hub", tunnel[s]) for s in SITES))
         for log in logs.values():
             log.seek(0, 2)
         lab("fault", "address", "a" if gap else "both")
@@ -1517,7 +1528,7 @@ def remember():
         check(not any(site_tunnel() or ping("hub", tunnel["a"]) for _ in range(8)), "both tunnels are down, and the rest works")
 
     address = {s: wan(s) for s in SITES}
-    until("both have stored where the others are", 60, lambda: is_stored(address))
+    until("both have stored where the others are", 60, lambda: use_tunnels(1) or is_stored(address))
 
     lab("fault", "hub", "down")
     off()
@@ -1544,7 +1555,7 @@ def remember():
     check(is_stored(address), "they still know the old ones")
     lab("fault", "hub", "up")
     until("the hub is back, and with it the site tunnel", 90, site_tunnel)
-    until("the new addresses are stored", 60, lambda: is_stored(new))
+    until("the new addresses are stored", 60, lambda: use_tunnels(1) or is_stored(new))
 
     lab("fault", "hub", "down")
     off()
@@ -1557,7 +1568,7 @@ def remember():
             f.write((head + hashlib.sha256(head + data).digest()).ljust(512, b"\0") + data)
     on_again()
     until("a has nonsense on its disk, but b finds it", 40, site_tunnel)
-    until("a stores where b is", 60, lambda: (stored_addresses(f"{OUT}/a.disk") or ("", ""))[1] == new["b"])
+    until("a stores where b is", 60, lambda: use_tunnels(1) or (stored_addresses(f"{OUT}/a.disk") or ("", ""))[1] == new["b"])
     off()
     for s in SITES:
         with open(f"{OUT}/{s}.disk", "r+b") as f:
@@ -1569,7 +1580,7 @@ def remember():
     check(not any("trying the other site" in log(s) for s in SITES), "with damaged records, both know nothing")
     lab("fault", "hub", "up")
     until("the hub is back, and with it the site tunnel", 90, site_tunnel)
-    until("all is stored again", 60, lambda: is_stored(new))
+    until("all is stored again", 60, lambda: use_tunnels(1) or is_stored(new))
 
     # Power is cut after every write of a new address.
     mark, blocks = 262144 + 12288, 1024
@@ -1580,14 +1591,14 @@ def remember():
     # Without its time mark, the others would refuse its handshakes.
     tests.patch(f"{OUT}/a.disk", mark, kept)
     ROUTERS["a"] = start("a", info, installed="")
-    until("router a has a new disk, and stores where b is", 90, lambda: (stored_addresses(f"{OUT}/a.disk") or ("", ""))[1] == new["b"])
+    until("router a has a new disk, and stores where b is", 90, lambda: use_tunnels(1) or (stored_addresses(f"{OUT}/a.disk") or ("", ""))[1] == new["b"])
     cut_power("a")
     lab("fault", "address", "b")
     until("b has yet another address", 60, lambda: wan("b") not in ("", new["b"]))
     newest_b = wan("b")
     base = tests.copy(f"{OUT}/a.disk", f"{OUT}/base.disk")
     ROUTERS["a"] = start("a", info, installed="", writes=writes)
-    until("a stores it", 90, lambda: stored_addresses(f"{OUT}/a.disk")[1] == newest_b)
+    until("a stores it", 90, lambda: use_tunnels(1) or stored_addresses(f"{OUT}/a.disk")[1] == newest_b)
     time.sleep(1)
     cut_power("a")
     steps = tests.recorded_writes(writes)
@@ -1648,8 +1659,7 @@ def keep_address():
         until(f"{s}: the one before is back", 15, lambda: "kept-2" not in ask(s, "config", "get"))
 
     address = {s: wan(s) for s in SITES}
-    until("both have stored where the others are", 60, lambda: is_stored(address))
-    # After a write, the next one waits for 10 minutes, or for a restart.
+    until("both have stored where the others are", 60, lambda: use_tunnels(1) or is_stored(address))
     both_off()
     both_on(info)
     for way in (config, fault, rollback):
@@ -1662,7 +1672,8 @@ def keep_address():
             way(s)
         known = [(stored_addresses(f"{OUT}/{s}.disk") or ("", ""))[1] for s in "ba"]
         check(not set(known) & set(address.values()), f"{way.__name__}: it came before the new addresses were stored")
-        time.sleep(35)
+        # Some seconds until they are firm, and 30 more for others to come along.
+        until(f"{way.__name__}: the new addresses are stored", 50, lambda: use_tunnels(1) or is_stored(address))
         lab("fault", "hub", "down")
         both_off()
         both_on(info)

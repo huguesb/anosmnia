@@ -26,6 +26,17 @@ enum State {
     Writing,
 }
 
+/// How often something is written, with times in microseconds.
+#[derive(Clone, Copy)]
+pub(crate) struct Pace {
+    /// How long a change waits for others.
+    pub gather: u64,
+    /// Time between two writes in the long run.
+    pub interval: u64,
+    /// So many more may come sooner. They come back one by one, each after an interval.
+    pub reserve: u8,
+}
+
 pub(crate) struct Stored<'m> {
     record: Record,
     memory: &'m mut [u8],
@@ -34,6 +45,10 @@ pub(crate) struct Stored<'m> {
     state: State,
     /// No write before this time.
     earliest: u64,
+    /// When all writes so far have been worth their interval. A reserve may be used before.
+    paid: u64,
+    /// The next one that this allows, whatever happened to the last.
+    allowed: u64,
     failed: bool,
 }
 
@@ -56,6 +71,8 @@ impl<'m> Stored<'m> {
             len,
             state: State::Stored,
             earliest: 0,
+            paid: 0,
+            allowed: 0,
             failed: false,
         }
     }
@@ -90,9 +107,9 @@ impl<'m> Stored<'m> {
         if self.state == State::Stored {
             self.state = State::New;
         }
-        // New contents get a new chance at once.
+        // New contents need not wait for the time of another attempt.
         if core::mem::take(&mut self.failed) {
-            self.earliest = 0;
+            self.earliest = self.allowed;
         }
         Ok(())
     }
@@ -125,19 +142,12 @@ impl<'m> Stored<'m> {
         }
     }
 
-    /// The next request for a write, if one is due: `gather` after a change at the earliest,
-    /// and `interval` after the last write.
-    pub fn next(
-        &mut self,
-        block: &mut Block,
-        now_us: u64,
-        gather: u64,
-        interval: u64,
-    ) -> Option<Request> {
+    /// The next request for a write, if one is due.
+    pub fn next(&mut self, block: &mut Block, now_us: u64, pace: Pace) -> Option<Request> {
         let data = self.memory.get(..self.len?)?;
         if self.state == State::New {
             self.state = State::Due;
-            self.earliest = self.earliest.max(now_us.saturating_add(gather));
+            self.earliest = self.earliest.max(now_us.saturating_add(pace.gather));
         }
         match self.state {
             State::Due if self.earliest <= now_us => {
@@ -150,15 +160,24 @@ impl<'m> Stored<'m> {
         let request = self.record.step(data, block);
         if request.is_none() {
             self.state = State::Stored;
-            self.earliest = now_us.saturating_add(interval);
+            self.pay(now_us, pace);
+            self.earliest = self.allowed;
             self.failed = false;
         }
         request
     }
 
-    pub fn failed(&mut self, now_us: u64) {
+    pub fn failed(&mut self, now_us: u64, pace: Pace) {
         self.state = State::Due;
-        self.earliest = now_us.saturating_add(RETRY_US);
+        self.pay(now_us, pace);
+        self.earliest = self.allowed.max(now_us.saturating_add(RETRY_US));
         self.failed = true;
+    }
+
+    /// A write counts, whether it was good or not: it wears out the card all the same.
+    fn pay(&mut self, now_us: u64, pace: Pace) {
+        self.paid = self.paid.max(now_us).saturating_add(pace.interval);
+        let reserve = pace.interval.saturating_mul(pace.reserve.into());
+        self.allowed = self.paid.saturating_sub(reserve);
     }
 }
