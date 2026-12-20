@@ -10,7 +10,9 @@
                                   the unit does. For whoever started it, in the background
   tools/fuzz stop
   tools/fuzz short [--seconds S]  all targets here and now, from what is known, for
-                                  S seconds each (default 60). Fails if one fails.
+                                  S seconds each (default 60). Fails if one fails,
+                                  and puts the input into target/fuzz-failures, as
+                                  it may come from code that nobody else has
   tools/fuzz pack [TARGET...]     keep the smallest set of inputs that reaches the
                                   same code in fuzz/seeds, where the tests find it
   tools/fuzz coverage [TARGET...] how much of the code the inputs in fuzz/seeds reach
@@ -52,6 +54,7 @@ FUZZ = f"{ROOT}/fuzz"
 STATE = (os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")) + "/omnia/fuzz"
 BUILD = f"{ROOT}/target/fuzz"
 COVERAGE = f"{ROOT}/target/fuzz-coverage"
+OWN_FAILURES = f"{ROOT}/target/fuzz-failures"
 UNIT = "omnia-fuzz"
 CORES = max(1, (os.cpu_count() or 1) * 2 // 3)
 # A failure that comes again and again would fill the disk.
@@ -109,9 +112,8 @@ def build(quiet=False):
                    stderr=subprocess.DEVNULL if quiet else None)
 
 
-def unpack(target):
+def unpack(target, corpus):
     """What the repository has, as files for the fuzzer."""
-    corpus = folder(target, "corpus")
     try:
         with open(f"{FUZZ}/seeds/{target}", "rb") as f:
             packed = f.read()
@@ -126,12 +128,22 @@ def unpack(target):
     # And those that the target makes itself.
     subprocess.run([program(target), "-runs=0"], check=True, stderr=subprocess.DEVNULL,
                    env={**os.environ, "OMNIA_FUZZ_SEEDS": corpus})
-    return corpus
 
 
-def options(target):
+def known_inputs(target, to):
+    """All that is known, in a folder of its own: the unit may be at work, and the
+    programs of this checkout may differ from its."""
+    os.mkdir(to)
+    unpack(target, to)
+    with contextlib.suppress(FileNotFoundError):
+        for f in list(os.scandir(f"{STATE}/{target}/corpus")):
+            with contextlib.suppress(FileNotFoundError):
+                shutil.copy(f, to)
+
+
+def options(target, failures=None):
     return ["-timeout=20", "-rss_limit_mb=1250", f"-max_len={LENGTHS.get(target, LENGTH)}",
-            f"-artifact_prefix={folder(target, 'failures')}/", "-print_final_stats=1"]
+            f"-artifact_prefix={failures or folder(target, 'failures')}/", "-print_final_stats=1"]
 
 
 def failures(target):
@@ -292,7 +304,7 @@ def start(targets, hours, jobs):
         sys.exit("it runs already")
     build()
     for t in targets:
-        unpack(t)
+        unpack(t, folder(t, "corpus"))
         # Another build must not change the program while it runs.
         # Without what a debugger needs, which is most of it, since all targets together
         # have little room. "replay" has that.
@@ -369,9 +381,13 @@ def short(targets, seconds):
     build()
 
     def one(t):
-        # Nothing of this is kept, so that it always does about the same.
-        with tempfile.TemporaryDirectory() as new:
-            done = subprocess.run([program(t), f"-max_total_time={seconds}", *options(t), new, unpack(t)],
+        # Nothing of this is kept but failures, so that it always does about the same.
+        own = f"{OWN_FAILURES}/{t}"
+        os.makedirs(own, exist_ok=True)
+        with tempfile.TemporaryDirectory() as d:
+            os.mkdir(f"{d}/new")
+            known_inputs(t, f"{d}/known")
+            done = subprocess.run([program(t), f"-max_total_time={seconds}", *options(t, own), f"{d}/new", f"{d}/known"],
                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
         runs = re.search(r"number_of_executed_units: (\d+)", done.stdout)
         print(f"{'ok    ' if done.returncode == 0 else 'FAILED'} {t:16} {int(runs[1]) if runs else 0:>12,} runs", flush=True)
@@ -388,16 +404,12 @@ def pack(targets):
     os.makedirs(f"{FUZZ}/seeds", exist_ok=True)
 
     def one(t):
-        # From a copy, because the unit may be at work. Without counting how often code
-        # is reached, a hundredth of the inputs is left.
+        # Without counting how often code is reached, a hundredth of the inputs is left.
         inputs = []
         with tempfile.TemporaryDirectory() as d:
-            os.mkdir(f"{d}/all")
-            for f in list(os.scandir(unpack(t))):
-                with contextlib.suppress(FileNotFoundError):
-                    shutil.copy(f, f"{d}/all")
+            known_inputs(t, f"{d}/all")
             os.mkdir(f"{d}/small")
-            subprocess.run([program(t), "-set_cover_merge=1", "-use_counters=0", *options(t), f"{d}/small", f"{d}/all"],
+            subprocess.run([program(t), "-set_cover_merge=1", "-use_counters=0", *options(t, d), f"{d}/small", f"{d}/all"],
                            check=True, stderr=subprocess.DEVNULL)
             for name in os.listdir(f"{d}/small"):
                 with open(f"{d}/small/{name}", "rb") as f:
