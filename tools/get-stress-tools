@@ -1,0 +1,49 @@
+#!/bin/bash
+# Bring the programs for tools/stress-router into a folder, without installing anything:
+#
+#   tools/get-stress-tools FOLDER
+#
+# trafgen and fping come from the packages of Arch Linux, whose signatures are checked. The others
+# are not there, or need a package with a doubtful signature. They are built from the
+# source of their authors, each at a fixed commit. This needs git, go, autoconf and a C compiler.
+set -euo pipefail
+[ $# = 1 ] || { sed -n '2,8s/^# \?//p' "$0"; exit 2; }
+mkdir -p "$1"/{dl,src,root}
+cd "$1"
+here=$PWD usr=$PWD/root/usr
+
+for url in $(pacman -Sp --print-format %l netsniff-ng libcli geoip fping | grep -E '/(netsniff-ng|libcli|geoip|fping)-[0-9]'); do
+    file=dl/$(basename "$url")
+    curl -sSfL -o "$file" "$url"
+    curl -sSfL -o "$file.sig" "$url.sig"
+    # Fully trusted, as pacman wants it.
+    pacman-key --verify "$file.sig" "$file" 2>&1 | grep -E 'Good signature .*\[(full|ultimate)\]' ||
+        { echo "$file: no good signature"; exit 1; }
+    bsdtar -xf "$file" -C root usr
+done
+
+source_of() {  # NAME URL COMMIT
+    [ -d "src/$1" ] || git init -q "src/$1"
+    git -C "src/$1" fetch -q --depth 1 "$2" "$3"
+    git -C "src/$1" -c advice.detachedHead=false checkout -q "$3"
+}
+source_of ck https://github.com/concurrencykit/ck 981e14290df3d4339974eade5d8820dafd506b58                # 0.7.2
+source_of dnsperf https://github.com/DNS-OARC/dnsperf 5a680d2b1e10561a9aef92b5ce401b810a23fe00             # 2.14.0
+source_of irtt https://github.com/heistp/irtt 0d612bb790034e5257a4979bcf655609f644d08a                     # 0.9.2
+source_of flent https://github.com/tohojo/flent 28d4ec4ceb2fb993b8fec7723ac876d2f15a8c41                   # 2.3.0
+source_of netperf https://github.com/HewlettPackard/netperf afc51ff9764741da4ed6702651fba9d9c23f8557
+
+build() {  # NAME COMMAND, whose output only matters if it fails
+    (cd "src/$1" && eval "$2") > "src/$1.log" 2>&1 || { tail -20 "src/$1.log"; echo "$1 does not build"; exit 1; }
+    echo "$1 is built"
+}
+build ck "./configure --prefix='$usr' && make -j8 && make install"
+export PKG_CONFIG_PATH=$usr/lib/pkgconfig
+build dnsperf "./autogen.sh && ./configure --prefix='$usr' && make -j8 && make install"
+build irtt "GOPATH='$here/go' GOCACHE='$here/gocache' go build -o '$usr/bin/irtt' ./cmd/irtt"
+build netperf "autoreconf -fi -I src/missing/m4 && ./configure --enable-demo=yes --prefix='$usr' CFLAGS='-O2 -std=gnu17 -fcommon -w -D_GNU_SOURCE' && make -j8 && make install"
+
+ln -sfn root/usr/bin bin
+ln -sfn root/usr/lib lib
+ln -sfn src/flent flent
+echo "now set STRESS_TOOLS=$here"

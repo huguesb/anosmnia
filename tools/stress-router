@@ -1,0 +1,797 @@
+#!/usr/bin/env python3
+"""Stress a real router with standard tools, for numbers to compare with other routers.
+
+  tools/stress-router a|b|qemu [packets|connections|delay|dns ...] [--seconds N]
+
+  packets      small packets of 64 bytes and a mix of sizes (IMIX), through NAT and through
+               the tunnel, both ways, sent by trafgen: the highest rate without any loss,
+               as RFC 2544 looks for it, but with trials of N seconds (2) instead of 60.
+               Then as many as this machine can send, and whether services, administration
+               and the other direction go on, and all is well again afterwards
+  connections  new ones per second (netperf TCP_CRR), floods of SYNs from the LAN and from
+               the WAN, and a table full of real connections. Those that exist must go on
+  delay        pings beside TCP both ways (flent), also with our shaping, which takes a
+               second start of the router
+  dns          questions per second (dnsperf, 32 at once): own names, from the cache, from
+               the hub and, in QEMU, blocked ones with 1,500,000 names on the list. On a real
+               router the image has no code to write to the disk, where lists are kept
+
+Without a choice it is all of them. At first it measures how fast this machine can send
+without a router in between. The table at the end says what limited each number.
+
+tools/get-stress-tools FOLDER brings the programs, and STRESS_TOOLS names that folder.
+The image runs from RAM, and the network is that of tools/test-tunnel. With qemu, all runs
+on a copy of that network. This only shows that the test works: its numbers mean nothing.
+"""
+import argparse
+import collections
+import contextlib
+import ctypes
+import glob
+import gzip
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import signal
+import socket
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+import limit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+loader = importlib.machinery.SourceFileLoader("tunnel", f"{ROOT}/tools/test-tunnel")
+t = importlib.util.module_from_spec(importlib.util.spec_from_loader("tunnel", loader))
+loader.exec_module(t)
+m, root, check, until = t.m, t.root, t.check, t.until
+OUT, DEV, FAR, LAN_PC, ROUTER = t.OUT, m.DEV, m.FAR, t.LAN_PC, t.ROUTER
+SITE_PC, PC = "10.2.0.20", "10.1.0.21"
+NOBODY = "203.0.113.81"  # on the internet; does not answer
+TOOLS = os.environ.get("STRESS_TOOLS", "")
+SINK, OPENED = 9009, 9010  # UDP ports; what arrives from or for them is counted and dropped
+FLOWS = 16
+# Sizes with everything from the Ethernet header to the checksum behind the frame.
+SIZES = {"64 bytes": [64], "IMIX": [64] * 7 + [594] * 4 + [1518]}
+LARGEST_IN_TUNNEL = 1438
+ITEMS = "packets", "connections", "delay", "dns"
+SHAPED_MBIT = {True: 500, False: 20}  # on a router, and in QEMU
+NAMES = 1_500_000
+# What kernel/src/table.rs lets the DNS service send, so that it cannot flood a network.
+OUR_LIMIT, HUB_LIMIT = "router, which sends 10,000 answers/s at most", "router, which asks 2,000 questions/s at most"
+TABLE = 16384
+rows = []
+
+
+def row(what, value, limited=""):
+    rows.append((what, value, limited))
+    print(f"  {what}: {value}{limited and f' (limit: {limited})'}")
+
+
+def tool(name, *args):
+    """A command line for one of the programs, as sudo passes no such variables on."""
+    return ["env", f"LD_LIBRARY_PATH={TOOLS}/lib", f"PATH={TOOLS}/bin:{os.environ['PATH']}", "PYTHONDONTWRITEBYTECODE=1", name, *map(str, args)]
+
+
+def start(ns, *args, **options):
+    enter = ["sudo", "ip", "netns", "exec", ns] if ns else ["sudo"]
+    return subprocess.Popen([*enter, *map(str, args)], text=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, **options)
+
+
+def finish(process, limit=60):
+    try:
+        return process.communicate(timeout=limit)[0]
+    except subprocess.TimeoutExpired:
+        root("kill", process.pid)
+        return process.communicate()[0]
+
+
+# Packets
+
+def udp_packet(source, to, size):
+    """An IP packet that fills an Ethernet frame of this size."""
+    size -= 18
+    sums = lambda data: -sum(int.from_bytes(data[i:i + 2]) for i in range(0, len(data), 2)) % 65535
+    half = lambda *n: b"".join(i.to_bytes(2) for i in n)
+    addresses = socket.inet_aton(source[0]) + socket.inet_aton(to[0])
+    head = half(0x4500, size, 0, 0x4000, 64 << 8 | 17)
+    ports = half(source[1], to[1], size - 20)
+    return head + half(sums(head + addresses)) + addresses + ports + half(sums(addresses + half(17, size - 20) + ports) or 65535) + bytes(size - 28)
+
+
+class Path:
+    """A way through the router, with a sender and a counter at its end."""
+
+    def __init__(self, name, ns, dev, to_ns, ends, frame=b""):
+        self.name, self.ns, self.dev, self.to_ns, self.ends, self.frame = name, ns, dev, to_ns, ends, frame
+
+    def config(self, mix, frame=None):
+        file = f"{OUT}/trafgen.cfg"
+        most = LARGEST_IN_TUNNEL if "tunnel" in self.name else 1518
+        with open(file, "w") as f:
+            for source, to in self.ends:
+                for size in SIZES[mix]:
+                    data = (self.frame if frame is None else frame) + udp_packet(source, to, min(size, most))
+                    # Zeros at the end in one word, or the file would be large.
+                    head = data.rstrip(b"\0")
+                    f.write("{ " + ", ".join(map(str, head)) + (f", fill(0, {len(data) - len(head)})" if len(data) > len(head) else "") + " }\n")
+        return file
+
+
+def mac(ns, to):
+    """The Ethernet address of a neighbour, or our own on that interface."""
+    if to is None:
+        return bytes.fromhex(json.loads(root("ip", "-j", "link", "show", "eth0" if ns else DEV, ns=ns))[0]["address"].replace(":", ""))
+    root("ping", "-c1", "-w5", to, ns=ns)
+    return bytes.fromhex(json.loads(root("ip", "-j", "neigh", "show", to, ns=ns))[0]["lladdr"].replace(":", ""))
+
+
+def paths(address):
+    lan = mac(m.LAN, ROUTER) + mac(m.LAN, None) + b"\x08\x00"
+    wan = mac(None, address) + mac(None, None) + b"\x08\x00"
+    ports = range(20000, 20000 + FLOWS)
+    from_lan = lambda to: [((LAN_PC, p), (to, SINK)) for p in ports]
+    # What comes back through NAT needs connections, and the ports that they got.
+    opener = f"import socket\nfor p in range(20000, {20000 + FLOWS}):\n    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(('{LAN_PC}', p)); s.sendto(b'%d' % p, ('{FAR}', {OPENED}))"
+
+    def back():
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+            s.bind((FAR, OPENED))
+            s.settimeout(3)
+            root("python3", "-c", opener, ns=m.LAN)
+            return [((FAR, OPENED), s.recvfrom(100)[1]) for _ in ports]
+
+    return [Path("NAT, LAN to internet", m.LAN, "eth0", None, from_lan(FAR), lan),
+            Path("NAT, internet to LAN", None, DEV, m.LAN, back(), wan),
+            Path("tunnel, LAN to site", m.LAN, "eth0", m.SITE, from_lan(SITE_PC), lan),
+            Path("tunnel, site to LAN", m.SITE, "wg0", m.LAN, [((SITE_PC, p), (LAN_PC, SINK)) for p in ports])]
+
+
+def count_and_drop(ns):
+    """Nothing answers these packets, and counting takes little time."""
+    rules = (f"table ip stress {{\n counter datagrams {{}}\n counter syns {{}}\n chain in {{ type filter hook prerouting priority raw;\n"
+             f"  udp dport {SINK} counter name datagrams drop\n  udp sport {OPENED} udp dport 20000-{20000 + FLOWS} counter name datagrams drop\n"
+             f"  ip daddr {NOBODY} counter name syns drop\n }}\n}}\n")
+    enter = ["ip", "netns", "exec", ns] if ns else []
+    subprocess.run(["sudo", *enter, "nft", "-f", "-"], input=rules, text=True, check=True)
+
+
+def counted(ns, what="datagrams"):
+    return next(c["counter"]["packets"] for c in json.loads(root("nft", "-j", "list", "counters", ns=ns))["nftables"]
+                if c.get("counter", {}).get("name") == what)
+
+
+def settled(ns, what="datagrams"):
+    """The counter once nothing more arrives."""
+    last = counted(ns, what)
+    while True:
+        time.sleep(0.15)
+        now = counted(ns, what)
+        if now == last:
+            return now
+        last = now
+
+
+class Sender:
+    """trafgen at a steady rate. Its own --rate sends everything for a second at once, so it
+    is several of them, each with a pause after every packet."""
+    EACH = 50_000
+    MOST = 20
+    pause = 13e-6  # what sending and waking up take; learned from each use
+
+    def __init__(self, ns, dev, config, rate, seconds):
+        self.count = min(self.MOST, max(1, round(rate / self.EACH)))
+        self.gap = max(0, round((self.count / rate - Sender.pause) * 1e9))
+        self.each = max(1, round(rate * seconds / self.count))
+        self.running = [start(ns, *tool("trafgen", "--notouch-irq", "--no-sock-mem", "-o", dev, "-i", config, "-n", self.each, "-t", f"{self.gap}ns"))
+                        for _ in range(self.count)]
+
+    def wait(self):
+        """How many were sent, and how many per second."""
+        sent, rate = 0, 0
+        for p in self.running:
+            for sec, usec, n in re.findall(r"(\d+) sec, (\d+) usec on CPU\d+ \((\d+) packets\)", finish(p)):
+                seconds = int(sec) + int(usec) / 1e6
+                sent, rate = sent + int(n), rate + int(n) / seconds
+        if sent != self.count * self.each:
+            raise m.test.Failed(f"trafgen sent {sent} of {self.count * self.each} packets")
+        Sender.pause = min(1e-3, max(1e-6, self.count / rate - self.gap / 1e9))
+        return sent, rate
+
+
+Trial = collections.namedtuple("Trial", "rate sent came here")
+
+
+def adapter():
+    """What the adapter itself lost, if it says so."""
+    done = m.sh("sudo", "ethtool", "-S", DEV).stdout
+    return {f"adapter {k}": int(n) for k, n in re.findall(r"(rx_missed|rx_errors|tx_aborted|tx_underrun): (\d+)", done)}
+
+
+def trial(path, config, rate, seconds):
+    before = t.own_losses() | adapter()
+    came = counted(path.to_ns)
+    sent, rate = Sender(path.ns, path.dev, config, rate, seconds).wait()
+    came = settled(path.to_ns) - came
+    here = {k: n - before.get(k, 0) for k, n in (t.own_losses() | adapter()).items() if n > before.get(k, 0)}
+    return Trial(rate, sent, came, here)
+
+
+def port_frames():
+    """What the router's ports have received, lost and sent."""
+    time.sleep(2.2)  # it reads them once a second
+    ok, out = m.omniactl("metrics", ns=m.PC)
+    check(ok, f"the numbers of the router{'' if ok else ': ' + out}")
+    return {(kind, port, way): int(n) for kind, port, way, n in
+            re.findall(r'omnia_port_(frames|dropped)_total\{[^}]*port="(\w+)",direction="(\w+)"\} (\d+)', out)}
+
+
+def where_lost(path, config, rate):
+    """Sends too much, and compares the counters on the way."""
+    near, far = ("lan", "wan") if path.ns == m.LAN else ("wan", "lan")
+    before = port_frames()
+    result = trial(path, config, rate, 2)
+    after = port_frames()
+    ways = [after.get(k, 0) - before.get(k, 0) for k in (("frames", near, "in"), ("dropped", near, "in"), ("frames", far, "out"))]
+    lost = {"this PC or the switch, on the way to the router": result.sent - ways[0] - ways[1],
+            "router": ways[1] + ways[0] - ways[2],
+            "this PC or the switch, on the way back": ways[2] - result.came}
+    print(f"    at {result.rate:.0f}/s: {result.sent} sent, {ways[0]} taken by the router, {ways[1]} lost at its port, "
+          f"{ways[2]} sent by it, {result.came} arrived; lost here: {result.here or 'none'}")
+    return max(lost, key=lost.get)
+
+
+def baseline(path, bench, mix):
+    """How many this machine can send without a router. They go to an address that is
+    behind the same port of the switch, so it passes them on to nobody."""
+    stray = mac(m.SITE, None)
+    config = path.config(mix, stray + mac(path.ns, None) + b"\x08\x00")
+    sent = lambda: int(root("cat", f"/sys/class/net/{DEV}/statistics/tx_packets"))
+    flood = start(path.ns, "timeout", "-k", 1, "-s", "INT", 2.5, *tool("trafgen", "--notouch-irq", "--no-sock-mem", "-o", "eth0", "-i", config, "-P", 4))
+    time.sleep(0.5)
+    before, began = sent(), time.monotonic()
+    time.sleep(1.5)
+    most = (sent() - before) / (time.monotonic() - began)
+    finish(flood)
+    # Below that no queue fills up here, and the packets are as even as they can be.
+    wanted = 0.97 * most if bench.real else 10_000
+    for _ in range(3):  # it learns how long its pauses are
+        _, steady = Sender(path.ns, "eth0", config, wanted, 1).wait()
+    return most, min(steady, wanted)
+
+
+def line_rate(mix, tunnel=False):
+    """Frames per second of a gigabit, with preamble and gap."""
+    sizes = SIZES[mix]
+    if tunnel:  # padded to 16 bytes, and 60 bytes of IP, UDP and WireGuard around it
+        sizes = [(min(s, LARGEST_IN_TUNNEL) - 18 + 15) // 16 * 16 + 60 + 18 for s in sizes]
+    return 1e9 / 8 / (sum(sizes) / len(sizes) + 20)
+
+
+def search(path, mix, most, seconds):
+    """The highest rate without loss. Returns it, and what limits it."""
+    config = path.config(mix)
+    good, bad = None, None
+    rate = most
+    for _ in range(20):
+        now = trial(path, config, rate, seconds)
+        lost = now.sent - now.came
+        if not now.came:
+            raise m.test.Failed("no packet gets through")
+        print(f"    {now.rate:.0f}/s: {lost} of {now.sent} lost{f', some of them here: {now.here}' if now.here else ''}")
+        if lost > 0:
+            bad = min(now, bad or now)
+        elif not good or now.rate > good.rate:
+            good = now
+        if good and (not bad or bad.rate < 1.03 * good.rate):
+            break
+        rate = (good.rate + bad.rate) / 2 if good else bad.rate / 2
+        if rate < 100:
+            return 0, "router"
+    for _ in range(8):  # it has to last, too
+        now = trial(path, config, good.rate, 5 * seconds)
+        if now.sent <= now.came:
+            break
+        print(f"    {now.rate:.0f}/s for longer: {now.sent - now.came} of {now.sent} lost")
+        good = good._replace(rate=0.95 * good.rate)
+        bad = now
+    else:
+        return 0, "unknown: some are lost at any rate"
+    return now.rate, where_lost(path, config, 1.1 * bad.rate) if bad else "this PC: it cannot send more"
+
+
+# What else goes on
+
+def ask(*options):
+    return tool("dnsperf", "-s", ROUTER, *options)
+
+
+def questions(name, names):
+    file = f"{OUT}/{name}.questions"
+    with open(file, "w") as f:
+        f.writelines(f"{n} A\n" for n in names)
+    return file
+
+
+def irtt(ns, to, seconds, every="10ms"):
+    return start(ns, *tool("irtt", "client", "-Q", "-i", every, "-l", 100, "-d", f"{seconds}s", "--wait=1s", "-o", "-", to))
+
+
+def irtt_result(process):
+    """Lost on the way there and back in percent, and the times in ms, sorted."""
+    found = json.loads(finish(process) or "{}")
+    if "stats" not in found:
+        return 100, 100, []
+    times = sorted(r["delay"]["rtt"] / 1e6 for r in found["round_trips"] if "rtt" in r.get("delay", {}))
+    return found["stats"]["upstream_loss_percent"], found["stats"]["downstream_loss_percent"], times
+
+
+def within(times, share):
+    return times[min(len(times) - 1, int(len(times) * share))] if times else float("nan")
+
+
+def spread(times):
+    return f"median {within(times, 0.5):.2f} ms, 99 percent within {within(times, 0.99):.1f} ms"
+
+
+def all_works():
+    """Whether a LAN host has DNS, the internet, the other site and the admin service."""
+    ping = lambda to: not m.sh("sudo", "ip", "netns", "exec", m.PC, "ping", "-c1", "-W1", to).returncode
+    dns = m.sh("sudo", "ip", "netns", "exec", m.PC, "dig", f"@{ROUTER}", "+short", "+time=1", "+tries=1", "nas.a.home.arpa").stdout.strip()
+    return bool(dns) and ping(FAR) and ping(SITE_PC) and m.omniactl("status", ns=m.PC, wait=5)[0]
+
+
+@contextlib.contextmanager
+def beside(what, seconds):
+    """Watches everything else during a load, and that all is well afterwards. The load
+    starts after a second and must last as long as this says."""
+    far, site = (irtt(m.PC, to, seconds + 2) for to in (FAR, SITE_PC))
+    dns = start(m.PC, *ask("-d", questions("own", ["nas.a.home.arpa"]), "-Q", 50, "-l", seconds + 1, "-t", 1))
+    time.sleep(1)
+    began = time.monotonic()
+    yield
+    times, tries = {m.PC: [], m.HUB: []}, 0
+    while time.monotonic() < began + seconds - 2:
+        tries += 1
+        for ns, to in ((m.PC, ROUTER), (m.HUB, "10.99.0.2")):
+            before = time.monotonic()
+            if m.omniactl("status", ns=ns, to=to, wait=2)[0]:
+                times[ns].append(time.monotonic() - before)
+    for name, process in (("internet", far), ("other site", site)):
+        there, back, trips = irtt_result(process)
+        row(f"{what}: LAN host and {name}", f"{there:.1f} % lost there, {back:.1f} % back, {spread(trips)}")
+    found = finish(dns)
+    sent, done = (int(re.search(rf"Queries {w}:\s+(\d+)", found)[1]) for w in ("sent", "completed"))
+    row(f"{what}: DNS for a LAN host", f"{100 * done / max(1, sent):.0f} % of {sent} questions answered")
+    for name, ns in (("LAN", m.PC), ("hub", m.HUB)):
+        row(f"{what}: admin from the {name}", f"{len(times[ns])} of {tries} times" + (f", {max(times[ns]):.2f} s at most" if times[ns] else ""))
+
+
+def recovers(what, since):
+    until(f"after {what}, all works again", 15, all_works)
+    row(f"{what}: all works again", f"{time.monotonic() - since:.1f} s after its end, with the time to try")
+
+
+def packets(bench, address, seconds, most):
+    here = paths(address)
+    best = {}
+    for path in here:
+        for mix in SIZES:
+            print(f"{path.name}, {mix}:")
+            best[path.name, mix], limited = search(path, mix, most[mix], seconds)
+            share = 100 * best[path.name, mix] / line_rate(mix, "tunnel" in path.name)
+            row(f"{path.name}, {mix}, without loss", f"{best[path.name, mix]:,.0f} packets/s, {share:.0f} % of a gigabit", limited)
+    for path in here:
+        what, config, lasting = f"flood, {path.name}", path.config("64 bytes"), 8
+        print(f"{what}:")
+        came = counted(path.to_ns)
+        with beside(what, lasting):
+            flood = Sender(path.ns, path.dev, config, most["64 bytes"], lasting)
+        sent, rate = flood.wait()
+        ended = time.monotonic()
+        came = settled(path.to_ns) - came
+        row(f"{what}, 64 bytes", f"{rate:,.0f} packets/s sent, {rate * came / sent:,.0f} arrive")
+        recovers(what, ended)
+        if rate := 0.8 * best[path.name, "64 bytes"]:
+            after = trial(path, config, rate, seconds)
+            check(after.came >= after.sent, f"after the flood, {after.rate:.0f} packets/s pass without loss again")
+
+
+# Connections
+
+ECHO = """import resource, selectors, socket, sys
+resource.setrlimit(resource.RLIMIT_NOFILE, (40000, 40000))
+s = socket.create_server((sys.argv[1], 7), backlog=4096); s.setblocking(False)
+wait = selectors.DefaultSelector(); wait.register(s, selectors.EVENT_READ)
+print("ready", flush=True)
+while True:
+    for key, _ in wait.select():
+        try:
+            if key.fileobj is s:
+                c = s.accept()[0]; c.setblocking(False); wait.register(c, selectors.EVENT_READ)
+            elif data := key.fileobj.recv(100): key.fileobj.send(data)
+            else: wait.unregister(key.fileobj); key.fileobj.close()
+        except OSError:
+            if key.fileobj is not s: wait.unregister(key.fileobj); key.fileobj.close()
+"""
+# Opens connections, up to 256 at once. For each line on its input it sends a byte through
+# all of them, and says how many came back.
+HOLD = """import resource, selectors, socket, sys, time
+resource.setrlimit(resource.RLIMIT_NOFILE, (40000, 40000))
+to, each, patience, sources = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]
+todo = [a for _ in range(each) for a in sources]; good = []; wait = selectors.DefaultSelector()
+began = last = time.monotonic()
+while (todo or wait.get_map()) and time.monotonic() < last + patience:
+    while todo and len(wait.get_map()) < 256:
+        s = socket.socket(); s.setblocking(False); s.setsockopt(socket.IPPROTO_IP, 24, 1); s.bind((todo.pop(), 0)); s.connect_ex((to, 7))
+        wait.register(s, selectors.EVENT_WRITE)
+    for key, _ in wait.select(0.1):
+        s = key.fileobj; wait.unregister(s)
+        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0: good.append(s); last = time.monotonic()
+for key in list(wait.get_map().values()): key.fileobj.close()
+print(len(good), last - began, flush=True)
+for line in sys.stdin:
+    came = 0; end = time.monotonic() + 5; wait = selectors.DefaultSelector()
+    for s in good:
+        try: s.send(b"x"); wait.register(s, selectors.EVENT_READ)
+        except OSError: pass
+    while wait.get_map() and time.monotonic() < end:
+        for key, _ in wait.select(0.1):
+            wait.unregister(key.fileobj)
+            try: came += key.fileobj.recv(100) == b"x"
+            except OSError: pass
+    print(came, flush=True)
+"""
+
+
+class Held:
+    """Connections that stay."""
+
+    def __init__(self, ns, each, *sources, patience=5):
+        self.process = start(ns, "python3", "-c", HOLD, FAR, each, patience, *sources, stdin=subprocess.PIPE)
+        count, seconds = self.process.stdout.readline().split()
+        self.count, self.seconds = int(count), float(seconds)
+
+    def alive(self):
+        self.process.stdin.write("\n")
+        self.process.stdin.flush()
+        return int(self.process.stdout.readline())
+
+    def close(self):
+        self.process.stdin.close()
+        self.process.wait()
+
+
+def table():
+    ok, out = m.omniactl("metrics", ns=m.HUB, to="10.99.0.2", wait=5)
+    found = re.search(r"^omnia_connections(?:\{[^}]*\})? (\d+)", out, re.M)
+    return int(found[1]) if ok and found else None
+
+
+def syns(name, frame, sources, to):
+    """A SYN from a random address and port in each packet."""
+    colons = lambda b: ":".join(f"{i:02x}" for i in b)
+    first, last = (int.from_bytes(socket.inet_aton(a)) for a in sources)
+    file = f"{OUT}/{name}.cfg"
+    with open(file, "w") as f:
+        f.write(f"{{ eth(daddr={colons(frame[:6])}, saddr={colons(frame[6:12])}), ipv4(saddr=drnd({first}, {last}), daddr={to}, ttl=64), "
+                "tcp(sport=drnd(1024, 65535), dport=80, seq=drnd(), syn, win=64240) }\n")
+    return file
+
+
+def work():
+    """Seconds since the start, how long each core had nothing to do, and packets that were
+    dropped, by reason. The router notes the time of core 1 once a second, so this waits
+    until it has just done that, or until it is clear that the core is never idle."""
+    first, end = None, time.monotonic() + 1.5
+    while True:
+        now = numbers()
+        first = first or now
+        if now[1][1] != first[1][1] or time.monotonic() > end:
+            return now
+
+
+def numbers():
+    for _ in range(5):  # it may be busy
+        ok, out = m.omniactl("metrics", ns=m.HUB, to="10.99.0.2", wait=5)
+        if ok:
+            one = lambda name: float(re.search(rf"^{name} ([\d.]+)", out, re.M)[1])
+            idle = [one(rf'omnia_cpu_seconds_total\{{[^}}]*core="{c}",use="idle"\}}') for c in (0, 1)]
+            reasons = re.findall(r'^omnia_dropped_packets_total\{[^}]*reason="([^"]+)"\} (\d+)', out, re.M)
+            return one(r"omnia_uptime_seconds\{[^}]*\}"), idle, {k: int(n) for k, n in reasons}
+    raise m.test.Failed("the router does not tell its numbers")
+
+
+def refuse(path, rate, sources):
+    """More and more SYNs of the hosts that have filled the table. Most are refused, which is
+    the dearest thing to do for a packet: the router looks for a place in vain. The others
+    take the places of earlier ones that nobody has answered."""
+    config = syns("refused", path.frame, (sources[0], sources[-1]), NOBODY)
+    for wanted in sorted({max(1000, part * rate) for part in (0.03, 0.1, 0.3, 1)}):
+        came, lasting = counted(None, "syns"), 10
+        flood = Sender(path.ns, path.dev, config, wanted, lasting)
+        time.sleep(0.5)
+        before = work()
+        time.sleep(4)
+        after = work()
+        works = all_works()
+        sent, speed = flood.wait()
+        came = settled(None, "syns") - came
+        seconds = after[0] - before[0]
+        busy = [100 * (1 - (b - a) / seconds) for a, b in zip(before[1], after[1])]
+        dropped = {k: (n - before[2].get(k, 0)) / seconds for k, n in after[2].items()}
+        reason = max(dropped, key=dropped.get)
+        row(f"full table: {speed:,.0f} SYNs/s of the five hosts", f"{dropped[reason]:,.0f} per second refused ({reason}), {came} of {sent} get through; "
+            f"core 0 is busy for {busy[0]:.0f} %, core 1 for {busy[1]:.0f} %; all else works: {'yes' if works else 'NO'}")
+
+
+def connections(bench, address, seconds, most):
+    sources = [f"10.1.0.{n}" for n in range(200, 220)]
+    for a in sources:
+        root("ip", "addr", "add", f"{a}/32", "dev", "eth0", ns=m.LAN)
+    echo = start(None, "python3", "-c", ECHO, FAR)
+    echo.stdout.readline()
+    held = Held(m.PC, 500, PC)
+    check(held.count == 500 and held.alive() == 500, "500 connections of a LAN host work")
+
+    out = next(p for p in paths(address) if p.name == "NAT, LAN to internet")
+    into = next(p for p in paths(address) if p.name == "NAT, internet to LAN")
+    lasting = 10
+    for what, path, config in (
+            ("SYN flood from the LAN", out, syns("lan-syns", out.frame, ("10.1.0.130", "10.1.0.190"), NOBODY)),
+            ("SYN flood from the WAN", into, syns("wan-syns", into.frame, ("198.51.100.1", "198.51.100.254"), address))):
+        print(f"{what}:")
+        came = counted(None, "syns")
+        with beside(what, lasting):
+            flood = Sender(path.ns, path.dev, config, most["64 bytes"], lasting)
+            time.sleep(4)
+            new = Held(m.PC, 100, PC, patience=2)
+        in_use = table()
+        sent, rate = flood.wait()
+        ended = time.monotonic()
+        came = settled(None, "syns") - came
+        value = f"{rate:,.0f} SYNs/s sent"
+        if path is out:
+            value += f", {rate * came / sent:,.0f} new connections/s get through"
+        row(what, f"{value}; {in_use} of {TABLE} places in use near its end")
+        row(f"{what}: new connections of another host", f"{new.count} of 100")
+        new.close()
+        alive = held.alive()
+        row(f"{what}: 500 connections that existed", f"{alive} still work")
+        check(alive == 500, "none of them was lost")
+        recovers(what, ended)
+
+    print("a table full of real connections:")
+    many = Held(m.LAN, TABLE // 4, *sources[:5])
+    row("real connections that five hosts open", f"{many.count}, {many.count / many.seconds:,.0f} per second", f"the table has {TABLE} places")
+    new = Held(m.PC, 20, PC, patience=2)
+    row("full table: new connections of another host", f"{new.count} of 20")
+    check(new.count == 20, "another host gets all of its connections")
+    new.close()
+    dns = m.sh("sudo", "ip", "netns", "exec", m.PC, *ask("-d", questions("own", ["nas.a.home.arpa"]), "-n", 100, "-Q", 100, "-t", 1)).stdout
+    row("full table: DNS for a LAN host", f"{re.search(r'Queries completed:\s+(\d+)', dns)[1]} of 100 questions answered")
+    row("full table: admin", f"from the LAN: {'yes' if m.omniactl('status', ns=m.PC, wait=5)[0] else 'NO'}, "
+        f"from the hub: {'yes' if m.omniactl('status', ns=m.HUB, to='10.99.0.2', wait=5)[0] else 'NO'}")
+    alive = held.alive(), many.alive()
+    row("full table: connections that existed", f"{alive[0]} of 500 and {alive[1]} of {many.count} still work")
+    refuse(out, most["64 bytes"], sources[:5])
+    many.close()
+    recovers("the full table", time.monotonic())
+    check(alive[0] == 500, "no host with few connections lost one")
+    check(many.count - alive[1] < 300, "the five lost no more than the others needed")
+    held.close()
+
+    server = start(None, *tool("netserver", "-D", "-L", FAR))
+    time.sleep(15)  # closed connections keep their places for 10 seconds
+    for hosts in (1, 20):
+        runs = [start(m.LAN, *tool("netperf", "-H", FAR, "-L", a, "-t", "TCP_CRR", "-l", 10, "-P", 0, "--", "-o", "THROUGHPUT")) for a in sources[:hosts]]
+        found = [float(n) for n in (finish(p).strip() for p in runs) if n]
+        row(f"connections opened, used and closed, {hosts} host{'s' * (hosts > 1)}", f"{sum(found):,.0f} per second")
+        time.sleep(11)
+    root("kill", server.pid)
+    root("pkill", "-P", echo.pid)
+
+
+# Delay
+
+def flent(test, to, seconds, *options):
+    folder = f"{OUT}/flent"
+    root("rm", "-rf", folder)
+    os.makedirs(folder)
+    parameters = [a for o in options for a in ("--test-parameter", o)]
+    done = m.sh("sudo", "ip", "netns", "exec", m.LAN, *tool("python3", f"{TOOLS}/flent/run-flent", test, "-H", to, "-l", seconds, "-D", folder, "-t", "x", *parameters))
+    files = glob.glob(f"{folder}/*.flent.gz")
+    check(files, f"flent {test} has a result{'' if files else ': ' + done.stdout[-500:] + done.stderr[-500:]}")
+    with gzip.open(files[0]) as f:
+        found = json.load(f)
+    # It sends for "seconds" after 5 seconds of pings only.
+    values = lambda name, low, high: [v for at, v in zip(found["x_values"], found["results"][name]) if v is not None and low <= at < high]
+    mean = lambda name: sum(v := values(name, 6, 4 + seconds)) / max(1, len(v))
+    speeds = [f"{mean(name):.0f} Mbit/s {way}" for way, name in (("up", "TCP upload sum"), ("down", "TCP download sum")) if name in found["results"]]
+    ping = "Ping (ms) ICMP"
+    return " and ".join(speeds), sorted(values(ping, 0, 4.5)), sorted(values(ping, 6, 4 + seconds))
+
+
+def delay(bench, address, seconds, most, shaped):
+    servers = [start(ns, *tool("netserver", "-D", "-L", a)) for ns, a in ((None, FAR), (m.SITE, SITE_PC))]
+    how = f"shaped to {SHAPED_MBIT[bench.real]} Mbit/s" if shaped else "not shaped"
+    for name, test, to, options in (("4 uploads", "tcp_nup", FAR, ["upload_streams=4"]), ("4 downloads", "tcp_ndown", FAR, ["download_streams=4"]),
+                                    ("both (rrul)", "rrul", FAR, []), ("4 uploads to the site", "tcp_nup", SITE_PC, ["upload_streams=4"])):
+        speeds, idle, busy = flent(test, to, 15, *options)
+        limited = "" if shaped else "the wire that WAN, LAN and this PC share"
+        row(f"delay, {name}, {how}", f"{speeds}; ping {within(idle, 0.5):.2f} ms before, then {spread(busy)}", limited)
+    for s in servers:
+        root("kill", s.pid)
+
+
+# DNS
+
+def lists():
+    """A file with so many names, made once."""
+    folder = f"{OUT}/lists-{NAMES}"
+    if not os.path.exists(f"{folder}/lists"):
+        os.makedirs(folder, exist_ok=True)
+        with open(f"{folder}/names", "w") as f:
+            f.writelines(f"{blocked(n)}\n" for n in range(NAMES))
+        with open(f"{folder}/suffixes", "w") as f:
+            f.write("com\nco.uk\n")
+        with open(f"{folder}/sources.toml", "w") as f:
+            f.write('cache = "copies"\npublic_suffixes = "suffixes"\n\n[[category]]\nname = "ads"\nnames = ["names"]\n')
+        done = m.sh(m.test.OMNIACTL, "lists", "make", f"{folder}/sources.toml", f"{folder}/lists")
+        check(done.returncode == 0, f"the list is made{done.stderr if done.returncode else ''}")
+    return f"{folder}/lists"
+
+
+def blocked(n):
+    return f"host-{n}.tracker-{n % 5000}.com"
+
+
+def dns(bench, address, seconds, most):
+    # The hub answers any name below example.org.
+    server = start(m.HUB, "dnsmasq", "--keep-in-foreground", "--conf-file=/dev/null", "--pid-file=", "--no-resolv", "--no-hosts",
+                   "--listen-address=10.99.0.1", "--bind-interfaces", "--address=/example.org/198.51.100.7", "--local-ttl=3600", "--dns-forward-max=1000")
+    # It is asked for a name that is new each time until the router has noticed the hub.
+    answer = lambda n: m.sh("sudo", "ip", "netns", "exec", m.PC, "dig", f"@{ROUTER}", "+short", "+time=1", "+tries=1", n).stdout.strip()
+    fresh = iter(range(10**6))
+    until("the router asks the hub", 40, lambda: answer(f"first-{next(fresh)}.example.org") == "198.51.100.7")
+
+    def measure(what, file, limited, at_once=32, ns=m.PC, to=ROUTER):
+        found = m.sh("sudo", "ip", "netns", "exec", ns, *tool("dnsperf", "-s", to, "-d", file, "-l", 8, "-t", 2, "-c", 8, "-q", at_once)).stdout
+        got = lambda pattern: float(re.search(pattern, found)[1])
+        rate, lost, mean = got(r"Queries per second:\s+([\d.]+)"), got(r"Queries lost:\s+(\d+)"), got(r"Average Latency \(s\):\s+([\d.]+)")
+        codes = re.search(r"Response codes: +(.*)", found)
+        row(f"DNS, {what}", f"{rate:,.0f} answers/s, {lost:.0f} lost, {1000 * mean:.1f} ms on average, {codes[1] if codes else 'no answer'}", limited)
+
+    names = {"own": questions("own", ["nas.a.home.arpa"]), "cached": questions("cached", (f"often-{n}.example.org" for n in range(200))),
+             "blocked": questions("blocked", (blocked(n * 7919 % NAMES) for n in range(100_000)))}
+    new = lambda which: questions("new", (f"{which}-{n}.example.org" for n in range(1_000_000)))
+    root(*ask("-d", names["cached"], "-n", 3, "-q", 20), ns=m.PC)  # now they are in the cache
+    measure("this PC alone, which plays the hub", new("alone"), "this PC", ns=m.HUB, to="10.99.0.1")
+    measure("own names", names["own"], OUR_LIMIT)
+    measure("from the cache", names["cached"], OUR_LIMIT)
+    measure("from the cache, 200 at once", names["cached"], OUR_LIMIT, 200)
+    measure("from the hub", new("hub"), HUB_LIMIT)
+    if bench.real:
+        # The image runs from RAM and has no code to write to the disk of the router.
+        row(f"DNS, blocked, {NAMES:,} on the list", "not measured", "tools/test-lists does that, with an image that may write to the disk")
+        root("kill", server.pid)
+        return
+    ok, out = m.omniactl("lists", "push", lists(), "--force", ns=m.PC, wait=120)
+    check(ok or "uses them" in out, f"{NAMES} names are blocked{'' if ok else ', but not stored: ' + out[-300:]}")
+    check(answer(blocked(77)) == "198.18.0.1", "such as this one")
+    measure(f"blocked, {NAMES:,} on the list", names["blocked"], OUR_LIMIT)
+    measure("from the cache, with that list", names["cached"], OUR_LIMIT)
+    measure("from the hub, with that list", new("listed"), HUB_LIMIT)
+    root("kill", server.pid)
+
+
+def inside(router, items, since, seconds, shaped):
+    """Runs in the namespace that has the interface."""
+    sys.stdout.reconfigure(line_buffering=True)
+    # Else a pause between two packets would be 50 microseconds longer.
+    ctypes.CDLL(None).prctl(29, 1, 0, 0, 0)
+    disk = f"{OUT}/qemu.disk" if router == "qemu" and "dns" in items else None
+    if disk:  # for lists
+        m.test.empty_disk(disk)
+    bench = t.Bench(router, since, disk)
+    servers, code = [], 1
+    try:
+        address = m.lease(bench.path, since)
+        with m.network(address):
+            check(m.lan(address), "a LAN port is on this network")
+            m.host(m.PC, f"{PC}/24")
+            root("ip", "route", "add", "default", "via", ROUTER, ns=m.PC)
+            m.host(m.HUB, "10.77.0.4/24")
+            m.wireguard(m.HUB, "wg0", 51820, "hub", "a", f"{address}:51900", "10.99.0.2/32", "10.99.0.1/24", 1420)
+            root("ping", "-c1", "-w30", "10.99.0.2", ns=m.HUB)
+            root("ip", "link", "set", "lo", "up", ns=m.HUB)  # it asks itself, too
+            root("ip", "addr", "add", f"{NOBODY}/32", "dev", "lo")
+            for ns in (None, m.LAN, m.SITE):
+                count_and_drop(ns)
+            servers = [start(ns, *tool("irtt", "server", "-b", a)) for ns, a in ((None, FAR), (m.SITE, SITE_PC))]
+            until("all works", 20, all_works)
+            most = {}
+            if {"packets", "connections"} & set(items):
+                lan = Path("", m.LAN, "eth0", None, [((LAN_PC, 20000), (FAR, SINK))], b"\0" * 14)
+                for mix in SIZES:
+                    sent, most[mix] = baseline(lan, bench, mix)
+                    row(f"this PC without a router, {mix}", f"{sent:,.0f} packets/s, {100 * sent / line_rate(mix):.0f} % of a gigabit; "
+                        f"{most[mix]:,.0f} evenly spread", "this PC")
+            for item in items:
+                print(f"{item}{', shaped' if shaped else ''}:")
+                {"packets": packets, "connections": connections, "dns": dns,
+                 "delay": lambda *a: delay(*a, shaped)}[item](bench, address, seconds, most)
+        check(not bench.resets, "the board did not reset by itself")
+        log = [line for line in bench.log().splitlines() if "last start:" not in line]
+        check(not re.search("PANIC|FAULT|stuck", "\n".join(log)), "the router has no complaints")
+        code = 0
+    except (m.test.Failed, RuntimeError) as e:
+        print(f"FAILED: {e}")
+    finally:
+        for s in servers:
+            m.sh("sudo", "kill", s.pid)
+        with open(f"{OUT}/stress.json", "a") as f:
+            f.writelines(json.dumps(r) + "\n" for r in rows)
+        bench.close()
+    return code
+
+
+def report(router):
+    with open(f"{OUT}/stress.json") as f:
+        found = [json.loads(line) for line in f]
+    text = "\n".join(f"{what:<62} {value}{limited and f'   [limit: {limited}]'}" for what, value, limited in found)
+    with open(f"{OUT}/stress-{router}.txt", "w") as f:
+        f.write(text + "\n")
+    print(f"\n{text}\n\nThis table is in {OUT}/stress-{router}.txt")
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("router", choices=["a", "b", "qemu"])
+    p.add_argument("items", nargs="*", help=", ".join(ITEMS))
+    p.add_argument("--seconds", type=float, default=2, help="how long a trial lasts")
+    p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--shaped", action="store_true", help=argparse.SUPPRESS)
+    args = p.parse_args()
+    items = args.items or list(ITEMS)
+    if set(items) - set(ITEMS):
+        p.error(f"choose from {', '.join(ITEMS)}")
+    if not os.path.exists(f"{TOOLS}/bin/trafgen"):
+        p.error("STRESS_TOOLS must name the folder that tools/get-stress-tools has filled")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that the board is stopped
+    simulated = args.router == "qemu"
+    if simulated:  # may run beside others, and beside a real one
+        m.HOSTS = m.HOST, m.SITE, m.LAN, m.PC, m.HUB = [f"{m.test.NAME}-{n}" for n in ("host", "site", "lan", "pc", "hub")]
+    if args.inside is not None:
+        return inside(args.router, items, args.inside, args.seconds, args.shaped)
+    os.makedirs(OUT, exist_ok=True)
+    open(f"{OUT}/stress.json", "w").close()
+    config = '\n[blocklists]\ncategories = ["ads"]\n'
+    kbit = 1000 * SHAPED_MBIT[not simulated]
+    shaping = f'\n[shaping]\nrate_kbit = {kbit}\ndefault = "normal"\n\n[[shaping.class]]\nname = "normal"\nguaranteed_kbit = {kbit // 2}\n'
+    codes = []
+    for shaped in (False, True):
+        now = ["delay"] if shaped else items
+        if shaped and "delay" not in items:
+            break
+        m.build("virt" if simulated else "omnia", config + shaping * shaped, write=simulated)
+        lab = [f"{ROOT}/tools/lab/lab", "--name", m.test.NAME, "hw", "run", "--wait", "300", "--timeout", "2400"]
+        test = ["--", "env", f"STRESS_TOOLS={TOOLS}", sys.executable, "-B", os.path.abspath(__file__), args.router, *now,
+                "--seconds", str(args.seconds), *["--shaped"] * shaped, "--inside"]
+        if simulated:
+            command = [*lab, "--simulate", *test, "0"]
+        else:
+            since = os.path.getsize(m.console_of(args.router))
+            command = [f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
+                       "--quiet", "--wait", "handled by core", "--", *lab, *test, str(since)]
+        codes.append(subprocess.run(command).returncode)
+    report(args.router)
+    return max(codes)
+
+
+if __name__ == "__main__":
+    limit.memory()
+    sys.exit(main())
