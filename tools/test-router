@@ -1697,7 +1697,9 @@ def hosts():
 
     # The attacker is blocked, and invents addresses.
     run("hub", "block", pc_mac, "--yes")
-    fast, sent = speed("a-nas", pc("b")), sum(host(nas_mac)["traffic"]["up"].values())
+    # How busy this computer is changes the speed, so the lowest of three counts.
+    fast = min(speed("a-nas", pc("b"), seconds=2) for _ in range(3))
+    sent = sum(host(nas_mac)["traffic"]["up"].values())
     flood = subprocess.Popen(strangers("a-pc", "flood", router_mac), stderr=subprocess.PIPE, text=True)
     time.sleep(40)
     during = speed("a-nas", pc("b"))
@@ -1710,8 +1712,17 @@ def hosts():
     check(nas["name"] == "nas" and more > during * 4 * 10 ** 6 / 8 * 0.9, f"all {more} bytes from the NAS are counted")
     check(host(pc_mac)["blocked"]["dropped"] > 0 and not ping("a-pc", WEB), "the block holds")
     print(f"  the NAS sends {fast:.0f} Mbit/s before and {during:.0f} during the flood")
-    # Other tests may use this computer at the same time, so one slow try proves nothing.
-    until("with a full table it sends as fast as before", 90, lambda: speed("a-nas", pc("b"), seconds=2) > 0.8 * fast)
+    # For the same reason, one slow try proves nothing.
+    tries = []
+
+    def recovered():
+        tries.append(round(speed("a-nas", pc("b"), seconds=2)))
+        return tries[-1] > 0.8 * fast
+
+    try:
+        until("with a full table it sends as fast as before", 90, recovered)
+    finally:
+        print(f"  with a full table: {tries} Mbit/s")
     run("hub", "unblock", pc_mac, "--yes")
     server.terminate(), server.wait()
 
