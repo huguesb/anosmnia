@@ -117,7 +117,11 @@ impl Bench {
 
 /// Waits until the router has given up on a config.
 fn returns_to(b: &Bench, generation: &str) {
-    wait_until(|| b.run(&["status"]).1.contains(generation));
+    wait_until(|| {
+        let status = b.run(&["status"]).1;
+        // During a trial it shows the old generation as well.
+        status.contains(generation) && !status.contains("ON TRIAL")
+    });
 }
 
 struct Files {
