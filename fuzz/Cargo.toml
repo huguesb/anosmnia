@@ -33,6 +33,7 @@ heapless = { version = "0.9", features = ["serde"] }
 image = { path = "../crates/image" }
 layout = { path = "../crates/layout" }
 libfuzzer-sys = { version = "0.4", optional = true }
+lists = { path = "../crates/lists", features = ["build"] }
 nts = { path = "../crates/nts", features = ["server"] }
 plat-omnia = { path = "../crates/plat-omnia", features = ["emmc-write"] }
 peerlookup = { path = "../crates/peerlookup" }
@@ -191,6 +192,20 @@ doc = false
 [[bin]]
 name = "content"
 path = "fuzz_targets/content.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "lists"
+path = "fuzz_targets/lists.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "shelf"
+path = "fuzz_targets/shelf.rs"
 required-features = ["fuzz"]
 test = false
 doc = false

@@ -806,6 +806,7 @@ dependencies = [
  "image",
  "layout",
  "libfuzzer-sys",
+ "lists",
  "nts",
  "omnia-aead",
  "peerlookup",
