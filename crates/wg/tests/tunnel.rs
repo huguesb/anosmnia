@@ -591,8 +591,13 @@ fn an_endpoint_is_proven_by_data() {
     net.nodes[0].data.apply(net.time, &session).unwrap();
     assert_eq!((proven(&net, 0), firm(&net)), (None, false));
     flow(&mut net, 20_000);
-    // Data comes from here, but the latest handshake came from elsewhere.
-    assert_eq!((proven(&net, 0), firm(&net)), (Some(b), false));
+    assert!(
+        !firm(&net),
+        "data comes from here, but the latest handshake did not"
+    );
+    flow(&mut net, 50_000);
+    // After a minute, that is enough.
+    assert_eq!((proven(&net, 0), firm(&net)), (Some(b), true));
 }
 
 #[test]
@@ -907,4 +912,40 @@ fn old_packets_do_not_move_an_endpoint() {
             assert!(report.firm && report.endpoint == Some(net.nodes[1 - i].address));
         }
     }
+}
+
+/// Somebody whose copies of handshakes, and of the answers to them, always come first cannot
+/// keep the right address from being firm, if there is steady data. All that he wins is time.
+#[test]
+fn copies_of_handshakes_do_not_keep_an_address() {
+    let evil = addr("192.0.2.66:666");
+    let mut net = Net::new(77, Setup::default());
+    net.keep_log = true;
+    net.connect();
+    let real = net.nodes[0].address;
+    let (mut seen, mut copies, mut firm) = (net.log.len(), 0, 0);
+    net.run_with(3_600_000, 1, |n| {
+        while seen < n.log.len() {
+            let p = &n.log[seen];
+            let (from, to, bytes) = (p.from, p.to, p.bytes.clone());
+            seen += 1;
+            if from == real && bytes[0] == 1 {
+                copies += 1;
+                n.deliver(1, evil, bytes);
+            } else if to == evil && bytes[0] == 2 {
+                n.transmit(n.nodes[1].address, real, &bytes);
+            }
+        }
+        if n.time % 1000 == 0 {
+            n.send(0, 100);
+            n.send(1, 100);
+            let report = n.nodes[1].data.report(n.time, 0).unwrap();
+            if report.firm {
+                assert_eq!(report.endpoint, Some(real));
+                firm += 1;
+            }
+        }
+    });
+    assert!(copies >= 25, "{copies}");
+    assert!(firm > 1200, "firm for {firm} s of 3600");
 }

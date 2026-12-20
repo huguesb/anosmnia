@@ -56,7 +56,8 @@ pub struct PeerReport {
     /// somebody said, or where a handshake came from.
     pub proven: bool,
     /// So it has been for some seconds, with new data in each, and the latest handshake came
-    /// from there too. Somebody who overtakes a few packets with copies does not get this.
+    /// from there too, or there was data for a minute. Somebody who overtakes a few packets with
+    /// copies does not get this.
     pub firm: bool,
     /// Age in milliseconds of the session used for sending.
     pub session_age: Option<u64>,

@@ -297,6 +297,15 @@ impl Record {
         usize::try_from(self.current?.len).ok()
     }
 
+    /// Whether these are the current contents, as far as is known without reading them.
+    pub fn holds(&self, data: &[u8]) -> bool {
+        self.size() == Some(data.len())
+            && self.current.is_some_and(|stored| {
+                let hash = Sha256::new_with_prefix(stored.prefix()).chain_update(data);
+                hash.finalize().as_slice() == stored.hash
+            })
+    }
+
     /// Reads the current contents into the start of `out`.
     pub fn read<'b, D: BlockDev>(
         &self,

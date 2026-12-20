@@ -491,6 +491,69 @@ fn a_wrong_address_is_soon_replaced() {
     assert_eq!(replace(&mut now, b"right"), 30);
 }
 
+/// An address that comes and goes before it is written costs nothing.
+#[test]
+fn what_the_disk_has_is_not_written_again() {
+    let disk = installed();
+    let (mut storage, mut now) = (open(&disk, Some(A)), 0);
+    storage.write(Area::Addresses, b"right").unwrap();
+    run(&mut storage, &disk, &mut now);
+    let before = disk.0.borrow().writes;
+    for _ in 0..10 {
+        now += 60_000_000;
+        storage.write(Area::Addresses, b"wrong").unwrap();
+        storage.poll(now);
+        assert_eq!(storage.progress(Area::Addresses), Progress::Pending);
+        now += 5_000_000;
+        storage.write(Area::Addresses, b"right").unwrap();
+        assert!(storage.is_stored(Area::Addresses, b"right"));
+        run(&mut storage, &disk, &mut now);
+    }
+    assert_eq!(disk.0.borrow().writes, before);
+    // After an attempt that failed, nobody knows what is there.
+    storage.write(Area::Addresses, b"wrong").unwrap();
+    disk.0.borrow_mut().broken = true;
+    while storage.status().failures == 0 {
+        now = storage.poll(now).unwrap().max(now + 1);
+    }
+    disk.0.borrow_mut().broken = false;
+    storage.write(Area::Addresses, b"right").unwrap();
+    assert!(!storage.is_stored(Area::Addresses, b"right"));
+    while let Some(next) = storage.poll(now) {
+        now = next.max(now + 1);
+    }
+    assert!(storage.is_stored(Area::Addresses, b"right"));
+    assert!(disk.0.borrow().writes > before);
+}
+
+/// Before a restart, the kernel asks again and again that all be written.
+#[test]
+fn a_restart_does_not_wear_out_a_failing_disk() {
+    let disk = installed();
+    let (mut storage, mut now) = (open(&disk, Some(A)), 0);
+    run(&mut storage, &disk, &mut now);
+    storage.write(Area::Addresses, b"new").unwrap();
+    let finish = |storage: &mut Storage<Disk>, now: &mut u64| {
+        let end = *now + 1_000_000;
+        while *now < end {
+            storage.finish();
+            if storage.poll(*now).is_none() {
+                break;
+            }
+            *now += 10;
+        }
+    };
+    disk.0.borrow_mut().broken = true;
+    let before = storage.status().failures;
+    finish(&mut storage, &mut now);
+    assert_eq!(storage.status().failures - before, 2);
+    // Other contents get their own.
+    disk.0.borrow_mut().broken = false;
+    storage.write(Area::Addresses, b"newer").unwrap();
+    finish(&mut storage, &mut now);
+    assert!(storage.is_stored(Area::Addresses, b"newer"));
+}
+
 /// The first new address waits a while for others, but not longer because of them. Until
 /// it is written, it can already be read.
 #[test]

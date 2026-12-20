@@ -229,8 +229,12 @@ struct Peer {
 /// number, it costs nothing for each packet.
 const GUESS: u64 = 1 << 48;
 
-/// An endpoint is firm after so many checks in a row, so long apart.
+/// An endpoint is firm after so many checks in a row, so long apart, if the latest handshake
+/// came from there too.
 const FIRM_CHECKS: u32 = 5;
+/// After so many, data alone is enough. Otherwise somebody whose copies of handshakes always
+/// come first could keep the right address from being used.
+const STEADY_CHECKS: u32 = 60;
 const CHECK_MS: u64 = 1_000;
 
 fn endpoint_bits(e: SocketAddrV4) -> u64 {
@@ -316,18 +320,19 @@ impl Peer {
             self.checked.set(last);
         }
         let checks = self.checks.load(Ordering::Relaxed);
-        let checks = if moved || !self.has_both(self.endpoint.load(Ordering::Relaxed)) {
+        let is_guess = self.endpoint.load(Ordering::Relaxed) & GUESS != 0;
+        let checks = if moved || is_guess {
             0
         } else {
-            checks.saturating_add(is_new.into()).min(FIRM_CHECKS)
+            checks.saturating_add(is_new.into()).min(STEADY_CHECKS)
         };
         self.checks.store(checks, Ordering::Relaxed);
     }
 
     fn is_firm(&self, bits: u64) -> bool {
-        self.checks.load(Ordering::Relaxed) >= FIRM_CHECKS
-            && !self.moved.load(Ordering::Relaxed)
-            && self.has_both(bits)
+        let checks = self.checks.load(Ordering::Relaxed);
+        let enough = checks >= STEADY_CHECKS || checks >= FIRM_CHECKS && self.has_both(bits);
+        enough && bits & GUESS == 0 && !self.moved.load(Ordering::Relaxed)
     }
 
     fn roles(&self) -> Roles {

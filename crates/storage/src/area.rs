@@ -6,6 +6,8 @@ use crate::Refusal;
 
 /// After a failure, try again after this time.
 const RETRY_US: u64 = 10_000_000;
+/// So many attempts before a restart, which does not wait for more.
+const HURRIES: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Progress {
@@ -50,6 +52,11 @@ pub(crate) struct Stored<'m> {
     /// The next one that this allows, whatever happened to the last.
     allowed: u64,
     failed: bool,
+    /// Write even what the disk had: an attempt has failed, and nobody knows what it left
+    /// there, or a second copy is wanted.
+    must_write: bool,
+    /// How many times these contents have been written without waiting.
+    hurried: u8,
 }
 
 impl<'m> Stored<'m> {
@@ -74,6 +81,8 @@ impl<'m> Stored<'m> {
             paid: 0,
             allowed: 0,
             failed: false,
+            must_write: false,
+            hurried: 0,
         }
     }
 
@@ -107,6 +116,13 @@ impl<'m> Stored<'m> {
         if self.state == State::Stored {
             self.state = State::New;
         }
+        self.hurried = 0;
+        if !self.must_write && self.record.holds(data) {
+            // Back to what the disk has.
+            self.state = State::Stored;
+            self.earliest = self.allowed;
+            return Ok(());
+        }
         // New contents need not wait for the time of another attempt.
         if core::mem::take(&mut self.failed) {
             self.earliest = self.allowed;
@@ -118,6 +134,7 @@ impl<'m> Stored<'m> {
     pub fn repeat(&mut self) {
         if self.state == State::Stored && self.len.is_some() {
             (self.state, self.earliest) = (State::Due, 0);
+            self.must_write = true;
         }
     }
 
@@ -134,11 +151,18 @@ impl<'m> Stored<'m> {
         }
     }
 
-    /// Write changes now, even if the last write was not long ago.
+    /// Write changes now, even if the last write was not long ago. This can be asked for
+    /// again and again, but the same contents get two such attempts at most.
     pub fn hurry(&mut self) {
-        self.earliest = 0;
-        if self.state == State::New {
-            self.state = State::Due;
+        // `next` has yet to set a time for new ones.
+        let waits = match self.state {
+            State::New => true,
+            State::Due => self.earliest > 0,
+            State::Stored | State::Writing => false,
+        };
+        if waits && self.hurried < HURRIES {
+            self.hurried = self.hurried.saturating_add(1);
+            (self.state, self.earliest) = (State::Due, 0);
         }
     }
 
@@ -163,6 +187,8 @@ impl<'m> Stored<'m> {
             self.pay(now_us, pace);
             self.earliest = self.allowed;
             self.failed = false;
+            self.must_write = false;
+            self.hurried = 0;
         }
         request
     }
@@ -172,6 +198,7 @@ impl<'m> Stored<'m> {
         self.pay(now_us, pace);
         self.earliest = self.allowed.max(now_us.saturating_add(RETRY_US));
         self.failed = true;
+        self.must_write = true;
     }
 
     /// A write counts, whether it was good or not: it wears out the card all the same.
