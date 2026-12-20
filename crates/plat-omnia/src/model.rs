@@ -61,6 +61,11 @@ pub(crate) struct Device {
     pub(crate) end: AtomicBool,
     /// Frames taken from the transmit ring.
     pub(crate) sent: AtomicUsize,
+    /// Whether its thread is at work, how often it went round, and how often the last time
+    /// that the CPU read the clock.
+    works: AtomicBool,
+    rounds: AtomicU32,
+    seen: AtomicU32,
 }
 
 // SAFETY: the pointer is only used as a device would: following the descriptors.
@@ -173,15 +178,13 @@ pub(crate) fn read(address: usize) -> u32 {
                 } else {
                     1
                 };
-                let ticks = plain.entry(address).or_default();
-                *ticks = ticks.wrapping_add(us * 800);
-                // With all CPUs busy, its thread may not run for a while, and is not stuck.
-                match *ticks / 800 % 64 {
-                    0 if d.behaviour == Behaviour::Correct => {
-                        std::thread::sleep(std::time::Duration::from_micros(100));
-                    }
-                    _ => std::thread::yield_now(),
+                // While its thread gets no CPU time, no time passes either.
+                let rounds = d.rounds.load(Relaxed);
+                if !d.works.load(Relaxed) || d.seen.swap(rounds, Relaxed) != rounds {
+                    let ticks = plain.entry(address).or_default();
+                    *ticks = ticks.wrapping_add(us * 800);
                 }
+                std::thread::yield_now();
             }
             plain.get(&address).copied().unwrap_or(0)
         }),
@@ -239,6 +242,9 @@ impl Device {
             causes: AtomicU32::new(0),
             end: AtomicBool::new(false),
             sent: AtomicUsize::new(0),
+            works: AtomicBool::new(false),
+            rounds: AtomicU32::new(0),
+            seen: AtomicU32::new(0),
         }));
         DEVICE.set(Some(device));
         PLAIN.with_borrow_mut(BTreeMap::clear);
@@ -330,8 +336,17 @@ impl Device {
 
     /// Work until the end, on a thread of its own. There is always a frame to store.
     pub(crate) fn run(&self) {
+        struct Works<'a>(&'a AtomicBool);
+        impl Drop for Works<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Relaxed); // also after a panic
+            }
+        }
+        self.works.store(true, Relaxed);
+        let _works = Works(&self.works);
         let (mut rx, mut tx, mut received, mut sent) = (0, 0, 0, 0);
         while !self.end.load(Relaxed) {
+            self.rounds.fetch_add(1, Relaxed);
             let stored = self.store(&mut rx, &mut received);
             let sent = self.send(&mut tx, &mut sent);
             if !(stored || sent) {
