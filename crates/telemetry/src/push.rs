@@ -11,8 +11,8 @@ const PATIENCE_MS: u64 = 10_000;
 const ANSWER: usize = 512;
 /// What is on its way or waits for it.
 const SENDING: usize = 8192;
-/// A finished connection lingers while the next one begins.
-const CONNECTIONS: usize = 3;
+/// That of a sample, and the last one before it, which may still have to end.
+const CONNECTIONS: usize = 2;
 const HEAD: usize = 512;
 
 /// Where samples go. The path has been checked with the config.
@@ -79,6 +79,9 @@ pub struct Push<'a> {
     /// Room for the text of a sample.
     text: &'a mut [u8],
     sample: Option<Sample>,
+    /// The connection of the last sample that arrived. The server should end it, but
+    /// may not.
+    ended: Option<Id>,
     next_ms: u64,
     ports: core::ops::RangeInclusive<u16>,
     port: u16,
@@ -106,6 +109,7 @@ impl<'a> Push<'a> {
             stack: Stack::new(),
             text,
             sample: None,
+            ended: None,
             next_ms: now_ms.saturating_add(wait),
             port: ports.start().saturating_add(offset),
             ports,
@@ -212,7 +216,13 @@ impl<'a> Push<'a> {
             Ok(None) => return None,
         };
         match event {
-            Ok(()) => self.stack.close(id, now_ms, io),
+            Ok(()) => {
+                self.stack.close(id, now_ms, io);
+                // So there is always room for the next one.
+                if let Some(old) = self.ended.replace(id) {
+                    self.stack.abort(old, io);
+                }
+            }
             // It may still want to say more, or be told more. Neither matters.
             Err(_) => self.stack.abort(id, io),
         }

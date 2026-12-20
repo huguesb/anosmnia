@@ -351,6 +351,8 @@ fn with_source(mut p: Vec<u8>) -> Vec<u8> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Behaviour {
     Answer(&'static str),
+    /// The same, but leaves it to the router to end the connection.
+    AnswerAndStay(&'static str),
     /// Takes the request, and then nothing.
     Silent,
     /// Ends the connection instead of an answer.
@@ -373,11 +375,20 @@ fn run(
     loss: u32,
     behave: impl Fn(u64) -> Behaviour,
 ) -> (Vec<(u64, Event)>, Vec<Vec<u8>>) {
+    run_every(INTERVAL, until, loss, behave)
+}
+
+fn run_every(
+    interval_ms: u64,
+    until: u64,
+    loss: u32,
+    behave: impl Fn(u64) -> Behaviour,
+) -> (Vec<(u64, Event)>, Vec<Vec<u8>>) {
     let address: SocketAddrV4 = "10.0.0.1:8428".parse().unwrap();
     let server = Server {
         address,
         path: "/api/v1/import/prometheus",
-        interval_ms: INTERVAL,
+        interval_ms,
     };
     let mut io = Wire {
         out: vec![],
@@ -413,7 +424,9 @@ fn run(
                 }
             }
         }
-        for id in (0..8).filter_map(|i| other.at(i)).collect::<Vec<_>>() {
+        let open: Vec<_> = (0..8).filter_map(|i| other.at(i)).collect();
+        assert!(loss > 0 || open.len() <= 2, "{} connections", open.len());
+        for id in open {
             let got = other.received(id).to_vec();
             let head = got.windows(4).position(|w| w == b"\r\n\r\n");
             let Some(head) = head.map(|at| at + 4) else {
@@ -436,6 +449,10 @@ fn run(
                     bodies.push(got[head..].to_vec());
                     other.send(id, now, text.as_bytes(), &mut io);
                     other.close(id, now, &mut io);
+                }
+                AnswerAndStay(text) => {
+                    bodies.push(got[head..].to_vec());
+                    other.send(id, now, text.as_bytes(), &mut io);
                 }
                 HangUp => other.close(id, now, &mut io),
                 _ => {}
@@ -460,7 +477,7 @@ fn run(
         assert!(line.len() < 200, "too much on its way");
     }
     // One for each interval, whatever happens.
-    assert!(u64::from(made).abs_diff(until / INTERVAL) <= 1, "{made}");
+    assert!(u64::from(made).abs_diff(until / interval_ms) <= 1, "{made}");
     (events, bodies)
 }
 
@@ -482,6 +499,14 @@ fn a_bad_line_loses_few() {
     let (events, bodies) = run(40 * INTERVAL, 5, |_| GOOD);
     let good = events.iter().filter(|(_, e)| e.is_ok()).count();
     assert!(good >= 35 && bodies.len() >= good, "{good}");
+}
+
+/// It may have little room for connections, and some may be left from a bad line.
+#[test]
+fn a_server_that_never_closes_has_two_connections_at_most() {
+    let stay = AnswerAndStay("HTTP/1.1 204 No Content\r\n\r\n");
+    let (events, _) = run_every(5_000, 100_000, 0, |_| stay);
+    assert!(events.len() >= 19 && events.iter().all(|(_, e)| e.is_ok()));
 }
 
 #[test]
