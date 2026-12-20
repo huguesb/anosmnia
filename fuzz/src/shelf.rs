@@ -220,7 +220,7 @@ struct World {
     any: bool,
     storing: bool,
     /// Who has brought the last ones, and how often others than an administrator had
-    /// theirs used since the start. No day passes here.
+    /// theirs used since the start or his. No day passes here.
     sender: Sender,
     accepted: u32,
 }
@@ -231,8 +231,11 @@ impl World {
         let was_loading = s.is_loading_lists();
         let before = m.in_use;
         let lists = s.work_on_lists(m, self.now);
-        if m.in_use != before && !was_loading && self.sender == Sender::Lists {
-            self.accepted += 1;
+        if m.in_use != before && !was_loading {
+            self.accepted = match self.sender {
+                Sender::Lists => self.accepted + 1,
+                _ => 0,
+            };
             assert!(self.accepted <= 4, "too often");
         }
         if was_loading && !s.is_loading_lists() {
