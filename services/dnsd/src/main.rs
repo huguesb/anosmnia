@@ -64,9 +64,8 @@ fn main(mut env: Env) -> ! {
 
     let hosts = hosts(c);
     let hub_only: Vec<&str, 8> = c.dns.hub_only.iter().map(|s| &**s).collect();
-    let lists = c.blocklists.as_ref();
-    let allowed: Vec<&str, 16> =
-        lists.map_or_else(Vec::new, |l| l.allow_names.iter().map(|s| &**s).collect());
+    let time = config::Time::default();
+    let allowed: Vec<&str, { 16 + 1 + 8 }> = c.never_blocked(&time).collect();
     let private: Vec<&str, 16> = c.private.names.iter().map(|s| &**s).collect();
     let tunnel = c.tunnel.as_ref();
     let config = dns::Config {

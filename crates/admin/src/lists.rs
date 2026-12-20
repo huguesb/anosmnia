@@ -4,7 +4,7 @@ use alloc::boxed::Box;
 use core::net::Ipv4Addr;
 
 use abi::{LIST_CATEGORIES, LIST_CATEGORY_NAME, ListCategory, ListsArrival, ListsKept};
-use config::{Blocklists, Document};
+use config::{Config, Document, Time};
 use heapless::{String, Vec};
 use serde::{Deserialize, Serialize};
 
@@ -155,13 +155,16 @@ impl Subject {
     }
 
     /// Whether the config says that it is never blocked.
-    fn is_allowed(&self, config: &Blocklists) -> bool {
+    fn is_allowed(&self, config: &Config) -> bool {
         match self {
-            Self::Name(name) => config.allow_names.iter().any(|allowed| {
-                let rest = name.strip_suffix(allowed.as_str());
+            Self::Name(name) => config.never_blocked(&Time::default()).any(|allowed| {
+                let rest = name.strip_suffix(allowed);
                 rest.is_some_and(|r| r.is_empty() || r.ends_with('.'))
             }),
-            Self::Address(a) => config.allow_addresses.iter().any(|n| n.contains(*a)),
+            Self::Address(a) => config
+                .blocklists
+                .iter()
+                .any(|l| l.allow_addresses.iter().any(|n| n.contains(*a))),
         }
     }
 
@@ -259,11 +262,10 @@ pub(crate) fn why(subject: &Subject, router: &mut impl Router) -> Why {
         bits.map(|(_, c)| c.name.clone()).collect()
     };
     let config = Document::parse(router.running()).ok();
-    let config = config.and_then(|d| d.config.blocklists);
     Why {
         categories: names(all),
         blocked: names(blocked),
-        allowed: config.is_some_and(|c| subject.is_allowed(&c)),
+        allowed: config.is_some_and(|d| subject.is_allowed(&d.config)),
     }
 }
 

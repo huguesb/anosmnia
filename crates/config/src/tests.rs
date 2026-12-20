@@ -756,3 +756,21 @@ fn ssh_keys_are_read_as_in_their_files() {
     assert!(read(&empty).is_err());
     assert!(read(&empty.replace("IAAA", "IAAB")).is_ok());
 }
+
+/// Without them the router would lose the hub or the time, whatever somebody lists.
+#[test]
+fn the_hub_and_the_time_servers_are_never_blocked() {
+    let mut config = example();
+    let time = Time::default();
+    let hub = config.tunnel.as_ref().unwrap().hub.host.to_string();
+    config.time = None;
+    let allowed = config.blocklists.as_ref().unwrap().allow_names[0].to_string();
+    let names: Vec<_> = config.never_blocked(&time).collect();
+    assert!(names.contains(&&*allowed) && names.contains(&&*hub));
+    assert!(names.contains(&"nts.netnod.se"));
+    let mut own = time.clone();
+    own.server.truncate(1);
+    own.server[0].host = "ntp.example".try_into().unwrap();
+    (config.time, config.blocklists, config.tunnel) = (Some(own), None, None);
+    assert!(config.never_blocked(&time).eq(["ntp.example"]));
+}

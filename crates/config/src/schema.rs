@@ -69,6 +69,21 @@ pub struct Config {
     pub blocklists: Option<Blocklists>,
 }
 
+impl Config {
+    /// Names, with all below them, that no blocklist blocks: those that it allows, and
+    /// those without which the router loses the hub or the time. `time` counts if the
+    /// config does not say who is asked.
+    pub fn never_blocked<'a>(&'a self, time: &'a Time) -> impl Iterator<Item = &'a str> {
+        let lists = self.blocklists.iter();
+        let allowed = lists.flat_map(|l| l.allow_names.iter().map(|n| &**n));
+        let hub = self.tunnel.iter().map(|t| &*t.hub.host);
+        let time = self.time.as_ref().unwrap_or(time);
+        allowed
+            .chain(hub)
+            .chain(time.server.iter().map(|s| &*s.host))
+    }
+}
+
 /// How the lists that `omniactl lists push` brings are used (docs/architecture.md,
 /// section 8.5). Without this, they are not.
 #[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]

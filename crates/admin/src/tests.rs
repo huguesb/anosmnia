@@ -357,6 +357,11 @@ fn a_name_is_explained() {
     assert_eq!(why.categories, ["ads", "tracking"]);
     assert_eq!(why.blocked, ["ads"]);
     assert!(!why.allowed);
+    for name in ["ptbtime1.ptb.de", "x.nts.netnod.se"] {
+        let (_, text) = b.ask(&mut c, &format!("GET /lists/why?of={name}"), b"");
+        let why: Why = serde_json::from_str(&text).unwrap();
+        assert!(why.allowed, "{name} is never blocked");
+    }
 
     let name = Subject::parse("Ab.example.").unwrap();
     assert_eq!(name.encode(), b"\x02ab\x07example\0");
