@@ -1000,4 +1000,10 @@ fn redirect_of_what_goes_to_the_wan() {
     let q = udp(CLIENT, "192.168.2.1:53", b"q");
     let q = receive(&mut f, LAN, &q, 0).on(SITE);
     assert_eq!(describe(&q), "192.168.1.20:4000 > 192.168.2.1:53");
+    // Nobody is at a private address without a route. What was asked there may be secret.
+    p.public = Zones::of(&[Zone::WAN]);
+    f.set_policy(&p).unwrap();
+    let q = udp(CLIENT, "10.9.9.9:53", b"q");
+    let answer = receive(&mut f, LAN, &q, 0).on(LAN);
+    assert_eq!(Ipv4::parse(&answer).unwrap().proto(), wire::proto::ICMP);
 }

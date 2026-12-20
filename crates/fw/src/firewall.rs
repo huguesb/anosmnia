@@ -966,6 +966,9 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                         .and_then(|p| p.addr)
                         .is_some_and(|(a, _)| a == dst),
                     Destination::Addrs(a) => self.policy.addr_matches(a, dst),
+                    // What was meant for a private address does not get out, so it must
+                    // not get to a public resolver through us either.
+                    Destination::Behind(i) if self.is_foreign(i, dst) => false,
                     Destination::Behind(i) => {
                         let to = self.routes.lookup(dst);
                         matches!(to, Some(Target::Via { iface, .. }) if iface == i)
