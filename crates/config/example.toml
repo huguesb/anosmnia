@@ -115,6 +115,16 @@ interval_secs = 15
 hosts = 0
 labels = [{ name = "site", value = "a" }]
 
+# Who says what time it is: servers with NTS, each with the authority that signs its
+# certificate. More than half of them must agree. Without this section it is the list in
+# docs/architecture.md, section 8.4. With "server = []" nobody is asked.
+[time]
+server = [
+    { host = "time.cloudflare.com", authority = "ssl.com" },
+    { host = "nts.netnod.se", authority = "isrg" },
+    { host = "nts.meta.com", authority = "digicert" },
+]
+
 # Nothing else with a private address can be reached on the WAN, so that traffic
 # for the other site never leaves there. This one is the provider's modem.
 [private]

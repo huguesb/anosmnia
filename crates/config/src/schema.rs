@@ -63,6 +63,95 @@ pub struct Config {
     // New in schema 2. It has to stay behind everything that schema 1 has.
     #[serde(default)]
     pub telemetry: Option<Telemetry>,
+    #[serde(default)]
+    pub time: Option<Time>,
+}
+
+/// Where the router gets the time of day (docs/architecture.md, section 8.4). Without
+/// this, it asks [`Time::default`].
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Time {
+    /// More than half of them must say the same. With an empty list, nobody is asked, and
+    /// the router does not know the time.
+    pub server: Vec<TimeServer, 8>,
+}
+
+/// A server with NTS (RFC 8915).
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeServer {
+    /// The names of real ones are short, and there is little room.
+    pub host: String<63>,
+    /// Who signs its certificate. No other is accepted.
+    pub authority: Authority,
+}
+
+/// Those whose roots are in the image, by the names of crate `nts`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum Authority {
+    #[serde(rename = "isrg")]
+    Isrg,
+    #[serde(rename = "ssl.com")]
+    SslCom,
+    #[serde(rename = "harica")]
+    Harica,
+    #[serde(rename = "digicert")]
+    DigiCert,
+    #[serde(rename = "google")]
+    Google,
+    #[serde(rename = "sectigo")]
+    Sectigo,
+}
+
+impl Authority {
+    pub const ALL: [Self; 6] = [
+        Self::Isrg,
+        Self::SslCom,
+        Self::Harica,
+        Self::DigiCert,
+        Self::Google,
+        Self::Sectigo,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Isrg => "isrg",
+            Self::SslCom => "ssl.com",
+            Self::Harica => "harica",
+            Self::DigiCert => "digicert",
+            Self::Google => "google",
+            Self::Sectigo => "sectigo",
+        }
+    }
+}
+
+impl Time {
+    /// How many servers must agree, as crate `nts` wants it.
+    pub fn needed(&self) -> usize {
+        (self.server.len() / 2).saturating_add(1)
+    }
+}
+
+impl Default for Time {
+    /// Five operators, of whom no authority signs for three.
+    fn default() -> Self {
+        let server = [
+            ("time.cloudflare.com", Authority::SslCom),
+            ("nts.netnod.se", Authority::Isrg),
+            ("ptbtime1.ptb.de", Authority::Isrg),
+            ("any.time.nl", Authority::Harica),
+            ("nts.meta.com", Authority::DigiCert),
+        ];
+        let server = server.into_iter().map(|(host, authority)| TimeServer {
+            // They fit.
+            host: String::try_from(host).unwrap_or_default(),
+            authority,
+        });
+        Self {
+            server: server.collect(),
+        }
+    }
 }
 
 /// Sends numbers about the router to a server (docs/architecture.md, section 9.6).

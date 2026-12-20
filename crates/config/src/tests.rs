@@ -151,11 +151,13 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     // A new schema needs its own case here for each field that is not in the one
     // before: what the older system allows without it must be allowed with it too.
     assert_eq!(SCHEMA, 2, "add these cases for the new schema");
-    // Without this section, nothing is sent.
-    let telemetry = new.config.telemetry.clone();
+    // Without these sections, nothing is sent and nobody is asked for the time.
+    let (telemetry, time) = (new.config.telemetry.clone(), new.config.time.clone());
     assert!(telemetry.is_some() && old.config.telemetry.is_none());
+    assert!(time.is_some() && old.config.time.is_none());
     let old = Config {
         telemetry,
+        time,
         ..old.config
     };
     assert_eq!(old, new.config);
@@ -167,10 +169,11 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
 fn schema_1_is_read_and_written_as_it_was() {
     const SCHEMA_1: &[u8] = include_bytes!("tests/schema1.bin");
     let old = Document::parse(SCHEMA_1).unwrap();
-    assert_eq!(old.config.telemetry, None);
+    assert_eq!((&old.config.telemetry, &old.config.time), (&None, &None));
     let mut new = old.config.clone();
-    for telemetry in [None, example().telemetry] {
-        new.telemetry = telemetry;
+    let (telemetry, time) = (example().telemetry, example().time);
+    for (telemetry, time) in [(None, None), (telemetry, None), (None, time)] {
+        (new.telemetry, new.time) = (telemetry, time);
         let (mut current, mut previous) = (vec![0; MAX_DOCUMENT], vec![0; MAX_DOCUMENT]);
         let len = Document::write(old.generation, &new, old.text, &mut current).unwrap();
         let current = Document::parse(&current[..len]).unwrap();
@@ -200,6 +203,35 @@ fn numbers_never_leave_through_the_wan() {
         assert!(at(bad).starts_with("telemetry.server: must be in"), "{bad}");
     }
     assert!(at("10.1.0.10:0").contains("port"));
+}
+
+#[test]
+fn servers_for_the_time() {
+    let list = Time::default();
+    assert_eq!(list.server.len(), 5);
+    let mut c = example();
+    c.time = Some(list.clone());
+    assert_eq!((c.check(), c.warnings().count()), (Ok(()), 0));
+    c.time.as_mut().unwrap().server.clear();
+    assert_eq!((c.check(), c.warnings().count()), (Ok(()), 0));
+    c.time.as_mut().unwrap().server = list.server[..2].iter().cloned().collect();
+    assert_eq!(c.check().unwrap_err().field, "time.server");
+    // One authority for three of five.
+    let mut same = list.clone();
+    same.server[4].authority = Authority::Isrg;
+    c.time = Some(same);
+    assert_eq!(c.check(), Ok(()));
+    let warning = c.warnings().next().unwrap();
+    assert!(warning.starts_with("one authority signs"), "{warning}");
+    for bad in ["nts.netnod.se", "Time.example", "10.0.0.1:123", ""] {
+        let mut list = list.clone();
+        list.server[4].host = bad.try_into().unwrap();
+        c.time = Some(list);
+        let index = Some(4);
+        assert!(c.check().is_err_and(|e| e.index == index), "{bad}");
+    }
+    let other = include_str!("../example.toml").replace("\"isrg\"", "\"verisign\"");
+    assert!(toml::from_str::<Config>(&other).is_err());
 }
 
 #[test]
@@ -558,6 +590,13 @@ fn sizes_stay_within_their_limits() {
     telemetry.path = long();
     let (name, value) = (long(), long());
     fill(&mut telemetry.labels, MetricLabel { name, value });
+
+    let authority = Authority::Isrg;
+    let server = TimeServer {
+        host: long(),
+        authority,
+    };
+    fill(&mut c.time.as_mut().unwrap().server, server);
 
     fill(&mut c.private.names, long());
     fill(c.private.wan.insert(heapless::Vec::new()), net);

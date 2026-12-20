@@ -35,7 +35,7 @@ pub use value::{Key, Mac, Net, Ports, SshKey, public_key};
 /// | Schema | New |
 /// |---|---|
 /// | 1 | |
-/// | 2 | `telemetry` |
+/// | 2 | `telemetry`, `time` |
 pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
 const PREVIOUS: u16 = SCHEMA - 1;
 /// Builds for a test pretend that there is a newer schema. It has the same contents.
@@ -146,8 +146,8 @@ impl<'a> Document<'a> {
         if text.len() != size([t0, t1, t2, t3])? || !whole {
             return Err(Error::Malformed);
         }
-        // What is new is at the end, and a zero there says that it is absent.
-        let absent = if schema < 2 { &[0][..] } else { &[] };
+        // What is new is at the end, and a zero for each says that it is absent.
+        let absent = if schema < 2 { &[0, 0][..] } else { &[] };
         let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
         let config = Config::deserialize(&mut reader).map_err(|_| Error::Malformed)?;
         reader.finalize().map_err(|_| Error::Malformed)?;
@@ -194,7 +194,7 @@ impl<'a> Document<'a> {
             .ok_or(Error::TooLarge)?;
         // What schema 1 does not know is at the end.
         let new = match schema {
-            ..2 => postcard::to_slice(&config.telemetry, rest)
+            ..2 => postcard::to_slice(&(&config.telemetry, &config.time), rest)
                 .map_err(|_| Error::TooLarge)?
                 .len(),
             _ => 0,

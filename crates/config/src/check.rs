@@ -144,6 +144,9 @@ impl Config {
         if let Some(telemetry) = &self.telemetry {
             self.check_telemetry(telemetry)?;
         }
+        if let Some(time) = &self.time {
+            check_time(time)?;
+        }
         self.check_admin()
     }
 
@@ -168,11 +171,17 @@ impl Config {
              read recorded traffic of this tunnel";
         let no_site_key = "tunnel.site.preshared_key is missing: a future quantum computer could \
              read recorded traffic of this tunnel";
+        let one_signs = "one authority signs for more than half of time.server, so it could set \
+             the time alone";
+        let time = self.time.as_ref().map_or(&[][..], |t| &t.server);
+        let count = |a| time.iter().filter(|s| s.authority == a).count();
+        let most = Authority::ALL.iter().any(|a| count(*a) > time.len() / 2);
         let all = [
             (wan.is_none(), missing),
             (lost, hub),
             (hub_key, no_hub_key),
             (site_key, no_site_key),
+            (most, one_signs),
         ];
         all.into_iter().filter_map(|(on, text)| on.then_some(text))
     }
@@ -619,6 +628,17 @@ fn check_networks(networks: &[Net], field: &'static str) -> Check {
         )?;
     }
     Ok(())
+}
+
+fn check_time(time: &Time) -> Check {
+    for (i, server) in time.server.iter().enumerate() {
+        need_at(is_domain(&server.host), "time.server", i, DOMAIN)?;
+    }
+    let hosts = time.server.iter().map(|s| &s.host);
+    unique(hosts, "time.server", "is there twice")?;
+    // With one or two, a single one could set the time or prevent that.
+    let enough = time.server.is_empty() || time.server.len() >= 3;
+    need(enough, "time.server", "needs three servers, or none")
 }
 
 fn check_shaping(shaping: &Shaping) -> Check {
