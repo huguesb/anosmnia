@@ -4,7 +4,7 @@ use alloc::vec::Vec;
 
 use tls::Random;
 
-use crate::agree::{Agreement, Sample, agree};
+use crate::agree::{self, Agreement, Sample, agree};
 use crate::problem::Problem;
 
 const SECOND: u64 = 1_000_000;
@@ -84,7 +84,7 @@ impl Servers {
 
     /// How many must say the same.
     pub fn needed(&self) -> usize {
-        (self.all.len() / 2).saturating_add(1)
+        agree::needed(self.all.len())
     }
 
     /// Whom to visit next, and when.
@@ -139,7 +139,7 @@ impl Servers {
     }
 
     fn agreement(&self, now_us: u64) -> Option<Agreement> {
-        agree(self.fresh(now_us), self.needed(), now_us)
+        agree(self.fresh(now_us), self.all.len(), now_us)
     }
 
     /// The time that most agreed on last: what our clock has to be ahead by, and how
@@ -264,6 +264,55 @@ mod tests {
         assert!((60..80).contains(&visits(Err(Problem::Refused))));
         // The own network may be at fault, so that it must go on soon.
         assert!((700..900).contains(&visits(Err(Problem::NoConnection))));
+    }
+
+    /// Servers are asked at different times, and as many lie as may. Our crystal is wrong
+    /// by up to 100 millionths. Whatever happens, the time is as right as we say.
+    #[test]
+    fn the_stated_error_is_never_too_small() {
+        let mut state = 1u64;
+        let mut below = |n: u64| {
+            state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+            (state >> 24) % n
+        };
+        let mut agreed = 0;
+        for _ in 0..50_000 {
+            let count = 3 + below(6) as usize;
+            let liars = below(count.div_ceil(2) as u64) as usize;
+            let mut servers = Servers::new(count, 0, half);
+            let (truth, ppm) = (1i64 << 50, below(201) as i64 - 100);
+            let right = |at: u64| truth + at as i64 * ppm / 1_000_000;
+            let mut now = 0;
+            let mut honest = None;
+            for who in (0..count).rev() {
+                now += below(100 * 60 * SECOND);
+                let sample = |error_us: u64, off: u64| Sample {
+                    ahead_us: right(now) + off as i64 - error_us as i64,
+                    error_us,
+                    at_us: now,
+                };
+                let sample = match (who < liars, honest) {
+                    (false, _) => {
+                        let error = below(60_000);
+                        *honest.insert(sample(error, below(2 * error + 1)))
+                    }
+                    // Anywhere, or at the edge of what an honest one allows.
+                    (_, Some(Sample { ahead_us, .. })) if below(2) == 0 => Sample {
+                        ahead_us: ahead_us + below(2_000_000) as i64 - 1_000_000,
+                        error_us: below(20_000),
+                        at_us: now,
+                    },
+                    _ => sample(below(1_500_000), below(5_000_000)),
+                };
+                servers.done(who, Ok(sample), now, half);
+            }
+            let Some(time) = servers.time() else { continue };
+            agreed += 1;
+            let later = now + below(10 * 3600 * SECOND);
+            let stated = time.error_us + (later - time.at_us) / 10_000 + 1;
+            assert!(time.ahead_us.abs_diff(right(later)) <= stated, "{time:?}");
+        }
+        assert!(agreed > 30_000, "{agreed}");
     }
 
     #[test]

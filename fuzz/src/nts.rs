@@ -263,7 +263,7 @@ fn agreement(i: &mut Input) {
         })
         .collect();
     let needed = count / 2 + 1;
-    let found = agree(samples.iter().copied(), needed, now).expect("most are right");
+    let found = agree(samples.iter().copied(), count, now).expect("most are right");
     assert!(found.first_us <= found.last_us);
     let allowing = samples.iter().filter(|s| found.allows(s, now)).count();
     assert!(allowing >= needed);
