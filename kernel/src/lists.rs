@@ -195,6 +195,48 @@ impl Blocklists {
         })
     }
 
+    /// How long looking something up takes. Each name and address is another one, so what
+    /// it needs is not in the cache.
+    #[cfg(feature = "dev")]
+    pub fn measure(&self) {
+        use crate::platform::now_us;
+        use core::hint::black_box;
+        const COUNT: u32 = 2000;
+        let Some(lists) = self.memory.current() else {
+            log!("blocklists: none to look into");
+            return;
+        };
+        let mut n = now_us() as u32 | 1;
+        let mut next = || {
+            n ^= n << 13;
+            n ^= n >> 17;
+            n ^= n << 5;
+            n
+        };
+        // Three labels, of which two names are looked for.
+        let mut name = *b"\x08aaaaaaaa\x08bbbbbbbb\x03com\0";
+        let mut time = |work: &mut dyn FnMut(u32)| {
+            let began = now_us();
+            for _ in 0..COUNT {
+                work(next());
+            }
+            now_us() - began
+        };
+        let names = time(&mut |n| {
+            for (at, byte) in name[1..9].iter_mut().enumerate() {
+                *byte = b'a' + (n >> (4 * at) & 15) as u8;
+            }
+            name.copy_within(1..9, 10);
+            black_box(lists.name(black_box(&name), u8::MAX));
+        });
+        let addresses = time(&mut |n| {
+            black_box(lists.address(black_box(n)));
+        });
+        log!(
+            "blocklists: looking up {COUNT} names took {names} us, {COUNT} addresses {addresses} us"
+        );
+    }
+
     /// Do not block one category, or none, for some time.
     pub fn switch(&mut self, category: u32, seconds: u32, now: u64) -> Result<(), Error> {
         let lists = self.memory.current().ok_or(Error::Refused)?;

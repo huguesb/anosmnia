@@ -58,8 +58,9 @@ UDP_LEN = 1392  # the most that fits through the tunnel
 class Bench:
     """The router's console, and how to stop it when it resets."""
 
-    def __init__(self, router, since):
+    def __init__(self, router, since, disk=None):
         self.router, self.since, self.real = router, since, router != "qemu"
+        self.disk = disk  # a file for QEMU
         self.path = m.console_of(router) if self.real else f"{OUT}/qemu.log"
         self.machine = None if self.real else self.start_qemu()
         self.ended = threading.Event()
@@ -76,6 +77,8 @@ class Bench:
             os.unlink(self.path)
         devices = [a for side in ("wan", "lan") for a in (
             "-netdev", f"tap,id={side},ifname={side},script=no,downscript=no", "-device", f"virtio-net-device,netdev={side}")]
+        if self.disk:
+            devices += ["-drive", f"file={self.disk},format=raw,if=none,id=disk", "-device", "virtio-blk-device,drive=disk"]
         machine = subprocess.Popen([
             "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", "2", "-m", "256M",
             "-display", "none", "-monitor", "none", "-kernel", f"{OUT}/router.bin",

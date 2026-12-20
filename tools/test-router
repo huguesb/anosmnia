@@ -1971,6 +1971,33 @@ def telemetry():
             server.terminate()
 
 
+def make_lists(folder, names, addresses):
+    """A file for the routers, with the categories ads and malware."""
+    os.makedirs(folder, exist_ok=True)
+    with open(f"{folder}/names", "w") as f:
+        f.write("".join(f"{n}\n" for n in names))
+    with open(f"{folder}/addresses", "w") as f:
+        f.write("".join(f"{a}\n" for a in addresses))
+    with open(f"{folder}/suffixes", "w") as f:
+        f.write("com\nnet\nco.uk\n")
+    with open(f"{folder}/sources.toml", "w") as f:
+        f.write('cache = "copies"\npublic_suffixes = "suffixes"\n\n'
+                '[[category]]\nname = "ads"\nnames = ["names"]\n\n'
+                '[[category]]\nname = "malware"\naddresses = ["addresses"]\n')
+    done = sh(OMNIACTL, "lists", "make", f"{folder}/sources.toml", f"{folder}/lists")
+    if done.returncode:
+        raise Failed(done.stdout + done.stderr)
+    return f"{folder}/lists"
+
+
+def many_names():
+    return [f"host-{n}.tracker-{n % 5000}.com" for n in range(1_500_000)]
+
+
+def many_addresses():
+    return [f"100.{a}.{b}.0/25" for a in range(128, 192) for b in range(256)]
+
+
 def blocklists():
     """Router a gets lists, uses them and has them again after a restart. Router b has no
     room for them on its disk."""
@@ -1982,33 +2009,13 @@ def blocklists():
         out = on(node, "dig", f"@{server}", "+short", "+time=1", "+tries=1", name, kind)
         return None if out is None else out.strip()
 
-    def make(name, names, addresses):
-        """A file for the routers."""
-        folder = f"{OUT}/{name}"
-        os.makedirs(folder, exist_ok=True)
-        with open(f"{folder}/names", "w") as f:
-            f.write("".join(f"{n}\n" for n in names))
-        with open(f"{folder}/addresses", "w") as f:
-            f.write("".join(f"{a}\n" for a in addresses))
-        with open(f"{folder}/suffixes", "w") as f:
-            f.write("com\nnet\nco.uk\n")
-        with open(f"{folder}/sources.toml", "w") as f:
-            f.write('cache = "copies"\npublic_suffixes = "suffixes"\n\n'
-                    '[[category]]\nname = "ads"\nnames = ["names"]\n\n'
-                    '[[category]]\nname = "malware"\naddresses = ["addresses"]\n')
-        done = sh(OMNIACTL, "lists", "make", f"{folder}/sources.toml", f"{folder}/lists")
-        if done.returncode:
-            raise Failed(done.stdout + done.stderr)
-        return f"{folder}/lists"
-
     def push(file, *options, who="nightly", node="a-pc", router=lan, site="a"):
         began = time.monotonic()
         ok, out = admin(node, router, "lists", "push", file, *options, who=who, site=site, wait=120)
         return ok, out, time.monotonic() - began
 
-    many = [f"host-{n}.tracker-{n % 5000}.com" for n in range(1_500_000)]
-    big = make("big", [*many, "www.example.net"], [f"{WEB}/32", *(f"100.{a}.{b}.0/25" for a in range(128, 192) for b in range(256))])
-    small = make("small", ["www.example.net"], [f"{WEB}/32"])
+    big = make_lists(f"{OUT}/big", [*many_names(), "www.example.net"], [f"{WEB}/32", *many_addresses()])
+    small = make_lists(f"{OUT}/small", ["www.example.net"], [f"{WEB}/32"])
     check("lists      none" in admin("a-pc", lan, "status")[1], "there are no lists at first")
     more = ('[blocklists]\ncategories = ["ads", "malware"]\nredirect_dns = true\n\n'
             f'[[admin.key]]\nname = "nightly"\nssh = {json.dumps(key.strip())}\nrole = "lists"\n\n[tunnel]')

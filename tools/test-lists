@@ -1,0 +1,352 @@
+#!/usr/bin/env python3
+"""Measure large blocklists on a real router.
+
+  tools/test-lists b --unit-file FILE [--seconds N]
+  tools/test-lists qemu
+  tools/test-lists b --unit-file FILE --restore
+
+It pushes lists with 1,500,000 names and shows how long that takes until they are used
+and stored, how long DNS and pings take meanwhile, what looking something up costs, the
+speed of NAT and of the tunnel with and without the lists, and, after a restart, how long
+it takes until they are in use again. N is the length of each speed measurement.
+
+THIS WRITES TO THE ROUTER'S eMMC. FILE holds the serial number of the one router where
+that is allowed, and nothing is written to any other. The image runs from RAM. First
+all that it may change is copied to blocks 4400000 to 4499999, outside the partitions,
+where tools/test-storage also has its files: the partition table, everything in front of
+slot A, and the start of both copies of the lists. At the end it is put back and
+compared, whatever happened. If this program is killed, the next run does that first,
+and with --restore nothing else. A partition with the size from before 2026-12-20 is
+larger for that time. The board is left at the prompt of U-Boot.
+
+With qemu, all runs on a copy of the bench's network. This only shows that the test works.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import signal
+import struct
+import subprocess
+import sys
+import time
+
+sys.dont_write_bytecode = True
+import limit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def tool(name):
+    source = importlib.machinery.SourceFileLoader(name.replace("-", "_"), f"{ROOT}/tools/{name}")
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(source.name, source))
+    source.exec_module(module)
+    return module
+
+
+t, st = tool("test-tunnel"), tool("test-storage")
+m, hwboot = t.m, st.hwboot
+test, OUT, BLOCK, RAM = m.test, m.OUT, st.BLOCK, st.RAM
+check, until = test.check, test.until
+CONFIG = '\n[blocklists]\ncategories = ["ads", "malware"]\nredirect_dns = true\n'
+# As in crates/layout.
+AREA, SMALL, BLOCKS = st.AREA, 45056, 2097152
+COPIES = st.END, st.END + 65536
+IN_USE = r"\[ *([\d.]+)\] blocklists: in use, with (\d+) names"
+SAVED = f"{hwboot.STATE}/test-lists.json"
+
+# Asks for a name again and again, and prints how long that took once its input ends.
+PROBE = r"""
+import select, socket, struct, sys, time
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1)
+name = b"".join(bytes([len(p)]) + p for p in sys.argv[1].encode().split(b".")) + bytes([0])
+times, lost, n = [], 0, 0
+while not select.select([sys.stdin], [], [], 0.004)[0]:
+    n = (n + 1) % 65536
+    start = time.monotonic()
+    try:
+        s.sendto(struct.pack(">6H", n, 256, 1, 0, 0, 0) + name + bytes([0, 1, 0, 1]), ("10.1.0.1", 53))
+        while s.recv(512)[:2] != struct.pack(">H", n):
+            pass
+        if not times:
+            print("answers", flush=True)
+        times.append(time.monotonic() - start)
+    except OSError:  # also if there is no answer
+        lost += bool(times)
+        time.sleep(0.01)
+times.sort()
+at = lambda part: times[int(part * (len(times) - 1))] * 1e3
+print(f"{len(times)} questions, ms: median {at(0.5):.2f}, 99% {at(0.99):.2f}, longest {at(1):.2f}; {lost} unanswered")
+"""
+
+
+class Probes:
+    """DNS and pings from the LAN, for as long as something else happens."""
+
+    def __init__(self, name="nas.a.home.arpa"):
+        self.dns = t.in_ns(m.LAN, sys.executable, "-c", PROBE, name, stdin=subprocess.PIPE)
+        check(self.dns.stdout.readline() == "answers\n", "DNS answers")
+        self.ping = t.in_ns(m.LAN, "ping", "-n", "-i", "0.005", "10.1.0.1")
+
+    def end(self, what):
+        print(f"  {what}: DNS, {self.dns.communicate(chr(10))[0].strip()}")
+        m.sh("sudo", "pkill", "-INT", "-P", self.ping.pid)
+        out = self.ping.communicate()[0]
+        times = sorted(float(x) for x in re.findall(r"time=([\d.]+)", out))
+        lost = re.search(r"(\d+) packets transmitted, (\d+) received", out)
+        check(times, "pings come back")
+        at = lambda part: times[int(part * (len(times) - 1))]
+        print(f"  {what}: {len(times)} pings, ms: median {at(0.5):.2f}, 99% {at(0.99):.2f}, longest {at(1):.2f}; "
+              f"{int(lost[1]) - int(lost[2])} unanswered")
+
+
+def speed(bench, seconds):
+    bad = []
+    t.speed_once(bench, seconds, bad)
+    for text in bad:
+        print(f"  NOT AS FAST AS WANTED: {text}")
+
+
+def push(bench, seconds):
+    """Everything until the restart."""
+    address = m.lease(bench.path, bench.since)
+    with m.network(address):
+        check(m.lan(address), "a LAN port is on this network")
+        print("without lists:")
+        speed(bench, seconds)
+        for _ in range(2):  # the first one shows whether something else is going on
+            probes = Probes()
+            time.sleep(5)
+            probes.end("idle")
+        print("push:")
+        probes, since, start = Probes(), os.path.getsize(bench.path), time.monotonic()
+        # No pipe that could fill up, and the log is read meanwhile.
+        command = ["sudo", "ip", "netns", "exec", m.LAN, "timeout", "300", test.OMNIACTL, "--router", "10.1.0.1", "--router-key",
+                   m.identity.pin(open(f"{OUT}/identity.key").read()), "--key", f"{OUT}/laptop", "lists", "push", f"{OUT}/many/lists"]
+        with open(f"{OUT}/push.log", "w") as out:
+            pushing, used = subprocess.Popen(command, stdout=out, stderr=out), None
+            while pushing.poll() is None:
+                if used is None and re.search(IN_USE, bench.log(since)):
+                    used = time.monotonic() - start
+                time.sleep(0.02)
+        took = time.monotonic() - start
+        probes.end("meanwhile")
+        text = open(f"{OUT}/push.log").read().strip()
+        check(pushing.returncode == 0, f"the lists are used and stored:\n{text}")
+        check(used is not None or re.search(IN_USE, bench.log(since)), "the router says that they are in use")
+        print(f"  {os.path.getsize(f'{OUT}/many/lists') / 1e6:.1f} MB: in use after {used or took:.2f} s, and stored after {took:.2f} s")
+        print("with them:")
+        for what, name in (("one of our names", "nas.a.home.arpa"), ("a listed name", "host-77.tracker-77.com")):
+            probes = Probes(name)
+            time.sleep(5)
+            probes.end(what)
+        lookups(bench)
+        speed(bench, seconds)
+
+
+def lookups(bench):
+    for _ in range(3):
+        since = bench.type("time lists")
+        pattern = r"looking up (\d+) names took (\d+) us, (\d+) addresses (\d+) us"
+        until("the kernel measures", 10, lambda: re.search(pattern, bench.log(since)))
+        names, a, addresses, b = map(int, re.search(pattern, bench.log(since)).groups())
+        print(f"  looking up a name takes {1000 * a / names:.0f} ns, an address {1000 * b / addresses:.0f} ns")
+        time.sleep(1)
+
+
+def start(bench, seconds):
+    """After a restart, with the lists on the disk."""
+    print("start with the lists on the disk:")
+    try:
+        m.remove(m.LAN)
+        m.host(m.LAN, "10.1.0.20/24")
+        probes = Probes()
+        early = not re.search(IN_USE, bench.log())
+        until("the lists are in use", 120, lambda: re.search(IN_USE, bench.log()))
+        time.sleep(2)
+        probes.end("until 2 s after that" if early else "ONLY AFTER THAT, as the LAN was not there before")
+        at, names = re.search(IN_USE, bench.log()).groups()
+        print(f"  {names} names are in use {float(at):.2f} s after the start of the kernel")
+        others = re.findall(r"\[ *[\d.]+\] (?:dhcpc: lease|storage: |.*handled by core).*", bench.log())
+        print("".join(f"    {line}\n" for line in others), end="")
+        check(not re.search("PANIC|FAULT|stuck", bench.log().split("last start:")[-1]), "the router has no complaints")
+    finally:
+        m.remove(m.LAN)
+
+
+PARTS = {"push": push, "start": start}
+
+
+def inside(router, part, since, seconds):
+    """Runs in the namespace that has the interface."""
+    sys.stdout.reconfigure(line_buffering=True)
+    bench = t.Bench(router, since, disk=f"{OUT}/lists.disk")
+    try:
+        PARTS[part](bench, seconds)
+        check(not bench.resets, "the board did not reset by itself")
+        return 0
+    except (test.Failed, RuntimeError) as e:
+        print(f"FAILED: {e}\n{bench.log()[-1500:]}")
+        return 1
+    finally:
+        bench.close()
+
+
+class Router(st.Router):
+    WRITABLE = (0, 1), (AREA, AREA + BLOCKS), st.SPARE
+
+    def copy(self, source, to, count):
+        """Returns the checksum, once what was written reads back the same."""
+        self.mmc("read", RAM, source, count)
+        crc = self.crc(RAM, count * BLOCK)
+        self.mmc("write", RAM, to, count)
+        self(f"mw.b {RAM:#x} 0xa5 {count * BLOCK:#x}")
+        self.mmc("read", RAM, to, count)
+        if self.crc(RAM, count * BLOCK) != crc:
+            raise st.Failed(f"block {to} reads back differently")
+        return crc
+
+    def save(self, blocks):
+        """Copies what may change. `blocks` are those of one copy of the lists."""
+        ranges = [(0, 1), (AREA, SMALL), *((copy, blocks) for copy in COPIES)]
+        at, saved = st.SPARE[0], []
+        for block, count in ranges:
+            saved.append((block, count, at, self.copy(block, at, count)))
+            at += count
+        with open(f"{SAVED}.new", "w") as f:
+            json.dump(saved, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(f"{SAVED}.new", SAVED)
+
+    def restore(self):
+        with open(SAVED) as f:
+            saved = json.load(f)
+        for _, count, at, crc in saved:
+            self.mmc("read", RAM, at, count)
+            if self.crc(RAM, count * BLOCK) != crc:
+                raise st.Failed(f"the copy in block {at} is not what was saved in {SAVED}: nothing was put back")
+        # The partition table last: until then, the lists are inside the partition.
+        for block, count, at, crc in reversed(saved):
+            if self.copy(at, block, count) != crc:
+                raise st.Failed(f"block {block} is not as it was")
+        # The copy has the router's keys.
+        self.clear(st.SPARE[0], sum(count for _, count, _, _ in saved))
+        os.unlink(SAVED)
+        print("  all that was changed on the eMMC is as before, and compared")
+
+    def prepare(self):
+        """No config, no keys and no lists on the disk, and room for lists."""
+        self.clear(AREA + 1024, SMALL - 1024)  # the boot state stays
+        for copy in COPIES:
+            self.clear(copy, 2)
+        self.mmc("read", RAM, 0, 1)
+        text = self(f"md.b {RAM + 446:#x} 0x42")
+        table = bytes(int(b, 16) for line in re.findall(r"^\w{8}: ((?:\w\w ){1,16})", text, re.M) for b in line.split())
+        entries = [struct.unpack("<4xB3xII", table[16 * n:16 * n + 16]) for n in range(4)]
+        ours = [n for n, (kind, _, _) in enumerate(entries) if kind == 0xDA]
+        if len(table) != 66 or table[64:] != b"\x55\xaa" or len(ours) != 1 or entries[ours[0]][1] != AREA:
+            raise st.Failed(f"the partition table is not one of ours: {table.hex()}")
+        for n, (kind, first, count) in enumerate(entries):
+            if n != ours[0] and kind and first < AREA + BLOCKS and AREA < first + count:
+                raise st.Failed(f"partition {n + 1} is where the lists would be")
+        size = entries[ours[0]][2]
+        if size != BLOCKS:
+            print(f"  our partition has {size} blocks, and {BLOCKS} for now")
+            for i, byte in enumerate(BLOCKS.to_bytes(4, "little")):
+                self(f"mw.b {RAM + 446 + 16 * ours[0] + 12 + i:#x} {byte:#x}")
+            self.mmc("write", RAM, 0, 1)
+
+    def boot(self, image):
+        """Start the image from RAM. Returns where its console output begins."""
+        since = os.path.getsize(self.con.path)
+        hwboot.load(self.con, image, "tftp", None)
+        hwboot.start(self.con)
+        self.wait("handled by core", 60)
+        return since
+
+
+def run(router, part, since, seconds):
+    lab = [f"{ROOT}/tools/lab/lab", "--name", test.NAME, "hw", "run", "--wait", "300", "--timeout", str(14 * seconds + 600)]
+    if router == "qemu":
+        lab.append("--simulate")
+    return subprocess.run([*lab, "--", sys.executable, "-B", os.path.abspath(__file__), router, "--part", part,
+                           "--seconds", str(seconds), "--inside", str(since)]).returncode
+
+
+def real(args, image):
+    router = Router(args.router, args.unit_file)
+    if os.path.exists(SAVED):
+        print("an earlier run did not come to its end:")
+        router.restore()
+    if args.restore:
+        return 0
+    blocks = -(-os.path.getsize(f"{OUT}/many/lists") // BLOCK) + 8
+    if SMALL + 2 * blocks >= st.SPARE[1] - st.SPARE[0]:
+        raise st.Failed("the lists are too large to save what they replace")
+    router.save(blocks)
+    try:
+        router.prepare()
+        for part in PARTS:
+            since = router.boot(image)
+            if failed := run(args.router, part, since, args.seconds):
+                return failed
+    finally:
+        # It is there already unless something went wrong.
+        hwboot.reboot(router.con)
+        hwboot.stop_autoboot(router.con)
+        router.restore()
+    return 0
+
+
+def simulated(seconds):
+    with open(f"{OUT}/lists.disk", "wb") as f:
+        f.write(bytes(446 + 2 * 16) + struct.pack("<B3xB3xII", 0, 0xDA, AREA, BLOCKS) + bytes(16) + b"\x55\xaa")
+        f.truncate(2 << 30)
+    try:
+        return next((failed for part in PARTS if (failed := run("qemu", part, 0, seconds))), 0)
+    finally:
+        os.unlink(f"{OUT}/lists.disk")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("router", choices=["b", "qemu"])
+    p.add_argument("--unit-file")
+    p.add_argument("--seconds", type=int, default=10)
+    p.add_argument("--restore", action="store_true")
+    p.add_argument("--part", choices=PARTS, help=argparse.SUPPRESS)
+    p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
+    args = p.parse_args()
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that all is put back
+    qemu = args.router == "qemu"
+    if qemu:  # may run beside others, and beside a real one
+        m.HOSTS = m.HOST, m.SITE, m.LAN = [f"{test.NAME}-{n}" for n in ("host", "site", "lan")]
+    if args.inside is not None:
+        return inside(args.router, args.part, args.inside, args.seconds)
+    if not qemu and not args.unit_file:
+        p.error("--unit-file is needed: this writes to the router")
+    if args.restore:
+        return 0 if qemu else real(args, None)
+    os.makedirs(OUT, exist_ok=True)
+    m.build("virt" if qemu else "omnia", more=CONFIG, write=True)
+    test.make_lists(f"{OUT}/many", test.many_names(), test.many_addresses())
+    if qemu:
+        failed = simulated(args.seconds)
+    else:
+        with open(f"{OUT}/router.bin", "rb") as f:
+            failed = real(args, f.read())
+    print("FAILED" if failed else "passed")
+    return failed
+
+
+if __name__ == "__main__":
+    limit.memory()
+    try:
+        sys.exit(main())
+    except (st.Failed, test.Failed, hwboot.Failure) as e:
+        print(f"FAILED: {e}")
+        sys.exit(1)

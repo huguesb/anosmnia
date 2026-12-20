@@ -679,6 +679,9 @@ impl Kernel {
             if line == "cut" {
                 platform::reset(); // as sudden as a loss of power
             }
+            if line == "time lists" {
+                self.keeper.lists().measure();
+            }
             if line == "hang" {
                 log!("hanging in the next packet for a tunnel");
                 while crate::log::flush() {} // nothing prints it afterwards

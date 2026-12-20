@@ -167,6 +167,7 @@ class Images:
 
 class Router:
     """The test router, at U-Boot's prompt between the cases."""
+    WRITABLE = (AREA, END), SPARE
 
     def __init__(self, name, unit_file):
         self.lock = hwboot.take_lock(name, 60)
@@ -181,7 +182,7 @@ class Router:
 
     def mmc(self, action, ram, block, count):
         if action == "write":
-            ok = AREA <= block and block + count <= END or SPARE[0] <= block and block + count <= SPARE[1]
+            ok = any(first <= block and block + count <= end for first, end in self.WRITABLE)
             check(ok, f"refusing to write to block {block}")
             # Without this, U-Boot's writes sometimes fail (docs/install.md).
             self("mw.l 0xf1018454 2")
@@ -642,6 +643,8 @@ def main():
     unknown = set() if power else set(args.cases) - set(CASES)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
+    if os.path.exists(f"{hwboot.STATE}/test-lists.json"):
+        parser.error("tools/test-lists was killed and has to put back what it saved: use its --restore first")
     names = args.cases or list(CASES)
     began = time.monotonic()
     images = Images()
