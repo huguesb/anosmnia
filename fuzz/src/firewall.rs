@@ -123,11 +123,11 @@ fn is_over(p: &Place) -> bool {
 
 /// The rules of section 5.5 for a flow whose place somebody from `zone` takes, whose
 /// source has `few` flows: whether it is wrong that it ends.
-fn is_wronged(p: &Place, zone: Zone, few: u32, many: u32) -> bool {
+fn is_wronged(p: &Place, zone: Zone, vital: bool, few: u32, many: u32) -> bool {
     let strangers = zone == Zone::WAN && p.zone != Zone::WAN;
     let answered = matches!(p.state, State::Established | State::HalfClosed);
-    // The router itself always finds a place.
-    let has_many = p.flows > many && p.flows / 2 >= few || zone == Zone::SELF;
+    // The router itself always finds a place, except for a late answer to a question.
+    let has_many = p.flows > many && p.flows / 2 >= few || vital;
     p.zone == Zone::SELF || strangers || answered && !has_many
 }
 
@@ -171,10 +171,14 @@ impl<const FLOWS: usize, const LINES: usize> Model<'_, FLOWS, LINES> {
         let few = few.map_or(0, |p| p.flows) - own as u32;
         let zone = [Zone::LAN, Zone::WAN, Zone::HUB, Zone::SITE, Zone::SELF];
         let zone = zone[usize::from(from.0)];
+        let answer = Ipv4::parse(p).is_some_and(|p| {
+            p.proto() == proto::UDP && p.payload().starts_with(&53_u16.to_be_bytes())
+        });
+        let vital = zone == Zone::SELF && !answer;
         for p in gone {
             let full = before.len() >= FLOWS - FLOWS / 64;
             assert!(full, "{p:?} ends with {} flows", before.len());
-            let wronged = is_wronged(&p, zone, few, FLOWS as u32 / 64);
+            let wronged = is_wronged(&p, zone, vital, few, FLOWS as u32 / 64);
             assert!(!wronged, "{p:?} ends for one of {zone:?} with {few}");
         }
     }

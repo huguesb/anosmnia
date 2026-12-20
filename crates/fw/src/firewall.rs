@@ -791,7 +791,13 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         }
 
         let zone = self.zone(from).ok_or(Stop::Drop(Reason::Policy))?;
-        let newcomer = Newcomer { src: key.src, zone };
+        // Others decide when the router answers without a flow: see `is_past_question`.
+        let late_answer = key.proto == proto::UDP && key.ports >> 16 == 53;
+        let newcomer = Newcomer {
+            src: key.src,
+            zone,
+            vital: from == SELF && !late_answer,
+        };
         if from != SELF {
             if self.table.source_flows(key.src) >= self.policy.source_limit
                 && !self.table.make_room(&newcomer, Among::Source, ticks(now))

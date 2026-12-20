@@ -728,7 +728,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
                 unanswered = unanswered.max(Some((silent, i)));
             } else if unanswered.is_none() {
                 let flows = self.source_flows(src);
-                if flows > Self::MANY && flows / 2 >= few || new.zone == Zone::SELF {
+                if flows > Self::MANY && flows / 2 >= few || new.vital {
                     answered = answered.max(Some((flows, silent, i)));
                 }
             }
@@ -746,6 +746,8 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
 pub(crate) struct Newcomer {
     pub src: u32,
     pub zone: Zone,
+    /// The router itself needs it, so any other flow may go for it.
+    pub vital: bool,
 }
 
 /// Which flows may have to go for a new one.
@@ -1119,7 +1121,9 @@ mod tests {
 
         fn room(&mut self, src: u32, among: Among) -> bool {
             let zone = Self::zone(src);
-            self.0.make_room(&Newcomer { src, zone }, among, Self::NOW)
+            let vital = zone == Zone::SELF;
+            self.0
+                .make_room(&Newcomer { src, zone, vital }, among, Self::NOW)
         }
 
         /// How many flows a source has in this state.

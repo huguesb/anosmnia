@@ -783,6 +783,9 @@ fn the_router_always_finds_a_place() {
         receive(&mut f, LAN, &syn, 0),
         Out::Dropped(Reason::TableFull)
     );
+    // Whoever asks and lets his question lose its place cannot use this for more.
+    let late = udp("192.168.1.1:53", "192.168.1.66:4000", b"a");
+    assert_eq!(send(&mut f, &late, 0), Out::Dropped(Reason::TableFull));
     for n in 0..100 {
         let question = udp(&format!("10.9.0.1:{}", 20_000 + n), "10.9.0.2:53", b"q");
         send(&mut f, &question, 0).on(HUB);
