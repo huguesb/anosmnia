@@ -44,6 +44,18 @@ pub trait Io: tcp::Io {
     fn ask(&mut self, port: u16, to: SocketAddrV4, packet: &[u8]);
 }
 
+/// Whether a time server can be there. Not in our own networks or behind a tunnel, whoever
+/// names such a place.
+fn is_public(address: Ipv4Addr) -> bool {
+    let [a, b, ..] = address.octets();
+    !(address.is_private()
+        || address.is_link_local()
+        || matches!(
+            (a, b),
+            (0 | 127 | 224.., _) | (100, 64..128) | (198, 18 | 19)
+        ))
+}
+
 struct Host {
     name: String,
     authority: Authority,
@@ -213,7 +225,7 @@ impl Client {
         if !matches!(visit.step, Step::Looking(_)) {
             return;
         }
-        let Some(address) = address else {
+        let Some(address) = address.filter(|a| is_public(*a)) else {
             visit.deadline_us = now_us; // nobody knows it
             return;
         };
@@ -368,16 +380,17 @@ impl Client {
         if let Step::Connected { id, .. } = visit.step {
             self.stack.abort(id, io);
         }
-        let keep = matches!(
-            result,
-            Ok(_)
-                | Err(Problem::NoName
-                    | Problem::NoAnswer
-                    | Problem::Late
-                    | Problem::NotSynchronized)
-        );
-        if !keep && let Some(host) = self.hosts.get_mut(visit.who) {
-            host.session = None;
+        if let Some(host) = self.hosts.get_mut(visit.who) {
+            host.session.take_if(|session| match result {
+                Ok(_) => false,
+                // Until then somebody on the line may have made it. He could name a place
+                // to ask that does not exist, and we would go there for ever.
+                Err(_) if !session.is_proven() => true,
+                // This costs no cookie, so the session would not end by itself.
+                Err(Problem::NoName) => session.host.is_some(),
+                Err(Problem::NoAnswer | Problem::Late | Problem::NotSynchronized) => false,
+                Err(_) => true,
+            });
         }
         self.servers.done(visit.who, result, now_us, self.random);
         Some(visit.who)

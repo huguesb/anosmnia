@@ -40,11 +40,16 @@ std::thread_local! {
 /// Counts the memory of the client, which is limited on the router.
 struct Counting;
 
+/// The allocator on the router gives no less.
+fn taken(layout: Layout) -> usize {
+    layout.size().max(8).next_multiple_of(4)
+}
+
 // SAFETY: all of it is done by the system's allocator.
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         if COUNTING.get() {
-            USED.set(USED.get().wrapping_add(layout.size()));
+            USED.set(USED.get().wrapping_add(taken(layout)));
             PEAK.set(PEAK.get().max(USED.get()));
         }
         // SAFETY: as promised by the caller.
@@ -52,7 +57,7 @@ unsafe impl GlobalAlloc for Counting {
     }
     unsafe fn dealloc(&self, at: *mut u8, layout: Layout) {
         if COUNTING.get() {
-            USED.set(USED.get().wrapping_sub(layout.size()));
+            USED.set(USED.get().wrapping_sub(taken(layout)));
         }
         // SAFETY: as promised by the caller.
         unsafe { System.dealloc(at, layout) }
@@ -91,6 +96,10 @@ enum Behaviour {
     Silent,
     /// Its certificate is for another name.
     OtherName,
+    /// Somebody on the line speaks for it.
+    Attacked,
+    /// Its name has the address of a device in the LAN.
+    Inside,
 }
 use Behaviour::*;
 
@@ -157,10 +166,22 @@ const NAMES: [&str; 5] = [
 ];
 const DELAY: u64 = 5_000;
 
+/// Somebody who can answer for any server, but has no certificate that counts.
+fn attacker(manners: Manners) -> Server {
+    let valid = START - 9..START + 9;
+    Server::new(&TestAuthority::new(9), "x", &valid, random, manners)
+}
+
+/// What the servers name as another place to ask.
+const MOVED: &str = "moved.example";
+
 struct Net {
     now: u64,
     client: Client,
     places: Vec<Place>,
+    attacker: Server,
+    /// The address of `MOVED`.
+    moved: &'static str,
     line: Vec<(u64, Event)>,
     visits: Vec<(u64, usize)>,
     questions: usize,
@@ -185,6 +206,8 @@ impl Net {
             now: 0,
             client: counted(|| Client::new(names, PORTS, BUILT, 0, provider(random), random)),
             places: NAMES.iter().map(place).collect(),
+            attacker: attacker(Manners::default()),
+            moved: "",
             line: vec![],
             visits: vec![],
             questions: 0,
@@ -263,12 +286,11 @@ impl Net {
         let mut io = Wire::default();
         match message {
             Message::Name(name) => {
-                let who = NAMES.iter().position(|n| *n == name).unwrap();
-                let known = behave(who) != NoName;
-                let text = if known {
-                    format!("192.0.2.{}", who + 1)
-                } else {
-                    String::new()
+                let text = match NAMES.iter().position(|n| *n == name) {
+                    None => self.moved.into(),
+                    Some(who) if behave(who) == NoName => String::new(),
+                    Some(who) if behave(who) == Inside => "192.168.1.1".into(),
+                    Some(who) => format!("192.0.2.{}", who + 1),
                 };
                 io.0.push(Message::Name(text));
             }
@@ -276,6 +298,12 @@ impl Net {
                 assert!(PORTS.contains(&port) && to.port() == TIME_PORT);
                 self.questions += 1;
                 let who = of(*to.ip());
+                if behave(who) == Attacked {
+                    if let Some(answer) = self.attacker.answer(&p, START as f64) {
+                        io.0.push(Message::Packet(port, to, answer));
+                    }
+                    return self.sent(io, Event::ToClient);
+                }
                 let ahead = match behave(who) {
                     Ahead(ahead) => ahead,
                     OtherName => 0,
@@ -301,7 +329,10 @@ impl Net {
                 } else {
                     who
                 };
-                let certificates = self.places[place].server.accept();
+                let certificates = match behaviour {
+                    Attacked => self.attacker.accept(),
+                    _ => self.places[place].server.accept(),
+                };
                 let place = &mut self.places[who];
                 let now_ms = self.now / 1000;
                 place
@@ -360,7 +391,7 @@ fn a_day_with_good_servers() {
         net.questions
     );
     assert_eq!(net.visits.len(), net.questions);
-    // The router has 128 KiB, but smaller pointers.
+    // The router has 180 KiB, and smaller pointers.
     println!("{} bytes of heap at most, {} now", PEAK.get(), USED.get());
     assert!(PEAK.get() < 80 << 10);
 }
@@ -378,6 +409,7 @@ fn two_of_five_may_lie_or_be_silent() {
             [Problem::NoConnection, Problem::OtherName],
         ),
         (Ahead(-60_000_000), Ahead(60_000_000), [Problem::Expired; 2]),
+        (Inside, Attacked, [Problem::NoName, Problem::OtherName]),
     ] {
         let mut net = Net::new();
         net.run(60 * S, 0, |who| {
@@ -442,4 +474,88 @@ fn problems_have_numbers() {
         assert_eq!(problem as usize, n);
         assert_eq!(problem.to_string(), abi::time::PROBLEMS[n]);
     }
+}
+
+/// Somebody is on the line for 95 minutes. He makes us forget the servers, and then sends us
+/// to a place that does not exist.
+#[test]
+fn after_an_attack_all_is_as_before() {
+    let mut net = Net::new();
+    net.run(60 * S, 0, |_| Ahead(0));
+    net.attacker = attacker(Manners {
+        kiss: Some(*b"NTSN"),
+        host: Some(("gone.example".into(), TIME_PORT)),
+        ..Manners::default()
+    });
+    let end = 5760 * S;
+    net.run(end, 0, |_| Attacked);
+    assert_eq!(net.problem(0), Some(Problem::NoName));
+    net.run(end + 5 * 3600 * S, 0, |_| Ahead(0));
+    assert_eq!(net.client.servers().agreeing(net.now), 5);
+    assert!(net.wrong_by().abs() < 0.01);
+}
+
+/// The place that a server named is gone, and now it names none.
+#[test]
+fn a_server_that_moves_back() {
+    let mut net = Net::new();
+    net.moved = "192.0.2.1";
+    net.places[0].server.manners.host = Some((MOVED.into(), TIME_PORT));
+    net.run(3 * 3600 * S, 0, |_| Ahead(0));
+    assert_eq!((net.problem(0), net.client.exchanges()), (None, 5));
+    net.moved = "";
+    net.places[0].server.manners.host = None;
+    net.run(6 * 3600 * S, 0, |_| Ahead(0));
+    assert_eq!((net.problem(0), net.client.exchanges()), (None, 6));
+}
+
+#[test]
+fn nobody_sends_us_into_our_own_networks() {
+    for address in [
+        "10.1.0.1",
+        "100.64.0.1",
+        "127.0.0.1",
+        "169.254.1.1",
+        "172.16.0.1",
+        "192.168.1.1",
+        "198.18.0.1",
+        "0.0.0.0",
+        "224.0.0.1",
+        "255.255.255.255",
+    ] {
+        let mut net = Net::new();
+        net.moved = address;
+        // One names it itself, for the other its name leads there.
+        for (who, host) in [(0, address), (1, MOVED)] {
+            net.places[who].server.manners.host = Some((host.into(), TIME_PORT));
+        }
+        net.run(60 * S, 0, |_| Ahead(0));
+        assert_eq!(
+            [0, 1].map(|who| net.problem(who)),
+            [Some(Problem::NoName); 2]
+        );
+        assert_eq!(net.client.servers().agreeing(net.now), 3);
+    }
+}
+
+/// Certificates of one byte take much more memory than they have bytes.
+#[test]
+fn many_tiny_certificates() {
+    let mut most = 0;
+    for count in (50..1500).step_by(50) {
+        USED.set(0);
+        PEAK.set(0);
+        let mut net = Net::new();
+        net.attacker = attacker(Manners {
+            more: vec![vec![7]; count],
+            ..Manners::default()
+        });
+        net.run(8 * S, 0, |who| if who == 0 { Attacked } else { Ahead(0) });
+        assert_eq!(net.problem(0), Some(Problem::NoHandshake));
+        assert_eq!(net.client.servers().agreeing(net.now), 4);
+        most = most.max(PEAK.get());
+    }
+    println!("{most} bytes of heap at most");
+    // Pointers have 8 bytes here. With 4, on an ARM, it is 117 KB, and the router has 180.
+    assert!(most < 200 << 10);
 }

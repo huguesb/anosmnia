@@ -56,6 +56,11 @@ impl Session {
         }
     }
 
+    /// Whether the certificates have been checked, so that it is with the right server.
+    pub fn is_proven(&self) -> bool {
+        self.chain.is_empty()
+    }
+
     /// Whether there is a cookie left.
     pub fn can_ask(&self) -> bool {
         !self.cookies.is_empty()
