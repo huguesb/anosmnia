@@ -11,7 +11,8 @@ use abi::{Env, Interface, Port};
 use common::Datagram;
 use common::lease::Lease;
 use config::Config;
-use dns::{Client, Host, Network, Origin, Peer, Server};
+use core::net::Ipv4Addr;
+use dns::{Client, Host, Network, Origin, Peer, Server, own};
 use heapless::Vec;
 use net::Net;
 
@@ -24,15 +25,31 @@ const ANSWERS: Port = Port(2);
 const NAMES: Port = Port(3);
 /// The tunnel service wants to know the hub's address.
 const HUB_WANTED: Port = Port(4);
-const REPLIES: Port = Port(5);
-const TCP_REPLIES: Port = Port(6);
-const UPSTREAM: Port = Port(7);
+/// The time service wants to know the address of a name, see `abi::time`.
+const TIME_NAMES: Port = Port(5);
+const REPLIES: Port = Port(6);
+const TCP_REPLIES: Port = Port(7);
+const UPSTREAM: Port = Port(8);
 /// To the DHCP service: send all names.
-const NAMES_WANTED: Port = Port(8);
+const NAMES_WANTED: Port = Port(9);
 /// The hub's address, or nothing if nobody knows it.
-const HUB_ADDRESS: Port = Port(9);
-const INPUTS: u32 =
-    QUERIES.mask() | TCP_QUERIES.mask() | ANSWERS.mask() | NAMES.mask() | HUB_WANTED.mask();
+const HUB_ADDRESS: Port = Port(10);
+const TIME_ADDRESSES: Port = Port(11);
+const INPUTS: u32 = QUERIES.mask()
+    | TCP_QUERIES.mask()
+    | ANSWERS.mask()
+    | NAMES.mask()
+    | HUB_WANTED.mask()
+    | TIME_NAMES.mask();
+
+/// Stands for our own time service. As if over TCP, so that no answer is cut.
+const OURSELVES: Client = Client {
+    address: Ipv4Addr::UNSPECIFIED,
+    port: 0,
+    asked: Ipv4Addr::UNSPECIFIED,
+    tcp: true,
+    origin: Origin::Lan,
+};
 
 /// Messages taken per round, so that a flood does not hold up the rest.
 const BATCH: usize = 16;
@@ -161,5 +178,20 @@ fn receive(server: &mut Server, net: &mut Net) {
     }
     if abi::recv(HUB_WANTED, &mut [0]).is_ok() {
         server.resolve_hub(now, net);
+    }
+    for _ in 0..BATCH {
+        let Ok(message) = abi::recv(TIME_NAMES, &mut buffer) else {
+            break;
+        };
+        if let Some((number, name)) = message.split_first_chunk()
+            && let Ok(name) = str::from_utf8(name)
+        {
+            let mut question = [0; own::QUESTION_LEN];
+            let number = u16::from_be_bytes(*number);
+            // Without an answer, the service gives up after a while.
+            if let Some(len) = own::question(number, name, &mut question) {
+                server.receive_query(now, OURSELVES, &question[..len], net);
+            }
+        }
     }
 }

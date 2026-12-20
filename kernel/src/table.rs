@@ -40,6 +40,16 @@ const ADMIN_TO_SITE: usize = 29;
 const BLOCKED: usize = 30;
 const TELEMETRY_IN: usize = 31;
 const TELEMETRY_OUT: usize = 32;
+const TIME_IN: usize = 33;
+const TIME_OUT: usize = 34;
+const TIME_NAMES: usize = 35;
+const TIME_ADDRESSES: usize = 36;
+
+/// In seconds since 1970.
+const BUILD_TIME: u32 = match u32::from_str_radix(env!("BUILD_TIME"), 10) {
+    Ok(seconds) => seconds,
+    Err(_) => panic!("BUILD_TIME is not a number"),
+};
 
 const WAN: usize = 0;
 const LAN: usize = 1;
@@ -136,6 +146,10 @@ pub const QUEUES: &[QueueSpec] = &[
     queue(2, size_of::<hosts::Mac>() * hosts::BLOCKED, Net::Blocked),
     receive(16, PACKET, Endpoint::Telemetry, FROM_INSIDE),
     send(16, PACKET, Endpoint::Telemetry, 1_000),
+    receive(16, PACKET, Endpoint::Time, FROM_WAN),
+    send(16, PACKET, Endpoint::Time, 100),
+    between(4, abi::time::NAME_LEN),
+    between(4, abi::time::ADDRESS_LEN),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -151,6 +165,7 @@ pub const SERVICES: &[Service] = &[
         tunnel: false,
         admin: false,
         watch: false,
+        clock: false,
         key: None,
         configured: false,
         saved: dhcp::client::SAVED_LEN,
@@ -174,6 +189,7 @@ pub const SERVICES: &[Service] = &[
         tunnel: false,
         admin: false,
         watch: false,
+        clock: false,
         key: None,
         configured: true,
         saved: SAVED_LEASES,
@@ -202,6 +218,7 @@ pub const SERVICES: &[Service] = &[
         tunnel: false,
         admin: false,
         watch: false,
+        clock: false,
         key: None,
         configured: true,
         saved: 0,
@@ -212,11 +229,13 @@ pub const SERVICES: &[Service] = &[
             Port::Recv(DNS_ANSWERS),
             Port::Recv(NAMES),
             Port::Recv(HUB_WANTED),
+            Port::Recv(TIME_NAMES),
             Port::Send(DNS_OUT),
             Port::Send(DNS_TCP_OUT),
             Port::Send(DNS_QUERIES),
             Port::Send(NAMES_WANTED),
             Port::Send(HUB_ADDRESS),
+            Port::Send(TIME_ADDRESSES),
         ],
     },
     Service {
@@ -231,6 +250,7 @@ pub const SERVICES: &[Service] = &[
         tunnel: true,
         admin: false,
         watch: false,
+        clock: false,
         key: Some(Key::Tunnel),
         configured: true,
         saved: 8,
@@ -258,6 +278,7 @@ pub const SERVICES: &[Service] = &[
         tunnel: false,
         admin: true,
         watch: false,
+        clock: false,
         key: Some(Key::Admin),
         configured: false,
         saved: abi::admin::SAVED,
@@ -286,11 +307,37 @@ pub const SERVICES: &[Service] = &[
         tunnel: false,
         admin: false,
         watch: true,
+        clock: false,
         key: None,
         configured: true,
         saved: 0,
         stored: None,
         ports: &[Port::Recv(TELEMETRY_IN), Port::Send(TELEMETRY_OUT)],
+    },
+    Service {
+        name: "time",
+        image: service_image!("timed"),
+        arg: BUILD_TIME,
+        // The config, and a heap for the connection and the cookies.
+        ram: 256 << 10,
+        stack: 512 << 10,
+        cpu_us: 2_000,
+        reboot: false,
+        lease: false,
+        tunnel: false,
+        admin: false,
+        watch: false,
+        clock: true,
+        key: None,
+        configured: true,
+        saved: 0,
+        stored: None,
+        ports: &[
+            Port::Recv(TIME_IN),
+            Port::Recv(TIME_ADDRESSES),
+            Port::Send(TIME_OUT),
+            Port::Send(TIME_NAMES),
+        ],
     },
 ];
 

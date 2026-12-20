@@ -1,0 +1,37 @@
+[package]
+name = "timed"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[features]
+# For tests, see the program timed-lab.
+lab = ["nts/lab"]
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+common = { path = "../common" }
+config = { path = "../../crates/config" }
+erase = { path = "../../crates/erase" }
+heapless = { version = "0.9", default-features = false }
+linked_list_allocator = "0.10.6"
+nts = { path = "../../crates/nts" }
+tcp = { path = "../../crates/tcp" }
+tls = { path = "../../crates/tls" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "timed"
+test = false
+bench = false
+
+# Accepts servers with the root in the file TIME_ROOT, and no others. It has another name
+# so that it cannot get into an image by mistake.
+[[bin]]
+name = "timed-lab"
+path = "src/lab.rs"
+required-features = ["lab"]
+test = false
+bench = false

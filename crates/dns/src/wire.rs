@@ -152,7 +152,7 @@ impl PartialEq for Question {
 
 impl Question {
     /// Reads a question at the start of `b`.
-    fn parse(b: &[u8]) -> Option<(Self, Case)> {
+    pub fn parse(b: &[u8]) -> Option<(Self, Case)> {
         let mut len = 0usize;
         loop {
             // Zero ends the name; above 63 is a pointer or reserved.

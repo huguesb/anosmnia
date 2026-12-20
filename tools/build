@@ -13,6 +13,7 @@
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
 #   ADMIN_KEY=FILE      32 random bytes in base64, the secret of the admin interface
+# TIME_ROOT=FILE makes the time service trust this root and no other, for the lab.
 # NEXT_SCHEMA=1 pretends that there is a newer config schema, to test the way back from one.
 # BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
@@ -33,6 +34,9 @@ fi
 if [ -n "${RELEASE:-}" ] && [ -n "${NEXT_SCHEMA:-}" ]; then
   echo "a release must have the real config schema" >&2; exit 2
 fi
+if [ -n "${RELEASE:-}" ] && [ -n "${TIME_ROOT:-}" ]; then
+  echo "a release must not trust the servers of the lab" >&2; exit 2
+fi
 case "$p" in
   virt)
     features+=",disk-write"; export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}"
@@ -41,7 +45,7 @@ case "$p" in
     export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ;;
   omnia) [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;
 esac
-packages=(dhcpc dhcpd dnsd tunnel telemetryd admind) # add the packages of real services here
+packages=(dhcpc dhcpd dnsd tunnel telemetryd admind timed) # add the packages of real services here
 case "${2:-}" in
   "") ;;
   selftest)
@@ -76,14 +80,18 @@ if [ -n "${CONFIG:-}" ]; then
 fi
 for f in config.bin tunnel.key admin.key; do put $f; done
 export CARGO_TARGET_DIR="$dir"
-# One cargo run for all: it builds them at the same time. Only the admin service has a
-# heap, and cargo would give the crates that it shares with the others the features that
-# need one. So it has its own run, with one folder for all variants: it is the same in all.
-others=("${packages[@]}"); admind=
-if [ "${packages[-1]}" = admind ]; then
-  unset 'others[-1]'
-  CARGO_TARGET_DIR=target/admind CARGO_PROFILE_RELEASE_DEBUG=line-tables-only \
-    cargo build --release -p admind --target "$target" & admind=$!
+# One cargo run for all: it builds them at the same time. Only the admin and the time
+# service have a heap, and cargo would give the crates that they share with the others the
+# features that need one. So they have runs of their own, with one folder for all variants.
+others=(); admind=; timed=timed; lab=()
+[ -z "${TIME_ROOT:-}" ] || { timed=timed-lab; lab=(--features lab); }
+for package in "${packages[@]}"; do
+  case "$package" in admind|timed) ;; *) others+=("$package") ;; esac
+done
+if [ "${packages[-1]}" = timed ]; then
+  (export CARGO_TARGET_DIR=target/admind CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+   cargo build --release -p admind --target "$target"
+   cargo build --release -p timed --bin "$timed" "${lab[@]}" --target "$target") & admind=$!
 fi
 cargo build --release "${others[@]/#/-p}" --target "$target"
 [ -z "$admind" ] || wait "$admind"
@@ -93,8 +101,12 @@ for package in "${packages[@]}"; do
     [ -f "$source" ] || continue
     bin=$(basename "$source" .rs)
     [ "$bin" != main ] || bin=$package
-    from=$dir; [ "$bin" != admind ] || from=target/admind
-    "$objcopy" -O binary "$from/$target/release/$bin" "$new/$bin.bin"
+    from=$dir/$target/release/$bin
+    case "$bin" in
+      admind) from=target/admind/$target/release/admind ;;
+      timed) from=target/admind/$target/release/$timed ;;
+    esac
+    "$objcopy" -O binary "$from" "$new/$bin.bin"
     put "$bin.bin"
   done
 done

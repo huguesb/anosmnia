@@ -88,6 +88,7 @@ const PLAIN: Service = Service {
     tunnel: false,
     admin: false,
     watch: false,
+    clock: false,
     key: None,
     configured: false,
     saved: 0,
@@ -103,6 +104,7 @@ const CALLER: Service = Service {
     cpu_us: 30_000,
     tunnel: true,
     admin: true,
+    clock: true,
     key: Some(Key::Tunnel),
     saved: 256,
     ..PLAIN
@@ -137,6 +139,7 @@ pub const SERVICES: &[Service] = &[
         arg: 1,
         lease: true,
         admin: false,
+        clock: false,
         saved: 200,
         key: None,
         ports: &[

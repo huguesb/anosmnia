@@ -1,6 +1,6 @@
 //! Sends messages, over UDP or on TCP connections.
 
-use crate::{HUB_ADDRESS, REPLIES, TCP_REPLIES, UPSTREAM, origin};
+use crate::{HUB_ADDRESS, OURSELVES, REPLIES, TCP_REPLIES, TIME_ADDRESSES, UPSTREAM, origin};
 use abi::{COUNTS, Interface, PACKET_HEADER};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use dns::{Client, Destination, MAX_MESSAGE, Origin, Server};
@@ -160,6 +160,16 @@ impl Net {
 impl dns::Io for Net {
     fn send(&mut self, to: Destination, message: &[u8]) {
         match to {
+            Destination::Client(OURSELVES) => {
+                let Some((number, address)) = dns::own::address(message) else {
+                    return;
+                };
+                let mut reply = [0; abi::time::ADDRESS_LEN];
+                reply[..2].copy_from_slice(&number.to_be_bytes());
+                reply[2..].copy_from_slice(&address.map_or([0; 4], |a| a.octets()));
+                let len = if address.is_some() { reply.len() } else { 2 };
+                let _ = abi::send(TIME_ADDRESSES, &reply[..len]);
+            }
             Destination::Client(c) => {
                 self.count(match message.get(3).map(|b| b & 0xf) {
                     Some(0) => 0,

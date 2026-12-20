@@ -108,7 +108,7 @@ impl Caller<'_> {
     fn step(&mut self) {
         let any = self.random.next();
         let small = self.random.below(9);
-        let number = self.random.below(sys::COUNT + 1);
+        let number = self.random.below(sys::CLOCK + 1);
         let len = self.len();
         let args = match number {
             sys::EXIT | sys::REBOOT => return,
@@ -127,6 +127,7 @@ impl Caller<'_> {
             | sys::BLOCKS
             | sys::CHANGE_BLOCK
             | sys::BLOCKS_STORED
+            | sys::SET_CLOCK
                 if self.wild =>
             {
                 return;
@@ -250,6 +251,14 @@ impl Caller<'_> {
             sys::CHANGE_BLOCK => {
                 let len = self.random.pick(&[len, Command::LEN as u32]);
                 [self.input(len), len, any, any]
+            }
+            sys::SET_CLOCK => {
+                let len = abi::time::CLOCK_LEN as u32;
+                [self.input(len), len, any, any]
+            }
+            sys::CLOCK => {
+                let len = abi::time::CLOCK_LEN as u32;
+                [self.out(len), len, any, any]
             }
             sys::COUNT => {
                 let len = 4 * abi::COUNTS as u32;

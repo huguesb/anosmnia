@@ -14,6 +14,7 @@ use crate::random::{self, Seeder};
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
 use crate::storage::Keeper;
 use abi::image::STACK_TOP;
+use abi::time::Clock;
 use abi::{
     ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, REASON_LEN, ServiceState, ServiceStatus, sys,
 };
@@ -401,6 +402,8 @@ pub struct Kernel {
     store: Store,
     seeder: Seeder,
     keeper: Keeper,
+    /// The time of day. It outlives its service.
+    clock: Option<Clock>,
     /// The process whose registers are in the CPU.
     current: Option<usize>,
     /// Whether that process entered the kernel by a system call.
@@ -442,6 +445,7 @@ impl Kernel {
             store,
             seeder,
             keeper,
+            clock: None,
             current: None,
             called: false,
             uncharged: now,
@@ -754,6 +758,7 @@ impl Kernel {
             &mut self.net,
             &mut self.store,
             &mut self.keeper,
+            &mut self.clock,
             status,
             now,
         ) {
@@ -766,12 +771,14 @@ impl Kernel {
 
 /// Carry out the system call in `p.frame`. An error means that the service did
 /// something it has no right to.
+#[allow(clippy::too_many_arguments)]
 fn system_call(
     p: &mut Process,
     queues: &mut [Queue; QUEUES.len()],
     net: &mut Host,
     store: &mut Store,
     keeper: &mut Keeper,
+    clock: &mut Option<Clock>,
     status: Option<ServiceStatus>,
     now: u64,
 ) -> Result<Outcome, &'static str> {
@@ -874,6 +881,20 @@ fn system_call(
                 }
             };
             done(net.set_lease(lease))
+        }
+        sys::SET_CLOCK if p.service.clock => {
+            let bytes = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            let new = Clock::decode(bytes.try_into().map_err(|_| "length")?);
+            if !new.is_plausible(now) {
+                return error(Error::Refused);
+            }
+            *clock = Some(new);
+            Ok(Outcome::Return(0))
+        }
+        sys::CLOCK => {
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            let out: &mut [u8; abi::time::CLOCK_LEN] = out.try_into().map_err(|_| "length")?;
+            done(clock.map(|c| *out = c.encode()).ok_or(Error::Empty))
         }
         sys::NETWORK => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;

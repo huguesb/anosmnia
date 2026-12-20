@@ -41,6 +41,8 @@ pub struct Service {
     pub admin: bool,
     /// Whether it may look at numbers about everything.
     pub watch: bool,
+    /// Whether it may set the time of day.
+    pub clock: bool,
     /// The private key of the router that it may read.
     pub key: Option<Key>,
     /// Whether it starts again when the configuration changes.
@@ -104,6 +106,8 @@ pub enum Endpoint {
     /// Where the telemetry service connects from. It only gets to the server that the
     /// configuration names.
     Telemetry,
+    /// Where the time service asks from. It only gets to servers for the time.
+    Time,
 }
 
 /// What the configuration says about endpoints.
@@ -134,6 +138,12 @@ impl Endpoint {
                 proto == wire::proto::TCP
                     && other == configured.telemetry
                     && abi::telemetry::PORTS.contains(&port)
+            }
+            Endpoint::Time => {
+                let server = (proto, other.port());
+                (server == (wire::proto::TCP, abi::time::TLS_PORT)
+                    || server == (wire::proto::UDP, abi::time::TIME_PORT))
+                    && abi::time::PORTS.contains(&port)
             }
             Endpoint::DnsClient => {
                 matches!(proto, wire::proto::UDP | wire::proto::TCP)

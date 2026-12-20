@@ -42,7 +42,7 @@ def host_packages():
     names = []
     for p in json.loads(listing)["packages"]:
         place = os.path.relpath(p["manifest_path"], ROOT).split("/")
-        if place[0] in ("crates", "host") and p["name"] != "abi":
+        if place[0] in ("crates", "host"):
             names += ["-p", p["name"]]
     return names
 
@@ -212,7 +212,7 @@ def main():
         return f"all orders of the cores, {test}", ["cargo", "test", "--release", "-p", "hal", "--lib", f"model::{test}"], env
 
     fuzz = ["--manifest-path", "fuzz/Cargo.toml"]
-    programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}") and s != "admind"]
+    programs = [f"-p{s}" for s in os.listdir(f"{ROOT}/services") if os.path.isdir(f"{ROOT}/services/{s}") and s not in ("admind", "timed")]
     # Each lane that builds has a folder of its own in target/, or they would wait for each other.
     lanes = [
         [("format", ["cargo", "fmt", "--all", "--", "--check"]),
@@ -232,7 +232,8 @@ def main():
          ("kernel omnia cannot write", ["tools/check", "--cannot-write"])],
         [build("virt"),
          [[lint("kernel virt", "virt", "-p", "kernel", "--features", "virt,disk-write,dev", **keys)],
-          [lint("admin service", "admind", "-padmind")],  # alone, as in tools/build
+          # Alone, as in tools/build.
+          [lint("admin service", "admind", "-padmind"), lint("time service", "admind", "-ptimed")],
           [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]]],
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
