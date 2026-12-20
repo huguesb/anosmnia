@@ -104,6 +104,10 @@ struct World {
     delivered: usize,
     to_lan: usize,
     peers: [Peer; 2],
+    /// All that left the router or reached its services.
+    events: usize,
+    /// Hosts on the LAN that are shut out.
+    blocked: Vec<[u8; 6]>,
     /// Nothing that went in was damaged, so nothing that comes out may be.
     intact: bool,
     /// A service of the router sends.
@@ -182,8 +186,11 @@ impl Io for World {
     fn transmit(&mut self, to: Iface, frame: Buf) {
         assert!(to == WAN || to == LAN);
         assert!(frame.len() <= hal::MAX_FRAME);
+        self.events += 1;
         let f = Frame::parse(&frame).unwrap();
         assert_eq!(f.src, mac(to));
+        let blocked = to == LAN && self.blocked.contains(&f.dst.0);
+        assert!(!blocked, "a blocked host gets a frame: {:x?}", f.ethertype);
         if f.ethertype == ethertype::ARP {
             return self.requests.push((to, Arp::parse(f.payload).unwrap()));
         }
@@ -203,6 +210,7 @@ impl Io for World {
     }
 
     fn deliver(&mut self, from: Iface, packet: Buf) -> Option<Buf> {
+        self.events += 1;
         let ip = Ipv4::parse(&packet).unwrap();
         assert!(ip.checksum_ok() && !ip.is_fragment());
         let port = ip.payload().get(2..4);
@@ -246,8 +254,21 @@ impl Site {
         }
         buf.copy_from_slice(bytes);
         let now = self.io.now;
+        let sender = bytes.get(6..12).filter(|_| from == LAN);
+        let blocked = sender.is_some_and(|m| self.io.blocked.iter().any(|b| b == m));
+        if blocked {
+            assert!(
+                !self.router.admits(from, bytes, now),
+                "it reaches a service"
+            );
+        }
+        let before = self.io.events;
         self.router.receive(&mut self.io, from, buf, now);
         self.finish();
+        assert!(
+            !blocked || self.io.events == before,
+            "a blocked host is heard"
+        );
     }
 
     fn input(&mut self, from: Iface, dst: Mac, src: Mac, packet: &[u8]) {
@@ -402,6 +423,8 @@ pub fn run(data: &[u8]) {
             recent: vec![],
             delivered: 0,
             to_lan: 0,
+            events: 0,
+            blocked: vec![],
             peers: [
                 peer(HUB_PEER, hub, &[HUB_NET]),
                 peer(SITE_PEER, site, &[SITE_NET, SITE_ADDRESS]),
@@ -521,6 +544,20 @@ fn step(s: &mut Site, i: &mut Input, fixed: &Fixed) {
             let changed = s.router.configure(&mut s.io, settings, tunnels, now);
             assert!(changed);
             return;
+        }
+        56 => {
+            // Hosts on the LAN, by a mask.
+            let which = i.u8();
+            let all = [20u8, 40, 255, 7, 21].into_iter().enumerate();
+            let some = all.filter(|(n, _)| which >> n & 1 != 0);
+            s.io.blocked = some
+                .map(|(_, a)| host_mac([10, 1, 0, a].into()).0)
+                .collect();
+            // And any other, such as one that uses an address of the internet.
+            if which >= 128 {
+                s.io.blocked.push(host_mac(i.pick(&HOSTS).into()).0);
+            }
+            return s.router.set_blocked(&s.io.blocked);
         }
         _ => return,
     };

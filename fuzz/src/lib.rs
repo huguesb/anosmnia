@@ -11,6 +11,7 @@ mod disk;
 mod dns;
 mod emmc;
 mod firewall;
+mod hosts;
 mod input;
 mod nts;
 mod packets;
@@ -43,6 +44,7 @@ pub const TARGETS: &[Target] = targets! {
     "wire" wire::run, wire::seeds;
     "firewall" firewall::run, firewall::seeds;
     "router" router::run, router::seeds;
+    "hosts" hosts::run, hosts::seeds;
     "rules" rules::run, rules::seeds;
     "shape" shape::run, shape::seeds;
     "wg" wg::run, wg::seeds;

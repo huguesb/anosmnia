@@ -76,6 +76,13 @@ test = false
 doc = false
 
 [[bin]]
+name = "hosts"
+path = "fuzz_targets/hosts.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
 name = "router"
 path = "fuzz_targets/router.rs"
 required-features = ["fuzz"]
