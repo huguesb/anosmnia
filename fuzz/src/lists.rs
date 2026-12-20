@@ -348,5 +348,12 @@ pub fn run(data: &[u8]) {
 }
 
 pub fn seeds() -> Vec<Vec<u8>> {
-    random(150, 90)
+    let mut all = random(100, 90);
+    // Files with few changes, or none, of which some are accepted.
+    all.extend([vec![16], vec![17]]);
+    all.extend(random(100, 50).into_iter().map(|mut input| {
+        input[0] |= 16;
+        input
+    }));
+    all
 }
