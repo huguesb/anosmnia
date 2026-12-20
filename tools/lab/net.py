@@ -197,7 +197,8 @@ def udp_frame(to_mac, from_mac, src, dst, sport, dport, payload):
 def pcap(path):
     """Yield (time, source, destination, protocol, sport, dport, payload) for IPv4.
 
-    Ports and payload are None for anything but whole UDP and TCP packets.
+    Ports and payload are None for anything but whole UDP and TCP packets. Those with a
+    damaged header are left out: a bad line can turn any address into a private one.
     """
     with open(path, "rb") as f:
         data = f.read()
@@ -210,6 +211,9 @@ def pcap(path):
             continue
         ip = frame[14:]
         head = (ip[0] & 15) * 4
+        words = sum(struct.unpack_from(f"!{head // 2}H", ip)) if 20 <= head <= len(ip) else 0
+        if (words & 0xFFFF) + (words >> 16) != 0xFFFF:
+            continue
         src, dst = (ipaddress.ip_address(ip[i : i + 4]) for i in (12, 16))
         body = ip[head : struct.unpack_from("!H", ip, 2)[0]]
         first = struct.unpack_from("!H", ip, 6)[0] & 0x1FFF == 0
