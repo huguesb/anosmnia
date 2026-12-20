@@ -33,7 +33,7 @@ mod provider;
 mod server;
 
 pub use keys::{Pin, PrivateKey, PublicKey};
-pub use provider::{Provider, provider};
+pub use provider::{Provider, Random, provider};
 pub use server::{Connection, FIRST_INPUT, Failed, MAX_INPUT, Server};
 
 /// The only protocol on top, in the form that TLS wants.

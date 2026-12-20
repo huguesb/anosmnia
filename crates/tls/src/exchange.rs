@@ -48,12 +48,12 @@ fn combine(ml_kem: &[u8], own: &StaticSecret, other: &[u8]) -> Result<SharedSecr
 }
 
 impl SupportedKxGroup for Hybrid {
-    #[cfg(not(feature = "client"))]
+    #[cfg(not(feature = "initiate"))]
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         Err(Error::General("only for servers".into()))
     }
 
-    #[cfg(feature = "client")]
+    #[cfg(feature = "initiate")]
     fn start(&self) -> Result<Box<dyn ActiveKeyExchange>, Error> {
         Ok(Box::new(client::Started::new(self)))
     }
@@ -108,7 +108,7 @@ impl TryRng for Numbers {
 
 impl TryCryptoRng for Numbers {}
 
-#[cfg(feature = "client")]
+#[cfg(feature = "initiate")]
 mod client {
     use ml_kem::kem::{Decapsulate, KeyExport};
     use ml_kem::ml_kem_768::DecapsulationKey;
@@ -145,6 +145,14 @@ mod client {
             let secret = self.ml_kem.decapsulate_slice(ciphertext);
             let secret = Zeroizing::new(secret.map_err(|_| invalid())?);
             combine(&secret, &self.x25519, other)
+        }
+        /// For servers without the hybrid, if the provider has X25519 on its own too.
+        fn hybrid_component(&self) -> Option<(NamedGroup, &[u8])> {
+            let x25519 = self.share.last_chunk::<32>()?;
+            Some((NamedGroup::X25519, x25519))
+        }
+        fn complete_hybrid_component(self: Box<Self>, other: &[u8]) -> Result<SharedSecret, Error> {
+            combine(&[], &self.x25519, other)
         }
         fn pub_key(&self) -> &[u8] {
             &self.share

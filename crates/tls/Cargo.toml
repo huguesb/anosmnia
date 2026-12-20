@@ -8,7 +8,9 @@ workspace = true
 
 [features]
 # The other side, for omniactl and tests. Needs std.
-client = ["rustls/std"]
+client = ["initiate", "rustls/std"]
+# The client's half of the key exchange, for services that connect to others.
+initiate = []
 
 [dependencies]
 base64ct = "1"
