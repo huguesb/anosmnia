@@ -1891,6 +1891,8 @@ def telemetry():
         os.unlink(out)
     behave("204")
     serve("a-nas")
+    # Each server has one more series as soon as it has answered.
+    until("all time servers have answered", 60, lambda: metrics().get("omnia_time_servers_agreeing{}") == 5)
     idle = metrics()
     check(idle["omnia_wan_up{}"] == 1 and idle['omnia_tunnel_up{tunnel="site"}'] == 1, f"GET /metrics has {len(idle)} series without a server")
     check("telemetry: idle: not configured" in open(log).read(), "nothing is sent without a section in the config")
