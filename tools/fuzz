@@ -5,6 +5,9 @@
       --hours H                   for so long (default 8), with
       --jobs N                    N processes (default 12), which take turns
   tools/fuzz list                 what it has done and found, over all runs
+  tools/fuzz wait                 until there is a failure that was not told yet. Ends
+                                  with it and says how to run it again. Also ends when
+                                  the unit does. For whoever started it, in the background
   tools/fuzz stop
   tools/fuzz short [--seconds S]  all targets here and now, from what is known, for
                                   S seconds each (default 60). Fails if one fails.
@@ -300,7 +303,41 @@ def start(targets, hours, jobs):
                     "-p", "MemoryMax=16G", "-p", "MemorySwapMax=0", "-p", "KillMode=mixed",
                     sys.executable, os.path.abspath(__file__), "work", *targets,
                     "--seconds", str(int(hours * 3600)), "--jobs", str(jobs)], check=True)
-    print(f"started {UNIT}, on the CPUs {cpus(jobs)}")
+    print(f"started {UNIT}, on the CPUs {cpus(jobs)}\nTo hear of failures, run in the background: tools/fuzz wait")
+
+
+def wait():
+    """Returns True if the unit has ended without a failure that is new."""
+    list_of_told = f"{STATE}/told"
+    while True:
+        # In this order, so that the last failure is not missed.
+        active = subprocess.run(["systemctl", "--user", "is-active", "-q", UNIT]).returncode == 0
+        paths = set(glob.glob(f"{STATE}/*/failures/*"))
+        try:
+            with open(list_of_told) as f:
+                told = set(f.read().splitlines())
+        except FileNotFoundError:
+            told = set()
+        for target in {p.split("/")[-3] for p in paths - told}:
+            forgive(target)  # if it was only slow
+        if new := sorted(p for p in paths - told if os.path.exists(p)):
+            for path in new:
+                target = path.split("/")[-3]
+                print(f"{target}: a failure at {time.strftime('%H:%M:%S', time.localtime(os.path.getmtime(path)))}\n"
+                      f"tools/fuzz replay {target} {path}")
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    out = subprocess.run([f"{STATE}/{target}/program", *options(target), path], timeout=30, text=True,
+                                         errors="replace", stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+                    said = re.search(r"^thread .* panicked at .*\n(?:.*\n){1,4}", out, re.M)
+                    print(said[0] if said else "\n".join(out.splitlines()[-10:]))
+            with open(list_of_told, "w") as f:
+                f.write("".join(f"{p}\n" for p in sorted(paths & told) + new))
+            return False
+        if not active:
+            print(f"{UNIT} does not run, and there is no new failure. It said last:", flush=True)
+            subprocess.run(["journalctl", "--user", "-u", UNIT, "-n", "5", "--no-pager", "-o", "short-iso"])
+            return True
+        time.sleep(5)
 
 
 def cpus(count):
@@ -415,7 +452,7 @@ def coverage(targets, crate):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["start", "list", "stop", "short", "pack", "coverage", "replay", "work"])
+    parser.add_argument("what", choices=["start", "list", "stop", "short", "pack", "coverage", "replay", "wait", "work"])
     parser.add_argument("targets", nargs="*", metavar="TARGET")
     parser.add_argument("--hours", type=float, default=8)
     parser.add_argument("--jobs", type=int, default=12)
@@ -426,7 +463,7 @@ def main():
     try:
         run(args, parser)
     finally:
-        if not args.keep and args.what not in ("work", "list", "stop"):
+        if not args.keep and args.what not in ("work", "list", "stop", "wait"):
             for folder in (BUILD, COVERAGE):
                 shutil.rmtree(folder, ignore_errors=True)
 
@@ -445,6 +482,8 @@ def run(args, parser):
         start(targets, args.hours, args.jobs)
     elif args.what == "list":
         list_all(targets)
+    elif args.what == "wait":
+        sys.exit(not wait())
     elif args.what == "stop":
         subprocess.run(["systemctl", "--user", "stop", UNIT], stderr=subprocess.DEVNULL)
     else:
