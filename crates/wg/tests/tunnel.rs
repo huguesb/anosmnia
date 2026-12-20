@@ -420,6 +420,7 @@ fn a_flood_does_not_keep_the_real_peer_out() {
         peer: 0,
         handshake_wanted: true,
         proven: false,
+        met: false,
         endpoint: None,
         session_age: None,
         timestamp: [0; 12],
@@ -548,11 +549,14 @@ fn an_endpoint_is_proven_by_data() {
         let report = net.nodes[node].data.report(net.time, 0).unwrap();
         report.proven.then_some(report.endpoint.unwrap())
     };
+    let met = |net: &Net| net.nodes[0].data.report(net.time, 0).unwrap().met;
     assert_eq!((proven(&net, 0), proven(&net, 1)), (None, None));
+    assert!(!met(&net), "there was no handshake");
     net.connect();
     net.expect_flow();
     let [a, b] = [net.nodes[0].address, net.nodes[1].address];
     assert_eq!((proven(&net, 0), proven(&net, 1)), (Some(b), Some(a)));
+    assert!(met(&net));
 
     let guess = |net: &Net, endpoint| {
         let command = Command::SetEndpoint { peer: 0, endpoint };
@@ -561,10 +565,11 @@ fn an_endpoint_is_proven_by_data() {
     guess(&net, b);
     assert_eq!(proven(&net, 0), Some(b), "that was known");
     guess(&net, "203.0.113.99:7".parse().unwrap());
-    assert_eq!(proven(&net, 0), None);
+    assert_eq!((proven(&net, 0), met(&net)), (None, false));
     net.send(1, 100).unwrap();
     net.run(1000);
     assert_eq!(proven(&net, 0), Some(b), "it is not there but here");
+    assert!(met(&net));
     let session = Command::Install(wg::NewSession {
         peer: 0,
         role: wg::Role::Responder,
@@ -576,7 +581,11 @@ fn an_endpoint_is_proven_by_data() {
         timestamp: [1; 12],
     });
     net.nodes[0].data.apply(net.time, &session).unwrap();
-    assert_eq!(proven(&net, 0), None);
+    assert_eq!((proven(&net, 0), met(&net)), (None, true));
+    net.send(1, 100).unwrap();
+    net.run(1000);
+    // Data comes from here, but the latest handshake came from elsewhere.
+    assert_eq!((proven(&net, 0), met(&net)), (Some(b), false));
 }
 
 #[test]

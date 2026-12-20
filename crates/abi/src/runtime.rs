@@ -285,8 +285,9 @@ pub fn saved(out: &mut [u8]) -> &[u8] {
     &out[..len]
 }
 
-/// Have the kernel store where the other ends of the tunnels are. It does so now and
-/// then, or before a planned restart. Returns false if it is busy with that: then try
+/// Have the kernel store where the other ends of the tunnels are. It keeps that for the
+/// next start of this service at once, but writes it to the disk only now and then, or
+/// before a planned restart. Returns false if it is busy with that: then try
 /// again later. Only for the tunnel service.
 pub fn remember(addresses: &[u8]) -> bool {
     let args = [addresses.as_ptr() as u32, addresses.len() as u32, 0, 0];

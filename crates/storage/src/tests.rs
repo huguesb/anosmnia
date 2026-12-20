@@ -436,6 +436,35 @@ fn written_rarely(area: Area, expected: std::ops::RangeInclusive<u32>) {
     assert!(storage.is_stored(area, &3599u32.to_le_bytes()));
 }
 
+/// The first new address waits a while for others, but not longer because of them. Until
+/// it is written, it can already be read.
+#[test]
+fn new_addresses_are_written_together() {
+    let disk = installed();
+    let (mut storage, mut now) = (open(&disk, Some(A)), 0);
+    run(&mut storage, &disk, &mut now);
+    let start = now;
+    let before = disk.0.borrow().writes;
+    for second in 0..29u8 {
+        now = start + u64::from(second) * 1_000_000;
+        storage.write(Area::Addresses, &[second]).unwrap();
+        assert_eq!(storage.poll(now), Some(start + 30_000_000));
+        assert_eq!(storage.read(Area::Addresses), Some(&[second][..]));
+    }
+    assert_eq!(disk.0.borrow().writes, before);
+    run(&mut storage, &disk, &mut now);
+    assert!(storage.is_stored(Area::Addresses, &[28]));
+    assert!((30_000_000..30_100_000).contains(&(now - start)));
+
+    // A restart does not wait.
+    let mut storage = open(&disk, Some(A));
+    storage.write(Area::Addresses, &[99]).unwrap();
+    storage.finish();
+    let start = now;
+    run(&mut storage, &disk, &mut now);
+    assert!(storage.is_stored(Area::Addresses, &[99]) && now - start < 100_000);
+}
+
 #[test]
 fn an_update_is_tried_and_confirmed() {
     let disk = installed();

@@ -47,10 +47,6 @@ const SILENT_MS: u64 = 40_000;
 /// While the hub is silent, its name is looked up this often.
 const HUB_LOOKUP_MS: u64 = 30_000;
 
-/// The disk gets new addresses only now and then. This long after the first one, the
-/// other tunnel should be up too, so that both are written at once.
-const GATHER_MS: u64 = 30_000;
-
 const BUILD_TIME: &str = env!("BUILD_TIME");
 /// While a new mark is on its way to the disk, look this often.
 const MARK_MS: u64 = 5;
@@ -74,11 +70,8 @@ struct Tunnel {
     hub_fallback: Option<Ipv4Addr>,
     /// The public keys of the peers.
     keys: [Option<[u8; 32]>; 2],
-    /// Where they were last, and since when the kernel has yet to hear of a change.
+    /// Where they were last, as the kernel knows it.
     addresses: Addresses,
-    addresses_changed: Option<u64>,
-    /// Where the latest handshake with each peer came from.
-    met_at: [Option<SocketAddrV4>; 2],
     next_look: u64,
     next_hub_lookup: u64,
     /// Our address on the WAN.
@@ -206,8 +199,6 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         hub_fallback: config.hub.fallback,
         keys,
         addresses,
-        addresses_changed: None,
-        met_at: [None; 2],
         next_look: 0,
         next_hub_lookup: 0,
         wan: abi::network().lease.map(|l| l.address),
@@ -276,26 +267,26 @@ impl Tunnel {
         }
     }
 
-    /// Has the kernel store an address once the peer has proven its key there twice: with
+    /// Hands an address to the kernel once the peer has proven its key there twice: with
     /// a handshake, and with a data packet in a session. Somebody who has caught a single
-    /// packet and sends it on from elsewhere can do neither for long.
+    /// packet and sends it on from elsewhere can do neither for long. The kernel knows both,
+    /// and gets the address at once, so nothing is lost if this service has to start again.
     fn remember(&mut self, now: u64) {
         if self.next_look > now {
             return;
         }
         self.next_look = now + CHECK_MS;
-        for (peer, (key, met_at)) in (0..).zip(self.keys.iter().zip(self.met_at)) {
-            if let Some((key, met_at)) = key.zip(met_at)
-                && report(peer).is_some_and(|r| r.proven && r.endpoint == Some(met_at))
-                && self.addresses.set(peer.into(), key, met_at)
+        let mut addresses = self.addresses.clone();
+        for (peer, key) in (0..).zip(self.keys) {
+            if let Some(key) = key
+                && let Some(report) = report(peer).filter(|r| r.proven && r.met)
+                && let Some(endpoint) = report.endpoint
             {
-                self.addresses_changed.get_or_insert(now);
+                addresses.set(peer.into(), key, endpoint);
             }
         }
-        if self.addresses_changed.is_some_and(|t| now - t >= GATHER_MS)
-            && abi::remember(&self.addresses.encode())
-        {
-            self.addresses_changed = None;
+        if addresses != self.addresses && abi::remember(&addresses.encode()) {
+            self.addresses = addresses;
         }
     }
 
@@ -353,9 +344,7 @@ impl Tunnel {
             if !command(c) {
                 return;
             }
-            let peer = usize::from(c.peer() & 1);
-            abi::log!("session with {}", PEERS[peer]);
-            self.met_at[peer] = Some(from);
+            abi::log!("session with {}", PEERS[usize::from(c.peer() & 1)]);
         }
         if let Some((to, len)) = reply.send {
             send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);

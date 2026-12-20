@@ -201,6 +201,8 @@ struct Peer {
     busy: AtomicBool,
     /// Address and port, zero for none, and maybe `GUESS`.
     endpoint: AtomicU64,
+    /// Where the latest handshake came from, or zero.
+    met: AtomicU64,
     persistent_ms: u64,
     timestamp: [AtomicU32; 3],
     /// Ask for a handshake if nothing is received by then.
@@ -224,6 +226,11 @@ fn endpoint_bits(e: SocketAddrV4) -> u64 {
     u64::from(u32::from(*e.ip())) << 16 | u64::from(e.port())
 }
 
+fn endpoint_from(bits: u64) -> Option<SocketAddrV4> {
+    let port = bits as u16;
+    (port != 0).then(|| SocketAddrV4::new(Ipv4Addr::from((bits >> 16) as u32), port))
+}
+
 fn raise(flag: &AtomicBool) {
     if !flag.load(Ordering::Relaxed) {
         flag.store(true, Ordering::Relaxed);
@@ -237,6 +244,7 @@ impl Peer {
             roles: AtomicU32::new(Roles::EMPTY.bits()),
             busy: AtomicBool::new(false),
             endpoint: AtomicU64::new(0),
+            met: AtomicU64::new(0),
             persistent_ms: 0,
             timestamp: core::array::from_fn(|_| AtomicU32::new(0)),
             silence: Moment::unset(),
@@ -251,9 +259,7 @@ impl Peer {
     }
 
     fn endpoint(&self) -> Option<SocketAddrV4> {
-        let bits = self.endpoint.load(Ordering::Relaxed);
-        let port = bits as u16;
-        (port != 0).then(|| SocketAddrV4::new(Ipv4Addr::from((bits >> 16) as u32), port))
+        endpoint_from(self.endpoint.load(Ordering::Relaxed))
     }
 
     /// Uses this until a data packet comes from elsewhere.
@@ -336,6 +342,8 @@ impl Peer {
         self.erase_unused(roles);
 
         self.guess_endpoint(session.endpoint);
+        self.met
+            .store(endpoint_bits(session.endpoint), Ordering::Relaxed);
         for (d, s) in self
             .timestamp
             .iter()
@@ -402,14 +410,14 @@ impl Peer {
         {
             *d = s.load(Ordering::Relaxed).to_le_bytes();
         }
+        // Once, as the other core may change it.
+        let bits = self.endpoint.load(Ordering::Relaxed);
         PeerReport {
             peer: id,
             handshake_wanted,
-            endpoint: self.endpoint(),
-            proven: {
-                let bits = self.endpoint.load(Ordering::Relaxed);
-                bits != 0 && bits & GUESS == 0
-            },
+            endpoint: endpoint_from(bits),
+            proven: bits != 0 && bits & GUESS == 0,
+            met: bits != 0 && bits & !GUESS == self.met.load(Ordering::Relaxed),
             session_age: self.sending(now).map(|(.., view)| view.age(now)),
             timestamp,
             last_receive: self.last_receive.get().map(|t| now.saturating_sub(t)),

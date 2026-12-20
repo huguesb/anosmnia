@@ -19,6 +19,8 @@ pub enum Progress {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Stored,
+    /// To be written, and `next` has yet to see it.
+    New,
     /// To be written.
     Due,
     Writing,
@@ -84,7 +86,10 @@ impl<'m> Stored<'m> {
         let memory = self.memory.get_mut(..data.len()).ok_or(Refusal::TooLong)?;
         memory.copy_from_slice(data);
         self.len = Some(data.len());
-        self.state = State::Due;
+        // Later changes do not put off the write.
+        if self.state == State::Stored {
+            self.state = State::New;
+        }
         // New contents get a new chance at once.
         if core::mem::take(&mut self.failed) {
             self.earliest = 0;
@@ -105,24 +110,42 @@ impl<'m> Stored<'m> {
 
     /// When to write next, if the contents have changed.
     pub fn due(&self) -> Option<u64> {
-        (self.state == State::Due).then_some(self.earliest)
+        match self.state {
+            State::New => Some(0),
+            State::Due => Some(self.earliest),
+            State::Stored | State::Writing => None,
+        }
     }
 
     /// Write changes now, even if the last write was not long ago.
     pub fn hurry(&mut self) {
         self.earliest = 0;
+        if self.state == State::New {
+            self.state = State::Due;
+        }
     }
 
-    /// The next request for a write, if one is due.
-    pub fn next(&mut self, block: &mut Block, now_us: u64, interval: u64) -> Option<Request> {
+    /// The next request for a write, if one is due: `gather` after a change at the earliest,
+    /// and `interval` after the last write.
+    pub fn next(
+        &mut self,
+        block: &mut Block,
+        now_us: u64,
+        gather: u64,
+        interval: u64,
+    ) -> Option<Request> {
         let data = self.memory.get(..self.len?)?;
+        if self.state == State::New {
+            self.state = State::Due;
+            self.earliest = self.earliest.max(now_us.saturating_add(gather));
+        }
         match self.state {
             State::Due if self.earliest <= now_us => {
                 self.record.start(data.len())?;
                 self.state = State::Writing;
             }
             State::Writing => {}
-            State::Due | State::Stored => return None,
+            State::New | State::Due | State::Stored => return None,
         }
         let request = self.record.step(data, block);
         if request.is_none() {

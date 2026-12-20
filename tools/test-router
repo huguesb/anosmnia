@@ -427,9 +427,9 @@ def admin(node, router, *args, site="a", key=None, wait=60, tool=None, who="lapt
     return done.returncode == 0, done.stdout + done.stderr
 
 
-def changed(name, *changes):
-    """A file with the config of router a, changed."""
-    text = open(f"{OUT}/a.toml").read()
+def changed(name, *changes, site="a"):
+    """A file with the config of a router, changed."""
+    text = open(f"{OUT}/{site}.toml").read()
     for old, new in changes:
         assert old in text, old
         text = text.replace(old, new, 1)
@@ -1442,6 +1442,24 @@ def stored_addresses(disk):
     return tuple(".".join(map(str, found[1][i:i + 4])) for i in (33, 71))
 
 
+def is_stored(address):
+    """Whether both know where the hub is, and the other site at one of these addresses."""
+    return all(stored_addresses(f"{OUT}/{s}.disk") == ("192.0.2.10", address[o]) for s, o in (("a", "b"), ("b", "a")))
+
+
+def both_off():
+    for s in SITES:
+        cut_power(s)
+        os.unlink(f"{OUT}/{s}.log")
+
+
+def both_on(info):
+    for s in SITES:
+        ROUTERS[s] = start(s, info)
+    for s in SITES:
+        until(f"{s}: the internet is there", 30, lambda: ping(f"{s}-pc", WEB))
+
+
 def new_addresses():
     """Both sites get new addresses, at once or one after the other: the site tunnel is
     back soon after the later lease, though each heard the other just before."""
@@ -1477,19 +1495,7 @@ def remember():
     site_tunnel = lambda: ping("a-pc", far["b"]) and ping("b-pc", far["a"])
     far = {s: pc(s) for s in SITES}
 
-    def is_stored(address):
-        return all(stored_addresses(f"{OUT}/{s}.disk") == ("192.0.2.10", address[o]) for s, o in (("a", "b"), ("b", "a")))
-
-    def off():
-        for s in SITES:
-            cut_power(s)
-            os.unlink(f"{OUT}/{s}.log")
-
-    def on_again():
-        for s in SITES:
-            ROUTERS[s] = start(s, info)
-        for s in SITES:
-            until(f"{s}: the internet is there", 30, lambda: ping(f"{s}-pc", WEB))
+    off, on_again = both_off, lambda: both_on(info)
 
     def stays_down():
         check(not any(site_tunnel() or ping("hub", tunnel["a"]) for _ in range(8)), "both tunnels are down, and the rest works")
@@ -1588,6 +1594,65 @@ def remember():
     check(True in got and False in got, f"{len(jobs)} cuts of the power: {sum(got)} times the new address, else the old one")
     ROUTERS["a"] = start("a", info, installed="")
     until("the site tunnel works", 60, site_tunnel)
+
+
+def keep_address():
+    """Both sites have new addresses, and before those are on the disks, the tunnel
+    services start again: for another config, after a fault, and twice for a config that
+    nobody confirms. Then both routers restart while the hub is down."""
+    info, tunnel = json.loads(lab("info")), {"a": "10.99.0.2", "b": "10.99.0.3"}
+    far = {s: pc(s) for s in SITES}
+    site_tunnel = lambda: ping("a-pc", far["b"]) and ping("b-pc", far["a"])
+    hub_tunnels = lambda: all(ping("hub", tunnel[s]) for s in SITES)
+    curl_key("curl", "laptop")
+
+    def ask(s, *args):
+        ok, out = admin(f"{s}-pc", SITES[s]["lan"] + ".1", *args, site=s)
+        if not ok:
+            raise Failed(f"{s}: {' '.join(args)}: {out}")
+        return out
+
+    def another(s, n):
+        record = f'[[dns.record]]\nname = "kept-{n}"\naddress = "{SITES[s]["lan"]}.78"\n\n[tunnel]'
+        return changed(f"kept-{s}", ("[tunnel]", record), site=s)
+
+    def config(s):
+        ask(s, "config", "apply", another(s, 1))
+
+    def fault(s):
+        stop_service(s, "tunnel")
+
+    def rollback(s):
+        generation = int(re.search(r"generation (\d+)", ask(s, "status"))[1])
+        done = sh(OMNIACTL, "config", "pack", "--generation", generation + 1, another(s, 2), cwd=ROOT, text=False)
+        with open(f"{OUT}/kept-{s}.packed", "wb") as f:
+            f.write(done.stdout)
+        _, code, out = curl(f"{s}-pc", SITES[s]["lan"] + ".1", "-T", f"{OUT}/kept-{s}.packed", "/config?seconds=5", site=s)
+        check(code == 200, f"{s}: a config is on trial{'' if code == 200 else f': {code} {out}'}")
+        until(f"{s}: the one before is back", 15, lambda: "kept-2" not in ask(s, "config", "get"))
+
+    address = {s: wan(s) for s in SITES}
+    until("both have stored where the others are", 60, lambda: is_stored(address))
+    # After a write, the next one waits for 10 minutes, or for a restart.
+    both_off()
+    both_on(info)
+    for way in (config, fault, rollback):
+        until("all tunnels work", 60, lambda: hub_tunnels() and site_tunnel())
+        lab("fault", "address", "both")
+        until("both have new addresses", 60, lambda: all(wan(s) not in ("", address[s]) for s in SITES))
+        until("all tunnels work again", 30, lambda: hub_tunnels() and site_tunnel())
+        address = {s: wan(s) for s in SITES}
+        for s in SITES:
+            way(s)
+        known = [(stored_addresses(f"{OUT}/{s}.disk") or ("", ""))[1] for s in "ba"]
+        check(not set(known) & set(address.values()), f"{way.__name__}: it came before the new addresses were stored")
+        time.sleep(35)
+        lab("fault", "hub", "down")
+        both_off()
+        both_on(info)
+        until(f"{way.__name__}: without the hub, the site tunnel works", 30, site_tunnel)
+        check(not any(ping("hub", tunnel[s]) for s in SITES), "and the hub is really down")
+        lab("fault", "hub", "up")
 
 
 # As any device on the LAN can. "ask" looks for a DHCP server and prints how many answer.
@@ -2164,7 +2229,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, keep_address, new_addresses, hosts, telemetry, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -2181,6 +2246,7 @@ GROUPS = (
     ("config_cuts",),
     ("preshared_keys",),
     ("remember",),
+    ("keep_address",),
     ("https",),
     ("hosts",),
     ("telemetry",),
@@ -2194,7 +2260,7 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{'abcdefghijklmnopq'[i]}"})
+        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{chr(ord('a') + i)}"})
 
     failed = 0
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:

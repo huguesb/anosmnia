@@ -80,6 +80,9 @@ pub const SECRETS_SIZE: usize = 65;
 /// Shortest time between two writes in microseconds. Leases change often, addresses may
 /// go back and forth, and writes wear out the card.
 const INTERVALS: [u64; AREAS] = [0, 1_000_000, 0, 0, 300_000_000, 600_000_000, 0, 0, 0];
+/// How long a change waits for others. When one tunnel has a new address, the other one
+/// should be up too after this time, so that both are written at once.
+const GATHER: [u64; AREAS] = [0, 0, 0, 0, 0, 30_000_000, 0, 0, 0];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
 
@@ -742,7 +745,9 @@ impl<'m, D: StepDev> Storage<'m, D> {
                     continue;
                 }
                 let interval = INTERVALS.get(i).copied().unwrap_or(0);
-                if let Some(request) = area.next(&mut self.area_block, now_us, interval) {
+                let gather = GATHER.get(i).copied().unwrap_or(0);
+                let request = area.next(&mut self.area_block, now_us, gather, interval);
+                if let Some(request) = request {
                     return Some((Job::Area(i), request));
                 }
             }

@@ -904,8 +904,11 @@ impl Host {
                 self.send_keepalive(tunnels, peer, now / 1000);
             }
             if let (Some(report), Some(q)) = (due.report, REPORTS) {
-                // They are repeated while they matter.
-                let _ = queues[q].push(&report.encode());
+                // They are repeated while they matter. So it is nothing to complain about if
+                // the queue is full, as it soon is when the service starts again.
+                if !queues[q].is_full() {
+                    let _ = queues[q].push(&report.encode());
+                }
             }
         }
         now + TUNNEL_US
