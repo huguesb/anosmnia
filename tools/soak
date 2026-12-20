@@ -852,6 +852,8 @@ class Soak:
         self.until(f"{site} is back", RECOVERY, lambda: self.omniactl(site, "status", timeout=5)[0])
         time.sleep(1)
         now = self.status(site)
+        # If the other's address was new, it was not stored yet, and the wait begins again.
+        self.moved = time.monotonic()
         if not any(r in now["last_reset"] for r in reasons):
             raise Fault(f"{site}: the last reset was not as expected: {now['last_reset']}")
         return now
