@@ -135,6 +135,12 @@ static HELPER_SLEEPS: AtomicBool = AtomicBool::new(false);
 /// Asks the first core to hang in the next packet that it encrypts or decrypts.
 #[cfg(feature = "dev")]
 pub static HANG_IN_JOB: AtomicBool = AtomicBool::new(false);
+/// Asks the second core to stand still for 20 ms, so that a busy port loses frames.
+#[cfg(feature = "dev")]
+pub static PAUSE: AtomicBool = AtomicBool::new(false);
+/// Asks for a line in the log whenever a port has discarded frames.
+#[cfg(feature = "dev")]
+pub static WATCH_PORTS: AtomicBool = AtomicBool::new(false);
 static LINKS: [AtomicBool; DEVICES] = [const { AtomicBool::new(false) }; DEVICES];
 /// For [`abi::Network`].
 static SPEEDS: [AtomicU16; abi::SOCKETS] =
@@ -520,6 +526,12 @@ pub fn run_second_core() -> ! {
         ROUNDS.fetch_add(1, Ordering::Relaxed);
         #[cfg(feature = "selftest")]
         crate::selftest::run_second_core();
+        #[cfg(feature = "dev")]
+        if PAUSE.load(Ordering::Relaxed) {
+            PAUSE.store(false, Ordering::Relaxed);
+            let end = platform::now_us() + 20_000;
+            while platform::now_us() < end {}
+        }
         let busy = forwarder.poll();
         forwarder.polled |= forwarder.monitor.is_stuck(busy, MAX_IDLE_INTERRUPTS);
         if !busy && forwarder.idle() {

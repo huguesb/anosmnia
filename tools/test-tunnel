@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Tests of the site tunnel whose results only a real router can give.
 
-  tools/test-tunnel a|b|qemu speed|services|hang|load|backup [--seconds N]
+  tools/test-tunnel a|b|qemu speed|services|hang|load|backup|counters [--seconds N]
 
   speed     three times: TCP each way through the tunnel and NAT, and UDP at 880 Mbit/s
             without loss. Packets that this machine lost itself are listed apart
@@ -14,6 +14,9 @@
             repeats and reorders packets
   backup    the direct flow between the NAS devices and plain TCP through NAT, with a
             delay of 0, 10 and 30 ms, each beside the same between two Linux hosts
+  counters  whether the ports count lost frames and those for others apart: 1000 frames
+            for nobody, then a pause of the second core under load, which loses frames.
+            Also which sign of a loss the driver found
 
 The image runs from RAM (tools/hwboot), as in tools/measure-router, which also
 describes the network. Whatever happens, the board is left at the prompt of U-Boot.
@@ -348,7 +351,80 @@ def backup(bench, router, seconds):
             m.remove(n)
 
 
-ITEMS = {"speed": (speed, 10), "services": (services, 30), "hang": (hang, 0), "load": (load, 600), "backup": (backup, 8)}
+# Sends frames of an unused type to an address that nobody has, not too fast to be lost.
+STRANGERS = """import socket, sys, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+s.bind(("eth0", 0))
+frame = bytes.fromhex("0200000099ee") + s.getsockname()[4] + bytes.fromhex("88b5") + bytes(46)
+for n in range(int(sys.argv[1])):
+    s.send(frame)
+    if n % 10 == 9: time.sleep(0.001)
+"""
+STRAY = 50  # frames for others that may be on the wire anyway
+
+
+def counters(bench, router, seconds):
+    failed = []
+
+    def judge(good, text):
+        print(f"  {'' if not bench.real else 'ok: ' if good else 'NOT '}{text}{'' if bench.real else ', not judged in QEMU'}")
+        if bench.real and not good:
+            failed.append(text)
+
+    def look():
+        time.sleep(2.2)  # the router reads its ports once a second
+        ok, out = m.omniactl("metrics", ns=m.LAN)
+        check(ok, f"the numbers of the router{'' if ok else ': ' + out}")
+        found = re.findall(r'omnia_port_(refused|dropped)_total\{[^}]*port="(\w+)",direction="in"\} (\d+)', out)
+        check(len(found) == 4, "both ports count what they lose and what they refuse")
+        return {(kind, port): int(n) for kind, port, n in found}
+
+    def signs(since, port):
+        """What the driver found: how many frames, whether the ring was full, and the controller's bit."""
+        lines = re.findall(rf"net{port}: (\d+) discarded, ring full: (\w+), no descriptor: (\w+)", bench.log(since))
+        return [(int(n), full == "true", bit == "true") for n, full, bit in lines]
+
+    since = bench.type("watch")
+    until("the router tells what its ports discard", 5, lambda: "watching the ports" in bench.log(since))
+    ports = "wan", "lan"
+    print("1. 1000 frames for nobody:")
+    before, since = look(), os.path.getsize(bench.path)
+    root("python3", "-c", STRANGERS, 1000, ns=m.HOST)
+    after = look()
+    for i, port in enumerate(ports):
+        refused, lost = (after[kind, port] - before[kind, port] for kind in ("refused", "dropped"))
+        judge(1000 <= refused <= 1000 + STRAY and lost == 0, f"{port}: {refused} refused, {lost} lost")
+        found = signs(since, i)
+        judge(found and not any(full or bit for _, full, bit in found), f"{port}: no sign of a loss in {found}")
+
+    came = []
+    rate = TUNNEL_MBIT if bench.real else 20
+    for i, (port, options) in enumerate(zip(ports, ((), ("-R",)))):
+        print(f"2. the second core pauses while {port} receives {rate} Mbit/s:")
+        before, since, here = look(), os.path.getsize(bench.path), own_losses()
+        flow = in_ns(m.SITE, "iperf3", "-J", "-t", seconds, "-c", LAN_PC, "-u", "-b", f"{rate}M", "-l", UDP_LEN, *options)
+        time.sleep(seconds / 2)
+        bench.type("pause")
+        end = json.loads(flow.communicate()[0])["end"]["sum"]
+        here = lost_since(here)
+        missing = end["lost_packets"] - sum(here.values())
+        after = look()
+        refused, lost = (after[kind, port] - before[kind, port] for kind in ("refused", "dropped"))
+        judge(lost >= 100 and abs(lost - missing) <= max(20, lost // 20),
+              f"{port}: {lost} lost, and {missing} of {end['packets']} are missing at the receiver (lost in this machine: {here or 'none'})")
+        judge(refused <= STRAY, f"{port}: {refused} refused")
+        came += [(port, *s) for s in signs(since, i) if s[0] >= 100]
+
+    print("3. the signs of these losses:")
+    for port, count, full, bit in came:
+        print(f"  {port}: {count} frames; ring seen full: {'yes' if full else 'NO'}; the controller's bit: {'yes' if bit else 'NO'}")
+    judge({c[0] for c in came} == set(ports), "each loss left a line in the log")
+    judge(came and all(full for _, _, full, _ in came), "the full ring was seen each time")
+    judge(came and all(bit for *_, bit in came), "the bit came each time")
+    check(not failed, f"all is as it should be{': NOT ' if failed else ''}{'; '.join(failed)}")
+
+
+ITEMS = {"speed": (speed, 10), "services": (services, 30), "hang": (hang, 0), "load": (load, 600), "backup": (backup, 8), "counters": (counters, 6)}
 
 
 def inside(router, item, since, seconds):

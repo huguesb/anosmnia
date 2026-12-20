@@ -325,7 +325,21 @@ impl NetDev for NetDevice {
     }
 
     fn traffic(&mut self) -> [Traffic; 2] {
-        self.port.traffic()
+        let traffic = self.port.traffic();
+        #[cfg(feature = "dev")]
+        if crate::net::WATCH_PORTS.load(core::sync::atomic::Ordering::Relaxed)
+            && let d = self.port.discards()
+            && d.count > 0
+        {
+            crate::log!(
+                "net{}: {} discarded, ring full: {}, no descriptor: {}",
+                usize::from(!self.is_wan),
+                d.count,
+                d.ring_full,
+                d.no_descriptor
+            );
+        }
+        traffic
     }
 
     fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize {

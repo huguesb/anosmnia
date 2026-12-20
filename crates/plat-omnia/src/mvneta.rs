@@ -258,6 +258,17 @@ pub struct Stats {
     pub sw_no_buffer: u64,
 }
 
+/// What one look at the counter of discarded frames has found, for diagnosis.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Discards {
+    /// New ones, for whatever reason.
+    pub count: u32,
+    /// The ring was seen full since the look before.
+    pub ring_full: bool,
+    /// The controller says that it had no descriptor.
+    pub no_descriptor: bool,
+}
+
 /// One Ethernet port.
 ///
 /// Received frames get their buffers from a pool of `N`. The value takes about
@@ -283,6 +294,7 @@ pub struct Mvneta<const N: usize> {
     tx_queued: usize,
     /// No receive descriptor was free at some time since the last [`Self::update_stats`].
     rx_full: bool,
+    discards: Discards,
     link: Link,
     mac: [u8; 6],
     stats: Stats,
@@ -343,6 +355,7 @@ impl<const N: usize> Mvneta<N> {
             tx_pending: 0,
             tx_queued: 0,
             rx_full: false,
+            discards: Discards::default(),
             link: Link::DOWN,
             mac,
             stats: Stats::default(),
@@ -600,24 +613,34 @@ impl<const N: usize> Mvneta<N> {
         (self.regs.read(RXQ_STATUS) & 0x3fff) as usize
     }
 
-    /// Frames that the controller has discarded since the last call, and whether that
-    /// can be for want of descriptors. It has one counter for those and for the frames
-    /// that the address filter refuses, so we look for signs of a full ring.
-    fn discards(&mut self) -> (u64, bool) {
+    /// Frames that the controller has discarded since the last call. It has one counter
+    /// for those without a descriptor and those that the address filter refuses, so we
+    /// look for signs of a full ring.
+    fn count_discards(&mut self) -> Discards {
         let r = self.regs;
         // Cleared before the counter is read, so that a later loss leaves its sign.
         let before = r.read(INTR_OLD_CAUSE);
         r.write(INTR_OLD_CAUSE, !NO_DESCRIPTOR);
         let count = r.read(RX_DISCARDS);
         let cause = before | r.read(INTR_OLD_CAUSE);
-        let full = core::mem::take(&mut self.rx_full) || self.waiting() >= RX_RING;
-        (count.into(), full || cause & NO_DESCRIPTOR != 0)
+        let was_full = core::mem::take(&mut self.rx_full);
+        Discards {
+            count,
+            ring_full: was_full || self.waiting() >= RX_RING,
+            no_descriptor: cause & NO_DESCRIPTOR != 0,
+        }
+    }
+
+    /// What the last [`Self::update_stats`] has found.
+    pub fn discards(&self) -> Discards {
+        self.discards
     }
 
     /// Add the hardware counters to the totals and return those.
     pub fn update_stats(&mut self) -> Stats {
         let r = self.regs;
-        let (discards, full) = self.discards();
+        self.discards = self.count_discards();
+        let d = self.discards;
         let mib = |offset: usize| u64::from(r.read(MIB + offset));
         // The low half of a 64-bit counter must be read first.
         let wide = |offset: usize| {
@@ -629,9 +652,9 @@ impl<const N: usize> Mvneta<N> {
         s.rx_frames += mib(0x10);
         s.rx_bad_frames += mib(0x14);
         s.rx_crc_errors += mib(0x74);
-        match full {
-            true => s.rx_discards += discards,
-            false => s.rx_refused += discards,
+        match d.ring_full || d.no_descriptor {
+            true => s.rx_discards += u64::from(d.count),
+            false => s.rx_refused += u64::from(d.count),
         }
         s.rx_overruns += u64::from(r.read(RX_OVERRUNS));
         s.tx_bytes += wide(0x38);

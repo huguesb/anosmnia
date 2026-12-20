@@ -684,6 +684,14 @@ impl Kernel {
                 while crate::log::flush() {} // nothing prints it afterwards
                 crate::net::HANG_IN_JOB.store(true, core::sync::atomic::Ordering::Relaxed);
             }
+            let relaxed = core::sync::atomic::Ordering::Relaxed;
+            if line == "pause" {
+                crate::net::PAUSE.store(true, relaxed);
+            }
+            if line == "watch" {
+                log!("watching the ports");
+                crate::net::WATCH_PORTS.store(true, relaxed);
+            }
             for p in &mut self.processes {
                 match line.strip_suffix(p.service.name) {
                     Some("stop ") => p.fail(Failure::Exit(b"stopped on the console"), now),
