@@ -389,6 +389,20 @@ So a longer line costs up to 8%, though NAT also loses 8% there. That was the te
 - Even when all services were busy at once, each got at least its budget in every period of 100 ms, in both directions.
 - Ten minutes of traffic both ways, about 810 Mbit/s together, had no wrong, repeated or lost byte in TCP, and no wrong or repeated UDP packet. Meanwhile there were 118 disturbances: new sessions, configs without the tunnel, services that stopped or used all CPU time, and for half of the time a line that damaged, repeated and reordered packets.
 
+**Small packets and floods (2026-12-20, router b, `tools/stress-router`).** IMIX is the usual mix of sizes, 354 bytes on average.
+
+| Without any loss | 64 bytes | IMIX |
+|---|---|---|
+| NAT, LAN to internet | 465,000 packets/s | 324,000, the limit of the wire |
+| NAT, internet to LAN | 440,000 | 319,000, the limit of the wire |
+| Tunnel, LAN to site | 242,000 to 337,000 | 225,000 to 229,000, 80% of the wire |
+| Tunnel, site to LAN | 177,000 to 314,000 | 130,000 to 178,000 |
+
+- For NAT with 64 bytes the test machine is the limit. The numbers for the tunnel differ between runs, as a single lost packet in two seconds ends a trial.
+- Floods of 340,000 to 380,000 packets/s through NAT, or of SYNs from the internet, cost others nothing: no ping, DNS question or connection was lost.
+- More than core 1 can do makes the LAN port lose packets of everybody: 420,000 packets/s from one device into the tunnel cost others 21%, and 380,000 SYNs/s from one device about half. All 500 connections that existed survived that, 100 of 100 new ones came about, and everything worked again within 0.3 s. A device in the LAN that does this has to be blocked.
+- With a table full of real connections, other hosts get new ones, DNS and the administration as before. Core 1 is busy for 72% when 54,000 new connections per second are refused.
+
 **Expected speed.** These were estimates from the costs above, before any losses to caches.
 
 | | Before | Both cores | Services using all budgets |

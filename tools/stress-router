@@ -184,7 +184,8 @@ class Sender:
 
     def __init__(self, ns, dev, config, rate, seconds):
         self.count = min(self.MOST, max(1, round(rate / self.EACH)))
-        self.gap = max(0, round((self.count / rate - Sender.pause) * 1e9))
+        # Without any pause, trafgen gives up as soon as the queue of a real adapter is full.
+        self.gap = max(1, round((self.count / rate - Sender.pause) * 1e9))
         self.each = max(1, round(rate * seconds / self.count))
         self.running = [start(ns, *tool("trafgen", "--notouch-irq", "--no-sock-mem", "-o", dev, "-i", config, "-n", self.each, "-t", f"{self.gap}ns"))
                         for _ in range(self.count)]
@@ -250,12 +251,16 @@ def baseline(path, bench, mix):
     stray = mac(m.SITE, None)
     config = path.config(mix, stray + mac(path.ns, None) + b"\x08\x00")
     sent = lambda: int(root("cat", f"/sys/class/net/{DEV}/statistics/tx_packets"))
-    flood = start(path.ns, "timeout", "-k", 1, "-s", "INT", 2.5, *tool("trafgen", "--notouch-irq", "--no-sock-mem", "-o", "eth0", "-i", config, "-P", 4))
+    floods = [start(path.ns, "timeout", "-k", 1, "-s", "INT", 2.5, *tool("trafgen", "--notouch-irq", "--no-sock-mem", "-o", "eth0", "-i", config, "-t", "1ns"))
+              for _ in range(4)]
     time.sleep(0.5)
     before, began = sent(), time.monotonic()
     time.sleep(1.5)
     most = (sent() - before) / (time.monotonic() - began)
-    finish(flood)
+    for flood in floods:
+        finish(flood)
+    if most < 10_000:
+        raise m.test.Failed(f"this PC sends only {most:.0f} packets/s, so there is nothing to measure")
     # Below that no queue fills up here, and the packets are as even as they can be.
     wanted = 0.97 * most if bench.real else 10_000
     for _ in range(3):  # it learns how long its pauses are
@@ -384,7 +389,8 @@ def packets(bench, address, seconds, most):
             best[path.name, mix], limited = search(path, mix, most[mix], seconds)
             share = 100 * best[path.name, mix] / line_rate(mix, "tunnel" in path.name)
             row(f"{path.name}, {mix}, without loss", f"{best[path.name, mix]:,.0f} packets/s, {share:.0f} % of a gigabit", limited)
-    for path in here:
+    for n in range(len(here)):
+        path = paths(address)[n]  # the connections from before may have expired
         what, config, lasting = f"flood, {path.name}", path.config("64 bytes"), 8
         print(f"{what}:")
         came = counted(path.to_ns)
@@ -394,9 +400,14 @@ def packets(bench, address, seconds, most):
         ended = time.monotonic()
         came = settled(path.to_ns) - came
         row(f"{what}, 64 bytes", f"{rate:,.0f} packets/s sent, {rate * came / sent:,.0f} arrive")
+        if came < sent / 10:
+            raise m.test.Failed("so little arrives that the way must be closed")
         recovers(what, ended)
         if rate := 0.8 * best[path.name, "64 bytes"]:
-            after = trial(path, config, rate, seconds)
+            for _ in range(6):  # after a flood, it has to learn again how long its pauses are
+                after = trial(path, config, rate, seconds)
+                if after.rate < 1.1 * rate:
+                    break
             check(after.came >= after.sent, f"after the flood, {after.rate:.0f} packets/s pass without loss again")
 
 
