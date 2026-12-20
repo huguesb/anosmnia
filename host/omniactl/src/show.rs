@@ -2,7 +2,8 @@
 
 use std::fmt::Write;
 
-use admin::{Disk, Health, Status, TunnelStatus};
+use abi::time::Date;
+use admin::{Disk, Health, Status, Time, TunnelStatus};
 
 pub fn status(s: &Status) -> String {
     let mut out = String::new();
@@ -113,6 +114,19 @@ pub fn status(s: &Status) -> String {
         }
         .into(),
     );
+    line("time", time_of_day(&s.time));
+    for server in &s.time.servers {
+        let state = match (&server.problem, server.good) {
+            (Some(problem), _) => format!("NOT USED: {problem}"),
+            (None, true) => "good".into(),
+            (None, false) => "not asked yet".into(),
+        };
+        let ahead = server.ahead_ms.map(|ms| format!(", {ms} ms ahead"));
+        line(
+            "",
+            format!("{} {state}{}", server.host, ahead.unwrap_or_default()),
+        );
+    }
     for client in &s.clients {
         let role = match client.role {
             config::Role::Read => "read",
@@ -152,6 +166,40 @@ pub fn status(s: &Status) -> String {
     out
 }
 
+fn time_of_day(t: &Time) -> String {
+    if t.servers.is_empty() {
+        return "nobody is asked".into();
+    }
+    let known = match t.unix_ms {
+        None => "NOT KNOWN".into(),
+        Some(ms) => format!("{} UTC, within {} ms", Date(ms / 1000), t.error_ms),
+    };
+    let (agreeing, all) = (t.agreeing, t.servers.len());
+    let few = format!("FEWER THAN {} OF {all} SERVERS AGREE", t.needed);
+    let state = if t.agreeing >= t.needed {
+        format!("{agreeing} of {all} servers agree")
+    } else if t.unix_ms.is_some() {
+        format!("{few}, last set {} ago", time(t.age_secs))
+    } else {
+        few
+    };
+    format!("{known}, {state}")
+}
+
+/// Puts the date before each line of the log, which counts seconds since the start.
+/// `born_ms` is when that was, since 1970.
+pub fn dated(log: &str, born_ms: u64) -> String {
+    let line = |line: &str| {
+        let stamp = line.strip_prefix('[').and_then(|l| l.split_once(']'));
+        let seconds = stamp.and_then(|(s, _)| s.trim().parse::<f64>().ok());
+        match seconds.filter(|s| (0.0..1e12).contains(s)) {
+            Some(s) => format!("{} {line}", Date((born_ms + (s * 1000.0) as u64) / 1000)),
+            None => line.into(),
+        }
+    };
+    log.split_inclusive('\n').map(line).collect()
+}
+
 fn tunnel(up: bool, status: Option<&TunnelStatus>) -> String {
     let Some(t) = status else {
         return "not configured".into();
@@ -176,5 +224,44 @@ pub fn time(seconds: u32) -> String {
         (0, 0, _) => format!("{m}m{s}s"),
         (0, ..) => format!("{h}h{m}m"),
         _ => format!("{d}d{h}h"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_of_the_log_get_dates() {
+        let log = "[    1.900000] a: b [2.0]\r\n[ 3601.000001] c\r\nold [ text\n[   x.5] d";
+        assert_eq!(
+            dated(log, 1_797_000_000_100),
+            "2026-12-11 14:40:02 [    1.900000] a: b [2.0]\r\n\
+             2026-12-11 15:40:01 [ 3601.000001] c\r\nold [ text\n[   x.5] d"
+        );
+    }
+
+    #[test]
+    fn the_time_says_who_is_wrong() {
+        let mut t = Time::default();
+        assert_eq!(time_of_day(&t), "nobody is asked");
+        let server = admin::TimeServer {
+            host: "a.example".try_into().unwrap(),
+            good: true,
+            problem: None,
+            ahead_ms: None,
+        };
+        t.servers.extend([server.clone(), server.clone(), server]);
+        t.needed = 2;
+        assert_eq!(
+            time_of_day(&t),
+            "NOT KNOWN, FEWER THAN 2 OF 3 SERVERS AGREE"
+        );
+        (t.unix_ms, t.error_ms, t.age_secs) = (Some(1_797_000_000_100), 7, 60);
+        let few = "2026-12-11 14:40:00 UTC, within 7 ms, \
+                   FEWER THAN 2 OF 3 SERVERS AGREE, last set 1m0s ago";
+        assert_eq!(time_of_day(&t), few);
+        t.agreeing = 3;
+        assert!(time_of_day(&t).ends_with(", 3 of 3 servers agree"));
     }
 }

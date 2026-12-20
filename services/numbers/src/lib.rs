@@ -6,7 +6,7 @@ use abi::ServiceStatus;
 use config::{Document, METRICS_HOSTS};
 use heapless::Vec;
 use hosts::{Census, Report};
-use telemetry::{Host, Numbers, Tunnel};
+use telemetry::{Host, Numbers, Time, Tunnel};
 use wg::PeerReport;
 
 pub const HUB: u8 = 0;
@@ -79,6 +79,9 @@ pub fn write(document: &Document, out: &mut [u8]) -> usize {
             *other = host;
         }
     }
+    let default = config::Time::default();
+    let time = config.time.as_ref().unwrap_or(&default);
+    let servers: Vec<&str, 8> = time.server.iter().map(|s| &*s.host).collect();
     let numbers = Numbers {
         instance: &config.hostname,
         labels: &labels,
@@ -90,6 +93,11 @@ pub fn write(document: &Document, out: &mut [u8]) -> usize {
         services: &services,
         tunnels: &tunnels,
         hosts: &hosts,
+        time: Time {
+            clock: abi::clock(),
+            needed: time.needed(),
+            servers: &servers,
+        },
     };
     telemetry::write(&numbers, out)
 }

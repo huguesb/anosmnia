@@ -353,6 +353,9 @@ pub struct Status {
     pub site: Option<TunnelStatus>,
     pub preshared: Preshared,
     pub dns_uses_hub: bool,
+    /// Routers did not always have this.
+    #[serde(default)]
+    pub time: Time,
     pub services: Vec<Service, 16>,
     pub counters: Vec<Counter, 48>,
 }
@@ -416,6 +419,32 @@ pub struct TunnelStatus {
     pub handshake_age: Option<u32>,
     pub received: u64,
     pub sent: u64,
+}
+
+/// The time of day, and who says so. No servers: nobody is asked.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+pub struct Time {
+    /// In milliseconds since 1970, if it is known.
+    pub unix_ms: Option<u64>,
+    /// How wrong it can be.
+    pub error_ms: u32,
+    /// Seconds since enough servers have agreed on it.
+    pub age_secs: u32,
+    /// How many servers say the same, and how many must.
+    pub agreeing: u8,
+    pub needed: u8,
+    pub servers: Vec<TimeServer, 8>,
+}
+
+/// A server for the time.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct TimeServer {
+    pub host: String<63>,
+    pub good: bool,
+    /// What is wrong with it.
+    pub problem: Option<String<64>>,
+    /// How far it is ahead of our time, in milliseconds, but at most 14 minutes.
+    pub ahead_ms: Option<i32>,
 }
 
 /// The new config runs, and will be taken back after this many seconds.

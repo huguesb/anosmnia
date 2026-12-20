@@ -184,6 +184,7 @@ impl Router for Fake {
             site: None,
             preshared: Preshared::default(),
             dns_uses_hub: true,
+            time: Time::default(),
             services: Small::new(),
             counters: Small::new(),
         }

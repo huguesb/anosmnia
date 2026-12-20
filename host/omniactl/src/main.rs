@@ -413,8 +413,18 @@ fn run(cli: Cli) -> Result<()> {
             print!("{}", String::from_utf8_lossy(&metrics).replace('\x1b', "?"));
         }
         Command::Logs => {
-            let log = target.connect()?.get("/logs")?.body;
-            print!("{}", String::from_utf8_lossy(&log).replace('\x1b', "?"));
+            let mut router = target.connect()?;
+            let status = router.status()?;
+            let log = router.get("/logs")?.body;
+            let log = String::from_utf8_lossy(&log).replace('\x1b', "?");
+            let born = status
+                .time
+                .unix_ms
+                .and_then(|now| now.checked_sub(u64::from(status.uptime_secs) * 1000));
+            match born {
+                Some(born) => print!("{}", show::dated(&log, born)),
+                None => print!("{log}"),
+            }
         }
         Command::Flash {
             image,

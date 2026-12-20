@@ -269,6 +269,10 @@ impl Router for Kernel {
             site: None,
             preshared: self.preshared(),
             dns_uses_hub: true,
+            time: admin::Time {
+                unix_ms: Some(1_797_000_000_000),
+                ..admin::Time::default()
+            },
             services: heapless::Vec::new(),
             counters: heapless::Vec::new(),
         }

@@ -3,6 +3,7 @@
 
 use core::fmt::{self, Display, Write};
 
+use abi::time::{ANSWERS, Clock, FAILURES, HANDSHAKES, HEAP_USED, SERVERS, Server};
 use abi::{COUNTERS, COUNTS, Disk, Network, SOCKETS, ServiceState, ServiceStatus, System};
 
 /// The values that belong to [`COUNTERS`].
@@ -34,6 +35,17 @@ pub struct Tunnel {
     pub sent: u64,
 }
 
+/// The time of day, as the time service knows it.
+#[derive(Clone, Copy, Debug)]
+pub struct Time<'a> {
+    /// If it is known.
+    pub clock: Option<Clock>,
+    /// How many servers must agree.
+    pub needed: usize,
+    /// In the order of the config.
+    pub servers: &'a [&'a str],
+}
+
 /// A host on the LAN.
 #[derive(Clone, Copy, Debug)]
 pub struct Host<'a> {
@@ -57,6 +69,7 @@ pub struct Numbers<'a> {
     pub services: &'a [ServiceStatus],
     pub tunnels: &'a [Tunnel],
     pub hosts: &'a [Host<'a>],
+    pub time: Time<'a>,
 }
 
 /// Writes all numbers into `out` and returns the length. Without enough room, the last
@@ -201,6 +214,7 @@ fn all(t: &mut Text, n: &Numbers) -> fmt::Result {
     network(t, n)?;
     dns(t, n)?;
     pushes(t, n)?;
+    time(t, n)?;
     hosts(t, n)
 }
 
@@ -282,12 +296,16 @@ fn services(t: &mut Text, n: &Numbers) -> fmt::Result {
     for s in n.services {
         t.value(&[("service", &Name(&s.name))], s.memory)?;
     }
-    if let Some(admin) = service(n, "admin") {
+    let admin = service(n, "admin").map(|s| ("admin", s.published));
+    let time = service(n, "time").and_then(|s| Some(("time", *s.counts.get(HEAP_USED)?)));
+    if admin.is_some() || time.is_some() {
         t.gauge(
             "omnia_service_heap_used_bytes",
-            "Heap in use, for the one service with a heap.",
+            "Heap in use, for the services with a heap.",
         )?;
-        t.value(&[("service", &"admin")], admin.published)?;
+    }
+    for (name, used) in admin.into_iter().chain(time) {
+        t.value(&[("service", &name)], used)?;
     }
     Ok(())
 }
@@ -483,6 +501,68 @@ fn pushes(t: &mut Text, n: &Numbers) -> fmt::Result {
         t.value(&[("result", result)], count)?;
     }
     Ok(())
+}
+
+fn time(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let Some(s) = service(n, "time").filter(|_| !n.time.servers.is_empty()) else {
+        return Ok(());
+    };
+    if let Some(clock) = n.time.clock {
+        let now = n.uptime_ms.saturating_mul(1000);
+        t.gauge("omnia_time_seconds", "Time of day since 1970.")?;
+        t.value(&[], Micros(clock.at(now)))?;
+        t.gauge("omnia_time_error_seconds", "How wrong that can be.")?;
+        t.value(&[], Micros(clock.error(now)))?;
+    }
+    t.gauge(
+        "omnia_time_servers_agreeing",
+        "Servers that say the same time, or 0 if they are fewer than needed. The time stays then.",
+    )?;
+    t.value(&[], s.published)?;
+    t.gauge("omnia_time_servers_needed", "How many servers must agree.")?;
+    t.value(&[], n.time.needed)?;
+    let servers = n.time.servers.iter().zip(s.counts);
+    let servers = servers.map(|(name, word)| (name, Server::decode(word)));
+    t.gauge(
+        "omnia_time_server_good",
+        "1 if the server answers and agrees with most others.",
+    )?;
+    for (name, server) in servers.clone() {
+        t.value(&[("server", name)], u8::from(server.is_good()))?;
+    }
+    t.gauge(
+        "omnia_time_server_problem",
+        "Always 1. Missing for servers without a problem.",
+    )?;
+    for (name, server) in servers.clone() {
+        if let Some(problem) = server.problem() {
+            t.value(&[("server", name), ("reason", &problem)], 1)?;
+        }
+    }
+    t.gauge(
+        "omnia_time_server_ahead_seconds",
+        "How far the server is ahead of the router's time. The limit is 839 seconds.",
+    )?;
+    for (name, server) in servers {
+        if let Some(ahead) = server.ahead {
+            let sign = if ahead < 0 { "-" } else { "" };
+            let seconds = Micros(u64::from(ahead.unsigned_abs()).saturating_mul(100));
+            t.value(&[("server", name)], format_args!("{sign}{seconds}"))?;
+        }
+    }
+    const _: () = assert!(HEAP_USED < COUNTS && ANSWERS == SERVERS);
+    let count = |at: usize| s.counts.get(at).copied().unwrap_or(0);
+    t.counter(
+        "omnia_time_visits_total",
+        "Visits to servers, by whether they brought the time.",
+    )?;
+    t.value(&[("result", &"success")], count(ANSWERS))?;
+    t.value(&[("result", &"failure")], count(FAILURES))?;
+    t.counter(
+        "omnia_time_handshakes_total",
+        "TLS handshakes with servers. Good ones need one each.",
+    )?;
+    t.value(&[], count(HANDSHAKES))
 }
 
 fn hosts(t: &mut Text, n: &Numbers) -> fmt::Result {

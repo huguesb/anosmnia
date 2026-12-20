@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddrV4;
 
+use abi::time::{self, Clock};
 use abi::{COUNTERS, COUNTS, Disk, Keys, Lease, Network, ServiceState, ServiceStatus, System};
 use tcp::{Io, Stack};
 
@@ -33,6 +34,7 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
         service("tunnel", 0, [0; COUNTS]),
         service("admin", 200_000, [0; COUNTS]),
         service("telemetry", 0, counts),
+        service("time", 3, time_counts()),
     ];
     let hosts: Vec<Host> = (0..hosts)
         .map(|i| Host {
@@ -86,7 +88,25 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
         services: &services,
         tunnels: &[tunnel, site],
         hosts: &hosts,
+        time: Time {
+            clock: Some(Clock {
+                started_us: 1_797_000_000_000_000,
+                error_us: 2500,
+                set_us: 234_567_000,
+            }),
+            needed: 2,
+            servers: &["one.example", "two.example", "three.example"],
+        },
     })
+}
+
+fn time_counts() -> [u32; COUNTS] {
+    let server = |state, ahead| time::Server { state, ahead }.encode();
+    let mut counts = [0; COUNTS];
+    counts[0] = server(1, Some(-12));
+    counts[1] = server(16, Some(i32::MAX));
+    counts[8..].copy_from_slice(&[7, 8, 9, 77_000]);
+    counts
 }
 
 fn text(hosts: usize, room: usize) -> String {
@@ -143,7 +163,8 @@ fn read(text: &str) -> HashMap<String, f64> {
             assert!(!inner.contains(['"', '\\', '{', '}']), "{line}");
         }
         let value: f64 = value.parse().unwrap();
-        assert!(value.is_finite() && value >= 0.0);
+        let negative = name == "omnia_time_server_ahead_seconds";
+        assert!(value.is_finite() && (value >= 0.0 || negative));
         let id = line.rsplit_once(' ').unwrap().0;
         assert!(
             series.insert(id.to_string(), value).is_none(),
@@ -197,6 +218,23 @@ fn the_text_has_the_right_form_and_values() {
     );
     assert_eq!(of("omnia_dns_questions_total{server=\"hub\"}"), 105.0);
     assert_eq!(of("omnia_telemetry_samples_total{result=\"lost\"}"), 101.0);
+    assert_eq!(of("omnia_time_seconds{}"), 1_797_001_234.567);
+    assert_eq!(of("omnia_time_error_seconds{}"), 0.1025);
+    assert_eq!(of("omnia_time_servers_agreeing{}"), 3.0);
+    assert_eq!(of("omnia_time_server_good{server=\"one.example\"}"), 1.0);
+    assert_eq!(of("omnia_time_server_good{server=\"three.example\"}"), 0.0);
+    let ahead = |server: &str| {
+        of(&format!(
+            "omnia_time_server_ahead_seconds{{server=\"{server}\"}}"
+        ))
+    };
+    assert_eq!(
+        (ahead("one.example"), ahead("two.example")),
+        (-0.0012, 838.8607)
+    );
+    let reason = "server=\"two.example\",reason=\"most others say another time\"";
+    assert_eq!(of(&format!("omnia_time_server_problem{{{reason}}}")), 1.0);
+    assert_eq!(of("omnia_service_heap_used_bytes{service=\"time\"}"), 77e3);
     let nas = "mac=\"02:00:00:00:01:00\",name=\"nas\",direction=\"from\"";
     assert_eq!(
         of(&format!("omnia_host_bytes_total{{{nas},side=\"other\"}}")),

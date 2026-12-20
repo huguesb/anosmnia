@@ -14,7 +14,7 @@ Claims about hardware and U-Boot link to source or documentation, or come from t
 | Failure domains | Each service is an isolated user-mode process, restarted on its own. The kernel holds only drivers and the packet path |
 | Hardening | `unsafe` confined to a few crates, W^X, restricted DMA windows, default deny |
 | Cores | Core 1 forwards packets. Core 0 runs the services and WireGuard handshakes. Both encrypt and decrypt. Fixed-size queues between them |
-| Memory | All pools sized at boot; no heap, except a fixed one inside the admin service |
+| Memory | All pools sized at boot; no heap, except fixed ones inside the admin and the time service |
 | WireGuard | One identity and one UDP port per router, two peers (hub and other site) |
 | Peer lookup | Each router registers its own WAN endpoint with an unprivileged responder on the hub, inside the hub tunnel |
 | DNS | Hub resolver first, public resolvers only when the hub is down, never the ISP. Private names never go to public resolvers |
@@ -59,6 +59,7 @@ Owner requirement: trouble in one service must not take down another. A panic, a
 | `tunnel` | WireGuard handshakes, peer lookup | Established sessions keep passing traffic until they expire; restarted |
 | `admin` | Status, config, updates | Routing unaffected; restarted |
 | `telemetry` | Sends numbers to a server (section 9.6) | Numbers are missing; restarted |
+| `time` | Asks servers for the time of day (section 8.4) | The clock goes on; restarted |
 
 ```mermaid
 flowchart TB
@@ -525,7 +526,24 @@ The log counts seconds since the start. The time of day (section 8.4) is kept se
 
 ### 8.4 Time of day
 
-The router takes the time from public servers with NTS ([RFC 8915](https://www.rfc-editor.org/rfc/rfc8915)), which proves who says it. The crate `nts` does this without input or output. (The service that uses it is not done yet.)
+The router takes the time from public servers with NTS ([RFC 8915](https://www.rfc-editor.org/rfc/rfc8915)), which proves who says it. The crate `nts` does this without input or output, and the service `time` uses it.
+
+**A failure domain of its own.** The service has 2 ms of CPU time promised in each 100 ms and a heap of its own, of which a test on a PC needs 45 KB at most. It opens no port. The kernel lets it send to port 4460 over TCP and port 123 over UDP, from ports that nobody else uses, and gives it only what comes back from there on the WAN. It visits one server at a time and gives up after a while, so a silent one delays the others by 15 seconds. Names go to the service `dns`, whose usual rules hold: the hub first, then public servers, never those of the ISP. The kernel keeps the result, so the time goes on when the service restarts, until the router does.
+
+**Who sees it.** Every service may read the time and how wrong it can be. `omniactl status` shows it, with the state of each server; `omniactl logs` puts the date before each line; telemetry has it too (section 9.6). Fewer than three agreeing servers change nothing: the time goes on, and the error grows by 0.1 ms per second, since our crystal may be off by that much. The status and the log then say so. A single server that fails or disagrees is named with its reason long before that.
+
+**Config.** The list below holds without a section. To replace it:
+
+```toml
+[time]
+server = [
+    { host = "time.cloudflare.com", authority = "ssl.com" },
+    { host = "nts.netnod.se", authority = "isrg" },
+    { host = "nts.meta.com", authority = "digicert" },
+]
+```
+
+At least three servers, at most eight, or none, which turns the service off. If one authority signs for more than half of them, `omniactl` warns. Other authorities than `isrg`, `ssl.com`, `harica`, `digicert`, `google` and `sectigo` need another image.
 
 **What it is for.** Dates in logs, status and telemetry. Nothing may need it, and nothing that protects the router uses it. WireGuard keeps its own rule (section 8.3), as a wrong time in the future would make the other end reject every later, correct one. Hosts that are blocked for some time count running time.
 
@@ -548,6 +566,8 @@ As no authority signs for three of them, none can set our time alone. If an oper
 **What an attacker can do.** On the way he can hold back answers. One that takes more than a second does not count, so he can shift the time by half a second at most. To set a wrong date he must speak for three servers: with their keys, from certificates that were valid at some time since our build, or by forging signatures of their authorities at the time of the connection. Those are RSA and ECDSA, since public servers have nothing else, so somebody with a quantum computer could do it one day. He gains a wrong date in our logs, and nothing else. The key exchange offers X25519MLKEM768 first and accepts X25519; nothing secret is sent.
 
 **Politeness.** Each server gets a question every 60 to 90 minutes, by chance. TimeNL asks for one an hour at most, and not at the full hour. After failures the pauses grow from ten seconds to five days (RFC 8915, section 4.2), or to 15 minutes if the server never heard of it. Answers bring new cookies, so TLS is rare.
+
+**The lab** (`tools/lab`) has servers under the same five names, with an authority whose key is in the source code. Only the program `timed-lab` believes it, which `tools/build` puts into an image if `TIME_ROOT` is set, and never into a release. `tools/test-router time_of_day` lets servers lie, one or all, and be silent, and shows that the tunnels work with a wrong time and without any.
 
 **A slow handshake fails.** Measured on 2026-12-20 with a client that waits before it goes on after the server's first bytes: with one second all five servers accept it. With two or more, Cloudflare, PTB and TimeNL hang up, while Netnod and Meta wait even ten. This is one reason to check certificates only afterwards, as that work is not under this limit.
 
@@ -690,7 +710,7 @@ Signatures stay classical, because SSH keys are. That matters only once an attac
 - **Connections.** Eight, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
 - **Time.** A handshake with a stranger costs milliseconds, and the service does one thing at a time. So it serves all known clients first, and then does one step of one stranger before it looks again. The directions take turns. Whoever is logged in thus waits for one stranger at most, and whoever comes through the hub for one or two.
 - **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is his plus a hash of who he is, with a secret that changes every minute (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
-- **Memory.** The admin service has a heap of 1280 KiB in its own memory; no other service has one. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
+- **Memory.** The admin service has a heap of 1280 KiB in its own memory; only the time service has one too. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
 - **Stack.** 1 MB. A config takes 37 KB in memory, and reading one some 300 KB of stack. The connections take 213 KB, for as long as the service runs.
 - **Long requests.** Only one client at a time can send a body. It must be complete after a minute, and an image after ten. An answer must have been taken after two minutes, also by a client whose key was removed in the meantime. The role counts for each part of a body, not only when the request begins.
 - **Secrets in memory.** The libraries erase their keys, but not every copy: rustls leaves one secret of its key schedule in memory that it has freed. So the heap of this service erases whatever is freed (`crates/erase`), some 60 KB for each login, which should cost about 1% of its time (estimated, not measured), and a body with a preshared key is erased however it ends. Copies on the stack last until something else is written there. Only this service could read any of it.
@@ -748,18 +768,18 @@ labels = [{ name = "site", value = "a" }]
 
 **Sending.** One connection for each sample, which is closed afterwards. A sample is made when it is sent. If the server does not answer within 10 seconds, or before the next sample is due, the connection is dropped and the sample with it. Nothing is queued, so an absent server costs a few packets per interval. Counters go on counting meanwhile, so rates over a gap are still right; only the detail is lost. The log says when sending begins to fail and when it works again, not each time. Of the answer, only the status in the first line is read.
 
-**Time.** Samples have no timestamp, since the router does not know the time. The server uses the time of arrival.
+**Time.** Samples have no timestamp, since the router may not know the time. The server uses the time of arrival. The router's own time is a number like the others.
 
 **Where it may go.** The server must be in the LAN, in a network of the other site, or in one of the hub's. `omniactl` and the router refuse any other address. Networks behind a tunnel are routed into that tunnel even while it is down, so nothing falls back to the WAN.
 
 **What plain HTTP means.** There is no TLS and no password in the first version. Inside the tunnels the text is encrypted up to the hub or the other router. In a LAN, whoever can listen on the way can read it, and whoever can answer in the server's place can swallow it; anyone who reaches the server can also send it false numbers in our name. The text has no keys, addresses or names, except with `hosts`. So it is good for watching, and no decision should rest on it alone. A password would have to be kept like a preshared key (section 6.1.2), as the config must not contain secrets. That can follow if a server needs it.
 
-**What is sent.** About 100 series, 12 KB of text. All names begin with `omnia_`, units are seconds and bytes, and what only grows ends in `_total`:
+**What is sent.** About 125 series, 15 KB of text. All names begin with `omnia_`, units are seconds and bytes, and what only grows ends in `_total`:
 
 | About | Series |
 |---|---|
 | CPU | Seconds of core 0 for each service, for the tunnels' cipher and idle; of core 1 idle. The rest of core 0 is the kernel, the rest of core 1 the packet path |
-| Memory | What each service has; heap in use of `admin`, the only one with a heap; free packet buffers |
+| Memory | What each service has; heap in use of `admin` and `time`, the only ones with a heap; free packet buffers |
 | Disk | Blocks read and written, flushes, errors, state |
 | Ports | For WAN and LAN: bytes, frames, errors, and frames dropped for want of room; link speed of each socket |
 | Packet path | Connections in the table, and dropped packets for each reason |
@@ -768,6 +788,7 @@ labels = [{ name = "site", value = "a" }]
 | DNS | Answers to clients by result, questions asked of each kind of server, whether the hub is used |
 | LAN | Leases |
 | System | Uptime, version and slot, config generation, trials, restarts of each service |
+| Time | The time and how wrong it can be, how many servers agree, and for each whether it is good, what its problem is and how far ahead it is; visits and TLS handshakes |
 | Itself | Samples that arrived, and that did not |
 
 - **Cost.** Nothing is counted for each packet that was not counted before. The Ethernet controllers count by themselves. CPU time is measured where a core goes to sleep and wakes up, not at each packet; so the cipher's share of core 1 is not known, only that of core 0.
@@ -779,7 +800,7 @@ labels = [{ name = "site", value = "a" }]
 
 **LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Hosts with a name in the config come first, then the others in the order of the router's table, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
 
-**Config schema.** This section is the first new field since schema 1, so it makes schema 2. Without it a router sends nothing, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out. That system finds a config that it can use, with everything else in it.
+**Config schema.** This section and `time` (section 8.4) are the first new fields since schema 1, so they make schema 2. Without them a router sends nothing and asks nobody for the time, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out. That system finds a config that it can use, with everything else in it.
 
 ## 10. Storage, boot and rollback
 

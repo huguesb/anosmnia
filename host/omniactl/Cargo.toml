@@ -7,6 +7,7 @@ edition.workspace = true
 workspace = true
 
 [dependencies]
+abi = { path = "../../crates/abi" }
 admin = { path = "../../crates/admin" }
 base64ct = { version = "1", features = ["std"] }
 clap = { version = "4", features = ["derive", "env"] }

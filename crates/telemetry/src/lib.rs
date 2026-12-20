@@ -20,7 +20,7 @@ mod push;
 mod text;
 
 pub use push::{Event, Failure, Push, Server};
-pub use text::{DNS, Host, Kernel, Numbers, PUSHES, Tunnel, write};
+pub use text::{DNS, Host, Kernel, Numbers, PUSHES, Time, Tunnel, write};
 
 #[cfg(test)]
 mod tests;

@@ -1,15 +1,19 @@
 //! What the admin interface may ask of the router.
 
-use abi::{ConfigChange, Error, Network, PresharedAnswer, ServiceState, UpdateAnswer, UpdateStep};
+use abi::time::{SERVERS, Server};
+use abi::{
+    ConfigChange, Error, Network, PresharedAnswer, ServiceState, ServiceStatus, UpdateAnswer,
+    UpdateStep,
+};
 use admin::{
     Access, BlockRefusal, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Preshared,
-    PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Service, Status, TunnelStatus,
-    WanLease,
+    PresharedChange, PresharedRefusal, Refusal, Router, SAVED, Service, Status, Time, TimeServer,
+    TunnelStatus, WanLease,
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, is_label};
 use core::net::Ipv4Addr;
-use heapless::Vec;
+use heapless::{String, Vec};
 use hosts::{Blocks, Command, Report};
 use image::{Reject, Slot, Version};
 use numbers::{HUB, SITE, report};
@@ -26,6 +30,9 @@ pub struct Gate {
     pub from_site: bool,
     /// The preshared keys that the tunnels need, by peer.
     preshared: [Option<Name>; 2],
+    /// Who is asked for the time, and how many must agree.
+    time_servers: Vec<String<63>, SERVERS>,
+    time_needed: u8,
     /// Of the stored config.
     generation: u32,
     /// Room for a document.
@@ -54,6 +61,8 @@ impl Gate {
             access: Access::default(),
             from_site: false,
             preshared: [None, None],
+            time_servers: Vec::new(),
+            time_needed: 0,
             generation: 0,
             document,
             log,
@@ -74,12 +83,39 @@ impl Gate {
         self.from_site = document.config.admin.from_site;
         let tunnel = document.config.tunnel.as_ref();
         self.preshared = tunnel.map_or([None, None], |t| t.preshared_keys().map(|n| n.cloned()));
+        let time = document.config.time.clone().unwrap_or_default();
+        self.time_needed = time.needed() as u8;
+        self.time_servers = time.server.into_iter().map(|s| s.host).collect();
         // The DHCP service starts again and reports on its new pool only.
         let pool = document.config.dhcp.first..=document.config.dhcp.last;
         for lease in &mut self.leases {
             lease.take_if(|l| !pool.contains(&l.address));
         }
         Some(document.generation)
+    }
+
+    fn time(&self, service: &ServiceStatus) -> Time {
+        let now = abi::now_us();
+        let clock = abi::clock();
+        let names = self.time_servers.iter().zip(service.counts);
+        Time {
+            unix_ms: clock.map(|c| c.at(now) / 1000),
+            error_ms: clock.map_or(0, |c| (c.error(now) / 1000) as u32),
+            age_secs: clock.map_or(0, |c| ((now - c.set_us) / 1_000_000) as u32),
+            agreeing: service.published as u8,
+            needed: self.time_needed,
+            servers: names
+                .map(|(host, word)| {
+                    let server = Server::decode(word);
+                    TimeServer {
+                        host: host.clone(),
+                        good: server.is_good(),
+                        problem: server.problem().and_then(|p| p.try_into().ok()),
+                        ahead_ms: server.ahead.map(|a| a / 10),
+                    }
+                })
+                .collect(),
+        }
     }
 
     /// The DHCP service says who has an address.
@@ -182,6 +218,7 @@ impl Router for Gate {
         let now = now_secs();
         let mut published = [0; 2];
         let mut dns = false;
+        let mut time = Time::default();
         let mut services = Vec::new();
         for n in 0.. {
             let Some(s) = abi::service(n) else { break };
@@ -190,6 +227,7 @@ impl Router for Gate {
                 "dhcpc" => published[0] = s.published,
                 "dhcpd" => published[1] = s.published,
                 "dns" => dns = s.published == 1,
+                "time" => time = self.time(&s),
                 _ => {}
             }
             let _ = services.push(Service {
@@ -258,6 +296,7 @@ impl Router for Gate {
             site: tunnel(SITE, self.preshared[1].as_ref()),
             preshared: self.preshared(),
             dns_uses_hub: dns,
+            time,
             services,
             counters: abi::COUNTERS
                 .into_iter()

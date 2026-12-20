@@ -2,7 +2,7 @@
 
 What the system is and how its parts work together, for someone who sees it for the first time. The reasons and the details are in [architecture.md](architecture.md), the installation in [install.md](install.md), and the move of a site to it in [migration.md](migration.md).
 
-It is an operating system for one router model, the Turris Omnia, written in Rust: a small kernel, five services, and a loader that starts it. There is no Linux in it, no shell, and no login on the console.
+It is an operating system for one router model, the Turris Omnia, written in Rust: a small kernel, seven services, and a loader that starts it. There is no Linux in it, no shell, and no login on the console.
 
 ## 1. Two sites and a hub
 
@@ -76,9 +76,12 @@ flowchart TB
         tunnel["tunnel: handshakes"]
         dns["dns: names"]
         admin["admin: status and changes"]
+        telemetry["telemetry: numbers"]
+        time["time: time of day"]
         dhcpd -->|"leases"| admin
         dhcpd -->|"names"| dns
         tunnel <-->|"hub's address"| dns
+        time <-->|"addresses"| dns
     end
     path <--> cipher
     path <-->|"two rings"| rest
@@ -97,6 +100,8 @@ A service is a program with memory of its own. It can use only the queues and ca
 | `dns` | Queries from the LAN and the tunnels, answers from other servers | Nothing else | Keys, the disk, queries from the WAN |
 | `tunnel` | WireGuard handshakes, answers of `hubd` | Read the tunnels' keys, give the kernel a session, have its time mark and the last addresses of the other ends stored | The contents of the tunnels, the admin key, a way to change the config |
 | `admin` | HTTPS from the LAN and the hub, and from the other site if the config allows it | Read its own key; change config, system and preshared keys; read the log; restart the router | The router's tunnel key, preshared keys that are stored already, anything from the WAN |
+| `telemetry` | Answers of the one server in the config | Read numbers about the router | Keys, the log, anything from the WAN |
+| `time` | Answers of time servers on the WAN | Set the time of day, which nothing depends on | Keys, the disk, anything that it has not asked for |
 
 All of them can read the running config, which has no secrets, the state of the router, and random numbers.
 
