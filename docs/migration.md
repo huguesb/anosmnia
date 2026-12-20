@@ -18,7 +18,7 @@ Do not start while one of these is open:
 
 Check that nothing at either site depends on what the new system does not have. **Owner**, for each site:
 
-- [ ] The ISP assigns the address by plain DHCP: no PPPoE, no VLAN tag, no login. Look at the WAN settings of the old router.
+- [x] The ISP assigns the address by plain DHCP: no PPPoE, no VLAN tag, no login. True at both sites.
 - [x] The internet arrives as Ethernet at the WAN port, from the box that ends the fiber ("fiber box" below). True at both sites; there is no modem, and the SFP port is not used.
 - [ ] The WAN address is public. Otherwise the other site cannot connect directly.
 - [ ] Nothing needs IPv6, Wi-Fi, the SFP or USB ports of the router, a second LAN or VLANs, UPnP, a time server on the router, or SSH to it.
