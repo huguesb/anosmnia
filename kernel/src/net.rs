@@ -46,6 +46,9 @@ const BURST: u64 = 32;
 /// With this many interrupts within 100 ms that bring no work, the line is taken
 /// to be stuck, and the devices are polled instead.
 const MAX_IDLE_INTERRUPTS: u32 = 1000;
+/// The same on the first core, which pauses after each of them, for its services. So a
+/// line that is stuck brings at most some 350.
+const MAX_IDLE_FIRST_CORE: u32 = 200;
 
 const RING: usize = 256;
 /// A message, with the number of the queue it is for.
@@ -508,7 +511,7 @@ pub fn run_second_core() -> ! {
         #[cfg(feature = "selftest")]
         crate::selftest::run_second_core();
         let busy = forwarder.poll();
-        forwarder.polled |= forwarder.monitor.is_stuck(busy);
+        forwarder.polled |= forwarder.monitor.is_stuck(busy, MAX_IDLE_INTERRUPTS);
         if !busy && forwarder.idle() {
             cpu::wait_for_interrupt();
         }
@@ -565,7 +568,7 @@ impl Monitor {
     }
 
     /// Call after each poll. True once, when it finds the line stuck.
-    fn is_stuck(&mut self, busy: bool) -> bool {
+    fn is_stuck(&mut self, busy: bool, most: u32) -> bool {
         if !core::mem::take(&mut self.interrupted) || busy {
             return false;
         }
@@ -574,7 +577,7 @@ impl Monitor {
             (self.idle, self.until) = (0, now + 100_000);
         }
         self.idle += 1;
-        let stuck = self.idle == MAX_IDLE_INTERRUPTS;
+        let stuck = self.idle == most;
         if stuck {
             crate::log!("network interrupt is stuck, polling instead");
         }
@@ -830,8 +833,11 @@ impl Host {
             // services, counting from now since this may have taken long.
             let end = platform::now_us();
             self.next_poll = Some(end + POLL_US.max((end - now) / 4));
-            self.polled |= self.monitor.is_stuck(busy);
-            if !busy && !self.polled {
+            // If the interrupt brought nothing, its line may be stuck. It stays off until
+            // the next poll, or services would hardly run until that is certain.
+            let in_vain = self.monitor.interrupted && !busy;
+            self.polled |= self.monitor.is_stuck(busy, MAX_IDLE_FIRST_CORE);
+            if !busy && !self.polled && !in_vain {
                 HOST_POLLS.store(false, Ordering::Relaxed);
                 fence(Ordering::SeqCst);
                 if self.from_forwarder.is_empty() {
