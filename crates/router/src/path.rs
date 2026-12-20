@@ -30,6 +30,9 @@ const SHAPER_BATCH: usize = 64;
 /// First byte of a WireGuard data message.
 const WG_DATA: u8 = 4;
 
+/// The class of a packet that does not wait in the shaper.
+const AT_ONCE: u8 = u8::MAX;
+
 /// The WireGuard data path of the router.
 pub type Tunnels<A> = DataPath<A, PEERS, 20>;
 
@@ -152,6 +155,17 @@ struct Held {
     flow: u32,
 }
 
+/// What the shaper has for the WAN.
+enum Waiting {
+    Frame(Buf),
+    /// A packet for a tunnel. It is sealed when its turn comes. So messages leave in the
+    /// order of their counters, however many others a packet lets go ahead. Otherwise those
+    /// that waited long would fall out of the other end's replay window.
+    Tunnel(u8, Buf),
+    /// Was for a tunnel of former settings.
+    Nothing,
+}
+
 struct Ethernet {
     iface: Iface,
     mac: Mac,
@@ -166,7 +180,7 @@ pub struct Router<'a, A, const FLOWS: usize, const LINES: usize> {
     /// Our address on each interface.
     addrs: [Option<Ipv4Addr>; 4],
     lan: Option<Prefix>,
-    shaper: Option<Shaper<Buf, 1024, 256>>,
+    shaper: Option<Shaper<Waiting, 1024, 256>>,
     tunnels: Option<&'a Tunnels<A>>,
     /// In the order in which their packets came.
     jobs: Owner<'a, Job<'a, A>, JOBS>,
@@ -347,7 +361,14 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             .neighbours
             .set_addr(self.lan.map(|p| (address, p)));
         match (&mut self.shaper, settings.shape) {
-            (Some(shaper), Some(shape)) => shaper.configure(shape),
+            (Some(shaper), Some(shape)) => {
+                shaper.configure(shape);
+                // Another site may be behind the tunnel now.
+                let tunnel = shaper
+                    .packets()
+                    .filter(|p| matches!(p, Waiting::Tunnel(..)));
+                tunnel.for_each(|p| *p = Waiting::Nothing);
+            }
             (shaper, shape) => *shaper = shape.map(Shaper::new),
         }
         self.hosts.set_fixed(&settings.fixed_hosts);
@@ -522,7 +543,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     /// address stands for the one of the interface it leaves through.
     pub fn send(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
         if self.fill_source(&mut packet).is_some() {
-            self.send_own(io, packet, now);
+            self.send_own(io, packet, None, now);
         }
     }
 
@@ -554,12 +575,14 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         Some(())
     }
 
-    fn send_own(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
+    /// Sends a packet of the router itself, in this class or that of the rules.
+    fn send_own(&mut self, io: &mut impl Io, mut packet: Buf, class: Option<u8>, now: u64) {
         let len = packet.len();
         if packet.set_len(packet.capacity()).is_none() {
             return;
         }
-        if let Verdict::Send(e) = self.fw.send(&mut packet, len, now) {
+        if let Verdict::Send(mut e) = self.fw.send(&mut packet, len, now) {
+            e.class = class.unwrap_or(e.class);
             self.forward(io, packet, e, Side::Router, now);
         }
     }
@@ -609,8 +632,8 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     #[inline]
     fn output(&mut self, io: &mut impl Io, hop: Hop, held: Held, now: u64) {
         match hop.iface {
-            HUB => return self.seal(io, HUB_PEER, held.packet, now),
-            SITE => return self.seal(io, SITE_PEER, held.packet, now),
+            HUB => return self.through_tunnel(io, HUB_PEER, held, now),
+            SITE => return self.through_tunnel(io, SITE_PEER, held, now),
             _ => {}
         }
         let Some(link) = self.links.get_mut(usize::from(hop.iface.0)) else {
@@ -624,6 +647,24 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                 }
             }
             Outcome::Refused(_) => {}
+        }
+    }
+
+    /// Sends a packet through a tunnel. It waits in the shaper before the cipher, which hides
+    /// its class and flow.
+    #[inline]
+    fn through_tunnel(&mut self, io: &mut impl Io, peer: u8, held: Held, now: u64) {
+        let ready = |t: &&Tunnels<A>| t.can_seal(now, peer);
+        match self.tunnels.filter(|_| self.shaper.is_some()).filter(ready) {
+            Some(tunnels) => {
+                // As long as the packet on the WAN, around the message.
+                let len = tunnels.sealed_len(held.packet.len());
+                let len = len.saturating_add(ipv4::HEADER_LEN + udp::HEADER_LEN);
+                let packet = Waiting::Tunnel(peer, held.packet);
+                self.shape(io, packet, len, held.class, held.flow, now);
+            }
+            // Without a session, nothing takes from the rate of others.
+            None => self.seal(io, peer, held.packet, now),
         }
     }
 
@@ -642,33 +683,53 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if to == LAN && !self.hosts.receives(mac.0, from, packet.len()) {
             return;
         }
-        let len = u16::try_from(packet.len()).unwrap_or(u16::MAX);
+        let len = packet.len();
         if packet.grow_front(eth::HEADER_LEN).is_none()
             || eth::write(&mut packet, mac, link.mac, ethertype::IPV4).is_none()
         {
             return;
         }
-        match &mut self.shaper {
-            Some(shaper) if to == WAN => {
-                let mut dropped = shaper.enqueue(packet, len, class, flow);
-                while dropped.is_some() {
-                    dropped = shaper.trim();
-                }
-                self.drain_shaper(io, now);
-            }
-            _ => io.transmit(to, packet),
+        if to == WAN && self.shaper.is_some() && class != AT_ONCE {
+            self.shape(io, Waiting::Frame(packet), len, class, flow, now);
+        } else {
+            io.transmit(to, packet);
         }
     }
 
-    fn drain_shaper(&mut self, io: &mut impl Io, now: u64) {
+    /// Queues a packet that takes `len` bytes on the WAN, and sends what may go now.
+    fn shape(
+        &mut self,
+        io: &mut impl Io,
+        packet: Waiting,
+        len: usize,
+        class: u8,
+        flow: u32,
+        now: u64,
+    ) {
         let Some(shaper) = &mut self.shaper else {
             return;
         };
+        let len = u16::try_from(len).unwrap_or(u16::MAX);
+        let mut dropped = shaper.enqueue(packet, len, class, flow);
+        while dropped.is_some() {
+            dropped = shaper.trim();
+        }
+        self.drain_shaper(io, now);
+    }
+
+    fn drain_shaper(&mut self, io: &mut impl Io, now: u64) {
         for _ in 0..SHAPER_BATCH {
-            let Some(frame) = shaper.dequeue(now) else {
+            // The rest of the places is for what comes in.
+            if self.jobs.len() >= JOBS_BUSY {
                 return;
-            };
-            io.transmit(WAN, frame);
+            }
+            let next = self.shaper.as_mut().and_then(|s| s.dequeue(now));
+            match next {
+                Some(Waiting::Frame(frame)) => io.transmit(WAN, frame),
+                Some(Waiting::Tunnel(peer, packet)) => self.seal(io, peer, packet, now),
+                Some(Waiting::Nothing) => {}
+                None => return,
+            }
         }
     }
 
@@ -689,7 +750,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         }
         if protocol == proto::ICMP {
             if answer_ping(&mut packet).is_some() {
-                self.send_own(io, packet, now);
+                self.send_own(io, packet, None, now);
             }
             return;
         }
@@ -724,7 +785,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             _ => None,
         };
         if answer.and_then(|len| packet.set_len(len)).is_some() {
-            self.send_own(io, packet, now);
+            self.send_own(io, packet, None, now);
         }
     }
 
@@ -764,7 +825,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         }
     }
 
-    /// Sends a packet through a tunnel. Without a session, it waits for one.
+    /// Has a packet sealed for a tunnel. Without a session, it waits for one.
     #[inline]
     fn seal(&mut self, io: &mut impl Io, peer: u8, mut packet: Buf, now: u64) {
         let Some(tunnels) = self.tunnels else { return };
@@ -842,6 +903,9 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if hop.is_none_or(|h| h.iface != WAN && h.iface != LAN) {
             return;
         }
+        // Data has a counter, so it must not wait any more. A packet has done so before, and
+        // a message without one is small.
+        let class = (message.first() == Some(&WG_DATA)).then_some(AT_ONCE);
         let mut packet = message;
         self.id = self.id.wrapping_add(1);
         let header = Header {
@@ -852,7 +916,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         };
         let port = self.tunnel_port;
         if put_udp_header(&mut packet, header, port, to.port()).is_some() {
-            self.send_own(io, packet, now);
+            self.send_own(io, packet, class, now);
         }
     }
 

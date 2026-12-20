@@ -56,7 +56,7 @@ fn host_mac(a: Ipv4Addr) -> Mac {
 }
 
 struct World {
-    pool: &'static Pool<128>,
+    pool: &'static Pool<1024>,
     /// What left through the WAN and the LAN, without ARP.
     sent: Vec<(Iface, Buf)>,
     requests: Vec<(Iface, Arp)>,
@@ -158,7 +158,7 @@ fn build(n: u8, config: &Config) -> Site {
     let memory = Box::leak(Box::new(PoolMemory::new()));
     // SAFETY: fresh memory, filled once.
     let pool = unsafe {
-        let pool: &'static Pool<128> = Box::leak(Box::new(Pool::new(memory)));
+        let pool: &'static Pool<1024> = Box::leak(Box::new(Pool::new(memory)));
         pool.fill();
         pool
     };
@@ -1279,6 +1279,173 @@ fn shaping_holds_back_the_wan_only() {
     assert_eq!(a.io.sent.len(), 50);
 }
 
+/// 8 Mbit/s, which is 1000 bytes in a millisecond, and a queue of 50 ms.
+fn slow_line(c: &mut Config) {
+    c.shaping = Some(config::Shaping {
+        rate_kbit: 8_000,
+        class: [config::Class {
+            name: "all".try_into().unwrap(),
+            guaranteed_kbit: 8_000,
+        }]
+        .into_iter()
+        .collect(),
+        default: "all".try_into().unwrap(),
+    });
+}
+
+fn slow_sites() -> [Site; 2] {
+    let mut c = config(1);
+    slow_line(&mut c);
+    let sites = [site_with(1, &c), site(2)];
+    let endpoint = |a| format!("{a}:51900");
+    sites[0].install(SITE_PEER, Role::Initiator, [1, 2], &endpoint(WAN_B));
+    sites[1].install(SITE_PEER, Role::Responder, [2, 1], &endpoint(WAN_A));
+    sites
+}
+
+type Message = (u64, Vec<u8>);
+
+impl Site {
+    /// What left for the internet, and the counters of what left for the other site.
+    fn on_the_wan(&mut self) -> (Vec<Vec<u8>>, Vec<Message>) {
+        let sent = std::mem::take(&mut self.io.sent).into_iter();
+        let packets = sent
+            .filter(|(to, _)| *to == WAN)
+            .map(|(_, f)| f[14..].to_vec());
+        let (inside, outside): (Vec<_>, Vec<_>) =
+            packets.partition(|p| p[16..20] == ip(WAN_B).octets());
+        let message = |p: Vec<u8>| (u64::from_le_bytes(p[36..44].try_into().unwrap()), p);
+        (outside, inside.into_iter().map(message).collect())
+    }
+}
+
+/// Packets for the other site wait beside those for the internet, each connection for
+/// itself.
+#[test]
+fn shaping_is_fair_inside_the_tunnel_and_beside_it() {
+    let [mut a, _] = slow_sites();
+    let to = |host: &str, port: u16, len| {
+        udp(
+            &format!("{HOST}:{port}"),
+            &format!("{host}:9"),
+            &vec![0; len],
+        )
+    };
+    for port in 1..=2 {
+        for _ in 0..15 {
+            a.input(LAN, &to(REMOTE, port, 1300));
+            a.input(LAN, &to(INTERNET, port, 1300));
+        }
+    }
+    a.on_the_wan();
+    // A small one overtakes all of that.
+    a.input(LAN, &to(REMOTE, 77, 10));
+    let mut at = None;
+    let (mut inside, mut outside) = (0, 0);
+    for ms in 0..30 {
+        a.now += 1;
+        a.poll();
+        let (out, tunnel) = a.on_the_wan();
+        for (_, p) in &tunnel {
+            // Nobody can see from outside which one is which, but for its length.
+            assert_eq!(p[1], 0);
+            if p.len() < 200 {
+                at = Some(ms);
+            }
+        }
+        inside += tunnel.len();
+        outside += out.len();
+    }
+    assert!(at.is_some_and(|ms| ms <= 5), "{at:?}");
+    assert!((9..=13).contains(&inside), "{inside}");
+    assert!((9..=13).contains(&outside), "{outside}");
+}
+
+/// Some packets of a busy connection wait while thousands of others go ahead. The other end
+/// takes them all, and all counters are in order, so that nothing depends on the size of its
+/// replay window.
+#[test]
+fn who_waits_for_the_tunnel_does_not_come_too_late() {
+    let [mut a, mut b] = slow_sites();
+    let packet = |port: u16, len| {
+        udp(
+            &format!("{HOST}:{port}"),
+            &format!("{REMOTE}:9"),
+            &vec![0; len],
+        )
+    };
+    let (mut next, mut last, mut small) = (0, None, 0);
+    let mut given = 0;
+    for ms in 0..2000 {
+        // More than fits, of 40 connections and a large one that comes at times.
+        for n in 0..9 {
+            a.input(LAN, &packet(1000 + (ms * 9 + n) % 40, 10));
+        }
+        if ms == 100 {
+            for _ in 0..20 {
+                a.input(LAN, &packet(1, 1200));
+            }
+        }
+        a.now += 1;
+        a.poll();
+        for (counter, p) in a.on_the_wan().1 {
+            assert_eq!(counter, next);
+            next += 1;
+            match p.len() > 1000 {
+                true => last = Some(small),
+                false if ms > 100 => small += 1,
+                false => {}
+            }
+            b.now = a.now;
+            b.input(WAN, &p);
+            given += 1;
+        }
+        let arrived = std::mem::take(&mut b.io.sent);
+        given -= arrived.iter().filter(|(to, _)| *to == LAN).count();
+    }
+    assert_eq!(given, 0, "some did not arrive");
+    // Or this would show nothing.
+    assert!(last.is_some_and(|n| n > 1000), "{last:?}");
+}
+
+/// What waits for a tunnel that is no more goes nowhere, and a tunnel that is down takes
+/// nothing from the line.
+#[test]
+fn shaping_and_a_tunnel_that_ends() {
+    let [mut a, _] = slow_sites();
+    let to = |host: &str| udp(&format!("{HOST}:1"), &format!("{host}:9"), &[0; 1300]);
+    for _ in 0..15 {
+        a.input(LAN, &to(REMOTE));
+        a.input(LAN, &to(INTERNET));
+    }
+    a.on_the_wan();
+    let mut c = config(1);
+    slow_line(&mut c);
+    let mut settings = Settings::NONE;
+    settings.translate(&c).unwrap();
+    assert!(
+        a.router
+            .configure(&mut a.io, &settings, Some(a.tunnels), a.now)
+    );
+    a.on_the_wan();
+    let mut internet = 0;
+    for _ in 0..60 {
+        a.now += 1;
+        a.poll();
+        let (out, tunnel) = a.on_the_wan();
+        assert!(tunnel.is_empty());
+        internet += out.len();
+    }
+    assert!(internet >= 12, "{internet}");
+
+    let mut a = site_with(1, &c);
+    for _ in 0..200 {
+        a.input(LAN, &to(REMOTE));
+    }
+    a.input(LAN, &to(INTERNET));
+    a.output(WAN);
+}
+
 /// Damaged and random frames from all sides must not cause a panic, nor get
 /// anything out to the LAN that the policy forbids.
 #[test]
@@ -1339,7 +1506,7 @@ fn survives_damaged_frames() {
     }
     drop(a.router);
     // Every buffer came back.
-    assert_eq!(a.io.pool.available(), 128);
+    assert_eq!(a.io.pool.available(), 1024);
 }
 
 #[test]

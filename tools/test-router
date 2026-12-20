@@ -386,6 +386,36 @@ def tunnel_load():
     until("the site tunnel works", 30, lambda: ping("a-pc", pc("b")))
 
 
+def shaping():
+    """The WAN of router a is held to 20 Mbit/s. Whatever fills it, small packets do not wait,
+    also inside the tunnels, and every connection gets the same."""
+    lan, far, own = SITES["a"]["lan"] + ".1", pc("b"), pc("a")
+    slow = '[shaping]\nrate_kbit = 20000\ndefault = "all"\n\n[[shaping.class]]\nname = "all"\nguaranteed_kbit = 10000\n\n[tunnel]'
+    ok, out = admin("a-pc", lan, "config", "apply", changed("shaping", ("[tunnel]", slow)))
+    check(ok, f"the line has 20 Mbit/s{'' if ok else ': ' + out}")
+
+    def together(*targets, seconds=8):
+        """Four uploads to each of them. Returns their speeds and the pings meanwhile."""
+        loads = [subprocess.Popen([*LAB, "exec", "a-pc", "iperf3", "-J", "-P", "4", "-t", str(seconds), "-c", to],
+                                  stdout=subprocess.PIPE, text=True) for to in targets]
+        time.sleep(2)  # TCP fills the queue
+        pings = {to: subprocess.Popen([*LAB, "exec", node, "ping", "-n", "-i", "0.05", "-c", "100", to], stdout=subprocess.PIPE, text=True)
+                 for node, to in (("a-pc", far), ("a-pc", WEB), ("hub", own))}
+        times = {to: sorted(map(float, re.findall(r"time=([\d.]+)", p.communicate()[0]))) for to, p in pings.items()}
+        return [json.loads(p.communicate()[0])["end"]["sum_received"]["bits_per_second"] / 1e6 for p in loads], times
+
+    for what, targets in (("the tunnel", [far]), ("the internet and the tunnel", [WEB, far])):
+        speeds, times = together(*targets)
+        check(15 < sum(speeds) < 21, f"4 uploads each through {what}: {' and '.join(f'{s:.1f}' for s in speeds)} Mbit/s")
+        for to, name in ((far, "the other site"), (own, "a LAN host from the hub"), (WEB, "the internet")):
+            found = times[to]
+            middle = found[len(found) // 2] if found else 1000
+            check(len(found) >= 98 and middle < 5, f"meanwhile {len(found)} of 100 pings to {name} come back, in {middle:.1f} ms")
+    check(0.75 < speeds[0] / speeds[1] < 1.33, "they share the line")
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+    check(ok, "the old config is back")
+
+
 def admin(node, router, *args, site="a", key=None, wait=60, tool=None, who="laptop"):
     """Run omniactl. Returns whether it succeeded, and all of its output."""
     command = [tool or OMNIACTL, "--router", router, "--router-key", key or ROUTER_KEYS[site], "--key", f"{OUT}/{who}", *args]
@@ -2130,7 +2160,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, new_addresses, hosts, telemetry, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -2138,7 +2168,7 @@ GROUPS = (
     ("internet", "monitoring", "policy", "throughput", "lossy_tunnel", "baseline", "bad_line", "small_mtu", "wan_closed"),
     ("services_fail", "one_address", "both_addresses", "new_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
-    ("tunnel_load",),
+    ("tunnel_load", "shaping"),
     ("hub_moves", "forged_dns", "administration"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot", "updates"),
     ("first_start",),

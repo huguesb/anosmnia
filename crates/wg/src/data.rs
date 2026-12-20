@@ -517,6 +517,12 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
         self.routes.find(destination)
     }
 
+    /// Whether there is a session and an address to send to, for now.
+    pub fn can_seal(&self, now: u64, peer: u8) -> bool {
+        self.peer(peer)
+            .is_some_and(|p| p.endpoint().is_some() && p.sending(now).is_some())
+    }
+
     /// Bytes `seal` needs in the buffer for a packet of `len` bytes.
     pub fn sealed_len(&self, len: usize) -> usize {
         self.padded(len).saturating_add(DATA_OVERHEAD)

@@ -156,6 +156,11 @@ impl<P, const SLOTS: usize, const QUEUES: usize> Shaper<P, SLOTS, QUEUES> {
         self.bytes
     }
 
+    /// All packets that wait, in no order. What replaces one has its place and length.
+    pub fn packets(&mut self) -> impl Iterator<Item = &mut P> {
+        self.slots.iter_mut().filter_map(|s| s.packet.as_mut())
+    }
+
     /// Queues a packet. Returns a packet to drop if the queue is too full,
     /// which may be another one. Call again with nothing to add, through
     /// [`Shaper::trim`], if one was not enough.
