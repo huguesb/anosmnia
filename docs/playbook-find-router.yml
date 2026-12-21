@@ -1,0 +1,109 @@
+# Part of playbook.yml: which tunnel key does the router use? It says so itself, and only a router
+# with the pinned key counts. If it does not answer, the reason may be that the way to it is
+# through the hub, which has the other one of its two keys. So the hub gets the old key, once
+# the trial must be over, and then the new one. It keeps the one with which the router answers,
+# or else the old one. Nothing but the entry of this router changes.
+#
+# It takes old_key, new_key and stale_key (another one that the hub may have for this router, or
+# ''), over (when a trial of ours has ended for certain, in seconds since 1970), settled (whether
+# to wait for the end of a trial) and search (whether the hub may change). The answer is in
+# "router".
+- name: Say how long to wait
+  ansible.builtin.set_fact:
+    wait_until: "{{ [over | int, now().timestamp() | int + wait_answer | int] | max }}"
+- name: Wait for the router
+  ansible.builtin.command:
+    cmd: omniactl status --json
+  register: first
+  until: >-
+    now().timestamp() > wait_until | int
+    or (first.rc == 0 and (not settled or (first.stdout | from_json).config.trial is none))
+  retries: 1000
+  delay: 3
+  changed_when: false
+  failed_when: false
+- name: Look at the hub
+  ansible.builtin.command:
+    cmd: "{{ hub }} wg show wg0 allowed-ips"
+  when: first.rc != 0
+  register: hub_seen
+  until: hub_seen.rc == 0
+  retries: 3
+  delay: 3
+  changed_when: false
+  failed_when: false
+- name: Decide whether to try both keys
+  ansible.builtin.set_fact:
+    # Not if the hub has a key that we do not know, or cannot be asked.
+    trying: "{{ search and first.rc != 0 and hub_seen.rc == 0 and hub_now in ['', old_key, new_key, stale_key] }}"
+    hub_first: "{{ hub_now }}"
+  vars:
+    hub_now: "{{ hub_seen.stdout | default('') | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"
+- name: Try the old key
+  ansible.builtin.command:
+    cmd: "{{ hub }} wg set wg0 peer {{ hub_first or new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+  when: trying and hub_first != old_key
+  failed_when: false
+# The router begins a handshake every few seconds. An attempt without an answer takes three.
+- name: Ask the router with the old key
+  ansible.builtin.command:
+    cmd: omniactl status --json
+  when: trying
+  register: second
+  until: second.rc == 0
+  retries: 20
+  delay: 3
+  changed_when: false
+  failed_when: false
+- name: Try the new key
+  ansible.builtin.command:
+    cmd: "{{ hub }} wg set wg0 peer {{ old_key }} remove peer {{ new_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+  when: trying and second.rc != 0
+  failed_when: false
+- name: Ask the router with the new key
+  ansible.builtin.command:
+    cmd: omniactl status --json
+  when: trying and second.rc != 0
+  register: third
+  until: third.rc == 0
+  retries: 20
+  delay: 3
+  changed_when: false
+  failed_when: false
+- name: Leave the hub with the old key
+  ansible.builtin.command:
+    cmd: "{{ hub }} wg set wg0 peer {{ new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+  when: trying and second.rc != 0 and third.rc != 0
+  register: left
+  until: left.rc == 0
+  retries: 3
+  delay: 3
+  failed_when: false
+- name: Take the answer
+  ansible.builtin.set_fact:
+    router: "{{ (answers | first).stdout | from_json if answers else {} }}"
+  vars:
+    answers: "{{ [first, second, third] | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0) | list }}"
+- name: Look at the hub at last
+  ansible.builtin.command:
+    cmd: "{{ hub }} wg show wg0 allowed-ips"
+  when: not router
+  register: hub_seen
+  changed_when: false
+  failed_when: false
+- name: Stop if the router does not say which key it uses
+  ansible.builtin.fail:
+    msg: >-
+      UNKNOWN: the router {{ 'has something else on trial' if router else
+      'does not answer, with the old or the new key on the hub' if trying else
+      'does not answer' }}. THE HUB AND THE ROUTER MAY NOT AGREE.
+      The old key is {{ old_key }}, the new one {{ new_key }}.
+      The hub has {{ 'the old one' if hub_now == old_key else 'the new one' if hub_now == new_key else hub_now or 'an unknown one' }}.
+      Once the router can be reached, run this again. If you know that it uses
+      {{ 'the old' if hub_now == new_key else 'the new' }} key, run this as root on the hub first:
+      wg set wg0 peer {{ new_key if hub_now == new_key else old_key }} remove
+      peer {{ old_key if hub_now == new_key else new_key }}
+      preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}
+  when: not router or (settled and router.config.trial is not none)
+  vars:
+    hub_now: "{{ hub_seen.stdout | default('') | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"

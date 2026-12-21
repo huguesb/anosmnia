@@ -25,6 +25,7 @@ import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 TRIAL = 5  # seconds, for the 300 of the playbook
+TIMES = {"trial": TRIAL, "wait_trial": TRIAL + 4, "wait_answer": 1}
 
 
 # The stand-ins. Links to this file have their names.
@@ -32,7 +33,8 @@ TRIAL = 5  # seconds, for the 300 of the playbook
 class State:
     """What the router and the hub know, and what goes wrong: "try 1": "lost" is about the
     first "config try". "down": it does not arrive. "lost": it does, but not the answer.
-    "refuse": the other side says no. "confirm 2+": from the second one on."""
+    "refuse": the other side says no. "confirm 2+": from the second one on. "until hub 5": down
+    until the fifth command for the hub."""
 
     def __enter__(self):
         folder = os.environ["STANDIN"]
@@ -56,6 +58,8 @@ class State:
         for name, how in self.all["faults"].items():
             which, number = name.rsplit(" ", 1)
             if which == what and (int(number[:-1]) <= n if number[-1] == "+" else int(number) == n):
+                if how.startswith("until hub "):
+                    return "down" if self.all["count"].get("hub", 0) < int(how.split()[-1]) else None
                 return how
 
     def running(self):
@@ -161,7 +165,8 @@ def wg(args):
         new, words = dict(hub), args[2:]
         while words:
             _, key, *words = words
-            assert re.fullmatch(r"[A-Za-z0-9+/]{43}=", key), key
+            # Nobody else's.
+            assert key in s.all["keys"].values(), key
             if words[0] == "remove":
                 new.pop(key, None)
                 words = words[1:]
@@ -217,9 +222,12 @@ class Bench:
             f.write("{{ tunnel_key }}\n")
         with open(f"{ROOT}/docs/playbook.yml") as f:
             text = f.read()
-        assert text.count("delay: 3\n") == 2
-        with open(f"{folder}/playbook.yml", "w") as f:
-            f.write(text.replace("delay: 3\n", "delay: 0\n"))
+        with open(f"{ROOT}/docs/playbook-find-router.yml") as f:
+            parts = {"playbook.yml": text, "playbook-find-router.yml": f.read()}
+        for name, text in parts.items():
+            assert "delay: 3\n" in text
+            with open(f"{folder}/{name}", "w") as f:
+                f.write(text.replace("delay: 3\n", "delay: 0\n"))
         secrets = f"{folder}/secrets"
         subprocess.run(f"umask 077; /usr/bin/wg genkey > {secrets}/a-1; echo x > {secrets}/hub-1", shell=True, check=True)
         self.first = public(f"{secrets}/a-1")
@@ -238,7 +246,7 @@ class Bench:
         }
 
     def begin(self, *more, key=None):
-        command = [ANSIBLE, "-i", f"{self.folder}/inventory", f"{self.folder}/playbook.yml", "-e", f"tunnel_key={key or self.new}", *more]
+        command = [ANSIBLE, "-i", f"{self.folder}/inventory", f"{self.folder}/playbook.yml", "-e", json.dumps({"tunnel_key": key or self.new, **TIMES}), *more]
         return subprocess.Popen(command, env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
 
     def run(self, *more, key=None):
@@ -273,6 +281,11 @@ class Bench:
     def succeeds(self):
         self.check(self.rotate() == 0 and self.agrees() and self.state["uses"] == self.key(), "it should work")
 
+    def sets(self):
+        """How often the hub was to change."""
+        with open(f"{self.folder}/log") as f:
+            return f.read().count("\nwg set ")
+
     def fails(self, *words):
         """Either both have the same key, or it says that they may not."""
         self.check(self.rotate() != 0, "it should fail")
@@ -280,6 +293,14 @@ class Bench:
         self.check(all(w in self.said for w in words), f"it should say {words}")
         self.check(doubt or self.agrees() and self.state["uses"] == self.first, "it should say that they do not agree")
         return doubt
+
+    def repaired_from_any_state(self):
+        """If the router is back to the old key by then, or still on trial, the change begins anew."""
+        self.change(faults={})
+        if self.rotate() != 0:
+            self.check("Something is on trial" in self.said, "only a trial may stop it")
+            time.sleep(TRIAL + 0.5)
+        self.repaired()
 
     def repaired(self):
         self.change(faults={})
@@ -323,9 +344,34 @@ def fault(faults, *words, doubt=False, through_hub=False, helped=None):
     return case
 
 
-def by_hand(b):
-    """What install.md says for somebody who can reach the router through the hub only."""
-    b.change(faults={}, hub={b.first: True})
+def owner(which, sets=None):
+    """Which key the hub has been left with, and after how many changes."""
+    def look(b):
+        b.check(b.state["owner"] == (b.first if which == "old" else b.key()), f"the hub should have the {which} key")
+        b.check(sets in (None, b.sets()), f"the hub should have changed {sets} times")
+    return look
+
+
+def unknown_key(b):
+    """The next run finds a hub with a key that is neither of the two. It is not touched."""
+    b.change(faults={"confirm 1+": "down", "revert 1": "down", "status 2+": "down"}, through_hub=True)
+    b.fails("UNKNOWN")
+    third, sets = "A" * 43 + "=", b.sets()
+    b.change(hub={third: True})
+    b.check(b.rotate() != 0 and "MAY NOT AGREE" in b.said and third in b.said, "it should say so")
+    b.check(b.state["hub"] == {third: True} and b.sets() == sets, "the hub stays as it is")
+    b.change(hub={b.first: True})
+    b.repaired()
+
+
+def note_stays(b):
+    """Neither key gets an answer, and then the router does. A plain failure has no search."""
+    b.change(faults={"status 1+": "down", "tunnel-key 1+": "down"})
+    b.check(b.rotate() != 0 and b.sets() == 0, "without a change before, the hub stays as it is")
+    b.change(faults={**KEPT, "status 2+": "down"}, count={}, through_hub=True)
+    b.fails("UNKNOWN", "The hub has the old one")
+    b.check(b.state["uses"] == b.key() != b.state["owner"], "they do not agree")
+    b.repaired()
 
 
 def not_mine(b):
@@ -345,30 +391,35 @@ def left_over(b):
     b.succeeds()
 
 
-def interrupted(moment):
-    """Ctrl-C, and the same command at once and later."""
+def interrupted(moment, nth=1, faults=None, through_hub=False):
+    """Ctrl-C, and the same command at once and later. Through the hub, at once must do."""
     def case(b):
         # Else it would be too quick.
-        b.change(faults={"confirm 1+": "no handshake"} if moment == "config confirm" else {})
+        b.change(faults=faults or ({"confirm 1+": "no handshake"} if moment == "config confirm" else {}), through_hub=through_hub)
         process = b.begin("--tags", "rotate")
         end = time.monotonic() + 60
         log = f"{b.folder}/log"
-        while not (os.path.exists(log) and moment in open(log).read()):
+        while not (os.path.exists(log) and open(log).read().count(moment) >= nth):
             assert time.monotonic() < end and process.poll() is None, process.communicate()[0]
             time.sleep(0.02)
         os.killpg(process.pid, signal.SIGINT)
         b.said = process.communicate()[0]
         b.check(process.returncode != 0 and "PLAY RECAP" not in b.said, "it should end at once")
+        if through_hub:
+            return b.repaired_from_any_state()
         if b.state["trial"]:
             owner = b.state["owner"]
             b.check(b.rotate() != 0 and ("Something is on trial" in b.said or b.agrees()), "the first trial still runs")
-            b.check(b.state["owner"] == owner, "the hub stays as it is")
+            b.check("Something is on trial" not in b.said or b.state["owner"] == owner, "the hub stays as it is")
         time.sleep(TRIAL + 0.5)
         b.repaired()
     return case
 
 
 NOT_CHANGED = "The tunnel key was not changed"
+# The router does not answer until the trial is over: it has gone back, or it had confirmed.
+GONE = {"confirm 1+": "down", "revert 1": "down"}
+KEPT = {"confirm 1": "lost", "confirm 2+": "down", "revert 1": "down"}
 CASES = {
     "usual": usual,
     "no key": no_key,
@@ -390,8 +441,9 @@ CASES = {
     "confirm refused, revert lost": fault({"confirm 1": "refuse", "revert 1": "lost"}, NOT_CHANGED),
     "no handshake": fault({"confirm 1+": "no handshake"}, NOT_CHANGED),
     "status down for a while": fault({f"status {n}": "down" for n in range(2, 8)}, "works"),
-    "router gone for good": fault({"confirm 1+": "down", "revert 1": "down", "status 2+": "down"}, "UNKNOWN", doubt=True),
-    "router gone after the answer was lost": fault({"confirm 1": "lost", "confirm 2+": "down", "revert 1": "down", "status 2+": "down"}, "UNKNOWN", doubt=True),
+    "router gone for good": fault({**GONE, "status 2+": "down"}, "UNKNOWN", "The hub has the old one", doubt=True, helped=owner("old", 4)),
+    "router gone after the answer was lost": fault({**KEPT, "status 2+": "down"}, "UNKNOWN", "The hub has the old one", doubt=True, helped=owner("old", 4)),
+    "router gone after it has confirmed": fault({"status 2+": "down"}, "UNKNOWN", "The hub has the new one", doubt=True, helped=owner("new", 1)),
     "hub down at first": fault({"hub 1": "down"}, "No route"),
     "hub refuses at first": fault({"hub 1": "refuse"}, "made up"),
     "hub down for the new key": fault({"hub 2": "down"}, NOT_CHANGED),
@@ -405,11 +457,29 @@ CASES = {
     "hub lost for the old key": fault({"confirm 1": "refuse", "hub 4": "lost"}, "MAY NOT AGREE", doubt=True),
     "through the hub": fault({}, "works", through_hub=True),
     "through the hub, which refuses": fault({"hub 2": "refuse"}, NOT_CHANGED, through_hub=True),
-    "through the hub, back in between": fault({"confirm 1+": "down", "revert 1": "down"}, "UNKNOWN", doubt=True, through_hub=True, helped=by_hand),
+    "through the hub, back in between": fault(GONE, NOT_CHANGED, through_hub=True, helped=owner("old", 2)),
+    "through the hub, back in between, slowly": fault({**GONE, "status 2+": "until hub 4"}, NOT_CHANGED, through_hub=True, helped=owner("old", 2)),
+    "through the hub, the new key was kept": fault({**KEPT, "status 2+": "until hub 5"}, "works", through_hub=True, helped=owner("new", 3)),
+    "through the hub, gone for good": fault({**GONE, "status 2+": "down"}, "UNKNOWN", "The hub has the old one", doubt=True, through_hub=True, helped=owner("old", 4)),
+    "through the hub, kept and gone": fault({**KEPT, "status 2+": "down"}, "UNKNOWN", "The hub has the old one", doubt=True, through_hub=True, helped=owner("old", 4)),
+    "through the hub, confirmed and gone": fault({"status 2+": "down"}, "UNKNOWN", "The hub has the new one", doubt=True, through_hub=True, helped=owner("new", 1)),
+    "through the hub, which is down later": fault({**GONE, "hub 3+": "down"}, "MAY NOT AGREE", doubt=True, through_hub=True),
+    "through the hub, which refuses the search": fault({**GONE, "hub 4": "refuse"}, "MAY NOT AGREE", doubt=True, through_hub=True),
+    "through the hub, search lost": fault({**GONE, "hub 4": "lost"}, NOT_CHANGED, through_hub=True),
+    "through the hub, back once": fault({**GONE, "hub 4+": "down"}, "MAY NOT AGREE", doubt=True, through_hub=True),
+    "hub with an unknown key": unknown_key,
+    "note stays": note_stays,
     "interrupted before the hub": interrupted("config try"),
     "interrupted after the hub": interrupted("wg set"),
     "interrupted during the trial": interrupted("config confirm"),
     "interrupted at the end": interrupted('"changed": true, "generation": 2}'),
+    "through the hub, interrupted before the hub": interrupted("config try", through_hub=True),
+    "through the hub, interrupted after the hub": interrupted("wg set", through_hub=True),
+    "through the hub, interrupted during the trial": interrupted("config confirm", through_hub=True),
+    "interrupted with the old key": interrupted("wg set", 2, {**GONE, "status 2+": "down"}, through_hub=True),
+    "interrupted with the new key": interrupted("wg set", 3, {**GONE, "status 2+": "down"}, through_hub=True),
+    "interrupted with the old key, kept": interrupted("wg set", 2, {**KEPT, "status 2+": "down"}, through_hub=True),
+    "interrupted with the new key, kept": interrupted("wg set", 3, {**KEPT, "status 2+": "down"}, through_hub=True),
 }
 
 

@@ -6,7 +6,8 @@
 #   ansible-playbook -i INVENTORY playbook.yml --tags disk --limit router-a    a disk for a new router
 #   ansible-playbook -i INVENTORY playbook.yml --tags rotate --limit router-a  its next tunnel key
 #
-# tools/test-playbook runs it with Ansible against stand-ins, with every step failing.
+# playbook-find-router.yml belongs to it. tools/test-playbook runs both with Ansible against
+# stand-ins, with every step failing.
 #
 # The inventory, or group_vars and host_vars, has for each router:
 #   address     where it is for the administrator: 10.1.0.1
@@ -148,16 +149,50 @@
   #
   # The hub knows a router by its key, and an address belongs to one key only. So the hub always
   # changes the key in one command, which works completely or not at all. At the end, whether
-  # all went well or not, the router says which key it uses, and the hub gets that one.
+  # all went well or not, the router says which key it uses, and the hub gets that one. If the
+  # way to the router is through the hub, that may take both keys: playbook-find-router.yml.
   vars:
+    trial: 300
+    # A little longer than a trial, from before its begin.
+    wait_trial: 345
+    wait_answer: 30
+    # The two public keys, for the next run if this one is interrupted. After a change the hub
+    # has only one of them.
+    note: "{{ build }}/tunnel-key.change"
     old: "{{ (before.stdout | from_json)['keys'].tunnel }}"
     new: "{{ (next.stdout | from_json).public_key }}"
     # Lines of "KEY<tab>ADDRESS ADDRESS...".
     owner: "^(\\S+)\\s(?:.*\\s)?{{ tunnel_ip | regex_escape }}/32(?:\\s|$)"
     hub_had: "{{ hub_before.stdout | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"
     hub_has: "{{ hub_after.stdout | default('') | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"
-    uses: "{{ (after.stdout | from_json)['keys'].tunnel }}"
+    uses: "{{ router['keys'].tunnel }}"
   tasks:
+    - name: Look for a change that was interrupted
+      ansible.builtin.command:
+        cmd: cat {{ note }}
+      register: noted
+      changed_when: false
+      failed_when: false
+      check_mode: false
+    - name: Find the router after it
+      ansible.builtin.include_tasks: playbook-find-router.yml
+      when: not ansible_check_mode and noted.rc == 0
+      vars:
+        change: "{{ noted.stdout | from_json }}"
+        old_key: "{{ change.old }}"
+        new_key: "{{ change.new }}"
+        stale_key: ''
+        over: "{{ change.over }}"
+        settled: false
+        search: true
+    # At once, since the way to the router may be gone when the trial ends.
+    - name: Stop while the interrupted change is on trial
+      ansible.builtin.fail:
+        msg: >-
+          Something is on trial on this router for another
+          {{ router.config.trial.seconds_left }} seconds. Nothing was changed. Run this again
+          after that.
+      when: not ansible_check_mode and noted.rc == 0 and router.config.trial is not none
     - name: Store the next tunnel key
       ansible.builtin.command:
         cmd: omniactl tunnel-key add --json {{ '--check' if ansible_check_mode else '' }} {{ tunnel_key }} {{ secrets }}/{{ tunnel_key }}
@@ -185,6 +220,15 @@
       register: hub_before
       changed_when: false
       check_mode: false
+    - name: Say when a trial would be over
+      ansible.builtin.set_fact:
+        over: "{{ now().timestamp() | int + wait_trial | int }}"
+    - name: Note both keys
+      ansible.builtin.copy:
+        content: "{{ {'old': old, 'new': new, 'over': over | int} | to_json }}"
+        dest: "{{ note }}"
+        mode: "0600"
+      when: not ansible_check_mode and old != new
     - name: Change the router and the hub
       when: not ansible_check_mode and old != new
       block:
@@ -192,7 +236,7 @@
         # minutes, it goes back to the old key by itself.
         - name: Begin the trial
           ansible.builtin.command:
-            cmd: omniactl config try --json --seconds 300 {{ build }}/router.toml
+            cmd: omniactl config try --json --seconds {{ trial }} {{ build }}/router.toml
           register: begun
           changed_when: begun.rc == 0 and (begun.stdout | from_json).changed
         # The file with the preshared key is one on the hub.
@@ -200,14 +244,20 @@
           ansible.builtin.command:
             cmd: "{{ hub }} wg set wg0 peer {{ hub_had or old }} remove peer {{ new }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
         # The other site does not know the key yet, hence --allow-loss. The hub does, so this
-        # waits for a handshake with it. 3 and 6 mean "not yet".
+        # waits for a handshake with it. 3 and 6 mean "not yet", as long as the trial runs.
         - name: Confirm the trial
           ansible.builtin.command:
             cmd: omniactl config confirm --json --allow-loss --needs wan --needs hub {{ build }}/router.toml
           register: kept
-          until: kept.rc not in [3, 6]
-          retries: 60
+          until: kept.rc not in [3, 6] or now().timestamp() > over | int
+          retries: 1000
           delay: 3
+        # From here on, nobody may give the hub the old key again.
+        - name: Forget the old key
+          ansible.builtin.file:
+            path: "{{ note }}"
+            state: absent
+          changed_when: false
       rescue:
         # Saves time. If it does not work, the router goes back by itself, unless it has
         # confirmed and only the answer was lost. We ask it below.
@@ -217,17 +267,16 @@
           register: reverted
           changed_when: false
           failed_when: false
-    # Longer than a trial.
-    - name: Ask the router again
-      ansible.builtin.command:
-        cmd: omniactl status --json
+    - name: Find out which key the router uses
+      ansible.builtin.include_tasks: playbook-find-router.yml
       when: not ansible_check_mode
-      register: after
-      until: after.rc == 0 and (after.stdout | from_json).config.trial is none
-      retries: 110
-      delay: 3
-      changed_when: false
-      failed_when: false
+      vars:
+        old_key: "{{ old }}"
+        new_key: "{{ new }}"
+        stale_key: "{{ hub_had }}"
+        settled: true
+        # Once confirmed, it uses the new key for certain.
+        search: "{{ old != new and kept.rc | default(1) != 0 }}"
     - name: Ask the hub again
       ansible.builtin.command:
         cmd: "{{ hub }} wg show wg0 allowed-ips"
@@ -235,16 +284,6 @@
       register: hub_after
       changed_when: false
       failed_when: false
-    - name: Stop if the router does not say which key it uses
-      ansible.builtin.fail:
-        msg: >-
-          UNKNOWN: the router cannot be reached, or something else is on trial. It uses the key
-          {{ old }} or {{ new }}. The hub has {{ hub_has or 'an unknown one' }}, and THE TWO
-          MAY NOT AGREE. If you reach the router through the hub, that is probably why: give
-          the hub the other key (install.md, "If it fails"). Then run this again.
-      when: >-
-        not ansible_check_mode
-        and (after.rc != 0 or (after.stdout | from_json).config.trial is not none)
     - name: Give the hub the key that the router uses
       ansible.builtin.command:
         cmd: "{{ hub }} wg set wg0 peer {{ hub_has or (new if uses == old else old) }} remove peer {{ uses }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
@@ -258,6 +297,12 @@
           not be changed. {{ corrected.stderr }}.
           Run this again.
       when: not ansible_check_mode and hub_has != uses and corrected.rc != 0
+    - name: Forget the note
+      ansible.builtin.file:
+        path: "{{ note }}"
+        state: absent
+      changed_when: false
+      when: not ansible_check_mode
     - name: Say that the key has not changed
       ansible.builtin.fail:
         msg: >-

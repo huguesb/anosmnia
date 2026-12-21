@@ -1694,10 +1694,12 @@ def playbook():
         "secrets": folder, "build": folder, "hub_secrets": folder, "image": image, "look": "",
         "loader": f"{ROOT}/target/loader-virt.bin", "tunnel_ip": tunnel, "lan": "10.1.0.0/24", "router_key": "a-router-1",
         "tunnel_key": "a-tunnel-1", "hub_psk": "hub-1", "site_psk": "site-1", "metrics_login": "metrics-1",
-        "hub": "", "ansible_check_mode": False,
+        "hub": "", "ansible_check_mode": False, "trial": 300, "note": f"{folder}/tunnel-key.change",
     }
-    with open(f"{ROOT}/docs/playbook.yml") as f:
-        lines = f.read().splitlines()
+    lines = []
+    for part in ("playbook", "playbook-find-router"):
+        with open(f"{ROOT}/docs/{part}.yml") as f:
+            lines += f.read().splitlines()
     commands, name = {}, None
     for n, line in enumerate(lines):
         text = line.strip()
@@ -1720,7 +1722,7 @@ def playbook():
         nonlocal said
         done_tasks.add(name)
         # What the playbook has in there means the same in Python.
-        command = re.sub(r"{{ (.+?) }}", lambda m: eval(m[1], {}, values | more), commands[name])
+        command = re.sub(r"{{ (.+?) }}", lambda m: str(eval(m[1], {}, values | more)), commands[name])
         assert "{{" not in command, command
         path = f"{ROOT}/target/release:{os.environ['PATH']}"
         where = {"PATH": path, "OMNIA_ROUTER": address, "OMNIA_ROUTER_KEY": pin, "OMNIA_KEY": f"{OUT}/laptop"}
@@ -1829,8 +1831,7 @@ def playbook():
     check(task("Apply the config")[0] == 4 and generation() == 1, "without --check it is refused with code 4")
     new = is_changed("Store the next tunnel key", True)["public_key"]
     is_changed("Store the next tunnel key", False)
-    commands["quick trial"] = commands["Begin the trial"].replace("300", "20")
-    is_changed("quick trial", True)
+    is_changed("Begin the trial", True, trial=20)
     sh(*LAB, "exec", "--root", "hub", "wg", "set", "wg0", "peer", public, "remove")
     begin, codes = time.monotonic(), []
     while (code := task("Confirm the trial")[0]) != 5 and time.monotonic() - begin < 60:
@@ -1839,21 +1840,38 @@ def playbook():
     check(code == 5 and len(codes) > 5 and set(codes) == {6}, f"{len(codes)} attempts to confirm it without the hub get 6, then 5")
     # The hub knows no key of this router now, so the tunnel is down before the next trial.
     until("the old key is back", 10, lambda: uses() == public)
-    is_changed("quick trial", True)
+    is_changed("Begin the trial", True, trial=20)
     lost = json.loads(admin("a-pc", lan, "status", "--json")[1])["config"]["trial"]["lost"]
     check(not lost["hub"], "in a second trial the router does not miss the hub")
     check([task("Confirm the trial")[0] for _ in range(5)] == [6] * 5, "but --needs asks for it all the same")
     check(task("Take the config back")[0] == 0 and task("Confirm the trial")[0] == 5, "it is taken back")
     is_changed("Take the config back", False)
     fix = "Give the hub the key that the router uses"
-    has, now = hub_has("Ask the hub again"), uses("Ask the router again")
+    has, now = hub_has("Ask the hub again"), uses("Wait for the router")
     check(has == "" and now == public, "the hub has no key for this router, which uses the old one")
     ok = task(fix, "hub", root=True, hub_has=has, old=public, new=new, uses=now)[0] == 0
     check(ok and hub_has() == public, "the hub gets it, and removing one that it does not have is no mistake")
     until("the hub tunnel works with the old key", 60, lambda: ping("hub", tunnel))
 
-    # Now as it should be, by an administrator who comes through the hub.
+    # An administrator who comes through the hub. The trial ends although the hub has the new
+    # key, so the hub has to get the old one first.
     through = {"node": "hub", "address": tunnel}
+    keys = {"old_key": public, "new_key": new}
+    is_changed("Begin the trial", True, trial=20, **through)
+    begin = time.monotonic()
+    check(task("Give the hub the new key", "hub", root=True, hub_had=public, old=public, new=new)[0] == 0, "the hub gets the new key")
+    until("the router answers with it, on trial", 15, lambda: uses("Wait for the router", **through) == new)
+    until("the router is back to the old key", 40, lambda: uses() == public)
+    time.sleep(max(0, 25 - (time.monotonic() - begin)))
+    check(uses("Wait for the router", **through) is None and hub_has("Look at the hub") == new, "so there is no way to it through the hub")
+    check(task("Try the old key", "hub", root=True, hub_first=new, **keys)[0] == 0, "the hub gets the old key")
+    until("the router answers with the old key", 60, lambda: uses("Ask the router with the old key", **through) == public)
+    check(task("Try the new key", "hub", root=True, **keys)[0] == 0 and hub_has("Look at the hub at last") == new, "the hub gets the new key")
+    check(uses("Ask the router with the new key", **through) is None, "which gets no answer")
+    check(task("Leave the hub with the old key", "hub", root=True, **keys)[0] == 0 and hub_has() == public, "it is left with the old key")
+    until("the router answers again", 60, lambda: uses(**through) == public)
+
+    # Now as it should be.
     begin = time.monotonic()
     code, out = task("Begin the trial", **through)
     check(code == 0 and out["changed"] and out["seconds"] == 300, f"the trial has begun, after {time.monotonic() - begin:.1f} s")
@@ -1863,7 +1881,7 @@ def playbook():
     check(ok and hub_has() == new and public not in peers, "the hub gets the new key for the old one")
     until("the trial is confirmed", 60, lambda: task("Confirm the trial", **through)[0] == 0)
     print(f"  the whole change took {time.monotonic() - begin:.1f} s")
-    check(uses("Ask the router again", **through) == new and ping("hub", tunnel), "the router uses the new one")
+    check(uses("Wait for the router", **through) == new and ping("hub", tunnel), "the router uses the new one")
     check(task("Take the config back", **through)[0] == 4 and uses(**through) == new, "what is stored is not taken back")
     code, out = task("Begin the trial", **through)
     check(code == 0 and out == {"changed": False, "generation": 2}, "beginning again has nothing to do")
@@ -1881,7 +1899,10 @@ def playbook():
         ok = task(fix, "hub", root=True, hub_has=wrong, old=public, new=new, uses=right)[0] == 0
         check(ok and hub_has() == right, "the hub gets another key")
     until("the hub tunnel is up", 60, lambda: ping("hub", tunnel))
-    check(done_tasks - {"quick trial"} == set(commands) - {"quick trial"}, "every command was tried")
+    with open(values["note"], "w") as f:
+        json.dump({"old": public}, f)
+    check(json.loads(task("Look for a change that was interrupted")[1]) == {"old": public}, "the note can be read")
+    check(done_tasks == set(commands), "every command was tried")
 
     said += console()
     secret = [open(f"{folder}/{n}").read().strip() for n in ("a-tunnel-1", "a-tunnel-2", "hub-1", "site-1", "metrics-1")]

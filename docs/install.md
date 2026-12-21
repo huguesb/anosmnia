@@ -188,7 +188,7 @@ A key has to change at three places: the router, the hub and the other site. In 
 
 Scripts do step 3 in two parts, each of which ends at once: `omniactl config try --seconds 300 FILE`, then step 4, then `omniactl config confirm --allow-loss --needs hub FILE` until its exit code is neither 3 nor 6. [playbook.yml](playbook.yml) has the whole sequence.
 
-**If it fails**, ask the router which key it uses: `omniactl keys`, or `status`, which also says whether the trial still runs. The hub needs the same key. The command above gives it to the hub, in either direction. **If you reach the router only through the hub, it cannot answer while the hub has the other key.** Then give the hub the old key once the 300 seconds are over, and ask again. If there is still no answer, either the router has kept the new one, so the hub needs that, or it cannot be reached at all.
+**If it fails**, ask the router which key it uses: `omniactl keys`, or `status`, which also says whether the trial still runs. The hub needs the same key. The command above gives it to the hub, in either direction. **If you reach the router only through the hub, it cannot answer while the hub has the other key.** Then give the hub the old key once the 300 seconds are over, and ask again for a minute. If there is still no answer, either the router has kept the new one, so the hub needs that, or it cannot be reached at all. The playbook does all this by itself.
 
 `omniactl config revert FILE` ends the trial early. With the file it ends no other trial than that of this config, and does nothing if the router has gone back already. Without a file it ends any trial, also somebody else's.
 
@@ -198,13 +198,16 @@ Scripts do step 3 in two parts, each of which ends at once: `omniactl config try
 
 ## For playbooks
 
-[playbook.yml](playbook.yml) is an example for Ansible with made-up names. `tools/test-router playbook` runs its commands against a router in QEMU and a real hub, without Ansible. `tools/test-playbook` runs it with Ansible against stand-ins for both, where every step fails once and the same command then has to repair it. It needs an `ansible-playbook` that is there already.
+[playbook.yml](playbook.yml), with [playbook-find-router.yml](playbook-find-router.yml) next to it, is an example for Ansible with made-up names. `tools/test-router playbook` runs its commands against a router in QEMU and a real hub, without Ansible. `tools/test-playbook` runs it with Ansible against stand-ins for both, where every step fails once and the same command then has to repair it. It needs an `ansible-playbook` that is there already.
 
 **After a change of the tunnel key** the playbook has asked the router which key it uses, and has given the hub that one, whether all went well or not. If it cannot do so, its last message says that the two may not agree. In every case the same command can be run again:
 
 - It stops while anything is on trial, also its own trial from before, and says for how long.
 - It repairs a hub that has another key than the router, for instance because the hub has read its old settings again.
-- After Ctrl-C nothing is cleaned up. The router goes back to the old key within five minutes, unless it had confirmed the new one. The hub keeps what it has. So wait five minutes and run it again. From the LAN that always works. Whoever comes through the hub may first have to give the hub the other key by hand: see "If it fails" above.
+- **If the router does not answer**, the way to it may be through the hub, which has the other key. So the playbook waits until the trial must be over, about six minutes after its begin. Then it gives the hub the old key and asks the router, and after that the new key. Each may take two minutes. The hub keeps the key with which the router answers, and only a router with the pinned key counts. If there is no answer with either, the hub is left with the old key, or with the new one if the router had confirmed it. The message then says that the two may not agree, and has the command for the other key.
+- During this search the hub may switch between two keys. Both belong to this router, and it has only one of them at a time, so nobody else gains anything. No other entry of the hub changes. If the router was only out of reach for the administrator, its hub tunnel is interrupted while the hub has the wrong one.
+- After Ctrl-C nothing is cleaned up. The router goes back to the old key within five minutes, unless it had confirmed the new one. The hub keeps what it has. The next run finds out what holds, also after Ctrl-C in the middle of the search, and also through the hub. For that, both public keys are in `tunnel-key.change` in the build folder until the change is complete. Do not delete it before. If it stops because the trial still runs, wait and run it again.
+- The search needs that file or a change of its own. If the router does not answer at the beginning and nothing was interrupted, the playbook stops and leaves the hub alone. It also leaves a hub alone that has a key which is neither of the two.
 
 Every command that changes a router can be repeated: what is as it should be already stays. That holds for `config apply` and `config try`, `flash`, and `add` and `remove` for `psk`, `login`, `tunnel-key` and `router-key`.
 
