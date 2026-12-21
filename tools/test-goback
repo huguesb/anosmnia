@@ -3,7 +3,7 @@
 one with our system, and goes back.
 
   tools/test-goback qemu [--new-keys] [--rounds N]
-  tools/test-goback bench [--new-keys] --routers FILE --openwrt IMAGE --packages DIR [--rounds N]
+  tools/test-goback bench [--new-keys] --routers FILE --openwrt IMAGE --packages DIR [--rounds N | --patient]
 
 The site is "b" of tools/lab, with a LAN, an internet provider and the hub around it. The
 other site keeps a router like OpenWrt, made of Linux parts (tools/lab/standin.py). With the
@@ -29,6 +29,8 @@ other site. It gets the key last of all and without a way to the hub, and the tw
 never on at the same time with it. With --new-keys it has one of its own, and both ends are told each time.
 
 --rounds only changes the routers, there and back N times, to measure how long that takes.
+--patient: when the hub and the other site refuse the old router at the end, nobody makes them
+forget the new one, to see how long it takes until they accept it by themselves.
 """
 import argparse
 import contextlib
@@ -205,6 +207,17 @@ def file_between(node, to, to_node):
     check(good, f"a file of {size >> 20} MiB from {node} to {to_node}, {size * 8e-6 / (time.monotonic() - began):.0f} Mbit/s")
 
 
+def says_time(router):
+    """When the new router knew the time after its last start. If another one had its key until
+    then, its handshakes wait for that."""
+    def said():
+        log = router.console()
+        lines = re.findall(r"\[ *([\d.]+)\] (time: it is|tunnel: handshakes have the time|tunnel: session with the hub|tunnel: session with the other)", log[log.rfind("[    0."):])
+        return {what: at for at, what in reversed(lines)}  # the first of each
+    until("the new router knows the time", 60, lambda: "time: it is" in said())
+    print("  after its kernel started: " + ", ".join(f"{at} s {what}" for what, at in reversed(said().items())), flush=True)
+
+
 def section_3(wan):
     """Everything that others rely on, and a device that asks for an address."""
     unplug("b-nas")
@@ -284,7 +297,7 @@ class Virtual:
         pass
 
     def started(self):
-        pass
+        says_time(self)
 
     def switch_on(self):
         test.ROUTERS["b"] = test.start("b", self.info, installed="")
@@ -358,6 +371,9 @@ class New(Board):
     def __init__(self, routers, since):
         super().__init__("b", routers)
         self.since = since
+
+    def started(self):
+        says_time(self)
 
     def wait_for_days(self):
         """There is no way to do that here."""
@@ -443,6 +459,8 @@ class OpenWrt(Board):
     def started(self):
         self.quiet()
         self.shell("! ls /dev/mmc* /dev/mtd* 2>/dev/null")
+        now = int(re.search(r"now=(\d+)", self.shell("echo now=$(date +%s)"))[1])
+        check(abs(now - time.time()) < 30, f"OpenWrt has the time, {now - time.time():+.0f} s off")
         self.shell("cd /root; [ -e installed ] || { cat install.log; false; }")
         self.runs = True
 
@@ -627,7 +645,7 @@ config rule
         shutil.copy(path, f"{OUT}/openwrt/root")
     # Runs once at the start, before the network does.
     with open(f"{OUT}/openwrt/etc/uci-defaults/99-wireguard", "w") as f:
-        f.write("date -s @$(sed 's/.*practice_time=//; s/ .*//' /proc/cmdline)\n(cd /root && apk add --allow-untrusted --force-non-repository --no-network --repositories-file /dev/null ./*.apk"
+        f.write("date -s @$(($(sed 's/.*practice_time=//; s/ .*//' /proc/cmdline) + $(cut -d. -f1 /proc/uptime)))\n(cd /root && apk add --allow-untrusted --force-non-repository --no-network --repositories-file /dev/null ./*.apk"
                 " && modprobe wireguard && touch installed) >/root/install.log 2>&1\n")
     # Only the files: the folders are in the image, with their own rights.
     names = "".join(f"{os.path.relpath(os.path.join(at, n), f'{OUT}/openwrt')}\n" for at, _, found in os.walk(f"{OUT}/openwrt") for n in found)
@@ -656,6 +674,9 @@ def new_config(info, same_key):
 def make_disk(platform):
     """As after an installation: no keys in the image, the same one in both slots."""
     env = {n: v for n, v in os.environ.items() if n not in ("CONFIG", "TUNNEL_KEY", "ADMIN_KEY")} | {"BUILD_DIR": f"{ROOT}/target/without-keys"}
+    # A week old, as before the time is known the handshakes start at the date of the build. With
+    # one of today they would be ahead of the old router's, and need not wait for the time.
+    env["BUILD_TIME"] = str(int(time.time()) - 7 * 86400)
     keys, kernel = f"{ROOT}/target/test-keys", f"{env['BUILD_DIR']}/kernel-virt.bin"
     if platform == "omnia":
         keys, kernel = f"{hwboot.STATE}/test-keys", f"{env['BUILD_DIR']}/kernel-omnia-write.bin"
@@ -700,8 +721,11 @@ def other_site(gone, new, wan):
 
 
 def prepare_new(new, same_key):
-    """Section 4, on the bench: its keys, and the preshared ones."""
+    """Section 4, on the bench: its keys, and the preshared ones. It has no internet, or it would
+    know the time and store that its handshakes are minutes ahead. That is long past at a real
+    move, days later."""
     print("\nthe new router is prepared", flush=True)
+    test.lab("fault", "link", "wan-b", "down")
     new.switch_on()
     keys = lambda: dict(re.findall(r"public keys: (\w+) (\S+)\s*\n", new.console()))
     # The tunnel key is not known yet if the config names one that is not stored.
@@ -716,14 +740,12 @@ def prepare_new(new, same_key):
     out = omniactl("status")
     check("hub uses hub-1" in out and "site uses site-1" in out and ("NOT STORED" in out) == same_key, "and then that they are there")
     if same_key:
-        # Last of all, and without the internet: it would take the hub's tunnel from the old one.
+        # Last of all: with the internet it would take the hub's tunnel from the old one.
         check("tunnel key b-1 IS NOT STORED" in out, "only the tunnel key is missing")
-        test.lab("fault", "link", "wan-b", "down")
         omniactl("tunnel-key", "add", "b-1", secret("same.key", sh("sudo", "cat", f"{LAB}/b.key").stdout))
         check("NOT STORED" not in omniactl("status"), "the old router's key is stored, without the internet")
     new.switch_off()
-    if same_key:
-        test.lab("fault", "link", "wan-b", "up")
+    test.lab("fault", "link", "wan-b", "up")
     new.wait_for_days()
     return keys().get("tunnel")
 
@@ -737,10 +759,10 @@ def peers_again():
     other_site(key, key, OLD_WAN)
 
 
-def change(title, asks, off, router, wan, hub=None, keys=None, refused=False):
+def change(title, asks, off, router, wan, hub=None, keys=None, refused=False, patient=False):
     """Sections 5 and 6 are the same up to the order of the routers. Without `keys`, nobody
     does anything on the hub or at the other site, unless the key is `refused`. If that is
-    None, both may happen."""
+    None, both may happen. Who is `patient` waits until the key is accepted again."""
     router.ready()
     c = Change(title, asks)
     unplug("b-nas")
@@ -762,8 +784,11 @@ def change(title, asks, off, router, wan, hub=None, keys=None, refused=False):
             c.step("the tunnel came up by itself")
         else:
             c.step("the tunnel stays down")
-            peers_again()
-            c.step("the hub and the other site have the peer anew")
+            if patient:
+                until("the hub accepts it by itself", 25 * 60, lambda: test.ping("hub", SITE["tunnel"]))
+            else:
+                peers_again()
+                c.step("the hub and the other site have the peer anew")
     until("the tunnel to the hub is up", 90, lambda: test.ping("hub", SITE["tunnel"]))
     c.step("the tunnel to the hub is up")
     if keys:
@@ -778,7 +803,7 @@ def change(title, asks, off, router, wan, hub=None, keys=None, refused=False):
     return c
 
 
-def practice(info, old, new, rounds, same_key):
+def practice(info, old, new, rounds, same_key, patient):
     keys = {"old": info["sites"]["b"]["key"], "far": info["sites"]["a"]["key"]}
     unplug("b-pc")
     keys["new"] = prepare_new(new, same_key)
@@ -841,6 +866,7 @@ def practice(info, old, new, rounds, same_key):
         until("all answers come again", 60, lambda: all(time.time() - p.times[-1] < 1 for p in asks.values()))
         c.end()
         changes.append(c)
+        new.started()
         section_3(NEW_WAN)
         with open(f"{OUT}/logs.txt", "w") as f:
             f.write(omniactl("logs"))
@@ -848,7 +874,7 @@ def practice(info, old, new, rounds, same_key):
         check(not bad, f"the new router has no complaints{'; '.join(bad[:5])}")
         if same_key:
             # Its handshakes are up to ten minutes ahead after a restart.
-            to_old, back = "back soon after a restart of the new one", {"refused": new.ahead is not None or None}
+            to_old, back = "back soon after a restart of the new one", {"refused": new.ahead is not None or None, "patient": patient}
         changes.append(change(to_old, asks, new, old, OLD_WAN, **back))
         section_3(OLD_WAN)
     finally:
@@ -903,7 +929,7 @@ def on_bench(args):
         tftp = subprocess.Popen([*test.LAB, "exec", "--root", "isp", "dnsmasq", "--keep-in-foreground", "--conf-file=/dev/null", "--pid-file=", "--user=root",
                                  "--port=0", "--enable-tftp", f"--tftp-root={OUT}/tftp", f"--listen-address={OpenWrt.GATEWAY}", "--bind-interfaces"], stderr=subprocess.DEVNULL)
         try:
-            practice(info, boards[1], boards[0], args.rounds, not args.new_keys)
+            practice(info, boards[1], boards[0], args.rounds, not args.new_keys, args.patient)
         except Failed:
             with contextlib.suppress(Failed):
                 print(boards[1].state(), flush=True)
@@ -937,13 +963,13 @@ def with_keys(now, info, keep):
     return info
 
 
-def in_qemu(rounds, same_key):
+def in_qemu(rounds, same_key, patient):
     try:
         lab_up()
         info = json.loads(test.lab("info"))
         new_config(info, same_key)
         make_disk("virt")
-        practice(info, Standin(info), Virtual(info), rounds, same_key)
+        practice(info, Standin(info), Virtual(info), rounds, same_key, patient)
         found = sh(*test.LAB, "check")
         check(found.returncode == 0, f"on the WAN: {found.stdout.strip()}")
     finally:
@@ -955,12 +981,15 @@ def main():
     p.add_argument("where", choices=["qemu", "bench"])
     p.add_argument("--new-keys", action="store_true")
     p.add_argument("--rounds", type=int, default=0)
+    p.add_argument("--patient", action="store_true")
     p.add_argument("--routers")
     p.add_argument("--openwrt")
     p.add_argument("--packages")
     args = p.parse_args()
     if args.where == "bench" and not (args.routers and args.openwrt and args.packages):
         p.error("bench needs --routers, --openwrt and --packages")
+    if args.patient and (args.new_keys or args.rounds):
+        p.error("--patient is for the whole practice with the same key")
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that everything is given back
     sys.stdout.reconfigure(line_buffering=True)
     os.makedirs(OUT, exist_ok=True)
@@ -973,7 +1002,7 @@ def main():
     if sh("cargo", "build", "--release", "-p", "hubd", "-p", "omniactl", "-p", "mkdisk", cwd=ROOT).returncode:
         raise Failed("hubd, omniactl or mkdisk does not build")
     test.time_servers()
-    on_bench(args) if args.where == "bench" else in_qemu(args.rounds, not args.new_keys)
+    on_bench(args) if args.where == "bench" else in_qemu(args.rounds, not args.new_keys, args.patient)
     print("passed")
 
 
