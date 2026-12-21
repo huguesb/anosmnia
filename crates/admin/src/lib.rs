@@ -11,6 +11,7 @@
 //! | `POST /config/revert` | admin | returns to the stored one |
 //! | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | changes the preshared keys |
 //! | `PUT /login/NAME`, `DELETE /login/NAME`, `POST /login/discard-damaged` | admin | changes the logins for servers |
+//! | the same with `/tunnel-key` and `/router-key` | admin | changes the router's own private keys |
 //! | `PUT /hosts/MAC/block`, `?seconds=N`, `&force=1`, `DELETE /hosts/MAC/block` | admin | blocks a host on the LAN |
 //! | `PUT /image`, `?older=1` | admin | installs a system |
 //! | `POST /image/confirm` | admin | keeps the running system |

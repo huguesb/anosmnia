@@ -229,6 +229,10 @@ pub mod sys {
     pub const LOGIN: u32 = 40;
     pub const LOGIN_NAMES: u32 = 41;
     pub const CHANGE_LOGIN: u32 = 42;
+    pub const TUNNEL_KEY_NAMES: u32 = 43;
+    pub const CHANGE_TUNNEL_KEY: u32 = 44;
+    pub const ROUTER_KEY_NAMES: u32 = 45;
+    pub const CHANGE_ROUTER_KEY: u32 = 46;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.

@@ -48,6 +48,8 @@ fn region(layout: &Layout, area: Area) -> store::Region {
         Area::Blocks => layout.blocks,
         Area::Preshared => layout.preshared,
         Area::Logins => layout.logins,
+        Area::TunnelKeys => layout.tunnel_keys,
+        Area::RouterKeys => layout.router_keys,
         Area::Secrets => layout.secrets,
     }
 }

@@ -35,7 +35,7 @@ pub use value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey, public_key
 /// | Schema | New |
 /// |---|---|
 /// | 1 | |
-/// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, the role `lists` |
+/// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, `keys`, the role `lists` |
 pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
 const PREVIOUS: u16 = SCHEMA - 1;
 /// Builds for a test pretend that there is a newer schema. It has the same contents.
@@ -147,8 +147,8 @@ impl<'a> Document<'a> {
             return Err(Error::Malformed);
         }
         // What is new is at the end, and a zero for each says that it is absent. The first
-        // systems with schema 2 did not have the last two.
-        let absent = if schema < 2 { &[0; 4][..] } else { &[0; 2] };
+        // systems with schema 2 did not have the last three.
+        let absent = if schema < 2 { &[0; 5][..] } else { &[0; 3] };
         let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
         let config = Config::deserialize(&mut reader).map_err(|_| Error::Malformed)?;
         reader.finalize().map_err(|_| Error::Malformed)?;
@@ -242,6 +242,7 @@ fn write_schema_1(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
         time: _,
         blocklists: _,
         telemetry_tls: _,
+        keys: _,
     } = config;
     let Admin {
         key,

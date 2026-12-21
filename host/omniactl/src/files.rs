@@ -30,6 +30,17 @@ pub fn read(path: &Path, what: &str, limit: usize) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// Reads what another program gives us.
+pub fn read_input(what: &str, limit: usize) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    let most = u64::try_from(limit)?.saturating_add(1);
+    std::io::stdin().take(most).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return Err(format!("standard input: too large for {what}").into());
+    }
+    Ok(bytes)
+}
+
 /// Whether others than the owner may read this file, or change it.
 pub fn is_shared(path: &Path) -> bool {
     let about = path.metadata();

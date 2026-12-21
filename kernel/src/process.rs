@@ -12,7 +12,7 @@ use crate::platform;
 use crate::queue::Queue;
 use crate::random::{self, Seeder};
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
-use crate::storage::Keeper;
+use crate::storage::{Keeper, Key};
 use abi::image::STACK_TOP;
 use abi::time::Clock;
 use abi::{
@@ -434,8 +434,9 @@ impl Kernel {
         mut net: Host,
         store: Store,
         seeder: Seeder,
-        keeper: Keeper,
+        mut keeper: Keeper,
     ) -> Self {
+        keeper.use_tunnel_key(store.own_key(Key::Tunnel));
         net.set_leases(dhcp::server::saved_leases(keeper.saved(Area::Leases)));
         let mut i = 0;
         let now = platform::now_us();
@@ -656,6 +657,7 @@ impl Kernel {
                 }
             }
             self.keeper.lists().touch();
+            self.keeper.use_tunnel_key(self.store.own_key(Key::Tunnel));
             event = now;
         }
         for p in &mut self.processes {
@@ -1057,7 +1059,8 @@ fn system_call(
         sys::KEY if let Some(which) = p.service.key => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             let out: &mut [u8; 32] = out.try_into().map_err(|_| "length")?;
-            done(keeper.key(which).map(|key| *out = *key))
+            let name = store.own_key(which);
+            done(keeper.key(which, name.as_ref()).map(|key| *out = *key))
         }
         sys::PRESHARED_KEY if p.service.tunnel => {
             let name = space.readable(a0, a1).ok_or(BAD_POINTER)?;
@@ -1078,22 +1081,31 @@ fn system_call(
                 .ok_or("length")?;
             done(login.map(|login| out.copy_from_slice(login)))
         }
-        sys::PRESHARED_NAMES | sys::LOGIN_NAMES if p.service.admin => {
-            let kind = if number == sys::LOGIN_NAMES {
-                Kind::Login
-            } else {
-                Kind::Preshared
+        sys::PRESHARED_NAMES | sys::LOGIN_NAMES | sys::TUNNEL_KEY_NAMES | sys::ROUTER_KEY_NAMES
+            if p.service.admin =>
+        {
+            let kind = match number {
+                sys::PRESHARED_NAMES => Kind::Preshared,
+                sys::LOGIN_NAMES => Kind::Login,
+                sys::TUNNEL_KEY_NAMES => Kind::Tunnel,
+                _ => Kind::Router,
             };
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             let out: &mut [u8; abi::SECRET_NAMES_LEN] = out.try_into().map_err(|_| "length")?;
             *out = keeper.secret_names(kind).encode();
             Ok(Outcome::Return(0))
         }
-        sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN if p.service.admin => {
-            let kind = if number == sys::CHANGE_LOGIN {
-                Kind::Login
-            } else {
-                Kind::Preshared
+        sys::CHANGE_PRESHARED
+        | sys::CHANGE_LOGIN
+        | sys::CHANGE_TUNNEL_KEY
+        | sys::CHANGE_ROUTER_KEY
+            if p.service.admin =>
+        {
+            let kind = match number {
+                sys::CHANGE_PRESHARED => Kind::Preshared,
+                sys::CHANGE_LOGIN => Kind::Login,
+                sys::CHANGE_TUNNEL_KEY => Kind::Tunnel,
+                _ => Kind::Router,
             };
             let name = space.readable(a1, a2).ok_or(BAD_POINTER)?;
             let secret = space.readable(a3, kind.secret() as u32);

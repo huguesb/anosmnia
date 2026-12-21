@@ -54,7 +54,9 @@ fn may_change(router: &mut Fake, who: u8) -> bool {
 
 /// All that only an administrator may change.
 fn state(r: &Fake) -> impl PartialEq + std::fmt::Debug + use<> {
-    let sizes = (r.flash.len(), r.preshared.len(), r.logins.len(), r.restored);
+    let keys = (r.tunnel_keys.len(), r.router_keys.len());
+    let secrets = (r.preshared.len(), r.logins.len(), keys);
+    let sizes = (r.flash.len(), secrets, r.restored);
     let lists = (r.pushes.len(), r.lists.clone());
     (sizes, lists, r.stored.clone(), r.running.clone())
 }
@@ -242,6 +244,11 @@ fn request(i: &mut Input, router: &Fake) -> Vec<u8> {
             ]);
             (what.into(), vec![])
         }
+        25 => {
+            let kind = i.pick(&["tunnel", "router"]);
+            let key = config::Key([i.u8(); 32]).to_string();
+            (format!("PUT /{kind}-key/key-{}", i.u8() % 6), key.into())
+        }
         _ => {
             let len = i.below(256);
             let raw = String::from_utf8_lossy(i.bytes(len)).into_owned();
@@ -347,6 +354,8 @@ pub fn run(data: &[u8]) {
         // The storage has a limit too.
         b.router.preshared.truncate(4);
         b.router.logins.truncate(4);
+        b.router.tunnel_keys.truncate(4);
+        b.router.router_keys.truncate(4);
     }
     // Later, nobody has done anything.
     b.now += 100_000_000;

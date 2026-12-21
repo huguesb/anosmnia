@@ -15,10 +15,11 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use admin::{HashText, Lease};
+use admin::{Changed, HashText, Lease};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use config::{Config, Key};
 use image::Version;
+use serde::Serialize;
 
 use client::{Client, Target};
 
@@ -104,6 +105,13 @@ enum Command {
     /// config names.
     #[command(subcommand)]
     Login(LoginCommand),
+    /// Store and remove private keys of the router for its tunnels, which the config names.
+    /// Without one it uses the key that it made at its first start.
+    #[command(subcommand)]
+    TunnelKey(TunnelKeyCommand),
+    /// The same for the key with which the router proves to administrators who it is.
+    #[command(subcommand)]
+    RouterKey(RouterKeyCommand),
     /// Show how the router is doing.
     Status {
         /// For programs.
@@ -189,11 +197,16 @@ enum ImageCommand {
 
 #[derive(Subcommand)]
 enum PskCommand {
-    /// Store the key in FILE, as made by "wg genpsk". To replace one, add the new key
-    /// under a new name and apply a config with that name. Do this from the LAN, or
-    /// through a tunnel that has a preshared key: elsewhere, the connection itself may
-    /// be recorded and read by a future quantum computer.
-    Add { name: String, file: PathBuf },
+    /// Store the key in FILE, as made by "wg genpsk", or from standard input with "-". To
+    /// replace one, add the new key under a new name and apply a config with that name.
+    /// Storing the same again changes nothing.
+    Add {
+        name: String,
+        file: PathBuf,
+        /// For programs.
+        #[arg(long)]
+        json: bool,
+    },
     /// Remove a key that no config needs any more.
     Remove { name: String },
     /// Give up all keys, if the router cannot read them any more.
@@ -201,8 +214,48 @@ enum PskCommand {
 }
 
 #[derive(Subcommand)]
+enum TunnelKeyCommand {
+    /// Store the key in FILE, as made by "wg genkey", or from standard input with "-", and
+    /// print its public key. The router never shows it again. It is used once a config
+    /// names it. Storing the same again changes nothing.
+    Add {
+        name: String,
+        file: PathBuf,
+        /// For programs.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a key that no config needs any more.
+    Remove { name: String },
+    /// Give up all these keys, if the router cannot read them any more.
+    DiscardDamaged,
+}
+
+#[derive(Subcommand)]
+enum RouterKeyCommand {
+    /// Store the key in FILE, as made by "ssh-keygen -t ed25519 -N ''", or from standard
+    /// input with "-", and print what --router-key takes. The router never shows it again.
+    /// It is used once a config names it; "config apply" then needs --new-router-key.
+    /// Storing the same again changes nothing.
+    Add {
+        name: String,
+        file: PathBuf,
+        /// For programs.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print what --router-key takes for this key, without contacting a router.
+    Show { file: PathBuf },
+    /// Remove a key that no config needs any more.
+    Remove { name: String },
+    /// Give up all these keys, if the router cannot read them any more.
+    DiscardDamaged,
+}
+
+#[derive(Subcommand)]
 enum LoginCommand {
-    /// Store a login whose secret is the first line of FILE. The router never shows it, but
+    /// Store a login whose secret is the first line of FILE, or of standard input with "-".
+    /// Storing the same again changes nothing. The router never shows it, but
     /// sends it to the server that the config names. So whoever may apply configs can have
     /// it sent to a server of his own. To replace one, add the new one under a new name and
     /// apply a config with that name.
@@ -216,6 +269,9 @@ enum LoginCommand {
         #[arg(long, group = "kind")]
         token: bool,
         file: PathBuf,
+        /// For programs.
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a login that no config needs any more.
     Remove { name: String },
@@ -249,12 +305,61 @@ enum ConfigCommand {
         /// be an administrator's, which shows that somebody can still get in.
         #[arg(long)]
         confirm_with: Option<PathBuf>,
+        /// The router's key after the change, if the config names another one:
+        /// sha256//..., from "router-key show".
+        #[arg(long)]
+        new_router_key: Option<String>,
         /// Keep the config even if something no longer works.
         #[arg(long)]
         allow_loss: bool,
     },
     /// Give up a config that is on trial.
     Revert,
+}
+
+/// What storing a secret says to programs.
+#[derive(Serialize)]
+struct Stored {
+    changed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    public_key: Option<String>,
+}
+
+/// Stores a secret and says whether that changed anything.
+fn store(
+    target: &TargetArgs,
+    (kind, name): (&str, &str),
+    body: &str,
+    public_key: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let resource = secret(kind, name)?;
+    let answer = target.connect()?.ask("PUT", &resource, body.as_bytes())?;
+    // An older system only says that it is done.
+    let changed = client::parse(&answer.body).map_or(true, |c: Changed| c.changed);
+    let stored = Stored {
+        changed,
+        public_key,
+    };
+    if json {
+        println!("{}", serde_json::to_string(&stored)?);
+        return Ok(());
+    }
+    match changed {
+        true => println!("{name} is stored"),
+        false => println!("{name} was stored already, nothing has changed"),
+    }
+    if let Some(key) = stored.public_key {
+        println!("public key: {key}");
+    }
+    Ok(())
+}
+
+fn remove(target: &TargetArgs, kind: &str, name: &str) -> Result<()> {
+    let resource = secret(kind, name)?;
+    target.connect()?.ask("DELETE", &resource, &[])?;
+    println!("{name} is gone");
+    Ok(())
 }
 
 /// Where a router has a secret of this kind.
@@ -363,6 +468,7 @@ fn run(cli: Cli) -> Result<()> {
             seconds,
             new_address,
             confirm_with,
+            new_router_key,
             allow_loss,
         }) => {
             let config = change::read_config(&file)?;
@@ -371,6 +477,7 @@ fn run(cli: Cli) -> Result<()> {
                 seconds,
                 new_address: new_address.as_deref().map(with_port),
                 new_key: new_key.transpose()?,
+                new_router_key: new_router_key.map(|key| key.parse()).transpose()?,
                 allow_loss,
             };
             change::apply(&mut target.target()?, &config, options)?;
@@ -382,38 +489,58 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Lists(command) => lists::run(&command, || target.connect())?,
 
-        Command::Psk(PskCommand::Add { name, file }) => {
-            let key = keys::preshared(&file)?;
-            let resource = secret("psk", &name)?;
-            target.connect()?.ask("PUT", &resource, key.as_bytes())?;
-            println!("{name} is stored");
+        Command::Psk(PskCommand::Add { name, file, json }) => {
+            store(target, ("psk", &name), &keys::preshared(&file)?, None, json)?;
         }
-        Command::Psk(PskCommand::Remove { name }) => {
-            let resource = secret("psk", &name)?;
-            target.connect()?.ask("DELETE", &resource, &[])?;
-            println!("{name} is gone");
-        }
+        Command::Psk(PskCommand::Remove { name }) => remove(target, "psk", &name)?,
         Command::Psk(PskCommand::DiscardDamaged) => {
             target.connect()?.post("/psk/discard-damaged")?;
             println!("the router has no preshared keys now");
         }
 
         Command::Login(LoginCommand::Add {
-            name, user, file, ..
+            name,
+            user,
+            file,
+            json,
+            ..
         }) => {
             let login = keys::login(user.as_deref(), &file)?;
-            let resource = secret("login", &name)?;
-            target.connect()?.ask("PUT", &resource, login.as_bytes())?;
-            println!("{name} is stored");
+            store(target, ("login", &name), &login, None, json)?;
         }
-        Command::Login(LoginCommand::Remove { name }) => {
-            let resource = secret("login", &name)?;
-            target.connect()?.ask("DELETE", &resource, &[])?;
-            println!("{name} is gone");
-        }
+        Command::Login(LoginCommand::Remove { name }) => remove(target, "login", &name)?,
         Command::Login(LoginCommand::DiscardDamaged) => {
             target.connect()?.post("/login/discard-damaged")?;
             println!("the router has no logins now");
+        }
+
+        Command::TunnelKey(TunnelKeyCommand::Add { name, file, json }) => {
+            let (key, public) = keys::tunnel(&file)?;
+            let public = Some(public.to_string());
+            store(target, ("tunnel-key", &name), &key, public, json)?;
+        }
+        Command::TunnelKey(TunnelKeyCommand::Remove { name }) => {
+            remove(target, "tunnel-key", &name)?;
+        }
+        Command::TunnelKey(TunnelKeyCommand::DiscardDamaged) => {
+            target.connect()?.post("/tunnel-key/discard-damaged")?;
+            println!("the router has no tunnel keys now but the one that it made");
+        }
+
+        Command::RouterKey(RouterKeyCommand::Add { name, file, json }) => {
+            let (key, public) = keys::router(&file)?;
+            let public = Some(public.to_string());
+            store(target, ("router-key", &name), &key, public, json)?;
+        }
+        Command::RouterKey(RouterKeyCommand::Show { file }) => {
+            println!("{}", keys::router(&file)?.1);
+        }
+        Command::RouterKey(RouterKeyCommand::Remove { name }) => {
+            remove(target, "router-key", &name)?;
+        }
+        Command::RouterKey(RouterKeyCommand::DiscardDamaged) => {
+            target.connect()?.post("/router-key/discard-damaged")?;
+            println!("the router has no router keys now but the one that it made");
         }
 
         Command::Status { json } => {

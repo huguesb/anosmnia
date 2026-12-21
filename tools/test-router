@@ -1245,10 +1245,8 @@ def config_cuts():
     until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
 
 
-def first_start():
-    """One image without config or keys, on two routers. Each makes its own keys,
-    as after an installation, and they never appear anywhere else."""
-    info, disks = json.loads(lab("info")), {}
+def common_image():
+    """A signed image without a config or keys, as every router can have."""
     if sh("cargo", "build", "--release", "-p", "mkdisk", cwd=ROOT).returncode or sh(f"{ROOT}/tools/build-loader", "virt").returncode:
         raise Failed("mkdisk or the loader does not build")
     image, folder = f"{OUT}/every-router.img", f"{ROOT}/target/without-keys"
@@ -1261,6 +1259,21 @@ def first_start():
                   f"{ROOT}/target/test-keys/one.key", f"{folder}/kernel-virt.bin", image)
         check(done.returncode == 0, f"and signed{done.stderr}")
         shutil.copy(f"{folder}/kernel-virt.elf", f"{OUT}/every-router.elf")
+    return image
+
+
+def install(site, image, config):
+    """A disk as after an installation."""
+    done = sh(f"{ROOT}/target/release/mkdisk", f"{OUT}/{site}.disk", "--loader", f"{ROOT}/target/loader-virt.bin",
+              "--slot-a", image, "--config", config)
+    check(done.returncode == 0, f"{site}: a disk with the image and a first config{done.stderr}")
+
+
+def first_start():
+    """One image without config or keys, on two routers. Each makes its own keys,
+    as after an installation, and they never appear anywhere else."""
+    info = json.loads(lab("info"))
+    image = common_image()
     said = {s: "" for s in SITES}  # all that the router has told anyone
 
     def ask(site, *args):
@@ -1289,9 +1302,7 @@ def first_start():
     public = {}
     for s in SITES:
         cut_power(s)
-        done = sh(f"{ROOT}/target/release/mkdisk", f"{OUT}/{s}.disk", "--loader", f"{ROOT}/target/loader-virt.bin",
-                  "--slot-a", image, "--config", f"{OUT}/{s}.toml")
-        check(done.returncode == 0, f"{s}: a disk with the image and a first config{done.stderr}")
+        install(s, image, f"{OUT}/{s}.toml")
         public[s] = begin(s)
         ROUTER_KEYS[s] = public[s]["admin"]
         until(f"{s}: the administrator gets in with the key from the console", 20, lambda: ask(s, "status")[0])
@@ -1487,6 +1498,164 @@ def preshared_keys():
     said += ask("logs")[1] + ask("config", "get")[1] + console() + open(f"{OUT}/a-before.log", errors="replace").read()
     forms = [f for name, key in keys.items() for f in (key, raw[name].hex(), raw[name].hex().upper())]
     check(not any(f in said for f in forms), "no key is on the console or in an answer")
+
+
+def brought_keys():
+    """Private keys that were made elsewhere. The tunnel key changes through the tunnel
+    itself, and at the end another router takes the place of one that has failed: the hub
+    and the other site notice nothing."""
+    lan, tunnel, info = "10.1.0.1", "10.99.0.2", json.loads(lab("info"))
+    log, said, private = f"{OUT}/a.log", "", {}
+    console = lambda: open(log, errors="replace").read() if os.path.exists(log) else ""
+
+    def ask(*args, node="hub", **more):
+        nonlocal said
+        ok, out = admin(node, tunnel if node == "hub" else lan, *args, **more)
+        said += out
+        return ok, out
+
+    def secret(name, text):
+        private[name] = text
+        with open(os.open(f"{OUT}/{name}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text)
+        return f"{OUT}/{name}"
+
+    def tunnel_key(name):
+        """Its file and its public key."""
+        file = secret(name, sh("wg", "genkey").stdout)
+        return file, sh("wg", "pubkey", input=private[name]).stdout.strip()
+
+    def named(name, tunnel=None, router=None, more=()):
+        keys = {"tunnel": tunnel, "router": router}
+        section = "".join(f'{k} = "{v}"\n' for k, v in keys.items() if v)
+        file = changed(name, *more)
+        with open(file, "a") as f:
+            f.write(f"\n[keys]\n{section}")
+        return file
+
+    def areas():
+        """The blocks with the brought keys."""
+        with open(f"{OUT}/a.disk", "rb") as f:
+            f.seek((262144 + 25600) * 512)
+            return f.read(2048 * 512)
+
+    def apply(file, *options, meanwhile=lambda: None, node="hub"):
+        command = [*LAB, "exec", node, OMNIACTL, "--router", tunnel if node == "hub" else lan, "--router-key", ROUTER_KEYS["a"],
+                   "--key", f"{OUT}/laptop", "config", "apply", file, *map(str, options)]
+        running = subprocess.Popen(command, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        out = running.stdout.readline()  # it runs now
+        meanwhile()
+        return running.wait() == 0, out + running.stdout.read()
+
+    def hub_has(key):
+        """Its addresses go from the old peer to the new one, without a pause."""
+        old, info["sites"]["a"]["key"] = info["sites"]["a"]["key"], key
+        hub_peer("a", info)
+        return old
+
+    # From one key to the next, through the hub.
+    file, public = tunnel_key("tunnel-1")
+    add = ("tunnel-key", "add", "a-1", file, "--json")
+    ok, out = ask(*add)
+    check(ok and json.loads(out) == {"changed": True, "public_key": public}, "a tunnel key is stored through the hub, and its public key is the answer")
+    before = areas()
+    ok, out = ask(*add)
+    check(ok and json.loads(out)["changed"] is False and areas() == before, "the same again changes nothing, neither here nor on the disk")
+    ok, out = ask("tunnel-key", "add", "a-1", tunnel_key("tunnel-x")[0])
+    check(not ok and "under a new name" in out, "another one does not take its place")
+    ok, out = ask("config", "apply", named("a-missing", tunnel="a-9"))
+    check(not ok and "tunnel key a-9, which the router does not have" in out, "a config that names a missing one is refused")
+
+    begin = time.monotonic()
+    first = named("a-first", tunnel="a-1")
+    ok, out = apply(first, "--seconds", 15)
+    check(not ok and "not confirmed" in out, "the hub does not know the key, so the config is not kept")
+    until("with the old key, the administrator behind the hub is back in", 30, lambda: ask("status", wait=3)[0])
+    print(f"  which is {time.monotonic() - begin:.1f} s after the change")
+    until("the site tunnel works too", 60, lambda: ping("a-pc", pc("b")))
+
+    begin = time.monotonic()
+    ok, out = apply(first, "--seconds", 60, "--allow-loss", meanwhile=lambda: hub_has(public))
+    check(ok, f"when the hub gets the new key meanwhile, it is kept after {time.monotonic() - begin:.1f} s{'' if ok else ': ' + out}")
+    check(public in ask("keys")[1] and "tunnel key a-1\n" in ask("status")[1], "omniactl shows it")
+    check(not any(ping("a-pc", pc("b")) for _ in range(5)), "the site tunnel waits for the other site")
+    old = json.loads(lab("info"))["sites"]["a"]["key"]
+    ok, out = admin("b-pc", "10.2.0.1", "config", "apply", changed("b-new", (old, public), site="b"), site="b")
+    check(ok, f"which gets the public key in its config{'' if ok else ': ' + out}")
+    until("the site tunnel is back", 60, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
+    check(not ask("tunnel-key", "remove", "a-1")[0], "a key in use cannot be removed")
+
+    # The key for administrators.
+    file = f"{OUT}/router-1"
+    for old in (file, f"{file}.pub"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(old)
+    sh("ssh-keygen", "-q", "-N", "", "-C", "", "-t", "ed25519", "-f", file)
+    pin = sh(OMNIACTL, "router-key", "show", file).stdout.strip()
+    ok, out = ask("router-key", "add", "a-1", file)
+    check(ok and pin in out, "a key for administrators is stored through the hub")
+    both = named("a-both", tunnel="a-1", router="a-1")
+    ok, out = apply(both, "--seconds", 12)
+    check(not ok and "expected key" in out, "who does not expect it does not confirm it")
+    until("the old key is back", 30, lambda: ask("status", wait=3)[0])
+    ok, out = apply(both, "--new-router-key", pin)
+    check(ok, f"who expects it does{'' if ok else ': ' + out}")
+    check(not ask("status")[0], "the old key is of no use any more")
+    ROUTER_KEYS["a"] = pin
+    check(ask("status")[0], "and the new one is")
+
+    psk = secret("hub-1", sh("wg", "genpsk").stdout)
+    check(ask("psk", "add", "hub-1", psk)[0], "a preshared key is stored too")
+    with open(os.open(f"{OUT}/login-1", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(password := binascii.b2a_hex(os.urandom(12)).decode())
+    login = ("login", "add", "metrics-1", "--user", "router", f"{OUT}/login-1")
+    check(ask(*login)[0] and "already" in ask(*login)[1], "and a login, which changes nothing the second time")
+    # Nobody listens there. The router tries in vain, which harms nobody.
+    metrics = ('[telemetry]\nserver = "10.1.0.10:8443"\n\n[telemetry_tls]\nname = "metrics.example.org"\n'
+               f'trust = {{ key = "{pin}" }}\nlogin = "metrics-1"\n\n[tunnel]')
+    final = named("a-final", tunnel="a-1", router="a-1", more=[('# preshared_key = "hub-1"', 'preshared_key = "hub-1"'), ("[tunnel]", metrics)])
+    peer = ("wg", "set", "wg0", "peer", public, "preshared-key", psk)
+    ok, out = apply(final, "--seconds", 60, meanwhile=lambda: on("hub", *peer, root=True))
+    check(ok, f"and is in use{'' if ok else ': ' + out}")
+
+    said += console()
+    cut_power("a")
+    os.unlink(log)
+    ROUTERS["a"] = start("a", info)
+    until("after a loss of power all is as before", 60, lambda: ping("hub", tunnel) and ping("a-pc", pc("b")) and ask("status")[0])
+    check(public in console() and pin in console(), "the console shows both public keys")
+
+    # Another router in its place. Nothing changes on the hub or at the other site.
+    image = common_image()
+    said += console()
+    cut_power("a")
+    os.unlink(log)
+    install("a", image, final)
+    ROUTERS["a"] = start("a", info, installed="")
+    until("the new router says that it waits for the key", 30, lambda: "STAY DOWN: the tunnel key a-1 is not stored" in console())
+    own = re.search(r"public keys: admin (\S+)", console())[1]
+    until("the administrator gets in with the key from the console", 20, lambda: ask("status", node="a-pc", key=own)[0])
+    out = ask("status", node="a-pc", key=own)[1]
+    check(out.count("IS NOT STORED") == 4, "status says what is missing")
+    check(own != pin and not ping("hub", tunnel), "its tunnels are down")
+    # The router's key last, since the one from the console is of no use after that.
+    for command in (("tunnel-key", "add", "a-1", f"{OUT}/tunnel-1"), ("psk", "add", "hub-1", psk), login, ("router-key", "add", "a-1", f"{OUT}/router-1")):
+        ok, out = ask(*command, node="a-pc", key=own)
+        check(ok, f"{command[0]} is stored{'' if ok else ': ' + out}")
+    until("the router has the key of the old one", 10, lambda: ask("status", node="a-pc")[0])
+    until("the hub tunnel works", 60, lambda: ping("hub", tunnel))
+    until("the site tunnel works", 60, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
+    check("handshakes have the time of day" in console(), "after the time of day was known")
+    out = ask("status")[1]
+    check("IS NOT STORED" not in out and "telemetry uses metrics-1\n" in out, "nothing is missing")
+
+    for command in (("logs",), ("keys",), ("config", "get")):
+        check(ask(*command)[0], " ".join(command))
+    said += console()
+    raw = [binascii.a2b_base64(text) for text in private.values()]
+    forms = [f for key in raw for f in (binascii.b2a_base64(key, newline=False).decode(), key.hex(), key.hex().upper())]
+    forms += [password, binascii.b2a_base64(f"router:{password}".encode(), newline=False).decode()]
+    check(not any(f in said for f in forms), "no private key or password is on the console or in an answer")
 
 
 def stored_addresses(disk):
@@ -2574,7 +2743,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -2590,6 +2759,7 @@ GROUPS = (
     ("older_system",),
     ("config_cuts",),
     ("preshared_keys",),
+    ("brought_keys",),
     ("remember",),
     ("keep_address",),
     ("https",),

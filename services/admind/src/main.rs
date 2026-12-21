@@ -105,7 +105,6 @@ impl Admin {
             common::idle("no key");
         }
         let key = PrivateKey::ed25519(&key);
-        abi::log!("public keys: admin {}", key.pin());
         let provider = tls::provider(common::random);
         let on_trial = abi::system().on_trial;
         let connections = Connections::new(abi::now_ms(), provider, key, on_trial, &mut gate);

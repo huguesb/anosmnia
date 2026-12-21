@@ -79,12 +79,23 @@ pub struct Config {
     pub blocklists: Option<Blocklists>,
     #[serde(default)]
     pub telemetry_tls: Option<TelemetryTls>,
+    #[serde(default)]
+    pub keys: Option<OwnKeys>,
 }
 
 impl Config {
     /// The name of the login for the server that gets the numbers.
     pub fn login(&self) -> Option<&Name> {
         self.telemetry_tls.as_ref()?.login.as_ref()
+    }
+
+    /// The names of the router's own private keys, for the tunnels and for administrators.
+    pub fn own_keys(&self) -> [Option<&Name>; 2] {
+        let keys = self.keys.as_ref();
+        [
+            keys.and_then(|k| k.tunnel.as_ref()),
+            keys.and_then(|k| k.router.as_ref()),
+        ]
     }
 
     /// Names, with all below them, that no blocklist blocks: those that it allows, and
@@ -99,6 +110,20 @@ impl Config {
             .chain(hub)
             .chain(time.server.iter().map(|s| &*s.host))
     }
+}
+
+/// Names of the router's own private keys. The keys themselves are stored apart from the
+/// config, with `omniactl tunnel-key` and `omniactl router-key`. Where none is named, the
+/// router uses the one that it has made at its first start.
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnKeys {
+    /// For the tunnels.
+    #[serde(default)]
+    pub tunnel: Option<Name>,
+    /// With this one the router proves who it is to administrators.
+    #[serde(default)]
+    pub router: Option<Name>,
 }
 
 /// How the server of [`Telemetry`] proves who it is, and who we are to it. Without this,

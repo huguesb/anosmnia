@@ -167,8 +167,8 @@ pub enum Request {
     },
     ConfirmSystem,
     Reboot,
-    /// Stores the secret in the body: a preshared key as `wg genpsk` prints it, or the
-    /// value of the header `Authorization`.
+    /// Stores the secret in the body: a key in base64, as `wg` prints it, or the value of
+    /// the header `Authorization`.
     AddSecret(SecretKind, Name),
     RemoveSecret(SecretKind, Name),
     DiscardSecrets(SecretKind),
@@ -233,6 +233,12 @@ impl Request {
             Self::AddSecret(SecretKind::Login, _) => "store a login",
             Self::RemoveSecret(SecretKind::Login, _) => "remove a login",
             Self::DiscardSecrets(SecretKind::Login) => "discard the damaged logins",
+            Self::AddSecret(SecretKind::Tunnel, _) => "store a tunnel key",
+            Self::RemoveSecret(SecretKind::Tunnel, _) => "remove a tunnel key",
+            Self::DiscardSecrets(SecretKind::Tunnel) => "discard the damaged tunnel keys",
+            Self::AddSecret(SecretKind::Router, _) => "store a router key",
+            Self::RemoveSecret(SecretKind::Router, _) => "remove a router key",
+            Self::DiscardSecrets(SecretKind::Router) => "discard the damaged router keys",
             Self::PushLists { force: false } => "use new blocklists",
             Self::PushLists { force: true } => "use new blocklists, however unusual",
             Self::SwitchLists { seconds: 0, .. } => "block again what is on the blocklists",
@@ -341,11 +347,13 @@ fn host(path: &str) -> Result<Mac, Refusal> {
     mac.map_err(|_| Refusal::Block(BlockRefusal::BadAddress))
 }
 
-/// The secret in "/psk/NAME" or "/login/NAME".
+/// The secret in "/psk/NAME", "/login/NAME" and so on.
 fn secret(path: &str) -> Option<(SecretKind, &str)> {
     let kinds = [
         ("/psk/", SecretKind::Preshared),
         ("/login/", SecretKind::Login),
+        ("/tunnel-key/", SecretKind::Tunnel),
+        ("/router-key/", SecretKind::Router),
     ];
     let mut found = kinds.into_iter();
     found.find_map(|(start, kind)| Some((kind, path.strip_prefix(start)?)))

@@ -158,3 +158,10 @@ wan = ["192.168.100.0/24"]
 # Public names that may have private addresses. Such answers for others are
 # dropped, because a web page could use them to reach devices in the LAN.
 names = ["nas.example.com"]
+
+# The router's own private keys, by the names under which they were stored before with
+# "omniactl tunnel-key add" and "omniactl router-key add". Without a name the router uses
+# the key that it made at its first start.
+[keys]
+tunnel = "a-tunnel-1"
+router = "a-router-1"

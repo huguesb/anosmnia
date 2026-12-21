@@ -6,7 +6,7 @@ use heapless::{String, Vec};
 use image::{Reject, Slot, Version};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use config::{Hash, Key, Label, Mac, Name, Net, Role};
+use config::{Hash, Key, Label, Mac, Name, Net, OwnKeys, Role};
 
 use crate::lan::BlockRefusal;
 use crate::lists::{Lists, ListsRefusal};
@@ -18,6 +18,11 @@ pub enum SecretKind {
     Preshared,
     /// For the server that gets the numbers: what the header `Authorization` says.
     Login,
+    /// A private key of the router for its tunnels: 32 bytes.
+    Tunnel,
+    /// One with which it proves who it is to administrators: the 32 secret bytes of an
+    /// Ed25519 key.
+    Router,
 }
 
 /// A change of the secrets of one kind. It takes effect when a config names the secret, or
@@ -181,6 +186,8 @@ impl SecretKind {
         match self {
             Self::Preshared => "preshared key",
             Self::Login => "login",
+            Self::Tunnel => "tunnel key",
+            Self::Router => "router key",
         }
     }
 }
@@ -190,6 +197,11 @@ impl SecretRefusal {
         let what = kind.name();
         let (form, command) = match kind {
             SecretKind::Preshared => ("a preshared key is 32 bytes in base64", "psk"),
+            SecretKind::Tunnel => ("a tunnel key is 32 bytes in base64", "tunnel-key"),
+            SecretKind::Router => (
+                "a router key is the 32 secret bytes of an Ed25519 key in base64",
+                "router-key",
+            ),
             SecretKind::Login => (
                 "a login is \"Basic\" or \"Bearer\", a space and what belongs to it, with 192 characters at most",
                 "login",
@@ -208,7 +220,7 @@ impl SecretRefusal {
                 "{form}, and its name has up to 32 lower-case letters, digits and inner hyphens"
             ),
             Self::NoSecret => f.write_str(
-                "this key is all zeros, which for WireGuard is the same as no preshared key: make one with \"wg genpsk\"",
+                "this key is all zeros, which is no key, and for WireGuard the same as no preshared key: make one with \"wg genpsk\" or \"wg genkey\"",
             ),
             Self::Damaged => write!(
                 f,
@@ -393,6 +405,13 @@ pub struct Status {
     /// The login that the config names.
     #[serde(default)]
     pub login: Option<Name>,
+    #[serde(default)]
+    pub tunnel_keys: SecretNames,
+    #[serde(default)]
+    pub router_keys: SecretNames,
+    /// The router's own private keys that the config names.
+    #[serde(default)]
+    pub own_keys: OwnKeys,
     pub dns_uses_hub: bool,
     /// Routers did not always have this.
     #[serde(default)]
@@ -411,6 +430,13 @@ pub struct Connected {
     pub role: Role,
     pub address: Ipv4Addr,
     pub seconds: u32,
+}
+
+/// The answer to a change of the secrets.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Changed {
+    /// Whether anything is different now. Storing the same again changes nothing.
+    pub changed: bool,
 }
 
 /// The names of the secrets of one kind. The secrets themselves cannot be read by anyone.

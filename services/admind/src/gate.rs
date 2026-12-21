@@ -11,12 +11,13 @@ use admin::{
     Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
-use config::{Document, Key, MAX_POOL, Mac, Name, Net, is_label};
+use config::{Document, Key, MAX_POOL, Mac, Name, Net, OwnKeys, is_label};
 use core::net::Ipv4Addr;
 use heapless::{String, Vec};
 use hosts::{Blocks, Command, Report};
 use image::{Reject, Slot, Version};
 use numbers::{Format, HUB, SITE, report};
+use tls::{Pin, PrivateKey};
 use zeroize::Zeroizing;
 
 /// The disk needs milliseconds for each of these, so a client can wait for it. The
@@ -29,10 +30,13 @@ pub struct Gate {
     /// Who may do what, from the config that is running.
     access: Access,
     pub from_site: bool,
+    /// The public key that we prove now.
+    pin: Option<Pin>,
     /// The preshared keys that the tunnels need, by peer.
     preshared: [Option<Name>; 2],
     /// The login for the server that gets the numbers.
     login: Option<Name>,
+    own_keys: OwnKeys,
     /// Who is asked for the time, and how many must agree.
     time_servers: Vec<String<63>, SERVERS>,
     time_needed: u8,
@@ -63,8 +67,10 @@ impl Gate {
         let mut gate = Self {
             access: Access::default(),
             from_site: false,
+            pin: None,
             preshared: [None, None],
             login: None,
+            own_keys: OwnKeys::default(),
             time_servers: Vec::new(),
             time_needed: 0,
             generation: 0,
@@ -88,6 +94,7 @@ impl Gate {
         let tunnel = document.config.tunnel.as_ref();
         self.preshared = tunnel.map_or([None, None], |t| t.preshared_keys().map(|n| n.cloned()));
         self.login = document.config.login().cloned();
+        self.own_keys = document.config.keys.clone().unwrap_or_default();
         let time = document.config.time.clone().unwrap_or_default();
         self.time_needed = time.needed() as u8;
         self.time_servers = time.server.into_iter().map(|s| s.host).collect();
@@ -310,6 +317,9 @@ impl Router for Gate {
             preshared: self.secrets(SecretKind::Preshared),
             logins: self.secrets(SecretKind::Login),
             login: self.login.clone(),
+            tunnel_keys: self.secrets(SecretKind::Tunnel),
+            router_keys: self.secrets(SecretKind::Router),
+            own_keys: self.own_keys.clone(),
             dns_uses_hub: dns,
             time,
             lists: self.lists(),
@@ -437,6 +447,8 @@ impl Router for Gate {
         let there = match kind {
             SecretKind::Preshared => abi::preshared(),
             SecretKind::Login => abi::logins(),
+            SecretKind::Tunnel => abi::tunnel_keys(),
+            SecretKind::Router => abi::router_keys(),
         };
         let names = there.names.iter().map(|n| text(n));
         SecretNames {
@@ -448,7 +460,22 @@ impl Router for Gate {
         }
     }
 
-    fn change_secret(&mut self, kind: SecretKind, change: SecretChange<'_>) -> Result<(), Refusal> {
+    fn identity(&mut self) -> Option<PrivateKey> {
+        let mut bytes = Zeroizing::new([0; 32]);
+        abi::key(&mut bytes).ok()?;
+        let key = PrivateKey::ed25519(&bytes);
+        let pin = key.pin();
+        if self.pin.replace(pin) != Some(pin) {
+            abi::log!("public keys: admin {pin}");
+        }
+        Some(key)
+    }
+
+    fn change_secret(
+        &mut self,
+        kind: SecretKind,
+        change: SecretChange<'_>,
+    ) -> Result<bool, Refusal> {
         let (step, name, secret) = match change {
             SecretChange::Add { name, secret } => (abi::SecretChange::Add, name, secret),
             SecretChange::Remove { name } => (abi::SecretChange::Remove, name, &[][..]),
@@ -458,12 +485,13 @@ impl Router for Gate {
         let mut padded = Zeroizing::new([0; abi::LOGIN_LEN]);
         let place = padded.get_mut(..secret.len()).ok_or(bad)?;
         place.copy_from_slice(secret);
+        // The first bytes, if it is a key.
+        let key = padded.first_chunk().unwrap_or(&[0; 32]);
         let ask = |step, name| match kind {
-            // The first bytes are the key.
-            SecretKind::Preshared => {
-                abi::change_preshared(step, name, padded.first_chunk().unwrap_or(&[0; 32]))
-            }
+            SecretKind::Preshared => abi::change_preshared(step, name, key),
             SecretKind::Login => abi::change_login(step, name, &padded),
+            SecretKind::Tunnel => abi::change_tunnel_key(step, name, key),
+            SecretKind::Router => abi::change_router_key(step, name, key),
         };
         let mut answer = ask(step, name);
         if answer == SecretAnswer::Wait {
@@ -483,7 +511,11 @@ impl Router for Gate {
                         SecretChange::Remove { .. } => abi::log!("{what} {name} is gone"),
                         SecretChange::DiscardDamaged => abi::log!("the damaged {what}s are gone"),
                     }
-                    return Ok(());
+                    return Ok(true);
+                }
+                SecretAnswer::Same => {
+                    abi::log!("{what} {name} was there already");
+                    return Ok(false);
                 }
                 SecretAnswer::CannotStore => return Err(Refusal::CannotStore),
                 SecretAnswer::Wait | SecretAnswer::Disk => return Err(Refusal::Storage),

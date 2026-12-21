@@ -335,6 +335,74 @@ fn a_login_is_a_user_with_a_password_or_a_token() {
 }
 
 #[test]
+fn own_keys_come_from_outside_and_change_like_the_others() {
+    let b = Bench::new();
+    let path = |name: &str| b.dir.path().join(name).to_str().unwrap().to_string();
+    // What "wg pubkey" says about the key further down, which only differs in the bits that
+    // X25519 ignores.
+    let (secret, public) = (
+        "dwdtCnMYpX08FsFyUbJmRd9ML5LrwJkqwXf7pR25LCo=",
+        "+KlTWi0v9gXo4UTVT071xiMTogVduyH93T/ZwpnrAV0=",
+    );
+    let file = path("tunnel");
+    let another = "odfhur0NwDqarcCBtgCElD8/3NoUkHkjs3FHixJh32M=";
+    std::fs::write(&file, another).unwrap();
+    allow(&file, 0o600);
+    b.fails(&["tunnel-key", "add", "b-1", &file], "is it a public one?");
+    std::fs::write(&file, secret).unwrap();
+    b.fails(
+        &["tunnel-key", "add", "b-1", &file],
+        "as \"wg genkey\" makes it",
+    );
+    std::fs::write(&file, "cAdtCnMYpX08FsFyUbJmRd9ML5LrwJkqwXf7pR25LGo=\n").unwrap();
+    let add = ["tunnel-key", "add", "b-1", &file, "--json"];
+    let changed = format!("{{\"changed\":true,\"public_key\":\"{public}\"}}\n");
+    assert_eq!(b.good(&add), changed);
+    assert_eq!(b.good(&add), changed.replace("true", "false"));
+    b.fails(
+        &["tunnel-key", "add", "a-tunnel-1", &file],
+        "under a new name",
+    );
+    b.status_has("tunnel key b-1 is not used");
+    let new = b.config("\"a-tunnel-1\"", "\"b-1\"");
+    b.good(&["config", "apply", &new]);
+    b.status_has("tunnel key a-tunnel-1 is not used");
+    b.good(&["tunnel-key", "remove", "a-tunnel-1"]);
+    let missing = b.config("\"a-tunnel-1\"", "\"c-1\"");
+    b.fails(&["config", "apply", &missing], "tunnel key c-1, which");
+    let new = b.config("\"a-tunnel-1\"", "\"b-1\"");
+
+    let file = path("router");
+    ssh_key("ed25519", &file);
+    let pin = good(&["router-key", "show", &file]);
+    assert!(b.good(&["router-key", "add", "b-1", &file]).contains(&pin));
+    b.fails(
+        &["router-key", "add", "a-router-1", &file],
+        "under a new name",
+    );
+    let text = std::fs::read_to_string(&new).unwrap();
+    std::fs::write(&new, text.replace("\"a-router-1\"", "\"b-1\"")).unwrap();
+    // Whoever does not expect another key does not confirm it.
+    b.fails(
+        &["config", "apply", "--seconds", "10", &new],
+        "not confirmed",
+    );
+    returns_to(&b, "generation 2\n");
+    b.good(&["config", "apply", "--new-router-key", &pin, &new]);
+    b.fails(&["status"], "key");
+    let (ok, text) = b.run(&["status", "--router-key", &pin]);
+    assert!(ok && text.contains("router key b-1\n"), "{text}");
+
+    let locked = path("locked");
+    let command = ["-q", "-N", "secret", "-t", "ed25519", "-f", &locked];
+    Command::new("ssh-keygen").args(command).status().unwrap();
+    b.fails(
+        &["router-key", "add", "c", &locked],
+        "must not have a passphrase",
+    );
+}
+
+#[test]
 fn a_power_cut_during_the_trial_returns_to_the_stored_config() {
     let b = Bench::new();
     let away = b.config("10.1.0.1/24", "10.1.0.2/24");

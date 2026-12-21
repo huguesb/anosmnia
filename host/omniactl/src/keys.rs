@@ -15,7 +15,7 @@ use pkcs8::{
 };
 use pkcs8::{ObjectIdentifier, der::pem::PemLabel};
 use ssh_key::private::{EcdsaKeypair, KeypairData};
-use tls::PrivateKey;
+use tls::{Pin, PrivateKey};
 use zeroize::Zeroizing;
 
 use crate::Result;
@@ -35,8 +35,15 @@ fn create(path: &Path, contents: &[u8]) -> Result<()> {
     Ok(file.sync_all()?)
 }
 
-/// Reads a file with a secret. Like ssh, refuses one that others may read.
+/// Reads a file with a secret, or standard input for "-". Like ssh, refuses a file that
+/// others may read.
 fn read_secret(path: &Path, limit: usize) -> Result<Zeroizing<String>> {
+    if path == Path::new("-") {
+        let text = String::from_utf8(crate::files::read_input("a key", limit)?);
+        return Ok(Zeroizing::new(
+            text.map_err(|_| "standard input: not text")?,
+        ));
+    }
     if crate::files::is_shared(path) {
         let path = path.display();
         return Err(format!("{path}: others may read this key; run: chmod 600 {path}").into());
@@ -80,6 +87,31 @@ pub fn preshared(path: &Path) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(text.trim().into()))
 }
 
+/// A private key as "wg genkey" prints it, with its public key.
+pub fn tunnel(path: &Path) -> Result<(Zeroizing<String>, Key)> {
+    let text = read_secret(path, 1024)?;
+    let at = |what: &str| format!("{}: {what}", path.display());
+    let key = text.trim().parse::<Key>();
+    let key = Zeroizing::new(key.map_err(|_| at("not a private key for WireGuard"))?.0);
+    // This finds nearly every public key that somebody gives instead.
+    if key[0] & 7 != 0 || key[31] >> 6 != 1 {
+        return Err(at("not a private key as \"wg genkey\" makes it; is it a public one?").into());
+    }
+    let public = noise::SecretKey::from_bytes(*key).public();
+    Ok((Zeroizing::new(text.trim().into()), Key(public.0)))
+}
+
+/// A private SSH key as the router's own key for the admin interface, with the public key
+/// that `--router-key` takes.
+pub fn router(path: &Path) -> Result<(Zeroizing<String>, Pin)> {
+    let identity = Identity::open(path, false)?;
+    let Secret::Ed25519(secret) = &identity.secret else {
+        return Err(format!("{}: a router needs an Ed25519 key", path.display()).into());
+    };
+    let text = Zeroizing::new(Base64::encode_string(&secret[..]));
+    Ok((text, identity.key()?.pin()))
+}
+
 /// What a client says to a server in the header `Authorization`: a name with the password in
 /// the file, or the token in it.
 pub fn login(user: Option<&str>, path: &Path) -> Result<Zeroizing<String>> {
@@ -121,12 +153,19 @@ impl Identity {
     /// Reads a private key as `ssh-keygen` makes it, and asks for its passphrase if it has
     /// one.
     pub fn read(path: &Path) -> Result<Self> {
+        Self::open(path, true)
+    }
+
+    fn open(path: &Path, may_ask: bool) -> Result<Self> {
         let at = |what: &str| format!("{}: {what}", path.display());
         let text = read_secret(path, 64 << 10)?;
         let mut key = ssh_key::PrivateKey::from_openssh(text.as_bytes())
             .map_err(|_| at("not a private SSH key in OpenSSH's own format"))?;
         let mut passphrase = None;
         if key.is_encrypted() {
+            if !may_ask {
+                return Err(at("this key must not have a passphrase").into());
+            }
             let asked = rpassword::prompt_password(at("passphrase: "));
             let given =
                 Zeroizing::new(asked.map_err(|e| at(&format!("needs its passphrase: {e}")))?);

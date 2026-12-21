@@ -125,6 +125,8 @@ pub struct Fake {
     pub blocks: Vec<hosts::Block>,
     pub preshared: Vec<(config::Name, Vec<u8>)>,
     pub logins: Vec<(config::Name, Vec<u8>)>,
+    pub tunnel_keys: Vec<(config::Name, Vec<u8>)>,
+    pub router_keys: Vec<(config::Name, Vec<u8>)>,
     pub lists: Lists,
     /// What happened to them.
     pub pushes: Vec<String>,
@@ -135,6 +137,8 @@ impl Fake {
         match kind {
             SecretKind::Preshared => &mut self.preshared,
             SecretKind::Login => &mut self.logins,
+            SecretKind::Tunnel => &mut self.tunnel_keys,
+            SecretKind::Router => &mut self.router_keys,
         }
     }
 }
@@ -163,6 +167,8 @@ impl Default for Fake {
                 .map(|n| (n.try_into().unwrap(), vec![1; 32]))
                 .into(),
             logins: vec![("metrics-1".try_into().unwrap(), b"Bearer x".into())],
+            tunnel_keys: vec![("a-tunnel-1".try_into().unwrap(), vec![2; 32])],
+            router_keys: vec![("a-router-1".try_into().unwrap(), vec![ROUTER; 32])],
             lists: Lists {
                 made: Some(1),
                 categories: ["ads", "tracking"]
@@ -219,6 +225,9 @@ impl Router for Fake {
             preshared: SecretNames::default(),
             logins: SecretNames::default(),
             login: None,
+            tunnel_keys: SecretNames::default(),
+            router_keys: SecretNames::default(),
+            own_keys: config::OwnKeys::default(),
             dns_uses_hub: true,
             time: Time::default(),
             lists: self.lists.clone(),
@@ -313,9 +322,27 @@ impl Router for Fake {
             damaged: false,
         }
     }
-    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<(), Refusal> {
+    fn identity(&mut self) -> Option<PrivateKey> {
+        let document = Document::parse(&self.running).unwrap();
+        let [_, name] = document.config.own_keys();
+        let key = self.router_keys.iter().find(|(n, _)| Some(n) == name);
+        Some(match key {
+            Some((_, key)) => PrivateKey::ed25519(key[..].try_into().unwrap()),
+            None => secret(ROUTER),
+        })
+    }
+    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<bool, Refusal> {
         let ring = self.ring(kind);
         match change {
+            SecretChange::Add { name, secret }
+                if ring.iter().any(|(n, s)| n == name && s == secret) =>
+            {
+                return Ok(false);
+            }
+            // The real rules are in the kernel.
+            SecretChange::Add { name, .. } if ring.iter().any(|(n, _)| n == name) => {
+                return Err(Refusal::Secret(kind, SecretRefusal::Exists));
+            }
             SecretChange::Add { name, secret } => {
                 ring.push((name.try_into().unwrap(), secret.to_vec()));
             }
@@ -324,7 +351,7 @@ impl Router for Fake {
                 return Err(Refusal::Secret(kind, SecretRefusal::NotDamaged));
             }
         }
-        Ok(())
+        Ok(true)
     }
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal> {
         if header != &[7; 512] {

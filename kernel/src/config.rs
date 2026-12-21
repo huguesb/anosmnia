@@ -9,7 +9,7 @@
 //! is damaged. Only then the older form is the one to use.
 
 use crate::net::Host;
-use crate::storage::Keeper;
+use crate::storage::{Keeper, Key};
 use crate::sync::Once;
 use abi::Error;
 use config::{Document, MAX_DOCUMENT, Name};
@@ -150,6 +150,11 @@ impl Store {
                     names.any(|n| n.as_bytes() == name)
                 }),
                 Kind::Login => d.config.login().is_some_and(|n| n.as_bytes() == name),
+                Kind::Tunnel | Kind::Router => {
+                    let [tunnel, router] = d.config.own_keys();
+                    let named = if kind == Kind::Tunnel { tunnel } else { router };
+                    named.is_some_and(|n| n.as_bytes() == name)
+                }
             })
         })
     }
@@ -162,6 +167,17 @@ impl Store {
             .config
             .login()
             .cloned()
+    }
+
+    /// The name that the running config has for this key of the router.
+    #[inline(never)] // it needs much of the stack
+    pub fn own_key(&self, which: Key) -> Option<Name> {
+        let document = Document::parse(self.running()).ok()?;
+        let [tunnel, admin] = document.config.own_keys();
+        match which {
+            Key::Tunnel => tunnel.cloned(),
+            Key::Admin => admin.cloned(),
+        }
     }
 
     pub fn is_on_trial(&self) -> bool {
@@ -305,6 +321,8 @@ impl Store {
             document.generation
         );
         let running = read(self.running).ok()?;
-        Some(running.config.tunnel == document.config.tunnel)
+        // With another key of ours, no session may go on either.
+        let [old, new] = [&running, &document].map(|d| (&d.config.tunnel, d.config.own_keys()[0]));
+        Some(old == new)
     }
 }

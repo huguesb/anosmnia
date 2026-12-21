@@ -155,6 +155,9 @@ impl<const N: usize> Server<N> {
     fn renew(&mut self, router: &mut impl Router) {
         self.work.changed = false;
         self.access = router.access();
+        if let Some(key) = router.identity() {
+            self.key = key;
+        }
         self.tls = tls::Server::new(
             &self.provider,
             &self.key,

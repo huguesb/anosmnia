@@ -1,8 +1,8 @@
 //! WireGuard handshakes, and the search for the other site through the hub. Data
 //! packets go through the kernel; see crate `wg` for the split.
 //!
-//! The kernel keeps the router's key. It also stores the mark above which no
-//! handshake timestamp has been used. Before there is one, the timestamps start at
+//! The kernel keeps the router's key, and knows which one the config names. It also stores
+//! the mark above which no handshake timestamp has been used. Before there is one, the timestamps start at
 //! the time of the build. As soon as the time service knows the time of day, they follow
 //! it, because another router may have used this key until a moment ago.
 //!
@@ -138,7 +138,8 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         return None;
     };
     let mut key = Zeroizing::new([0; 32]);
-    if !common::key(&mut key) {
+    let [name, _] = document.config.own_keys();
+    if !own_key(&mut key, name) {
         abi::log!("no key, no tunnels");
         return None;
     }
@@ -187,7 +188,9 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
             preshared_key,
             endpoint,
         };
-        handshaker.add(peer.into(), identity).expect("peer");
+        handshaker
+            .add(peer.into(), identity)
+            .expect("peer, whose key is also ours or the other's");
         None
     };
     let waiting = [
@@ -227,6 +230,21 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
     Some(tunnel)
 }
 
+/// The router's private key. If the config names one that is not stored, this waits until an
+/// administrator does that.
+fn own_key(out: &mut [u8; 32], name: Option<&KeyName>) -> bool {
+    if let Some(name) = name
+        && abi::key(out) == Err(abi::Error::Empty)
+    {
+        abi::log!("all tunnels STAY DOWN: the tunnel key {name} is not stored on this router");
+        while abi::key(out) == Err(abi::Error::Empty) {
+            abi::sleep_ms(CHECK_MS);
+        }
+        abi::log!("the tunnel key {name} is there now");
+    }
+    common::key(out)
+}
+
 fn preshared_key(name: &str) -> Result<Secret, abi::Error> {
     let mut key = Zeroizing::new([0; 32]);
     abi::preshared_key(name, &mut key)?;
@@ -252,7 +270,9 @@ impl Tunnel {
                 preshared_key: Some(key),
                 endpoint: waiting.endpoint,
             };
-            self.handshaker.add(peer.into(), identity).expect("peer");
+            self.handshaker
+                .add(peer.into(), identity)
+                .expect("peer, whose key is also ours or the other's");
             *place = None;
             if let Some(report) = report(peer) {
                 self.handshaker.resume(now, &report);

@@ -12,7 +12,9 @@ use hosts::Blocks;
 use image::{Reject, Slot, Started, Trust};
 use noise::SecretKey;
 use storage::keyring::{self, Keyring, Kind, Refused};
-use storage::{Area, MEMORY, Progress, Refusal, SECRETS_SIZE, Secrets, Sender, Storage, Update};
+use storage::{
+    Area, MEMORY, Progress, Refusal, SECRETS_SIZE, Secrets, Sender, Storage, Update, area_of,
+};
 use zeroize::Zeroizing;
 
 /// The public keys given to the build in IMAGE_KEYS.
@@ -49,6 +51,8 @@ pub struct Keeper {
     storage: Option<Storage<'static, Disk>>,
     previous: Previous,
     public: Option<PublicKeys>,
+    /// The name of the key for the tunnels, if the config that runs has one.
+    tunnel_key: Option<config::Name>,
     /// Whether a stored config exists that this system cannot use.
     config_refused: bool,
     /// The hosts on the LAN that an administrator has blocked, and until when their time
@@ -64,7 +68,7 @@ pub struct Keeper {
     test: test::Test,
 }
 
-/// Which of the router's keys.
+/// Which of the router's own keys.
 #[derive(Clone, Copy)]
 #[allow(dead_code)] // the isolation test set has no use for them
 pub enum Key {
@@ -73,6 +77,14 @@ pub enum Key {
 }
 
 impl Key {
+    /// Those that an administrator has brought.
+    fn kind(self) -> Kind {
+        match self {
+            Self::Tunnel => Kind::Tunnel,
+            Self::Admin => Kind::Router,
+        }
+    }
+
     /// The one in the image. Only builds for tests have it, and those for a router
     /// that must not store anything.
     fn in_image(self) -> Option<&'static [u8; 32]> {
@@ -91,14 +103,6 @@ const KEYS_VERSION: u8 = 1;
 struct PublicKeys {
     origin: abi::Keys,
     tunnel: [u8; 32],
-}
-
-/// Where the secrets of this kind are.
-fn area(kind: Kind) -> Area {
-    match kind {
-        Kind::Preshared => Area::Preshared,
-        Kind::Login => Area::Logins,
-    }
 }
 
 impl Keeper {
@@ -139,6 +143,8 @@ impl Keeper {
                 Area::Blocks,
                 Area::Preshared,
                 Area::Logins,
+                Area::TunnelKeys,
+                Area::RouterKeys,
                 Area::Secrets,
             ] {
                 if storage.is_outdated(area) {
@@ -164,13 +170,14 @@ impl Keeper {
         if !blocks.list().is_empty() {
             log!("{} hosts are blocked", blocks.list().len());
         }
-        let mut keeper = Self {
+        let keeper = Self {
             blocks,
             counted_until: platform::now_us(),
             // SAFETY: as for this function.
             lists: unsafe { Blocklists::new() },
             storage,
             public: None,
+            tunnel_key: None,
             previous,
             config_refused: false,
             well_since: None,
@@ -182,12 +189,17 @@ impl Keeper {
         if keeper.secrets() == Some(Secrets::Damaged) {
             log!("keys: DAMAGED. They stay as they are; see docs/install.md");
         }
-        for (kind, name) in [(Kind::Preshared, "preshared keys"), (Kind::Login, "logins")] {
+        for kind in Kind::ALL {
+            let name = match kind {
+                Kind::Preshared => "preshared keys",
+                Kind::Login => "logins",
+                Kind::Tunnel => "tunnel keys",
+                Kind::Router => "router keys",
+            };
             if keeper.secret_names(kind).damaged {
                 log!("{name}: DAMAGED. They stay as they are; see docs/install.md");
             }
         }
-        keeper.announce_keys();
         keeper
     }
 
@@ -287,7 +299,7 @@ impl Keeper {
     }
 
     fn ring(&self, kind: Kind) -> Option<&[u8]> {
-        self.storage.as_ref()?.read(area(kind))
+        self.storage.as_ref()?.read(area_of(kind))
     }
 
     /// The secret with this name. It must only go to the service that uses its kind.
@@ -334,7 +346,7 @@ impl Keeper {
             return SecretAnswer::CannotStore;
         };
         let pending = storage.ring(kind) == Secrets::Pending;
-        let ring = storage.read(area(kind));
+        let ring = storage.read(area_of(kind));
         let mut ring = match ring.and_then(|ring| Keyring::parse(kind, ring)) {
             Some(ring) => ring,
             None if damaged && matches!(change, ADD | REMOVE) => return SecretAnswer::Damaged,
@@ -347,13 +359,16 @@ impl Keeper {
             REMOVE => ring.remove(name),
             DISCARD if !damaged => return SecretAnswer::NotDamaged,
             DISCARD => Ok(()),
-            _ if storage.progress(area(kind)) == Progress::Failed => {
+            _ if storage.progress(area_of(kind)) == Progress::Failed => {
                 return SecretAnswer::Disk;
             }
             _ if pending => return SecretAnswer::Wait,
             _ => return SecretAnswer::Done,
         };
         match changed {
+            Ok(()) if change == ADD && storage.read(area_of(kind)) == Some(ring.bytes()) => {
+                return SecretAnswer::Same;
+            }
             Ok(()) => {}
             Err(Refused::BadName) => return SecretAnswer::BadName,
             Err(Refused::NoSecret) => return SecretAnswer::NoSecret,
@@ -371,8 +386,18 @@ impl Keeper {
         self.storage.as_ref().map(Storage::secrets)
     }
 
-    /// A private key of this router. It must only go to the service that uses it.
-    pub fn key(&self, which: Key) -> Result<&[u8; 32], Error> {
+    /// A private key of this router. It must only go to the service that uses it. `name` is
+    /// what the config says.
+    pub fn key(&self, which: Key, name: Option<&config::Name>) -> Result<&[u8; 32], Error> {
+        if let Some(name) = name {
+            let key = self.secret(which.kind(), name.as_bytes());
+            let key = key.and_then(|key| key.try_into().map_err(|_| Error::Unavailable));
+            // Without a key for the admin interface nobody could store what is missing. So
+            // our own one, whose public key the console shows, stands in for it.
+            if key.is_ok() || matches!(which, Key::Tunnel) {
+                return key;
+            }
+        }
         if let Some(key) = which.in_image() {
             return Ok(key);
         }
@@ -409,10 +434,21 @@ impl Keeper {
         }
     }
 
+    /// Another config runs, with this name for the key of the tunnels.
+    pub fn use_tunnel_key(&mut self, name: Option<config::Name>) {
+        if name != self.tunnel_key {
+            (self.tunnel_key, self.public) = (name, None);
+        }
+        self.announce_keys();
+    }
+
     /// Say on the console who this router is to the other tunnels, once that is certain.
     /// The admin service does the same with its key.
     fn announce_keys(&mut self) {
-        let Ok(tunnel) = self.key(Key::Tunnel) else {
+        if self.public.is_some() {
+            return;
+        }
+        let Ok(tunnel) = self.key(Key::Tunnel, self.tunnel_key.as_ref()) else {
             return;
         };
         let tunnel = SecretKey::from_bytes(*tunnel).public().0;
@@ -583,10 +619,8 @@ impl Keeper {
     /// Once a second. `well` is whether all services are running.
     pub fn check(&mut self, now: u64, well: bool) {
         restart::alive(now);
-        if self.public.is_none() {
-            self.make_keys();
-            self.announce_keys();
-        }
+        self.make_keys();
+        self.announce_keys();
         let Some(storage) = &mut self.storage else {
             return;
         };

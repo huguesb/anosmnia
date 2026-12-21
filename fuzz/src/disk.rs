@@ -12,7 +12,7 @@ use image::{BootState, Check, Header, Loader, Slot, Start, Started, Trust, Versi
 use storage::keyring::{Keyring, Kind};
 use storage::{
     ADDRESSES_SIZE, Area, CONFIG_SIZE, LEASES_SIZE, MEMORY, Refusal, SECRETS_SIZE, Secrets,
-    Storage, Update,
+    Storage, Update, area_of,
 };
 use store::{BLOCK, Block, BlockDev, Record, Request, StepDev};
 
@@ -255,7 +255,7 @@ pub fn run(data: &[u8]) {
     disk.clone().write(FIXED.layout.slot_a.first, &all).unwrap();
     disk.0.borrow_mut().flush();
 
-    let mut possible: Possible = (0..8).map(|n| (n, vec![None])).collect();
+    let mut possible: Possible = (0..10).map(|n| (n, vec![None])).collect();
     let mut now = 0;
     while !i.is_empty() {
         if disk.0.borrow().power.is_some() {
@@ -267,13 +267,12 @@ pub fn run(data: &[u8]) {
         let mut storage =
             Storage::open(disk.clone(), true, Some(started), &mut memory, || 0).unwrap();
         let areas = AREAS.map(|a| a.0);
-        for (n, area) in
-            (0..).zip(
-                areas
-                    .into_iter()
-                    .chain([Area::Secrets, Area::Preshared, Area::Logins]),
-            )
-        {
+        for (n, area) in (0..).zip(
+            areas
+                .into_iter()
+                .chain([Area::Secrets])
+                .chain(Kind::ALL.map(area_of)),
+        ) {
             let found = storage.read(area).map(<[u8]>::to_vec);
             let p = possible.get_mut(&n).unwrap();
             assert!(
@@ -354,6 +353,8 @@ fn use_it(
                 let (n, area, kind) = i.pick(&[
                     (6, Area::Preshared, Kind::Preshared),
                     (7, Area::Logins, Kind::Login),
+                    (8, Area::TunnelKeys, Kind::Tunnel),
+                    (9, Area::RouterKeys, Kind::Router),
                 ]);
                 let mut keys = match storage.read(area) {
                     Some(ring) => Keyring::parse(kind, ring).unwrap(),
@@ -454,6 +455,8 @@ fn keep(storage: &Storage<Disk>, disk: &Disk, possible: &mut Possible) {
         (5, Area::Secrets, storage.secrets()),
         (6, Area::Preshared, storage.ring(Kind::Preshared)),
         (7, Area::Logins, storage.ring(Kind::Login)),
+        (8, Area::TunnelKeys, storage.ring(Kind::Tunnel)),
+        (9, Area::RouterKeys, storage.ring(Kind::Router)),
     ] {
         if state == Secrets::Stored {
             let p = possible.get_mut(&n).unwrap();

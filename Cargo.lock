@@ -1264,6 +1264,7 @@ dependencies = [
  "image",
  "layout",
  "lists",
+ "noise",
  "pkcs8",
  "rpassword",
  "serde",

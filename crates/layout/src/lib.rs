@@ -9,7 +9,7 @@
 //! | 1024 | 512 KiB | preshared keys of the tunnels |
 //! | 2048 | 1 MiB | secrets |
 //! | 4096 | 4 MiB | config |
-//! | 12288 | 16 MiB | runtime state: time mark, DHCP leases, from 14336 on 4 MiB for the config in the previous schema, from 22528 on 512 KiB for the last addresses of the tunnels' other ends, from 23552 on 512 KiB for the blocked hosts, and from 24576 on 512 KiB for the logins; the rest is not used |
+//! | 12288 | 16 MiB | runtime state: time mark, DHCP leases, from 14336 on 4 MiB for the config in the previous schema, from 22528 on 512 KiB for the last addresses of the tunnels' other ends, from 23552 on 512 KiB for the blocked hosts, from 24576 on 512 KiB for the logins, and from 25600 and 26624 on 512 KiB each for the private keys that an administrator brings, for the tunnels and for the admin interface; the rest is not used |
 //! | 45056 | 32 MiB | slot A |
 //! | 110592 | 32 MiB | slot B |
 //! | 176128 | 64 MiB | blocklists, two copies of up to 32 MiB |
@@ -88,6 +88,10 @@ pub struct Layout {
     pub blocks: Region,
     /// Logins for servers, which an administrator can change.
     pub logins: Region,
+    /// Private keys for the tunnels, which an administrator can bring.
+    pub tunnel_keys: Region,
+    /// The same for the admin interface.
+    pub router_keys: Region,
     pub slot_a: Region,
     pub slot_b: Region,
     /// Two copies of the blocklists. Older partitions have no room for them.
@@ -124,6 +128,8 @@ impl Layout {
             addresses: area(22_528, 1024)?,
             blocks: area(23_552, 1024)?,
             logins: area(24_576, 1024)?,
+            tunnel_keys: area(25_600, 1024)?,
+            router_keys: area(26_624, 1024)?,
             slot_a: area(45_056, 65_536)?,
             slot_b: area(110_592, 65_536)?,
             lists: area(LEAST, 131_072),
@@ -171,6 +177,8 @@ mod tests {
             layout.addresses,
             layout.blocks,
             layout.logins,
+            layout.tunnel_keys,
+            layout.router_keys,
             layout.slot_a,
             layout.slot_b,
             layout.lists.unwrap(),
@@ -179,8 +187,8 @@ mod tests {
         for pair in areas.windows(2) {
             assert!(pair[0].first + pair[0].blocks <= pair[1].first);
         }
-        assert_eq!(areas[11].first + areas[11].blocks, first + LEAST);
-        assert!(areas[12].first + areas[12].blocks <= first + BLOCKS);
+        assert_eq!(areas[13].first + areas[13].blocks, first + LEAST);
+        assert!(areas[14].first + areas[14].blocks <= first + BLOCKS);
         assert_eq!(layout.slot_a.blocks as usize * BLOCK, SLOT_SIZE);
     }
 

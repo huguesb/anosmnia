@@ -71,6 +71,8 @@ fn partitions(i: &mut Input) {
         l.leases,
         l.older_config,
         l.logins,
+        l.tunnel_keys,
+        l.router_keys,
         l.slot_a,
         l.slot_b,
     ];
@@ -108,7 +110,7 @@ fn boot_state(i: &mut Input) {
 /// Keys that are added and removed, beside a map.
 fn keys(i: &mut Input) {
     let first = i.u8();
-    let kind = Kind::ALL[usize::from(first & 1)];
+    let kind = Kind::ALL[usize::from(first & 3)];
     if first < 60 {
         let mut bytes = Keyring::new(kind).bytes().to_vec();
         change(i, &mut bytes);

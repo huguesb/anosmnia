@@ -6,7 +6,7 @@ use admin::{HashText, Health, Refusal, Status};
 use config::{Config, Document, MAX_DOCUMENT};
 use image::{Header, Trust, Version};
 use store::BLOCK;
-use tls::PrivateKey;
+use tls::{Pin, PrivateKey};
 
 use crate::Result;
 use crate::client::{Client, Refused, Target};
@@ -66,6 +66,8 @@ pub struct Options {
     pub new_address: Option<String>,
     /// The key to confirm with, if ours is not in the config any more.
     pub new_key: Option<PrivateKey>,
+    /// The router's key after the change, if that changes.
+    pub new_router_key: Option<Pin>,
     pub allow_loss: bool,
 }
 
@@ -80,6 +82,7 @@ pub fn apply(
         seconds,
         new_address,
         new_key,
+        new_router_key,
         allow_loss,
     } = options;
     let mut client = Client::connect(target)?;
@@ -108,6 +111,9 @@ pub fn apply(
     }
     if let Some(key) = new_key {
         target.key = key;
+    }
+    if let Some(key) = new_router_key {
+        target.router_key = key;
     }
 
     let mut last = String::from("never reached");

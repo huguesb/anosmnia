@@ -30,7 +30,7 @@ use core::task::Poll;
 
 use area::{Pace, Stored};
 use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
-use keyring::{Keyring, Kind};
+use keyring::{KINDS, Keyring, Kind};
 use layout::Layout;
 use shelf::Shelf;
 use store::{ATTEMPTS, BLOCK, Block, BlockDev, Record, Request, StepDev};
@@ -58,11 +58,25 @@ pub enum Area {
     Preshared,
     /// The one with the logins for servers.
     Logins,
+    /// Those with private keys that an administrator brings.
+    TunnelKeys,
+    /// See [`Kind::Router`].
+    RouterKeys,
     /// The router's own keys. Written once; see [`Storage::create_secrets`].
     Secrets,
 }
 
-const AREAS: usize = 10;
+/// Where the ring of this kind is.
+pub const fn area_of(kind: Kind) -> Area {
+    match kind {
+        Kind::Preshared => Area::Preshared,
+        Kind::Login => Area::Logins,
+        Kind::Tunnel => Area::TunnelKeys,
+        Kind::Router => Area::RouterKeys,
+    }
+}
+
+const AREAS: usize = 12;
 /// Most bytes in each of them.
 const SIZES: [usize; AREAS] = [
     BootState::SIZE,
@@ -74,6 +88,8 @@ const SIZES: [usize; AREAS] = [
     BLOCKS_SIZE,
     Kind::Preshared.size(),
     Kind::Login.size(),
+    Kind::Tunnel.size(),
+    Kind::Router.size(),
     SECRETS_SIZE,
 ];
 pub const CONFIG_SIZE: usize = 64 << 10;
@@ -104,6 +120,8 @@ const PACES: [Pace; AREAS] = [
     AT_ONCE,
     AT_ONCE,
     AT_ONCE,
+    AT_ONCE,
+    AT_ONCE,
 ];
 /// Space for the parts of an image that wait to be written.
 const INPUT: usize = 16 << 10;
@@ -119,6 +137,8 @@ pub const MEMORY: usize = SIZES[0]
     + SIZES[7]
     + SIZES[8]
     + SIZES[9]
+    + SIZES[10]
+    + SIZES[11]
     + INPUT;
 
 /// How often to look whether the disk has finished, in microseconds.
@@ -289,7 +309,7 @@ pub struct Storage<'m, D> {
     boot_changed: bool,
     secrets: Twice,
     /// As in [`Kind::ALL`].
-    rings: [Twice; 2],
+    rings: [Twice; KINDS],
 
     stage: Stage,
     image_block: Block,
@@ -338,12 +358,19 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.blocks,
             layout.preshared,
             layout.logins,
+            layout.tunnel_keys,
+            layout.router_keys,
             layout.secrets,
         ];
         let secrets = Record::copies(&mut disk, layout.secrets, SECRETS_SIZE);
-        let rings = [layout.preshared, layout.logins];
+        let rings = [
+            layout.preshared,
+            layout.logins,
+            layout.tunnel_keys,
+            layout.router_keys,
+        ];
         let mut kinds = Kind::ALL.into_iter().zip(rings);
-        let rings = [(); 2].map(|()| {
+        let copies = [(); KINDS].map(|()| {
             let (kind, region) = kinds.next()?;
             Record::copies(&mut disk, region, kind.size())
         });
@@ -371,7 +398,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             boot: BootState::UNKNOWN,
             boot_changed: false,
             secrets: Twice::NEW,
-            rings: [Twice::NEW; 2],
+            rings: [Twice::NEW; KINDS],
             stage: Stage::None,
             image_block: [0; BLOCK],
             input: rest,
@@ -390,13 +417,11 @@ impl<'m, D: StepDev> Storage<'m, D> {
             storage.boot = state;
         }
         storage.secrets = Twice::found(secrets, storage.read(Area::Secrets).is_some());
-        let there = [Area::Preshared, Area::Logins].map(|area| storage.read(area).is_some());
-        let [preshared, logins] = rings;
-        let [has_preshared, has_logins] = there;
-        storage.rings = [
-            Twice::found(preshared, has_preshared),
-            Twice::found(logins, has_logins),
-        ];
+        let mut found = copies.into_iter();
+        storage.rings = Kind::ALL.map(|kind| {
+            let copies = found.next().flatten();
+            Twice::found(copies, storage.read(area_of(kind)).is_some())
+        });
         Ok(storage)
     }
 
@@ -461,10 +486,12 @@ impl<'m, D: StepDev> Storage<'m, D> {
 
     /// About the ring of this kind.
     pub fn ring(&self, kind: Kind) -> Secrets {
-        let [preshared, logins] = &self.rings;
+        let [preshared, logins, tunnel, router] = &self.rings;
         match kind {
             Kind::Preshared => preshared.state,
             Kind::Login => logins.state,
+            Kind::Tunnel => tunnel.state,
+            Kind::Router => router.state,
         }
     }
 
@@ -476,11 +503,13 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if self.ring(ring.kind()) == Secrets::Damaged && !discard_damaged {
             return Err(Refusal::ReadOnly);
         }
-        let [.., preshared, logins, _] = &mut self.areas;
-        let [preshared_state, logins_state] = &mut self.rings;
+        let [.., preshared, logins, tunnel, router, _] = &mut self.areas;
+        let [preshared_state, logins_state, tunnel_state, router_state] = &mut self.rings;
         let (area, state) = match ring.kind() {
             Kind::Preshared => (preshared, preshared_state),
             Kind::Login => (logins, logins_state),
+            Kind::Tunnel => (tunnel, tunnel_state),
+            Kind::Router => (router, router_state),
         };
         if area.data() == Some(ring.bytes()) {
             return Ok(());
@@ -505,8 +534,8 @@ impl<'m, D: StepDev> Storage<'m, D> {
 
     fn look_after_secrets(&mut self) {
         if self.writable {
-            let [.., preshared, logins, secrets] = &mut self.areas;
-            let areas = [preshared, logins];
+            let [.., preshared, logins, tunnel, router, secrets] = &mut self.areas;
+            let areas = [preshared, logins, tunnel, router];
             for (ring, area) in self.rings.iter_mut().zip(areas) {
                 ring.look_after(area);
             }
@@ -518,7 +547,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
     /// they are limited, and only the latest contents are written.
     pub fn write(&mut self, area: Area, data: &[u8]) -> Result<(), Refusal> {
         self.check_writable()?;
-        if matches!(area, Area::Preshared | Area::Logins | Area::Secrets) {
+        if area == Area::Secrets || Kind::ALL.map(area_of).contains(&area) {
             return Err(Refusal::ReadOnly);
         }
         let area = self.areas.get_mut(area as usize).ok_or(Refusal::TooLong)?;

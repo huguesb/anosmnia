@@ -81,6 +81,8 @@ pub enum SecretAnswer {
     Disk = 10,
     /// It is all zeros, which is the same as none.
     NoSecret = 11,
+    /// This very secret had this name already, so nothing was written.
+    Same = 12,
 }
 
 impl SecretAnswer {
@@ -98,6 +100,7 @@ impl SecretAnswer {
             8 => Self::NotDamaged,
             9 => Self::BadName,
             11 => Self::NoSecret,
+            12 => Self::Same,
             _ => Self::Disk,
         }
     }
@@ -114,7 +117,7 @@ mod tests {
             names: core::array::from_fn(|i| [i as u8; SECRET_NAME]),
         };
         assert_eq!(SecretNames::decode(&some.encode()), some);
-        for n in 0..=11 {
+        for n in 0..=12 {
             assert_eq!(SecretAnswer::from_number(n) as u32, n);
         }
     }

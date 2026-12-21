@@ -81,6 +81,40 @@ pub fn status(s: &Status) -> String {
     line("LAN", format!("{} leases{blocked}", s.lan_leases));
     line("hub", tunnel(s.health.hub, s.hub.as_ref()));
     line("site", tunnel(s.health.site, s.site.as_ref()));
+    let own = &s.own_keys;
+    for (what, used, names, missing) in [
+        (
+            "tunnel key",
+            &own.tunnel,
+            &s.tunnel_keys,
+            "so all tunnels stay down",
+        ),
+        (
+            "router key",
+            &own.router,
+            &s.router_keys,
+            "so the router uses its own",
+        ),
+    ] {
+        if names.damaged {
+            line(
+                "key",
+                format!("THE {}S CANNOT BE READ", what.to_uppercase()),
+            );
+        }
+        if let Some(name) = used {
+            let there = names.stored.contains(name);
+            let note = if there {
+                String::new()
+            } else {
+                format!(" IS NOT STORED, {missing}")
+            };
+            line("key", format!("{what} {name}{note}"));
+        }
+        for name in names.stored.iter().filter(|n| used.as_ref() != Some(n)) {
+            line("key", format!("{what} {name} is not used"));
+        }
+    }
     let peers = [("hub", &s.hub), ("site", &s.site)];
     let mut unused = s.preshared.stored.clone();
     if s.preshared.damaged {

@@ -1,5 +1,6 @@
 //! The secrets that an administrator brings, by name: the preshared keys of the tunnels,
-//! and logins for servers. The config says which one is needed where.
+//! logins for servers, and private keys in place of those that the router makes itself. The
+//! config says which one is needed where.
 //!
 //! A new one gets a new name and never takes the place of another, so the config that
 //! runs and the one to go back to both find theirs.
@@ -22,15 +23,22 @@ pub enum Kind {
     Preshared,
     /// A line of text, which is filled up with zeros.
     Login,
+    /// A private key of this router for its tunnels, 32 bytes.
+    Tunnel,
+    /// One with which it proves who it is to administrators, 32 bytes.
+    Router,
 }
 
+/// How many there are.
+pub const KINDS: usize = 4;
+
 impl Kind {
-    pub const ALL: [Self; 2] = [Self::Preshared, Self::Login];
+    pub const ALL: [Self; KINDS] = [Self::Preshared, Self::Login, Self::Tunnel, Self::Router];
 
     /// Bytes of one secret.
     pub const fn secret(self) -> usize {
         match self {
-            Self::Preshared => 32,
+            Self::Preshared | Self::Tunnel | Self::Router => 32,
             Self::Login => 192,
         }
     }
@@ -47,8 +55,7 @@ impl Kind {
 pub enum Refused {
     /// The name is empty, too long, or contains a zero.
     BadName,
-    /// It is all zeros, which WireGuard takes for having no preshared key, or does not
-    /// have the right length.
+    /// It is all zeros, which is no key, or does not have the right length.
     NoSecret,
     /// Another one has this name.
     Exists,

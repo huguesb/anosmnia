@@ -1022,6 +1022,8 @@ fn place(kind: Kind, disk: &Disk) -> (Area, store::Region) {
     match kind {
         Kind::Preshared => (Area::Preshared, layout.preshared),
         Kind::Login => (Area::Logins, layout.logins),
+        Kind::Tunnel => (Area::TunnelKeys, layout.tunnel_keys),
+        Kind::Router => (Area::RouterKeys, layout.router_keys),
     }
 }
 

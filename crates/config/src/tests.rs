@@ -168,7 +168,12 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     // Without it, the numbers would go over plain HTTP. But they do not go at all.
     let telemetry_tls = new.config.telemetry_tls.clone();
     assert!(telemetry_tls.is_some() && old.config.telemetry_tls.is_none());
+    // The older system uses the keys that it made itself. The hub does not know that one, so
+    // the tunnels stay down.
+    let keys = new.config.keys.clone();
+    assert!(keys.is_some() && old.config.keys.is_none());
     let old = Config {
+        keys,
         telemetry_tls,
         telemetry,
         time,
@@ -188,6 +193,7 @@ fn schema_1_is_read_and_written_as_it_was() {
     assert_eq!((&old.config.telemetry, &old.config.time), (&None, &None));
     assert_eq!(old.config.blocklists, None);
     assert_eq!(old.config.telemetry_tls, None);
+    assert_eq!(old.config.own_keys(), [None; 2]);
     let mut new = old.config.clone();
     let (telemetry, time) = (example().telemetry, example().time);
     for (telemetry, time) in [(None, None), (telemetry, None), (None, time)] {
@@ -202,14 +208,14 @@ fn schema_1_is_read_and_written_as_it_was() {
 }
 
 /// Test routers have configs of the first systems with schema 2, which end one byte earlier
-/// if they have no blocklists.
+/// for each of these sections that they do not have.
 #[test]
 fn the_first_form_of_schema_2_is_read() {
     let mut config = example();
-    (config.blocklists, config.telemetry_tls) = (None, None);
+    (config.blocklists, config.telemetry_tls, config.keys) = (None, None, None);
     let mut out = vec![0; MAX_DOCUMENT];
     let mut len = Document::write(7, &config, "text", &mut out).unwrap();
-    for _ in ["telemetry_tls", "blocklists"] {
+    for _ in ["keys", "telemetry_tls", "blocklists"] {
         let size = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
         assert_eq!(out.remove(HEADER + size - 1), 0);
         out[12..16].copy_from_slice(&(size as u32 - 1).to_le_bytes());
@@ -276,6 +282,20 @@ fn a_server_is_only_trusted_for_a_reason() {
 }
 
 /// A certificate says until when it is valid, so somebody has to know what day it is.
+#[test]
+fn own_keys_are_named_and_not_shown() {
+    let mut c = example();
+    let names = c.own_keys().map(|n| n.unwrap().to_string());
+    assert_eq!(names, ["a-tunnel-1", "a-router-1"]);
+    c.keys = toml::from_str("tunnel = \"b\"").unwrap();
+    assert_eq!((c.check(), c.own_keys()[1]), (Ok(()), None));
+    let key = Key([7; 32]).to_string();
+    for (field, bad) in [("tunnel", &key[..32]), ("router", "a b"), ("tunnel", "")] {
+        c.keys = toml::from_str(&format!("{field} = \"{bad}\"")).unwrap();
+        assert_eq!(c.check().unwrap_err().field, format!("keys.{field}"));
+    }
+}
+
 #[test]
 fn a_certificate_needs_the_time() {
     let mut c = example();
@@ -795,6 +815,11 @@ fn sizes_stay_within_their_limits() {
         name: long(),
         trust: Trust::Ca(pem.parse().unwrap()),
         login: Some(long()),
+    });
+
+    c.keys = Some(OwnKeys {
+        tunnel: Some(long()),
+        router: Some(long()),
     });
 
     let b = c.blocklists.as_mut().unwrap();

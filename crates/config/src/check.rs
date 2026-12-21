@@ -157,6 +157,14 @@ impl Config {
         if let Some(blocklists) = &self.blocklists {
             check_blocklists(blocklists)?;
         }
+        for (name, field) in self
+            .own_keys()
+            .into_iter()
+            .zip(["keys.tunnel", "keys.router"])
+        {
+            // This also refuses most keys that somebody puts here by mistake.
+            need(name.is_none_or(|n| is_label(n)), field, LABEL)?;
+        }
         self.check_admin()
     }
 

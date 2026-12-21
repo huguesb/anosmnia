@@ -544,6 +544,66 @@ fn a_login_is_stored_and_never_repeated() {
 }
 
 #[test]
+fn the_routers_own_keys_come_from_outside() {
+    let mut b = Bench::new();
+    let mut c = b.connect(ADMIN).unwrap();
+    let key = config::Key([5; 32]).to_string();
+    for kind in ["tunnel", "router"] {
+        let put = format!("PUT /{kind}-key/b-1");
+        assert_eq!(b.fails(&mut c, &put, &key.as_bytes()[1..]).0, 422);
+        c = b.connect(ADMIN).unwrap();
+        for changed in [true, false] {
+            let answer = b.ask(&mut c, &put, key.as_bytes());
+            assert_eq!(answer, (200, format!("{{\n  \"changed\": {changed}\n}}")));
+        }
+        let mut reader = b.connect(READER).unwrap();
+        assert_eq!(b.fails(&mut reader, &put, key.as_bytes()).0, 403);
+    }
+    assert_eq!(b.router.tunnel_keys[1].1, [5; 32]);
+    let (_, status) = b.ask(&mut c, "GET /status", b"");
+    let log = b.router.lines.concat();
+    assert!(!status.contains(&key) && !log.contains(&key));
+}
+
+/// The router proves who it is with the key that the config names, also when a trial ends.
+#[test]
+fn the_routers_key_changes_with_the_config() {
+    let mut b = Bench::new();
+    b.router.router_keys[0].1 = vec![5; 32];
+    let mut c = b.connect(ADMIN);
+    assert!(c.is_some(), "the server has asked for the key only once");
+    b.crash();
+    assert!(b.connect(ADMIN).is_none(), "another key");
+    b.router.router_keys[0].1 = vec![ROUTER; 32];
+    b.crash();
+    c = b.connect(ADMIN);
+    // Under a trial with another one, whoever expects the old one does not confirm.
+    let (new, _) = with_router_key(2, "b-1");
+    b.router
+        .router_keys
+        .push(("b-1".try_into().unwrap(), vec![5; 32]));
+    let mut c = c.unwrap();
+    assert_eq!(b.ask(&mut c, "PUT /config", &new).0, 200);
+    assert!(b.connect(ADMIN).is_none());
+    assert_eq!(b.router.runs(), 2);
+    let end = b.now + 700_000;
+    b.poll(end);
+    assert_eq!(b.router.runs(), 1);
+    assert!(b.connect(ADMIN).is_some());
+}
+
+/// The example with another key for the admin interface.
+fn with_router_key(generation: u32, name: &str) -> (Vec<u8>, HashText) {
+    let text = example_with(&KEYS).replace("\"a-router-1\"", &format!("\"{name}\""));
+    let config = toml::from_str(&text).unwrap();
+    let mut out = vec![0; config::MAX_DOCUMENT];
+    let len = config::Document::write(generation, &config, &text, &mut out).unwrap();
+    out.truncate(len);
+    let hash = HashText(*out.last_chunk().unwrap());
+    (out, hash)
+}
+
+#[test]
 fn the_config_is_text_with_its_generation() {
     let mut b = Bench::new();
     let mut c = b.connect(READER).unwrap();

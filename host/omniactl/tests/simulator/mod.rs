@@ -65,6 +65,10 @@ pub struct Shared {
     trials: usize,
     pub preshared: Vec<(String, Vec<u8>)>,
     pub logins: Vec<(String, Vec<u8>)>,
+    pub tunnel_keys: Vec<(String, Vec<u8>)>,
+    pub router_keys: Vec<(String, Vec<u8>)>,
+    /// The router's own key for the admin interface.
+    secret: [u8; 32],
     /// The file with the blocklists in use, and one that arrives.
     lists: Option<Vec<u8>>,
     new_lists: Vec<u8>,
@@ -121,6 +125,9 @@ impl Simulator {
             blocks: hosts::Blocks::default(),
             preshared: ["hub-1", "site-1"].map(|n| (n.into(), vec![1; 32])).into(),
             logins: vec![("metrics-1".into(), b"Bearer x".into())],
+            tunnel_keys: vec![("a-tunnel-1".into(), vec![8; 32])],
+            router_keys: vec![("a-router-1".into(), secret.to_vec())],
+            secret: [1; 32],
             home: Document::parse(document).unwrap().config.lan.address,
         }));
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -193,6 +200,8 @@ impl Shared {
         match kind {
             SecretKind::Preshared => &mut self.preshared,
             SecretKind::Login => &mut self.logins,
+            SecretKind::Tunnel => &mut self.tunnel_keys,
+            SecretKind::Router => &mut self.router_keys,
         }
     }
 
@@ -289,6 +298,9 @@ impl Router for Kernel {
             preshared: self.secrets(SecretKind::Preshared),
             logins: self.secrets(SecretKind::Login),
             login: self.config.login().cloned(),
+            tunnel_keys: self.secrets(SecretKind::Tunnel),
+            router_keys: self.secrets(SecretKind::Router),
+            own_keys: self.config.keys.clone().unwrap_or_default(),
             dns_uses_hub: true,
             time: admin::Time {
                 unix_ms: Some(1_797_000_000_000),
@@ -388,10 +400,15 @@ impl Router for Kernel {
         }
     }
     /// The real rules are in the kernel.
-    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<(), Refusal> {
+    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<bool, Refusal> {
         let mut shared = self.shared();
         let ring = shared.ring(kind);
         match change {
+            SecretChange::Add { name, secret }
+                if ring.iter().any(|(n, s)| n == name && s == secret) =>
+            {
+                return Ok(false);
+            }
             SecretChange::Add { name, secret } => {
                 if ring.iter().any(|(n, _)| n == name) {
                     return Err(Refusal::Secret(kind, SecretRefusal::Exists));
@@ -403,7 +420,15 @@ impl Router for Kernel {
                 return Err(Refusal::Secret(kind, SecretRefusal::NotDamaged));
             }
         }
-        Ok(())
+        Ok(true)
+    }
+    fn identity(&mut self) -> Option<PrivateKey> {
+        let [_, name] = self.config.own_keys();
+        let shared = self.shared();
+        let mut keys = shared.router_keys.iter();
+        let named = keys.find(|(n, _)| name.is_some_and(|name| n == name.as_str()));
+        let key = named.map_or(shared.secret, |(_, key)| key[..].try_into().unwrap());
+        Some(PrivateKey::ed25519(&key))
     }
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal> {
         let (slot, oldest) = (self.slot, (!allow_older).then_some(self.version));

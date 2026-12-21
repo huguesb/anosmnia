@@ -9,6 +9,7 @@ use config::{AdminKey, Document, Key, MAX_DOCUMENT, Mac, Name, Role};
 use heapless::String;
 use hosts::{Blocks, Command, Report};
 use store::{BLOCK, Block};
+use tls::PrivateKey;
 use zeroize::Zeroize;
 
 use crate::access::Access;
@@ -16,8 +17,8 @@ use crate::http::{Answer, Request};
 use crate::lan;
 use crate::lists::{self, Lists, Sender, Subject};
 use crate::message::{
-    Applied, Connected, HashText, Health, Lease, Refusal, SecretChange, SecretKind, SecretNames,
-    SecretRefusal, Status,
+    Applied, Changed, Connected, HashText, Health, Lease, Refusal, SecretChange, SecretKind,
+    SecretNames, SecretRefusal, Status,
 };
 use crate::trial::Trial;
 
@@ -75,8 +76,15 @@ pub trait Router {
 
     /// Which secrets of this kind are stored.
     fn secrets(&mut self, kind: SecretKind) -> SecretNames;
-    /// Afterwards it is stored for good.
-    fn change_secret(&mut self, kind: SecretKind, change: SecretChange<'_>) -> Result<(), Refusal>;
+    /// Afterwards it is stored for good. Returns whether anything is different now.
+    fn change_secret(
+        &mut self,
+        kind: SecretKind,
+        change: SecretChange<'_>,
+    ) -> Result<bool, Refusal>;
+    /// The private key with which the running config wants us to prove who we are, or our
+    /// own if there is none with that name. `None` if nobody knows, so that it stays.
+    fn identity(&mut self) -> Option<PrivateKey>;
 
     /// These follow `image::BootState` and `image::Update`.
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal>;
@@ -157,7 +165,7 @@ enum Upload {
 fn secret_text(kind: SecretKind) -> core::ops::RangeInclusive<usize> {
     match kind {
         // In base64.
-        SecretKind::Preshared => 44..=46,
+        SecretKind::Preshared | SecretKind::Tunnel | SecretKind::Router => 44..=46,
         SecretKind::Login => 1..=194,
     }
 }
@@ -299,10 +307,12 @@ impl Work {
             }
             Request::Reboot => {}
             Request::RemoveSecret(kind, name) => {
-                router.change_secret(*kind, SecretChange::Remove { name })?;
+                let changed = router.change_secret(*kind, SecretChange::Remove { name })?;
+                return Ok(Answer::json(200, &Changed { changed }));
             }
             Request::DiscardSecrets(kind) => {
-                router.change_secret(*kind, SecretChange::DiscardDamaged)?;
+                let changed = router.change_secret(*kind, SecretChange::DiscardDamaged)?;
+                return Ok(Answer::json(200, &Changed { changed }));
             }
             Request::Lists => return Ok(Answer::json(200, &router.lists())),
             Request::WhyListed(subject) => {
@@ -465,7 +475,7 @@ impl Work {
                 let bad = Refusal::Secret(*kind, SecretRefusal::BadName);
                 let mut key = Key([0; 32]);
                 let secret = match kind {
-                    SecretKind::Preshared => {
+                    SecretKind::Preshared | SecretKind::Tunnel | SecretKind::Router => {
                         key = text.parse().map_err(|_| bad)?;
                         &key.0[..]
                     }
@@ -474,7 +484,9 @@ impl Work {
                 };
                 let result = router.change_secret(*kind, SecretChange::Add { name, secret });
                 key.0.zeroize();
-                result.map(|()| Some(Answer::json(200, &Done {})))
+                // The running config may have waited for this one.
+                self.changed |= *kind == SecretKind::Router;
+                result.map(|changed| Some(Answer::json(200, &Changed { changed })))
             }
             Some((
                 _,
@@ -556,6 +568,17 @@ impl Work {
             .unwrap_or(document.config.admin.confirm_secs)
             .clamp(*TRIAL_SECONDS.start(), *TRIAL_SECONDS.end());
         let tunnel = document.config.tunnel.as_ref();
+        let own = document.config.own_keys();
+        for (kind, name) in [SecretKind::Tunnel, SecretKind::Router]
+            .into_iter()
+            .zip(own)
+        {
+            if let Some(name) = name
+                && !router.secrets(kind).stored.contains(name)
+            {
+                return Err(Refusal::MissingSecret(kind, name.clone()));
+            }
+        }
         let mut needed = tunnel.into_iter().flat_map(|t| t.preshared_keys());
         let stored = router.secrets(SecretKind::Preshared).stored;
         if let Some(name) = needed.find_map(|n| n.filter(|n| !stored.contains(n))) {

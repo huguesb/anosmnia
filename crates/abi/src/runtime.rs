@@ -377,7 +377,8 @@ pub fn system() -> System {
 
 /// Fetch the private key that belongs to this service. `Pending` means that the
 /// router is making its keys, which happens at its first start, and `Unavailable`
-/// that it has none. Only for services with that permission.
+/// that it has none. If the config names one that is not stored, it is `Empty`. Only for
+/// services with that permission.
 pub fn key(out: &mut [u8; 32]) -> Result<(), Error> {
     fetch(sys::KEY, None, out)
 }
@@ -401,6 +402,16 @@ pub fn logins() -> SecretNames {
     secret_names(sys::LOGIN_NAMES)
 }
 
+/// The same for the private keys that an administrator has brought for the tunnels.
+pub fn tunnel_keys() -> SecretNames {
+    secret_names(sys::TUNNEL_KEY_NAMES)
+}
+
+/// The same for those of the admin interface.
+pub fn router_keys() -> SecretNames {
+    secret_names(sys::ROUTER_KEY_NAMES)
+}
+
 fn secret_names(number: u32) -> SecretNames {
     let mut bytes = [0; SECRET_NAMES_LEN];
     // Cannot fail: the length is right.
@@ -418,10 +429,24 @@ pub fn login(out: &mut [u8; LOGIN_LEN]) -> Result<(), Error> {
 /// Change the preshared keys; `key` is only used to add one. Only for the admin
 /// service.
 pub fn change_preshared(change: SecretChange, name: &str, key: &[u8; 32]) -> SecretAnswer {
+    change_key(sys::CHANGE_PRESHARED, change, name, key)
+}
+
+/// The same for the private keys for the tunnels.
+pub fn change_tunnel_key(change: SecretChange, name: &str, key: &[u8; 32]) -> SecretAnswer {
+    change_key(sys::CHANGE_TUNNEL_KEY, change, name, key)
+}
+
+/// The same for those of the admin interface.
+pub fn change_router_key(change: SecretChange, name: &str, key: &[u8; 32]) -> SecretAnswer {
+    change_key(sys::CHANGE_ROUTER_KEY, change, name, key)
+}
+
+fn change_key(number: u32, change: SecretChange, name: &str, key: &[u8; 32]) -> SecretAnswer {
     let (name, len) = (name.as_ptr() as u32, name.len() as u32);
     let args = [change as u32, name, len, key.as_ptr() as u32];
     // SAFETY: the kernel only reads the name and the key.
-    SecretAnswer::from_number(unsafe { call(sys::CHANGE_PRESHARED, args) }.0)
+    SecretAnswer::from_number(unsafe { call(number, args) }.0)
 }
 
 /// The same for the logins.

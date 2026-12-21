@@ -108,7 +108,7 @@ impl Caller<'_> {
     fn step(&mut self) {
         let any = self.random.next();
         let small = self.random.below(9);
-        let number = self.random.below(sys::CHANGE_LOGIN + 1);
+        let number = self.random.below(sys::CHANGE_ROUTER_KEY + 1);
         let len = self.len();
         let args = match number {
             sys::EXIT | sys::REBOOT => return,
@@ -124,6 +124,10 @@ impl Caller<'_> {
             | sys::LOGIN
             | sys::LOGIN_NAMES
             | sys::CHANGE_LOGIN
+            | sys::TUNNEL_KEY_NAMES
+            | sys::CHANGE_TUNNEL_KEY
+            | sys::ROUTER_KEY_NAMES
+            | sys::CHANGE_ROUTER_KEY
             | sys::READ_LOG
             | sys::COUNTERS
             | sys::HOST
@@ -214,24 +218,38 @@ impl Caller<'_> {
                 any,
                 any,
             ],
-            sys::PRESHARED_NAMES | sys::LOGIN_NAMES => [
+            sys::PRESHARED_NAMES
+            | sys::LOGIN_NAMES
+            | sys::TUNNEL_KEY_NAMES
+            | sys::ROUTER_KEY_NAMES => [
                 self.out(abi::SECRET_NAMES_LEN as u32),
                 abi::SECRET_NAMES_LEN as u32,
                 any,
                 any,
             ],
-            sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN if any & 3 > 1 => {
+            sys::CHANGE_PRESHARED
+            | sys::CHANGE_LOGIN
+            | sys::CHANGE_TUNNEL_KEY
+            | sys::CHANGE_ROUTER_KEY
+                if any & 3 > 1 =>
+            {
                 let name = self.name();
                 let what = self.random.pick(&[0, 0, 1, 3]);
                 [what, name, 1, name]
             }
-            // The one that the config names.
-            sys::CHANGE_LOGIN if any & 3 == 1 => {
-                let name = "metrics-1";
+            // The ones that the config names. Without that tunnel key, KEY never works.
+            sys::CHANGE_LOGIN | sys::CHANGE_TUNNEL_KEY if any & 3 == 1 => {
+                let name = match number {
+                    sys::CHANGE_LOGIN => "metrics-1",
+                    _ => "a-tunnel-1",
+                };
                 let what = self.random.pick(&[0, 0, 1, 3]);
                 [what, name.as_ptr() as u32, name.len() as u32, self.name()]
             }
-            sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN => {
+            sys::CHANGE_PRESHARED
+            | sys::CHANGE_LOGIN
+            | sys::CHANGE_TUNNEL_KEY
+            | sys::CHANGE_ROUTER_KEY => {
                 let len = self.random.pick(&[len, 5, 6]);
                 [
                     self.random.pick(&[small, any]),
@@ -307,7 +325,11 @@ impl Caller<'_> {
     fn call(&mut self, number: u32, args: [u32; 4]) -> u32 {
         let (result, _) = call(number, args);
         let good = match number {
-            sys::UPDATE | sys::CHANGE_PRESHARED | sys::CHANGE_LOGIN => result <= 1,
+            sys::UPDATE
+            | sys::CHANGE_PRESHARED
+            | sys::CHANGE_LOGIN
+            | sys::CHANGE_TUNNEL_KEY
+            | sys::CHANGE_ROUTER_KEY => result <= 1,
             _ => result as i32 >= 0,
         };
         self.worked |= u64::from(good) << number;
