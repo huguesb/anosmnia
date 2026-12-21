@@ -4,9 +4,7 @@
 mod change;
 mod client;
 mod failure;
-mod files;
 mod hosts;
-mod keys;
 mod lists;
 mod show;
 mod time;
@@ -20,6 +18,7 @@ use admin::{Changed, Health, Lease};
 use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
 use config::Key;
 use image::Version;
+use keys::files;
 use serde::Serialize;
 
 use change::{Options, Proof, say};

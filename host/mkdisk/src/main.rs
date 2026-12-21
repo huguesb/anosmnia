@@ -5,9 +5,11 @@
 #![forbid(unsafe_code)]
 
 mod script;
+mod secrets;
 
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -50,6 +52,8 @@ struct Options {
     /// someone installs a disk with one: only a config says who may change it.
     #[arg(long)]
     config: Option<PathBuf>,
+    #[command(flatten)]
+    secrets: secrets::Files,
     /// Size of the disk in MiB; larger than needed is fine. Only what is used takes up
     /// space. QEMU's cards must have a power of two.
     #[arg(long, default_value_t = 2048)]
@@ -130,14 +134,14 @@ fn boot_files(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     Ok(space.into_inner())
 }
 
-fn first_config(path: &Path) -> Result<Vec<u8>> {
+fn first_config(path: &Path) -> Result<(Config, Vec<u8>)> {
     let text = std::fs::read_to_string(path)?;
     let config: Config = toml::from_str(&text)?;
     config.check().map_err(|e| e.to_string())?;
     let mut document = vec![0; MAX_DOCUMENT];
     let len = Document::write(1, &config, &text, &mut document)?;
     document.truncate(len);
-    Ok(document)
+    Ok((config, document))
 }
 
 fn build(options: &Options) -> Result<()> {
@@ -152,12 +156,33 @@ fn build(options: &Options) -> Result<()> {
     let script = script::boot_script();
     let files = boot_files(&[("boot.scr", &script), ("loader.bin", &loader)])?;
 
-    let file = File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&options.disk)?;
+    let config = options.config.as_deref();
+    let config =
+        config.map(|path| first_config(path).map_err(|e| format!("{}: {e}", path.display())));
+    let config = config.transpose()?;
+    // What is wrong with one of them must not leave half a disk.
+    let secrets = secrets::Secrets::read(&options.secrets)?;
+    if let Some((config, _)) = &config {
+        secrets.check(config)?;
+    }
+    for missing in secrets.missing(config.as_ref().map(|(config, _)| config)) {
+        eprintln!("warning: the config names the {missing}, which is not on this disk");
+    }
+
+    let mut file = File::options();
+    file.read(true).write(true);
+    let file = if secrets.are_none() {
+        file.create(true).truncate(true).open(&options.disk)?
+    } else {
+        // Whoever has opened an older file there must not see them.
+        match std::fs::remove_file(&options.disk) {
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e.into()),
+            _ => {}
+        }
+        let file = file.create_new(true).mode(0o600).open(&options.disk)?;
+        file.set_permissions(PermissionsExt::from_mode(0o600))?;
+        file
+    };
     file.set_len(size)?;
     let mut disk = Disk(file);
     disk.write(0, &partition_table())?;
@@ -186,11 +211,19 @@ fn build(options: &Options) -> Result<()> {
     Record::open(&mut disk, layout.boot_state, BootState::SIZE)
         .write(&mut disk, &state.encode())
         .map_err(|e| format!("boot state: {e:?}"))?;
-    if let Some(path) = &options.config {
-        let document = first_config(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if let Some((_, document)) = &config {
         Record::open(&mut disk, layout.config, MAX_DOCUMENT)
-            .write(&mut disk, &document)
+            .write(&mut disk, document)
             .map_err(|e| format!("config: {e:?}"))?;
+    }
+    secrets.write(&mut disk, &layout)?;
+    if !secrets.are_none() {
+        print!("{}", secrets.public);
+        eprintln!(
+            "warning: {} HAS PRIVATE KEYS OR PASSWORDS. Only you can read it. Delete it, and \
+             every copy, once the router has it.",
+            options.disk.display()
+        );
     }
     Ok(())
 }
@@ -207,6 +240,10 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    use std::os::unix::fs::MetadataExt;
+
+    use storage::keyring::{self, Kind};
+
     use super::*;
 
     #[test]
@@ -221,6 +258,7 @@ mod tests {
             slot_a: path("image"),
             slot_b: None,
             config: Some("../../crates/config/example.toml".into()),
+            secrets: secrets::Files::default(),
             size: 2048,
         };
         build(&options).unwrap();
@@ -257,5 +295,109 @@ mod tests {
         let mut file = system.root_dir().open_file("loader.bin").unwrap();
         file.read_to_end(&mut found).unwrap();
         assert!(found == [7; 70_000]);
+    }
+
+    /// Release builds would not notice.
+    #[test]
+    fn the_command_line_makes_sense() {
+        <Options as clap::CommandFactory>::command().debug_assert();
+        let options = Options::parse_from([
+            "mkdisk",
+            "disk",
+            "--loader",
+            "l",
+            "--slot-a",
+            "a",
+            "--login",
+            "m-1=me:file",
+        ]);
+        assert_eq!(options.secrets.login.len(), 1);
+    }
+
+    #[test]
+    fn secrets_are_on_the_disk_twice_and_for_nobody_else() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name| dir.path().join(name);
+        for (name, text) in [
+            ("image", "an image"),
+            // Somebody has made a disk before, which all can read.
+            ("disk", "old"),
+            ("psk", "BQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQU="),
+            ("tunnel", "cAdtCnMYpX08FsFyUbJmRd9ML5LrwJkqwXf7pR25LGo="),
+            ("password", "pass word:1"),
+        ] {
+            std::fs::write(path(name), text).unwrap();
+        }
+        let mode = |name, mode| {
+            std::fs::set_permissions(path(name), PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let from = |name: &str, file| format!("{name}={}", path(file).display()).parse().unwrap();
+        let login = format!("metrics-1=router:{}", path("password").display());
+        let mut options = Options {
+            disk: path("disk"),
+            loader: path("image"),
+            slot_a: path("image"),
+            slot_b: None,
+            config: Some("../../crates/config/example.toml".into()),
+            secrets: secrets::Files {
+                preshared: vec![from("hub-1", "psk"), from("site-1", "psk")],
+                tunnel_key: vec![from("a-tunnel-1", "tunnel")],
+                login: vec![login.parse().unwrap()],
+                ..secrets::Files::default()
+            },
+            size: 2048,
+        };
+        mode("disk", 0o644);
+        let error = build(&options).unwrap_err().to_string();
+        assert!(error.contains("others may read this key"), "{error}");
+        assert_eq!(std::fs::read(path("disk")).unwrap(), b"old");
+        for name in ["psk", "tunnel", "password"] {
+            mode(name, 0o600);
+        }
+        build(&options).unwrap();
+        assert_eq!(path("disk").metadata().unwrap().mode() & 0o777, 0o600);
+
+        let mut disk = Disk(File::open(path("disk")).unwrap());
+        let mut first = [0; BLOCK];
+        disk.read(0, &mut first).unwrap();
+        let layout = Layout::find(&first).unwrap();
+        let mut ring = |kind: Kind, region| {
+            assert_eq!(Record::copies(&mut disk, region, kind.size()), Some(2));
+            let mut bytes = vec![0; keyring::MOST.next_multiple_of(BLOCK)];
+            let record = Record::open(&mut disk, region, kind.size());
+            record
+                .read(&mut disk, &mut bytes)
+                .unwrap()
+                .unwrap()
+                .to_vec()
+        };
+        let preshared = ring(Kind::Preshared, layout.preshared);
+        for name in [&b"hub-1"[..], b"site-1"] {
+            let key = keyring::find(Kind::Preshared, &preshared, name);
+            assert_eq!(key, Some(&[5; 32][..]));
+        }
+        let login = ring(Kind::Login, layout.logins);
+        let login = keyring::find(Kind::Login, &login, b"metrics-1").unwrap();
+        // "router:pass word:1", by base64(1).
+        assert!(login.starts_with(b"Basic cm91dGVyOnBhc3Mgd29yZDox\0"));
+        let tunnel = ring(Kind::Tunnel, layout.tunnel_keys);
+        assert!(keyring::find(Kind::Tunnel, &tunnel, b"a-tunnel-1").is_some());
+        assert_eq!(Record::copies(&mut disk, layout.router_keys, BLOCK), None);
+        assert_eq!(Record::copies(&mut disk, layout.secrets, BLOCK), None);
+
+        options.secrets.preshared.push(from("hub-1", "tunnel"));
+        let error = build(&options).unwrap_err().to_string();
+        assert!(error.contains("hub-1 is there twice"), "{error}");
+
+        // The key of the hub by mistake.
+        options.secrets.preshared.pop();
+        let text = std::fs::read_to_string("../../crates/config/example.toml").unwrap();
+        let hub = toml::from_str::<Config>(&text).unwrap().tunnel.unwrap().hub;
+        let own = keys::tunnel(&path("tunnel")).unwrap().1;
+        let text = text.replace(&hub.key.to_string(), &own.to_string());
+        std::fs::write(path("config"), text).unwrap();
+        options.config = Some(path("config"));
+        let error = build(&options).unwrap_err().to_string();
+        assert!(error.contains("a-tunnel-1 is that of the hub"), "{error}");
     }
 }

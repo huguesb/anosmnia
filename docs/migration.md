@@ -123,11 +123,11 @@ The router tells the hub and the other site only its own names: those under its 
 ### Each new router, on the bench
 
 - [ ] Write the site's config from the sheet. `crates/config/ingress.toml` has the policy of the present routers with made-up values. `omniactl config check FILE` must say "good", without warnings that nobody understands.
-- [ ] Install as in [install.md](install.md), with the image in **both** slots (`mkdisk ... --slot-a IMAGE --slot-b IMAGE --config FILE`). Make a disk of its own for each router.
+- [ ] Install as in [install.md](install.md), with the image in **both** slots (`mkdisk ... --slot-a IMAGE --slot-b IMAGE --config FILE`). Make a disk of its own for each router. `mkdisk` can also put the secrets on it, except the tunnel key, which must come last of all ([install.md](install.md), "On the disk from the start").
 - [ ] Copy the public admin key from the serial console. From a LAN port, store everything but the tunnel key: `omniactl psk add`, `login add`, `router-key add`. `omniactl status` then says only of the tunnel key "IS NOT STORED". The router cannot reach the hub so far, whatever it is connected to.
 - [ ] A computer on a LAN port gets an address in the right range, reaches the internet through the bench network and resolves names. Fixed addresses and forwards work, as far as they can be tried.
 - [ ] Pull the plug and start it again. `omniactl status` still shows a good disk and every service running. Its keys are the same.
-- [ ] Install the same image once with `omniactl flash`, to see that updates work.
+- [ ] Sign the same kernel once more with a higher version and install that with `omniactl flash`, to see that updates work. The image that runs already would change nothing.
 - [ ] Label the router: site, WAN port, LAN ports, and "not on the internet while the old one is".
 - [ ] **Last of all, with the WAN cable unplugged:** `omniactl tunnel-key add NAME FILE`. It must print the public key that the hub has. From now on the WAN cable stays out until the move. If the router got onto the internet, it would take the hub's tunnel from the old one, which gets it back when it sends its next packet.
 

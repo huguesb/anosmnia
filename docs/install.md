@@ -149,9 +149,24 @@ The tunnels start at once. Everything can be repeated: what is there already sta
 
 **Two routers with the same tunnel key must never be connected to the internet at the same time.** The hub sends to the one that it heard last, so they take the tunnel from each other.
 
+### On the disk from the start
+
+`mkdisk` can put the same secrets on the disk, so that the router comes up complete, and with a pin that is known before it exists:
+
+```
+mkdisk DISK --loader target/loader-omnia.bin --slot-a IMAGE --slot-b IMAGE --config FIRST.toml \
+  --router-key a-router-1=FILE --tunnel-key a-tunnel-1=FILE --psk hub-1=FILE --psk site-1=FILE --login metrics-1=NAME:FILE
+```
+
+`--token NAME=FILE` is for a login with a token. The names are those in the config; `mkdisk` warns if it names one that is not there. Secrets come from files only, which others must not be able to read. The command prints the pin and the public tunnel key.
+
+- **Such a disk is secret.** It is a new file that only its owner can read. Delete it, and what was cut from it (`area.bin`), as soon as the router is installed. `tools/install-router` sends it over the cable of the lab without encryption.
+- **The router uses its tunnel key from the first start on.** If another router with that key is still running, leave `--tunnel-key` out and store that key last, or keep the WAN cable unplugged ([migration.md](migration.md)).
+- The images in the slots have no keys, as before: `RELEASE=1` refuses to build one with them.
+
 ### Replacing a failed router
 
-Switch the failed one off for good. Install the new one with the same config, and store the same secrets. Nothing changes on the hub, at the other site or for `omniactl`. The hub tunnel needs the time of day first, because the old router has used the key until now. If the old one had started within the last ten minutes, it takes until then, or until the hub begins by itself (architecture, section 8.3).
+Switch the failed one off for good. Install the new one with the same config, and store the same secrets, or put them on its disk. Nothing changes on the hub, at the other site or for `omniactl`. The hub tunnel needs the time of day first, because the old router has used the key until now. If the old one had started within the last ten minutes, it takes until then, or until the hub begins by itself (architecture, section 8.3).
 
 ### Another tunnel key
 
@@ -165,11 +180,13 @@ A key has to change at three places: the router, the hub and the other site. In 
    wg set INTERFACE peer NEW-KEY preshared-key HUB-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN
    ```
 
-3. `omniactl config apply --allow-loss --seconds 300 FILE` with the new name in `[keys]`. **Both tunnels of this router drop now.** Whoever comes through the hub loses the connection, and `omniactl` keeps trying.
+3. `omniactl config apply --allow-loss --needs hub --seconds 300 FILE` with the new name in `[keys]`. **Both tunnels of this router drop now.** Whoever comes through the hub loses the connection, and `omniactl` keeps trying.
 4. Run the file on the hub, over a way that does not use this router's tunnel. **The hub tunnel is back** within seconds, and `omniactl` confirms through it. If nobody confirms, the router returns to the old key after the 300 seconds. Then undo the change on the hub.
 5. At the other site, put the public NEW-KEY into `[tunnel.site]` and apply it, also with `--allow-loss`. **The site tunnel is back.** The hub tunnel of that site is not affected.
-6. `omniactl status` on both, since `--allow-loss` switches off the check of all connections. From the LAN it even confirms a key that the hub does not know.
+6. `omniactl status` on both, since `--allow-loss` switches off the check of all connections but those that `--needs` names. Without `--needs hub`, it would even confirm a key that the hub does not know, if you are in the LAN.
 7. `omniactl tunnel-key remove a-tunnel-1`, and the new key in the provisioning of the hub.
+
+Scripts do step 3 in two parts, each of which ends at once: `omniactl config try --seconds 300 FILE`, then step 4, then `omniactl config confirm --allow-loss --needs hub FILE` until its exit code is neither 3 nor 6.
 
 ### Another router key
 

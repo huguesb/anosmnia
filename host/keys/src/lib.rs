@@ -1,6 +1,10 @@
 //! Keys: SSH keys that say who we are, and our own files with signing keys, which have one
 //! line with the kind of key and the secret in base64.
 
+#![forbid(unsafe_code)]
+
+pub mod files;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -18,7 +22,7 @@ use ssh_key::private::{EcdsaKeypair, KeypairData};
 use tls::{Pin, PrivateKey};
 use zeroize::Zeroizing;
 
-use crate::Result;
+pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 const SIGNING: &str = "omnia-signing-secret";
 

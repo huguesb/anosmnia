@@ -1023,6 +1023,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "keys"
+version = "0.1.0"
+dependencies = [
+ "base64ct",
+ "config",
+ "ed25519-dalek",
+ "getrandom 0.3.4",
+ "noise",
+ "pkcs8",
+ "rpassword",
+ "ssh-key",
+ "tls",
+ "zeroize",
+]
+
+[[package]]
 name = "layout"
 version = "0.1.0"
 dependencies = [
@@ -1128,10 +1144,13 @@ dependencies = [
  "config",
  "fatfs",
  "image",
+ "keys",
  "layout",
+ "storage",
  "store",
  "tempfile",
  "toml",
+ "zeroize",
 ]
 
 [[package]]
@@ -1262,21 +1281,17 @@ dependencies = [
  "heapless 0.9.4",
  "hosts",
  "image",
+ "keys",
  "layout",
  "lists",
- "noise",
- "pkcs8",
- "rpassword",
  "serde",
  "serde_json",
  "sha2",
- "ssh-key",
  "store",
  "tempfile",
  "tls",
  "toml",
  "webtls",
- "zeroize",
 ]
 
 [[package]]

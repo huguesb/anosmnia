@@ -10,8 +10,8 @@ use serde_json::from_slice;
 use tls::client::rustls::{ClientConnection, Error as TlsError, StreamOwned};
 use tls::{Pin, PrivateKey};
 
+use crate::Result;
 use crate::failure::{Kind, failure};
-use crate::{Result, keys};
 
 const CONNECT: Duration = Duration::from_secs(3);
 /// Long enough for the router to read back and check a complete image.

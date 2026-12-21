@@ -1,0 +1,20 @@
+[package]
+name = "keys"
+version.workspace = true
+edition.workspace = true
+description = "Reads the files with keys that an administrator has"
+
+[lints]
+workspace = true
+
+[dependencies]
+base64ct = { version = "1", features = ["std"] }
+config = { path = "../../crates/config" }
+ed25519-dalek = "3"
+getrandom = "0.3"
+noise = { path = "../../crates/noise" }
+pkcs8 = { version = "0.11", features = ["encryption", "getrandom", "pem"] }
+rpassword = "7"
+ssh-key = { version = "0.7", default-features = false, features = ["ecdsa", "encryption", "std"] }
+tls = { path = "../../crates/tls", features = ["client"] }
+zeroize = "1.9"
