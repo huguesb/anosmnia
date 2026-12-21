@@ -5,8 +5,10 @@
 //! older system in the other slot. The loader may start that one at any time. The
 //! older form is written first, and a config is confirmed once both are stored. So
 //! if the older form has a higher generation, either the power failed in between and
-//! nobody was told that the config is stored, or the newest record of the other form
-//! is damaged. Only then the older form is the one to use.
+//! nobody was told that the config is stored, or every record of it in the other form
+//! is damaged. Only then the older form is the one to use. It lacks what older systems do
+//! not know, such as the names of the router's keys. To make this unlikely, the other form
+//! is there twice, soon after it is stored.
 
 use crate::net::Host;
 use crate::storage::{Keeper, Key};
@@ -51,6 +53,10 @@ pub struct Store {
     older: Option<(usize, usize)>,
     /// Whether the disk may contain something else than `stored`.
     replacing: bool,
+    /// Whether what is on the disk must stay as it is until there is a new config.
+    untouched: bool,
+    /// Whether `stored` is the copy for older systems.
+    older_form: bool,
     /// Services have to start again to notice a change.
     changed: bool,
     /// Those of the document that was read last.
@@ -73,6 +79,8 @@ impl Store {
             until: 0,
             older: None,
             replacing: false,
+            untouched: true,
+            older_form: false,
             changed: false,
             settings,
         };
@@ -99,7 +107,14 @@ impl Store {
                 // Make the other one the same. But if this is not the usual one, the
                 // disk stays as it is until there is a new config: a newer system may
                 // return, or the damaged record be readable again.
-                store.replacing = area == Area::Config && !lost;
+                store.untouched = area != Area::Config || lost;
+                store.replacing = !store.untouched;
+                store.older_form = area == Area::OlderConfig;
+                if store.older_form {
+                    log!(
+                        "config: THIS IS THE COPY FOR OLDER SYSTEMS. What they do not know is not in use, such as [keys]. Apply the config again"
+                    );
+                }
                 return store;
             }
         }
@@ -184,6 +199,11 @@ impl Store {
         self.running != self.stored
     }
 
+    /// Whether the stored config is only the copy for older systems.
+    pub fn is_older_form(&self) -> bool {
+        self.older_form
+    }
+
     /// Whether the time for the document on trial is over.
     pub fn is_overdue(&self, now: u64) -> bool {
         self.is_on_trial() && now >= self.until
@@ -229,19 +249,25 @@ impl Store {
         if !self.is_on_trial() {
             return Err(Error::Refused);
         }
-        self.replacing = true;
+        (self.replacing, self.untouched) = (true, false);
         // This one first; see above.
         keeper.keep_config(Area::OlderConfig, self.in_previous_schema(self.running)?)?;
         keeper.keep_config(Area::Config, self.running())?;
         self.replacing = false;
+        self.older_form = false;
         self.stored = self.running;
         Ok(())
     }
 
     /// If storing a new document was given up, it may be on the disk all the same.
-    /// Store the old one again, so that a restart changes nothing.
+    /// Store the old one again, so that a restart changes nothing. Then make the second copy.
     pub fn settle(&mut self, keeper: &mut Keeper) {
-        if self.replacing && !self.is_on_trial() {
+        if self.is_on_trial() || self.untouched {
+            return;
+        }
+        if !self.replacing {
+            keeper.copy_config();
+        } else {
             let stored = &self.documents[self.stored][..self.lengths[self.stored]];
             let config = keeper.keep_config(Area::Config, stored);
             let older = self

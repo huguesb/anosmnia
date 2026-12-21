@@ -213,6 +213,7 @@ impl Router for Fake {
                 generation: 0,
                 applied_by: None,
                 trial: None,
+                older_form: false,
             },
             clients: Small::new(),
             health: self.health,

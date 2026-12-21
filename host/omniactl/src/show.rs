@@ -28,6 +28,11 @@ pub fn status(s: &Status) -> String {
         format!("{} (last reset: {})", time(s.uptime_secs), s.last_reset),
     );
     line("config", format!("generation {}", s.config.generation));
+    if s.config.older_form {
+        let text = "THE COPY FOR OLDER SYSTEMS, as the config itself cannot be read. What they do \
+                    not know is NOT IN USE, such as [keys]. Apply the config again";
+        line("", text.into());
+    }
     if let Some(name) = &s.config.applied_by {
         line("", format!("applied by {name}"));
     }

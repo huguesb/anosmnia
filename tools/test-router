@@ -1149,6 +1149,28 @@ def older_system():
     tunnels_up()
 
 
+def valid(disk, area):
+    """The generation and the block of every valid record in an area with configs."""
+    out = []
+    for at in (262144 + area, 262144 + area + 4096):
+        with open(disk, "rb") as f:
+            f.seek(at * 512)
+            head = f.read(512)
+            size = struct.unpack_from("<I", head, 4)[0]
+            data = f.read(size if size <= 65536 else 0)
+        if head[:4] == b"OREC" and hashlib.sha256(head[:16] + data).digest() == head[16:48]:
+            out.append((struct.unpack_from("<I", data, 8)[0], at))
+    return out
+
+
+def damage(disk, area, all=False):
+    """Damages the newest config in an area, or every one."""
+    for at in [at for _, at in valid(disk, area)] if all else [newest(disk, area)[1]]:
+        with open(disk, "r+b") as f:
+            f.seek((at + 1) * 512)
+            f.write(b"damage")
+
+
 def newest(disk, area):
     """The generation of the newest valid config in an area, the block of its record,
     and whether there may have been a newer one. As in crates/store."""
@@ -1185,8 +1207,8 @@ def install_a():
 
 def config_cuts():
     """Power is cut after every write while configs are confirmed. The router never
-    goes back behind one whose confirmation was answered, and both forms of the
-    config become the same again, so that either may be damaged later."""
+    goes back behind one whose confirmation was answered. Both forms of the config become the
+    same again, and the usual one is there twice, so that any of them may be damaged later."""
     lan, info, writes = "10.1.0.1", json.loads(lab("info")), f"{OUT}/writes"
     config, older = 4096, 14336
     tests = install_a()
@@ -1207,7 +1229,7 @@ def config_cuts():
             log = m.wait(r"config.*: router .*generation")
             now = int(re.search(r"config.*generation (\d+)", log)[1])
             end = time.monotonic() + 10
-            same = lambda: newest(disk, config)[0] == newest(disk, older)[0] == now
+            same = lambda: [g for g, _ in valid(disk, config)] == [now] * 2 and newest(disk, older)[0] == now
             # What is written for older systems only stays as it is.
             while "config stored:" in log and not same() and time.monotonic() < end:
                 time.sleep(0.05)
@@ -1225,14 +1247,12 @@ def config_cuts():
         if between and now != before[0]:
             raise Failed(f"{where}: nobody was told that this is stored")
         if before[0]:
-            # Later, the newest record of one form is damaged.
-            area = older if n % 2 else config
-            with open(disk, "r+b") as f:
-                f.seek((newest(disk, area)[1] + 1) * 512)
-                f.write(b"damage")
+            # Later, the newest record of one form is damaged, or both of the usual form.
+            area, both = ((config, False), (older, False), (config, True))[n % 3]
+            damage(disk, area, both)
             again, usual, _ = boot(disk, name)
-            if again != now or usual != (area == older):
-                raise Failed(f"{where}, but {again} after damage at {area}")
+            if again != now or usual == both:
+                raise Failed(f"{where}, but {again} after damage at {area}, {both=}")
         os.unlink(disk)
         os.unlink(f"{OUT}/{name}")
         return between

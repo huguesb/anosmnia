@@ -191,7 +191,7 @@ pub enum Secrets {
     Damaged,
 }
 
-/// Secrets of one kind, which only count as stored once there are two copies.
+/// Something of which there should be two copies on the disk.
 #[derive(Clone, Copy)]
 struct Twice {
     state: Secrets,
@@ -307,6 +307,7 @@ pub struct Storage<'m, D> {
     /// What the loader should find, and whether we had a reason to change it.
     boot: BootState,
     boot_changed: bool,
+    config: Twice,
     secrets: Twice,
     /// As in [`Kind::ALL`].
     rings: [Twice; KINDS],
@@ -362,6 +363,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.router_keys,
             layout.secrets,
         ];
+        let config = Record::copies(&mut disk, layout.config, CONFIG_SIZE);
         let secrets = Record::copies(&mut disk, layout.secrets, SECRETS_SIZE);
         let rings = [
             layout.preshared,
@@ -397,6 +399,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             versions,
             boot: BootState::UNKNOWN,
             boot_changed: false,
+            config: Twice::NEW,
             secrets: Twice::NEW,
             rings: [Twice::NEW; KINDS],
             stage: Stage::None,
@@ -416,6 +419,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if let Some(state) = storage.read(Area::Boot).and_then(BootState::decode) {
             storage.boot = state;
         }
+        storage.config = Twice::found(config, storage.read(Area::Config).is_some());
         storage.secrets = Twice::found(secrets, storage.read(Area::Secrets).is_some());
         let mut found = copies.into_iter();
         storage.rings = Kind::ALL.map(|kind| {
@@ -550,8 +554,26 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if area == Area::Secrets || Kind::ALL.map(area_of).contains(&area) {
             return Err(Refusal::ReadOnly);
         }
-        let area = self.areas.get_mut(area as usize).ok_or(Refusal::TooLong)?;
-        area.replace(data)
+        let stored = self.areas.get_mut(area as usize).ok_or(Refusal::TooLong)?;
+        if stored.data() == Some(data) {
+            return Ok(());
+        }
+        stored.replace(data)?;
+        if area == Area::Config {
+            self.config = Twice::NEW;
+        }
+        Ok(())
+    }
+
+    /// Writes the config over the older copy too, once it is stored, so that no damage to one
+    /// copy brings back the config before. Ask for this again and again, but not while
+    /// somebody waits for the config: it counts as stored without this.
+    pub fn copy_config(&mut self) {
+        if self.writable
+            && let Some(area) = self.areas.get_mut(Area::Config as usize)
+        {
+            self.config.look_after(area);
+        }
     }
 
     /// Stores an area again as it is, for tests.

@@ -454,6 +454,9 @@ pub struct ConfigStatus {
     /// Who has applied it. `None` if that was before the admin service last started.
     pub applied_by: Option<Name>,
     pub trial: Option<TrialStatus>,
+    /// Only the copy for older systems could be read. What they do not know is missing.
+    #[serde(default)]
+    pub older_form: bool,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

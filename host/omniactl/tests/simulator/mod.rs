@@ -282,6 +282,7 @@ impl Router for Kernel {
                 generation: 0,
                 applied_by: None,
                 trial: None,
+                older_form: false,
             },
             clients: heapless::Vec::new(),
             health: self.health(),

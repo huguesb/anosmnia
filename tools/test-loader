@@ -385,14 +385,18 @@ def k_config(t):
         healthy(log)
         return re.search(r"config[^,\n]*", log)[0]
     check(router("both", "all is well") == "config stored: router newer", "not the latest")
-    # That has also stored the form for older systems.
+    # That has also stored it a second time, and the form for older systems.
     patch(disk, CONFIG + 4096 + 1, b"x")
-    check(router("one") == "config stored for older systems: router newer", "a config was lost")
+    check(router("one") == "config stored: router newer", "there was only one copy")
+    for half in (0, 4096):
+        patch(disk, CONFIG + half + 1, b"x")
+    check(router("neither") == "config stored for older systems: router newer", "a config was lost")
+    patch(disk, CONFIG, record(1, old))
     for half in (0, 4096):
         patch(disk, OLDER_CONFIG + half, b"x")
     check(router("other") == "config stored: router older", "not the older one")
-    patch(disk, CONFIG, b"x")
     for half in (0, 4096):
+        patch(disk, CONFIG + half, b"x")
         patch(disk, OLDER_CONFIG + half, b"x")
     # Whether the image has one depends on who built it.
     check(re.match("config(: none| from the image)", router("none")), "not the one from the image")

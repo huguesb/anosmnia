@@ -1150,6 +1150,40 @@ fn an_older_copy_is_only_used_if_nothing_else_helps() {
     assert!(!storage.is_outdated(Area::Config));
 }
 
+/// Then no damage in one place brings back the config before.
+#[test]
+fn a_config_is_there_twice() {
+    let disk = installed();
+    let (mut storage, now) = (open(&disk, Some(A)), &mut 0);
+    let region = Layout::find(&disk.0.borrow().blocks[0]).unwrap().config;
+    let halves = [region.first, region.first + region.blocks / 2].map(|b| b as usize + 1);
+    let damage = |at: usize| disk.0.borrow_mut().blocks[at][1] ^= 1;
+    for config in [b"old", b"new"] {
+        storage.write(Area::Config, config).unwrap();
+        run(&mut storage, &disk, now);
+        assert!(storage.is_stored(Area::Config, config));
+    }
+    // One that was stored by an older system, or before a loss of power, gets its copy after
+    // the next start. The same goes for a copy that is damaged.
+    for damaged in [None, Some(halves[0]), Some(halves[1])] {
+        damaged.into_iter().for_each(damage);
+        let mut storage = open(&disk, Some(A));
+        for _ in 0..3 {
+            storage.copy_config();
+            run(&mut storage, &disk, now);
+        }
+        let writes = disk.0.borrow().writes;
+        storage.copy_config();
+        run(&mut storage, &disk, now);
+        assert_eq!(disk.0.borrow().writes, writes, "it goes on writing");
+        for half in halves {
+            damage(half);
+            assert_eq!(open(&disk, Some(A)).read(Area::Config), Some(&b"new"[..]));
+            damage(half);
+        }
+    }
+}
+
 #[test]
 fn the_version_check_needs_the_running_version() {
     let disk = installed();

@@ -1041,9 +1041,9 @@ fn system_call(
         sys::SYSTEM => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             let out: &mut [u8; abi::SYSTEM_LEN] = out.try_into().map_err(|_| "length")?;
-            let config_on_trial = store.is_on_trial();
             let system = abi::System {
-                config_on_trial,
+                config_on_trial: store.is_on_trial(),
+                config_is_older_form: store.is_older_form(),
                 ..keeper.system()
             };
             *out = system.encode();

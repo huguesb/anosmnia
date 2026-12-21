@@ -498,6 +498,13 @@ impl Keeper {
         }
     }
 
+    /// Store a second copy of the config, or go on with that.
+    pub fn copy_config(&mut self) {
+        if let Some(storage) = &mut self.storage {
+            storage.copy_config();
+        }
+    }
+
     /// Blocks read and written, flushes, and failures.
     pub fn counters(&self) -> [u32; 4] {
         let status = self.storage.as_ref().map(Storage::status);
@@ -528,6 +535,7 @@ impl Keeper {
             keys: self.public.as_ref().map_or(abi::Keys::None, |k| k.origin),
             tunnel_key: self.public.as_ref().map_or([0; 32], |k| k.tunnel),
             config_on_trial: false, // see `Store`
+            config_is_older_form: false,
         }
     }
 

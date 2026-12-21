@@ -290,6 +290,7 @@ impl Router for Gate {
                 generation: self.generation,
                 applied_by: None,
                 trial: None,
+                older_form: system.config_is_older_form,
             },
             clients: Vec::new(),
             health: self.health(),
