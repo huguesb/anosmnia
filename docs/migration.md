@@ -2,7 +2,9 @@
 
 Status: a plan. No step has been carried out at a site, and the exact commands for the hub and OpenWrt depend on how the owner set them up.
 
-The two present routers run OpenWrt. Each is replaced by another Omnia that was prepared and tested on the bench. The old router stays as it is, switched off next to the new one. Going back means putting its cables back and giving its key back to the hub.
+The two present routers run OpenWrt. Each is replaced by another Omnia that was prepared and tested on the bench. The old router stays as it is, switched off next to the new one. The new one has the same tunnel key, so nothing changes on the hub or at the other site. Going back means putting the cables back.
+
+**What the same key means.** Both routers can prove to be this site, as long as the hub accepts that key. So the old one must be kept as safe as the new one, and erased before it is given away or used for something else. **They must never be connected to the internet at the same time:** the hub sends to the one that it heard last. New keys are a step for later ("New keys", at the end of section 5).
 
 **Owner** marks what only the owner can decide or provide. Capital letters in commands stand for values from the site sheet below. Nothing filled in belongs in the repository.
 
@@ -43,12 +45,13 @@ One for each site, kept outside the repository. **Owner** provides all of it, mo
 | Firewall rules and port forwards | `[[firewall.rule]]`, `[[nat.forward]]` |
 | Public names that point to devices in the LAN | `private.names` |
 | The NAS boxes' own tunnel, both ends. Leave it out until both sites have moved | `[nas]` |
-| Names for the preshared keys, such as `hub-1` and `site-1`. Not the keys themselves | `tunnel.hub.preshared_key`, `tunnel.site.preshared_key` |
+| Names for the preshared keys, such as `hub-1` and `site-1`, for the tunnels that have one now. Not the keys themselves | `tunnel.hub.preshared_key`, `tunnel.site.preshared_key` |
+| Names for the router's private keys, such as `a-tunnel-1` and `a-router-1` | `[keys]` |
 | Public keys of the administrators, two at least, each with the name of its computer | `[[admin.key]]` |
 
 Also note for each site:
 
-- [ ] public keys of the old router, and the hub's complete entry for it;
+- [ ] the public key of the old router, and the complete entries for it on the hub and at the other site (`wg show`), in case that one has to be added again;
 - [ ] the names and addresses that others use (section 3);
 - [ ] who is on site, how to reach them without that site's internet connection, and when an outage hurts least;
 - [ ] where the fiber box is, and how to switch it off and on.
@@ -90,29 +93,15 @@ The router tells the hub and the other site only its own names: those under its 
   name = "b"
   tunnel = "ROUTER-B-TUNNEL"
   lookup = ["a"]
+  # Until this site has its new router: where its OpenWrt is, which does not say so itself.
+  address = "WAN-ADDRESS-OF-B:WIREGUARD-PORT-OF-B"
   ```
 
-  The names must be those in `[tunnel.site]` of the other router's config.
+  The names must be those in `[tunnel.site]` of the other router's config. `address` is for the site that moves second, and wrong as soon as its provider gives it another address: check it on the day.
 - [ ] The hub's firewall lets UDP to that port in from the tunnel, and nowhere else.
 - [ ] Forwarding of each site's suffix, and of the reverse zone of its LAN if used, stays as it is, since the addresses stay the same. Check that it points to an address of the router that the hub reaches.
 
-**The hub's entry for a new key must not be made early.** In WireGuard an address belongs to one key only. Adding the new key with the same addresses takes them from the old router at once, and cuts it off. Prepare the commands in files, and do not run them:
-
-```
-# forward-SITE
-wg set INTERFACE peer OLD-KEY remove
-wg set INTERFACE peer NEW-KEY preshared-key HUB-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN persistent-keepalive SECONDS
-# back-SITE
-wg set INTERFACE peer NEW-KEY remove
-wg set INTERFACE peer OLD-KEY preshared-key OLD-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN persistent-keepalive SECONDS
-```
-
-`peer OLD-KEY remove` also forgets everything else about it, so write it down before:
-
-- [ ] The preshared key: `wg show INTERFACE preshared-keys`. Each line has the public key of a peer and then its preshared key. OLD-PSK-FILE gets **only the second**, and nobody else may read it. Leave the option out for a peer that shows `(none)`.
-- [ ] The keepalive: `wg show INTERFACE persistent-keepalive`. Put the same number in both files, and leave the option out if it shows `off`.
-- [ ] Compare the `allowed-ips` with the old entry (`wg show INTERFACE allowed-ips`) and keep whatever else is in it.
-- [ ] The commands do not survive a restart of the hub. Prepare the same change for its provisioning. Make sure that no automatic run brings the old key back in between.
+- [ ] The hub's entries for the routers stay as they are. Make sure that they are in its provisioning.
 
 ### Keys and image
 
@@ -128,20 +117,19 @@ wg set INTERFACE peer OLD-KEY preshared-key OLD-PSK-FILE allowed-ips ROUTER-TUNN
   omniactl image check --platform omnia --public-key SIGNING-KEY-1 IMAGE
   ```
 
-- [ ] `wg genpsk` once for each new router and the hub, and once for the site tunnel. That one must stay the key which the other site's OpenWrt has now, if it has one: then only the peer's public key changes there. Keep the files as secret as private keys. Bring them to the hub and to the bench over a connection that nobody can record, such as a USB stick: a preshared key protects against a future quantum computer, which could also read an SSH or WireGuard connection of today without one.
+- [ ] From the old router: its private key, in a file for `omniactl` (`umask 077; uci get network.INTERFACE.private_key > FILE`), and the preshared keys of its two tunnels, if there are any. `wg pubkey < FILE` must show the key that the hub has. Bring the files to the provisioning machine in a way that nobody can record, and erase other copies.
+- [ ] A key for administrators for each new router: [install.md](install.md), "Keys from outside".
 
 ### Each new router, on the bench
 
-- [ ] Never connect it to the real hub with the real key entry while the old router is in use.
 - [ ] Write the site's config from the sheet. `crates/config/ingress.toml` has the policy of the present routers with made-up values. `omniactl config check FILE` must say "good", without warnings that nobody understands.
-- [ ] The other site's key in it: if that site still has its old router, the old router's key.
 - [ ] Install as in [install.md](install.md), with the image in **both** slots (`mkdisk ... --slot-a IMAGE --slot-b IMAGE --config FILE`). Make a disk of its own for each router.
-- [ ] At the first start copy both public keys from the serial console to the site sheet, and check them with `omniactl keys`. The tunnel key is NEW-KEY above.
-- [ ] From a LAN port: `omniactl psk add NAME FILE` for both names in the config. `omniactl status` then shows "hub uses" and "site uses" with these names, and not "IS NOT STORED". If the config has a login in `[telemetry_tls]`, also `omniactl login add NAME --user USER FILE`.
+- [ ] Copy the public admin key from the serial console. From a LAN port, store everything but the tunnel key: `omniactl psk add`, `login add`, `router-key add`. `omniactl status` then says only of the tunnel key "IS NOT STORED". The router cannot reach the hub so far, whatever it is connected to.
 - [ ] A computer on a LAN port gets an address in the right range, reaches the internet through the bench network and resolves names. Fixed addresses and forwards work, as far as they can be tried.
 - [ ] Pull the plug and start it again. `omniactl status` still shows a good disk and every service running. Its keys are the same.
 - [ ] Install the same image once with `omniactl flash`, to see that updates work.
-- [ ] Label the router: site, WAN port, LAN ports.
+- [ ] Label the router: site, WAN port, LAN ports, and "not on the internet while the old one is".
+- [ ] **Last of all, with the WAN cable unplugged:** `omniactl tunnel-key add NAME FILE`. It must print the public key that the hub has. From now on the WAN cable stays out until the move. If the router got onto the internet, it would take the hub's tunnel from the old one, which gets it back when it sends its next packet.
 
 Set these in the shell for each router:
 
@@ -155,14 +143,12 @@ export OMNIA_ROUTER=ADDRESS OMNIA_ROUTER_KEY=ROUTER-ADMIN-KEY OMNIA_KEY=ADMIN-KE
 
 **Owner** decides. Recommended: the site where the owner can be in person, and stay for some hours, and whose outage hurts less. If they differ, take the one where the owner can be. Leave at least a week before the second, so that problems that need time show up once and not twice. **Owner:** how long.
 
-Between the two moves one site has the new system and one has OpenWrt. This differs from the final state in one point: the new router learns where the other site is from `hubd`, and OpenWrt does not register there. So for that time **OpenWrt must call the new router**. This was tried in QEMU, with a router made of Linux's own WireGuard in place of OpenWrt: the site tunnel came up at once, with ping, DNS and the NAS boxes' tunnel through it.
+Between the two moves one site has the new system and one has OpenWrt, which does not tell `hubd` where it is. The site tunnel works all the same:
 
-- The peer entry for this site on the other site's OpenWrt needs an endpoint and a keepalive of 25 s. The new router then answers to wherever the packets come from.
-- The endpoint is the new router's WAN address and its `tunnel.port`. That address may differ from the old router's. If a public name follows it today, find out who updates that name: if the old router does, it stops now.
-- **OpenWrt does not use a changed peer until its interface starts again.** Tried with 25.12.6 on the bench: after `uci commit network` and `/etc/init.d/network reload` the settings showed the new key, and WireGuard went on with the old one, without a word. `ifup INTERFACE` applies it. That makes the whole interface anew, and every tunnel on it stops for a moment: the one to the hub for 0.8 s. Always look at `wg show INTERFACE peers` afterwards.
-- Coming through one of these tunnels was not tried. A mistake in the settings cuts you off then, so do it from that site's LAN, or have somebody there who can restart the router.
-- Write down the old entry before: public key, preshared key, endpoint and keepalive. Section 6 needs them.
-- If the WAN address of the new site changes in that time, the site tunnel stays down until someone corrects the endpoint. If the other one changes, it repairs itself.
+- **The new router calls OpenWrt**, at the `address` in `hubd`'s config. OpenWrt then answers to wherever that came from, so it needs no change even if the new router has another WAN address than the old one.
+- **If the new router's WAN address changes** later, it calls again from the new one. **If OpenWrt's address changes,** OpenWrt calls the new router, as long as its peer entry has a keepalive and the new router's address has not changed too. Correct `address` then.
+- **If the hub or `hubd` is down** at the first start, the new router does not know where OpenWrt is. The tunnel then waits for the hub, or for OpenWrt's call to the endpoint in its own config, which only fits if the WAN address has stayed the same.
+- **Nothing has to change on the other site's OpenWrt.** If something does after all, such as the endpoint: OpenWrt does not use a changed peer until its interface starts again. Tried with 25.12.6 on the bench: after `uci commit network` and `/etc/init.d/network reload` the settings showed the new key, and WireGuard went on with the old one, without a word. `ifup INTERFACE` applies it. That makes the whole interface anew, and every tunnel on it stops for a moment: the one to the hub for 0.8 s. Always look at `wg show INTERFACE peers` afterwards. Coming through one of these tunnels was not tried. A mistake in the settings cuts you off then, so do it from that site's LAN, or have somebody there who can restart the router.
 - Leave `[nas]` out of the config. Backups between the NAS boxes then use the site tunnel. If that is not possible or too slow, pause them. **Owner** decides.
 
 ### The day before
@@ -170,30 +156,26 @@ Between the two moves one site has the new system and one has OpenWrt. This diff
 - [ ] Shorten the lease time on the old router, to an hour for example. Devices then notice the new one sooner.
 - [ ] Try every row of section 3 and note the result.
 - [ ] Save the old router's settings to another machine.
-- [ ] Bring: the new router with its power supply, the old one's cable layout as a photo, serial adapter, a computer with `omniactl`, both keys and this page **offline**, a phone with mobile data that reaches the hub.
+- [ ] Check `address` in `hubd`'s config against the other site's present WAN address.
+- [ ] Bring: the new router with its power supply, the old one's cable layout as a photo, serial adapter, a computer with `omniactl`, both keys and this page **offline**, a phone with mobile data that reaches the hub, for the case that something fails.
 - [ ] Agree when to give up. Recommended: if the internet does not work after 15 minutes, or a tunnel after 45, go back (section 6).
 
 ### Before the old router is unplugged
 
 - [ ] The new router, with power but **without any cable to the network**, starts. With a computer on its LAN port, `omniactl status` shows the right version, no "ON TRIAL", a good disk and all services running. Then disconnect the computer.
-- [ ] You can log in to the hub over mobile data, and both `forward` and `back` files are there, with the right keys.
-- [ ] You can reach the other site's router in a way that does not need this site: from the hub, or someone there.
+- [ ] You can log in to the hub over mobile data.
 - [ ] No backup, update or call is running. People at the site know.
 
 ### The change
 
 Expect 5 to 15 minutes without internet.
 
-1. [ ] On the old router: `ifdown wan`, which may give its address back to the ISP. Then switch it off.
+1. [ ] Switch the old router off, before the new one gets any cable. `ifdown wan` before that may give its address back to the ISP.
 2. [ ] Move the WAN cable, then the LAN cables. Do not connect both routers to the LAN at the same time: they have the same address.
 3. [ ] Start the new router. Disconnect the computer that you use from the LAN for a moment, so that it asks for an address anew. It gets an address, and `omniactl status` shows a WAN address, without "NOT A PUBLIC ADDRESS".
    - No WAN address: switch the fiber box off and on, and wait 5 minutes. Some providers accept only the device that they saw first, for a while.
 4. [ ] Open a web page. If this works, the site is usable, and the rest is less urgent. Devices that did not notice the change still send to the old router's Ethernet address. The new router tells them its own several times in the first half minute, and most listen. The others need up to a minute, or their cable or Wi-Fi off and on.
-5. [ ] On the hub: run `forward-SITE`. Within a minute `omniactl status` shows the hub "up" and DNS "through the hub".
-6. [ ] The other site gets the new key:
-   - **with OpenWrt:** replace the key of the peer for this site, and its endpoint. Set the preshared key of the site tunnel, if it had none. Remove the old peer rather than leaving it. Then `ifup INTERFACE`, and `wg show INTERFACE peers` must list NEW-KEY;
-   - **with the new system:** put NEW-KEY into its `[tunnel.site]` and run `omniactl config apply --allow-loss FILE`, from its LAN or through the hub. The option is needed because the site tunnel may still count as working. It switches off the check of the other connections too, so look at `omniactl status` right after.
-7. [ ] `omniactl status` shows the site "up".
+5. [ ] Wait a minute. `omniactl status` shows the hub and the site "up", and DNS "through the hub". The first handshake waits until the router knows the time of day, because the old one has used the key until now. Nothing has to be done on the hub or at the other site.
 
 ### After it
 
@@ -203,32 +185,40 @@ Expect 5 to 15 minutes without internet.
 - [ ] From outside: the forwards work, and nothing else answers.
 - [ ] A large file from and to the internet, and to the other site. Compare the speed with before.
 - [ ] Restart the router once by pulling its plug, while you are there. Everything must return without help.
-- [ ] Make the change of the hub's provisioning and run it. Check that the tunnel stays up.
 - [ ] Leave the old router there, switched off and labelled, with section 6 on paper. Someone at the site knows where it is.
 - [ ] After an hour and after a day: `omniactl status`. No service has restarted, the disk is good, the last reset is the one you made.
 
 ### After the second site
 
-- [ ] On the first site: the second one's NEW-KEY (step 6), and `[nas]` on **both**. Then watch one backup from start to end.
+- [ ] Take `address` out of `hubd`'s config, and restart it.
+- [ ] `[nas]` in the config of **both** sites. Then watch one backup from start to end.
 - [ ] Both routers find each other through `hubd`: disconnect the WAN cable of one router for some minutes, so that the WAN address may change, and see the site tunnel return within a few minutes.
-- [ ] **Owner:** when the old routers may be used for something else. Recommended: not before a month and one system update without trouble. Keep one as a spare.
+- [ ] **Owner:** when the old routers may be used for something else. Recommended: not before a month and one system update without trouble. Keep one as a spare. Erase their settings: until there are new keys, they can pose as the site.
+
+### New keys
+
+Optional, and best done when both sites have moved and nobody will go back any more: from then on the old routers' keys are worthless, and OpenWrt can only return with the new ones. One site after the other, as in [install.md](install.md), "Another tunnel key". Preshared keys, if there were none, can be added the same way.
 
 ## 6. Going back
 
-Takes a few minutes. Someone without experience can do steps 2 and 3, after which the internet works.
+Takes a few minutes. Someone without experience can do steps 2 and 3, after which everything should work.
 
 1. [ ] If the new router still answers, save `omniactl status` and `omniactl logs` first, and `wg show` on the hub. The log is only in memory: it is lost when the power goes. Do not let this hold you up if the site has no internet.
-2. [ ] Switch the new router off. Then move the WAN cable and the LAN cables to the old one, and start it. Never connect both routers to the LAN at the same time: they have the same address.
+2. [ ] Switch the new router off. Then move the WAN cable and the LAN cables to the old one, and start it. Never connect both routers at the same time: they have the same address and the same key.
 3. [ ] Wait 3 minutes, and switch the fiber box off and on if there is no internet. Disconnect and connect every device that has none: OpenWrt does not tell the LAN that another router is there now. It takes about half a minute to start, after which a Linux computer on the bench found it by itself, but others may go on sending to the new router for longer.
-4. [ ] On the hub: `back-SITE`. If the provisioning was changed already, undo that too.
-5. [ ] The other site gets the old entry back:
-   - the old key, and the preshared key that belonged to it;
-   - **with OpenWrt** also the endpoint and the keepalive. The provider may have given the old router another address than before, so look at its WAN address first, and use that. Here too, only `ifup INTERFACE` makes OpenWrt use it.
-6. [ ] Section 3 again.
+4. [ ] **If the tunnels stay down:** the hub and the other site refuse handshakes that look older than the last one of the new router. Its handshakes are ahead of the time for up to ten minutes after it was started, and longer if it was started several times in a row (architecture, section 8.3). So wait that long, or make them forget it, on the hub and on the other site's OpenWrt:
+
+   ```
+   wg set INTERFACE peer KEY remove
+   wg set INTERFACE peer KEY preshared-key PSK-FILE allowed-ips NETWORKS endpoint ADDRESS:PORT persistent-keepalive SECONDS
+   ```
+
+   with everything as it was before. Leave out the preshared key, the endpoint or the keepalive if there was none. Restarting the WireGuard interface does the same, on OpenWrt with `ifup INTERFACE`, and interrupts its other tunnels for a moment: on the bench 0.8 s. If the other site has the new system already, restart that router instead: it only keeps the last handshake in memory.
+5. [ ] Section 3 again.
 
 If only the hub tunnel fails, the site still has internet, and DNS uses public resolvers. That is no reason to hurry. Look for the cause first: `omniactl logs`, and `wg show` on the hub.
 
-Do not change the new router after that. It can be examined on the bench. Its keys stay valid for the next try.
+Do not change the new router after that. It can be examined on the bench, **without the internet**: it still has the key.
 
 ## 7. What can go wrong
 
@@ -236,14 +226,14 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 |---|---|---|
 | No WAN address | The ISP holds on to the old router, or needs more than DHCP | Switch the fiber box off and on, wait. Otherwise go back |
 | WAN address, but "NOT A PUBLIC ADDRESS" | The ISP translates addresses | The internet and the hub work. The other site must be reachable instead, or the ISP asked for a public address |
-| Internet, but the hub is down | `forward-SITE` not run, wrong key, or the hub's provisioning has put the old key back | `wg show` on the hub: is there a handshake for NEW-KEY? |
-| The hub loses the old router while the new one is on the bench | The new key was added early and took the addresses | `back-SITE` |
-| `status` shows "IS NOT STORED", or "PRESHARED KEYS CANNOT BE READ" | The preshared key was never stored, or the disk is damaged | From the LAN: `omniactl psk add`; [install.md](install.md), "The first start" |
+| Internet, but the hub is down | The router does not know the time yet, or has another key than the old one | `omniactl status`: at least 3 time servers must agree. `omniactl keys` must show the key in `wg show` on the hub. If the time cannot be had, the remedy in section 6, step 4 |
+| The hub loses the old router while the new one is on the bench | The new one has the key and is connected to the internet | Unplug its WAN cable |
+| `status` shows "IS NOT STORED", or "CANNOT BE READ" | A key was never stored, or the disk is damaged | From the LAN: `omniactl tunnel-key add`, `psk add`; [install.md](install.md), "The first start" |
 | No numbers arrive | `omniactl logs` says why: the login is not stored or not accepted, the certificate does not fit, no answer | Architecture, section 9.6 |
 | `status` shows the right names, but the hub or the site never answers a handshake | The preshared keys differ. WireGuard does not say so | `omniactl psk add` under a new name, and a config with that name |
-| Hub up, site down | The other site has the old key, or OpenWrt there has the new one only in its settings (`wg show`); between the moves: OpenWrt's endpoint is wrong; after them: `hubd` does not run, or names differ | Step 6; log of `hubd` |
+| Hub up, site down | `hubd` does not run, or names differ; between the moves: `address` in its config is wrong | Log of `hubd`; correct `address` and restart it |
 | Hub up, but `status` shows "PUBLIC RESOLVERS" | The hub's DNS does not answer through the tunnel | Check its DNS and firewall. Until then names of the hub do not resolve |
-| Tunnel was up and stays down after a restart, handshakes arrive but are refused | The router lost its time mark, so its timestamps look old | Remove its peer entry and add it again, on the hub and at the other site |
+| Tunnel was up and stays down after a restart, handshakes arrive but are refused | The router lost its time mark, so its timestamps look old until it knows the time | Wait a minute; else section 6, step 4 |
 | Monitoring is red, though all works | It asks for a name that is not the router's, or checks something that only OpenWrt had | Section 3 |
 | One device has no network | It still uses the old router's Ethernet address, or has an address set by hand | Reconnect it; add it to the config |
 | A name in the LAN does not resolve | Its lease was not renewed since the change | Reconnect the device, or give it a fixed address |
@@ -258,8 +248,9 @@ Do not change the new router after that. It can be examined on the bench. Its ke
 - [ ] Site sheets, for both sites.
 - [ ] Order of the sites, dates, and who is at each.
 - [ ] Time on the bench before the first move, and between the two.
-- [ ] Hub: access without the tunnels, place of `hubd`, change of the keys in the provisioning, list of what the monitoring checks.
-- [ ] Between the moves: how OpenWrt finds the new router, and what happens to the backups.
+- [ ] Hub: access without the tunnels, place of `hubd`, list of what the monitoring checks.
+- [ ] Between the moves: what happens to the backups.
+- [ ] Whether and when the sites get new keys.
 - [ ] Where the signing keys are kept, which SSH keys may log in, and who else has one.
 - [ ] `boot_targets=mmc0` in U-Boot.
 - [ ] When the old routers are free.

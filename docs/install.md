@@ -104,7 +104,7 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 
 `FIRST.toml` is the router's config with the admin's SSH key: the line from `~/.ssh/id_ed25519.pub`. Ed25519 and ECDSA P-256 work, RSA and keys on security keys do not. Without it nobody can log in. Give each computer a key of its own and a name in `[[admin.key]]`; the log and `omniactl status` show it. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
 
-At its first start the router makes its own keys and prints the public ones on the serial console:
+If the keys come from the provisioning machine, which is the usual way, go on with "Keys from outside" after this list. In any case the router makes keys of its own at its first start and prints the public ones on the serial console:
 
 ```
 public keys: tunnel ...
@@ -113,14 +113,67 @@ public keys: admin sha256//...
 
 1. Copy both from the console, not from the network. Whoever could change them there could pose as the router.
 2. Check from the LAN: `omniactl --router-key sha256//... --router ADDRESS --key ~/.ssh/id_ed25519 keys` only gets an answer from a router that has the private key. It must show the same tunnel key.
-3. Store the preshared keys that the config names, from the LAN: `omniactl psk add hub-1 FILE`, with a file made by `(umask 077; wg genpsk > FILE)`. Like ssh, `omniactl` refuses private and preshared keys that others may read. Until then those tunnels stay down, and the console says so. The hub and the other site need the same keys. If the config names a login for the server that gets the numbers, store it too: `omniactl login add metrics-1 --user NAME FILE`, with the password in a file that only you can read, or `--token FILE`. Until then no numbers are sent.
-4. Give the tunnel key to the hub and put it into the other site's config, with `omniactl config apply`.
+3. Store the preshared keys that the config names: `omniactl psk add hub-1 FILE`, with a file made by `(umask 077; wg genpsk > FILE)`. Like ssh, `omniactl` refuses private and preshared keys that others may read. Until then those tunnels stay down, and the console says so. The hub and the other site need the same keys. If the config names a login for the server that gets the numbers, store it too: `omniactl login add metrics-1 --user NAME FILE`, with the password in a file that only you can read, or `--token FILE`. Until then no numbers are sent.
+4. Give the tunnel key to the hub and put it into the other site's config, with `omniactl config apply`. Not needed if they know it already.
 
 If the console says `keys: DAMAGED`, both copies are unreadable. The router never replaces them by itself, because the fault may be temporary: restart it first. To give up the old keys, write zeros to blocks 264192 to 266239 with the router stopped. It then makes new ones, and the steps above are due again.
 
-If it says `preshared keys: DAMAGED`, the same holds for those: restart first. If that does not help, `omniactl psk discard-damaged` from the LAN gives them up. Then store them again. For `logins: DAMAGED` it is `omniactl login discard-damaged`; without them only the numbers are missing.
+If it says `preshared keys: DAMAGED`, the same holds for those: restart first. If that does not help, `omniactl psk discard-damaged` from the LAN gives them up. Then store them again. For `tunnel keys`, `router keys` and `logins` it is `omniactl tunnel-key`, `router-key` or `login` with `discard-damaged`. Without the logins only the numbers are missing. Without the router keys the router shows the key that it made itself, so `--router-key` needs the pin from the console.
 
 Do not copy our area from one router to another after the first start, and treat a backup of it as secret: it contains the private keys.
+
+## Keys from outside
+
+Make them on the provisioning machine, one of each for every router, and keep them there:
+
+```
+umask 077
+wg genkey > a-tunnel-1                              # public key: wg pubkey < a-tunnel-1
+ssh-keygen -q -t ed25519 -N '' -C '' -f a-router-1  # pin: omniactl router-key show a-router-1
+```
+
+The config names them in `[keys]` (architecture, section 6.1.3), and may do so from the first installation on. The console then shows a router key that the router made itself, and says that the tunnels wait. With that key as `--router-key`:
+
+```
+omniactl psk add hub-1 FILE;  omniactl psk add site-1 FILE;  omniactl login add metrics-1 --user NAME FILE
+omniactl router-key add a-router-1 FILE
+```
+
+From then on the router has the pin of the brought key, so use that one for the last step:
+
+```
+omniactl tunnel-key add a-tunnel-1 FILE
+```
+
+The tunnels start at once. Everything can be repeated: what is there already stays, and nothing is written. All of this works from the LAN and through the hub.
+
+**Two routers with the same tunnel key must never be connected to the internet at the same time.** The hub sends to the one that it heard last, so they take the tunnel from each other.
+
+### Replacing a failed router
+
+Switch the failed one off for good. Install the new one with the same config, and store the same secrets. Nothing changes on the hub, at the other site or for `omniactl`. The hub tunnel needs the time of day first, because the old router has used the key until now. If the old one had started within the last ten minutes, it takes until then, or until the hub begins by itself (architecture, section 8.3).
+
+### Another tunnel key
+
+A key has to change at three places: the router, the hub and the other site. In this order:
+
+1. `omniactl tunnel-key add a-tunnel-2 FILE`. Nothing is interrupted.
+2. Write the hub's commands to a file on the hub. In WireGuard an address belongs to one key only, so they must not run early:
+
+   ```
+   wg set INTERFACE peer OLD-KEY remove
+   wg set INTERFACE peer NEW-KEY preshared-key HUB-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN
+   ```
+
+3. `omniactl config apply --allow-loss --seconds 300 FILE` with the new name in `[keys]`. **Both tunnels of this router drop now.** Whoever comes through the hub loses the connection, and `omniactl` keeps trying.
+4. Run the file on the hub, over a way that does not use this router's tunnel. **The hub tunnel is back** within seconds, and `omniactl` confirms through it. If nobody confirms, the router returns to the old key after the 300 seconds. Then undo the change on the hub.
+5. At the other site, put the public NEW-KEY into `[tunnel.site]` and apply it, also with `--allow-loss`. **The site tunnel is back.** The hub tunnel of that site is not affected.
+6. `omniactl status` on both, since `--allow-loss` switches off the check of all connections. From the LAN it even confirms a key that the hub does not know.
+7. `omniactl tunnel-key remove a-tunnel-1`, and the new key in the provisioning of the hub.
+
+### Another router key
+
+`omniactl router-key add a-router-2 FILE`, then `omniactl config apply --new-router-key PIN FILE` with the new name. No tunnel is interrupted. Without the option `omniactl` does not confirm, and the old key returns.
 
 ## What the running system writes
 
@@ -129,10 +182,11 @@ Do not copy our area from one router to another after the first start, and treat
 | Loader | Every boot | Boot state: 2 blocks in blocks 262144 to 263167 |
 | System | Update, first 30 s in good health | The slot that is not running, and the boot state |
 | System | Config confirmed | One of the two records in each of its two areas: first blocks 276480 to 284671, in the previous schema, then blocks 266240 to 274431 |
-| System | Time mark once an hour; leases at most every 5 minutes | One of the two records of that area, in blocks 274432 to 276479 |
+| System | Time mark every 8 minutes; leases at most every 5 minutes | One of the two records of that area, in blocks 274432 to 276479 |
 | System | The other site or the hub has a new address, at most every 10 minutes and before a planned restart | One of the two records, in blocks 284672 to 285695 |
 | System | A host is blocked or unblocked; while one is blocked, every 10 minutes (for a time) or once a day (for good), and before a planned restart | One of the two records, in blocks 285696 to 286719 |
 | System | A preshared key is added or removed, twice each time | Both copies, in blocks 263168 to 264191 |
+| System | The same for logins, tunnel keys and router keys | Both copies, in blocks 286720 to 287743, 287744 to 288767 and 288768 to 289791 |
 | System | First start: the router's keys. Later only if one copy is damaged | Blocks 264192 to 266239 |
 
 The loader never writes outside partition 3. The boot script writes nothing. A request for rescue is passed in memory.

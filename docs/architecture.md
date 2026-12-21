@@ -73,7 +73,7 @@ flowchart TB
 
 - The process set is fixed at build time. There is no dynamic loading.
 - Each process has a fixed memory budget, fixed-size message queues and a CPU budget enforced by a timer interrupt. A full queue drops messages from its sender only.
-- A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` can read WireGuard keys, and hands session keys to the kernel. `admin` passes new preshared keys and logins on, but cannot read stored ones.
+- A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` can read WireGuard keys, and hands session keys to the kernel. `admin` passes new keys and logins on, but of the stored ones it can only read its own.
 - The kernel restarts a failed process with increasing delays and never gives up. A process that keeps failing does **not** reset the router.
 - Services must rebuild their state from storage or the kernel after a restart.
 - Messages to a failed process are lost. Messages it sent before are still delivered, so receivers treat every message as untrusted and complete in itself.
@@ -103,9 +103,10 @@ Without a valid config the router does nothing for the network: it forwards no p
 
 ### 2.7 Secrets and randomness
 
-- The WireGuard and admin identity keys are generated on the router and never leave it. No answer contains them; `omniactl keys` and the console show the public keys. The kernel gives each key only to the one service that uses it.
-- They are made at the first start, once the random generator is seeded, and are not used before both copies are on the eMMC. They are only made if the area was never written: if it is damaged or cannot be read, after three attempts, the router works without tunnels and admin access, says so on the console, and leaves the area alone. If only one copy is good, the other is written again.
-- The preshared keys of the tunnels come from an administrator, and are, with the logins for servers (section 9.6), the only secrets that he can change (section 6.1.2).
+- The router has two private keys of its own: one for WireGuard, and one with which it proves to administrators who it is. No answer contains them; `omniactl keys` and the console show the public keys. The kernel gives each key only to the one service that uses it.
+- **The usual way is to bring them from outside** (section 6.1.3), so that a failed router can be replaced by one with the same identity. The machine where they are made then has a copy of every key, and must be protected accordingly.
+- A router that was given none uses keys that it makes itself, and those never leave it. They are made at the first start, once the random generator is seeded, and are not used before both copies are on the eMMC. They are only made if the area was never written: if it is damaged or cannot be read, after three attempts, the router works without tunnels and admin access, says so on the console, and leaves the area alone. If only one copy is good, the other is written again.
+- The preshared keys of the tunnels (section 6.1.2) and the logins for servers (section 9.6) always come from an administrator. He can add and remove these and the brought private keys, and never read them.
 - So one image fits every router. Only builds for tests, and for a router that must not store anything, may contain keys; `RELEASE=1` refuses that.
 - Secrets live in a separate store on eMMC, in plain text. Encrypting them would need a key held on the same board, which gives little against the only attacker it concerns.
 - Key types erase themselves on drop (`zeroize`) and compare in constant time (`subtle`).
@@ -323,9 +324,27 @@ WireGuard's key exchange uses X25519 only. Someone who records traffic now could
 - **A key is never replaced.** A new one gets a new name, next to the old one (there is room for four), and then a config with that name goes through its usual trial. If the key is wrong, the hub tunnel does not come up, nobody can confirm through it, and the router returns to the old config, whose key is still there. The same holds if the power fails. The router refuses to remove a key that the running or the stored config names. So there is no second kind of trial.
 - **Without its key a tunnel stays down.** If the key is missing or cannot be read, the tunnel service does not tell the handshake code about that peer at all, so there is no way to a session. The log and `omniactl status` say why. The other tunnel is not affected. A key of zeros counts as missing, because WireGuard takes it for none, and the router refuses to store one. A config that names a missing key is refused; only the first config on a new disk can do so. As soon as the key is stored, the tunnel starts.
 - **On the disk** the keys have an area next to the router's own. A change counts as stored when both copies have it, and a config is not stored before that. So either copy alone has every key that an administrator was told about. If neither can be read, the area is left alone until `omniactl psk discard-damaged`, which works for nothing else.
-- **How a key gets here matters.** The admin connection is protected by X25519 too. A key that is sent through a tunnel without a preshared key may be read from a recording later, and is then worthless. The first keys must therefore be stored from the LAN, best before the router leaves the bench. Later ones can go through a tunnel that already has one. The same goes for the copy on the hub.
+- **How a key gets here.** From wherever administration is allowed: the LAN, the hub, and the other site if the config lets it (section 9.4). The admin connection only ever uses X25519MLKEM768 (section 9.3), so a recording of it helps no future quantum computer, even if the tunnel around it has no preshared key yet. The way to the hub needs the same care: SSH, for example, only with a key exchange of this kind.
 
 `preshared_keys` in `tools/test-router` tries all of this against Linux: right, wrong and missing keys at either end, a change through the hub, loss of power, and damage.
+
+### 6.1.3 Private keys from outside
+
+```toml
+[keys]
+tunnel = "a-1"     # stored before with "omniactl tunnel-key add a-1 FILE", from wg genkey
+router = "a-1"     # with "omniactl router-key add a-1 FILE", from ssh-keygen -t ed25519
+```
+
+They work like preshared keys: up to four of each kind, stored under names, never replaced, both copies on the disk before they count, and the config says which one is in use. So another key goes through the usual trial. If nobody can confirm, the router returns to the old key by itself.
+
+- **Without a name** the router uses the key that it made at its first start.
+- **A tunnel key that is named but missing** keeps all tunnels down, until it is stored. The router does not use its own instead, since the hub does not know that one. **A missing router key** is replaced by its own: otherwise nobody could log in to store the right one. The console shows which public key counts.
+- **Another tunnel key ends all sessions.** Otherwise the old ones would go on for minutes, and a wrong key would seem to work.
+- **For programs:** nothing is asked, the secret comes from a file or standard input, storing the same again under the same name writes nothing, and `--json` says whether anything changed and what the public key is.
+- **An older system** does not know this section. If one starts from the other slot, it uses the key that the router made itself. Its tunnels stay down then, and its admin key is another one: the pin from the first start.
+
+How to rotate keys and replace a router is in [install.md](install.md), "Keys from outside". `brought_keys` in `tools/test-router` tries a rotation through the hub with the right key and one that the hub does not know, and a new router that takes over everything from an old one.
 
 ### 6.2 Measuring throughput early
 
@@ -454,6 +473,7 @@ This gives strangers nothing: only the hub, inside its tunnel, can name an addre
 - **Reply:** the nonce, the peer's last registered address and port, and the age of that entry.
 - **Authentication** is by tunnel source address, which WireGuard ties to the sender's key. A table on the hub states which address may register and look up which name.
 - **State** is in memory only. After a restart it refills within one interval.
+- **A router with another system** does not register. For one, the table can have a fixed `address = "IP:PORT"`, which is given as if it had just been seen, until that router registers another one.
 
 Because routers report their own address, `hubd` does not read WireGuard's state and needs no privileges. Requests and replies have fixed, equal sizes. A lying hub can break the site tunnel but cannot impersonate a site, because the peer's key is in the router config.
 
@@ -539,12 +559,21 @@ A forged answer cannot impersonate the hub, because the tunnel checks its key. I
 WireGuard rejects a handshake whose timestamp is not greater than the last one from that peer ([noise.c](https://github.com/torvalds/linux/blob/v6.12/drivers/net/wireguard/noise.c)). If our clock goes backwards across a reboot, the hub ignores us until it passes the old value. The timestamp needs to increase, not to be correct.
 
 - Store a high-water mark on eMMC, always ahead of any timestamp already used.
-- At boot, start from the high-water mark, then store a new mark one hour ahead. Move it forward before it is reached. No handshake is sent before the mark is on the card, which takes some milliseconds. If the card has failed, the router goes on without it. The first mark is the time of the build.
-- Within a boot, advance from the monotonic timer only. No time source may move it back.
+- At boot, start from the high-water mark, then store a new mark ten minutes ahead. Move it forward two minutes before it is reached. No handshake is sent before the mark is on the card, which takes some milliseconds. If the card has failed, the router goes on without it. The first mark is the time of the build.
+- Within a boot, advance from the monotonic timer.
+- **Once the time of day is known (section 8.4), follow it.** If the timestamps are behind, they jump there, and whoever has not answered is tried again at once. If they are ahead, they stand still, growing by a nanosecond each, until the time has caught up. So they never go back.
+
+**Why the time of day.** Another router may have used the same key until a moment ago: the one that was replaced, or OpenWrt, whose timestamps are the real time. Without this rule the hub would refuse ours, which start at the build. A date that comes with the key would not do, because the key is stored days before the change. There is one mark for all keys of a router, so changing between them is safe too.
+
+**What it does not need.** With a key that no other router has used, the tunnels work without the time service. And only the side that begins sends a timestamp: if the hub begins and has the right address, a tunnel comes up whatever ours are.
+
+**A wrong time.** Three of five servers must agree on it. One before the build, or more than five years after it, is ignored. Within that, a wrong time would push the mark ahead, and every other router with this key would be refused until then. The remedy is the same as below.
+
+**Going back to another system with the same key.** It is refused while our last timestamp is ahead of the real time. That is so for up to ten minutes after a start of our router, and up to ten more for each further start within that time. Then our timestamps are the real time again. Whoever cannot wait removes the router's peer entry on the hub and at the other site and adds it again, which makes them forget the last timestamp.
 
 The hardware clock is not used for this. If it once jumped far ahead, the other end would remember that timestamp and reject every later, correct one. The two routers' clocks appeared to differ by about two hours in the inventory, and the chip has a documented fault where register writes can fail ([rtc-armada38x.c](https://github.com/torvalds/linux/blob/v6.12/drivers/rtc/rtc-armada38x.c)). Whether it keeps time without power is unverified **[assumption]**.
 
-The log counts seconds since the start. The time of day (section 8.4) is kept separate and never used here. If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
+The log counts seconds since the start. If eMMC state and clock are both lost, the fix is to reset the router's peer entry on the hub and on the other site.
 
 ### 8.4 Time of day
 
@@ -567,7 +596,7 @@ server = [
 
 At least three servers, at most eight, or none, which turns the service off. If one authority signs for more than half of them, `omniactl` warns. Other authorities than `isrg`, `ssl.com`, `harica`, `digicert`, `google` and `sectigo` need another image.
 
-**What it is for.** Dates in logs, status and telemetry. Nothing may need it, and nothing that protects the router uses it. WireGuard keeps its own rule (section 8.3), as a wrong time in the future would make the other end reject every later, correct one. Hosts that are blocked for some time count running time.
+**What it is for.** Dates in logs, status and telemetry, the certificate of the telemetry server, and handshakes with a key that another router had before (section 8.3). Everything else works without it. Hosts that are blocked for some time count running time.
 
 **Servers.** Five operators, each tied to the authority that signs its certificates. Three of them must say the same: more than half of all in the list, not of those that answer.
 
@@ -583,7 +612,7 @@ As no authority signs for three of them, none can set our time alone. If an oper
 
 **Leap seconds.** After one, Meta differs from the others by up to a second for those hours. The status then says that it disagrees, and the other four still suffice if they do not spread it too. Until the servers have been asked again, up to 90 minutes, our clock is a second off, or there is no new agreement and the old time goes on. None is due at the end of 2026.
 
-**Certificates without a clock.** At the start we do not know the time, but certificates are valid for some time only. So the order is: finish the TLS handshake, get the time with proof, and then check the certificates at the time that the server claims. That may not be before our build. The high-water mark of section 8.3 is no lower limit, because every start moves it up to an hour ahead of the truth. Revocation is not checked.
+**Certificates without a clock.** At the start we do not know the time, but certificates are valid for some time only. So the order is: finish the TLS handshake, get the time with proof, and then check the certificates at the time that the server claims. That may not be before our build. The high-water mark of section 8.3 is no lower limit, because every start moves it up to ten minutes ahead of the truth. Revocation is not checked.
 
 **What an attacker can do.** On the way he can hold back answers. One that takes more than a second does not count, so he can shift what one server says by half a second at most. Up to two dishonest servers can put the time anywhere in the range that an honest one allows. That range grows with the age of its answer. With fresh ones it is some 30 ms, with one of three hours a second, and with answers held back as well some three seconds. The error that we state covers this. If a of n servers agree and f = n - (n / 2 + 1) may lie, the right time is where at least a - f of their ranges overlap, and the error reaches to the ends of that area. With five good servers it was 172 ms on average over nine simulated days, and 410 ms at most. To set a wrong date he must speak for three servers: with their keys, from certificates that were valid at some time since our build, or by forging signatures of their authorities at the time of the connection. Those are RSA and ECDSA, since public servers have nothing else, so somebody with a quantum computer could do it one day. He gains a wrong date in our logs, and nothing else. The key exchange offers X25519MLKEM768 first and accepts X25519; nothing secret is sent.
 
@@ -699,7 +728,8 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 | `POST /lists/off?seconds=N`, `&category=C`, `POST /lists/on` | admin | Does not block for a while |
 | `GET /hosts` | read | Who is on the LAN, with traffic and blocks (section 5.6), as JSON |
 | `PUT /hosts/MAC/block?seconds=N`, `&force=1`, `DELETE /hosts/MAC/block` | admin | Block a host, for a time or for good, and unblock it |
-| `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2) |
+| `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2). The answer says whether anything changed |
+| The same with `/tunnel-key` and `/router-key` | admin | The router's own private keys (section 6.1.3) |
 | `PUT /login/NAME`, `DELETE /login/NAME`, `POST /login/discard-damaged` | admin | Logins for servers (section 9.6). The body is what the header `Authorization` will say |
 | `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). The header block is checked before the rest is taken. The answer comes when the image has been read back |
 | `POST /image/confirm`, `/reboot` | admin | |
@@ -757,7 +787,7 @@ curl -k --pinnedpubkey sha256//PIN --cert FOLDER/omnia.crt --key FOLDER/omnia.ke
 curl --cacert router.pem ...      # from "omniactl certificate", which checks the pin first
 ```
 
-**Who the router is.** At its first start it makes an Ed25519 key, with the same care as the others (section 2.7). The console prints the hash of the public key at each start, in curl's form. The certificate is made from the key each time and not stored. It carries the router's addresses and names from the config, and is valid until 9999. With a wrong pin, curl and `omniactl` end before they send a request. With `-k` only the pin counts, whatever the address. The pin survives changes of the address; the certificate does not.
+**Who the router is.** It has an Ed25519 key, brought from outside (section 6.1.3) or made at its first start. The console prints the hash of the public key at each start, in curl's form. The certificate is made from the key each time and not stored. It carries the router's addresses and names from the config, and is valid until 9999. With a wrong pin, curl and `omniactl` end before they send a request. With `-k` only the pin counts, whatever the address. The pin survives changes of the address; the certificate does not.
 
 ### 9.3 TLS
 
@@ -920,7 +950,8 @@ OpenWrt's two partitions use about 121 MB of an 8 GB device, and we leave them a
 | Last addresses | 0.5 MB | Two alternating records, section 6.3 |
 | Blocked hosts | 0.5 MB | Two alternating records, section 5.6 |
 | Logins | 0.5 MB | Two records with the same contents, section 9.6 |
-| Free | 9.5 MB | Not used |
+| Tunnel keys, router keys | 0.5 MB each | Two records with the same contents, section 6.1.3 |
+| Free | 8.5 MB | Not used |
 | Slot A, slot B | 32 MB each | Signed images |
 | Blocklists | 64 MB | Two alternating copies |
 | Free | 874 MB | Not used |

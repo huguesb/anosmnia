@@ -99,9 +99,9 @@ A service is a program with memory of its own. It can use only the queues and ca
 | `dhcpd` | DHCP on the LAN | Have its leases stored | Keys, anything from the WAN |
 | `dns` | Queries from the LAN and the tunnels, answers from other servers | Nothing else | Keys, the disk, queries from the WAN |
 | `tunnel` | WireGuard handshakes, answers of `hubd` | Read the tunnels' keys, give the kernel a session, have its time mark and the last addresses of the other ends stored | The contents of the tunnels, the admin key, a way to change the config |
-| `admin` | HTTPS from the LAN and the hub, and from the other site if the config allows it | Read its own key; change config, system, preshared keys and logins; read the log; restart the router | The router's tunnel key, preshared keys and logins that are stored already, anything from the WAN |
+| `admin` | HTTPS from the LAN and the hub, and from the other site if the config allows it | Read its own key; change config, system, keys and logins; read the log; restart the router | Tunnel keys, preshared keys and logins that are stored already, anything from the WAN |
 | `telemetry` | Answers of the one server in the config | Read numbers about the router, and the login for that server | Keys, other logins, the log, anything from the WAN |
-| `time` | Answers of time servers on the WAN | Set the time of day, which nothing depends on | Keys, the disk, anything that it has not asked for |
+| `time` | Answers of time servers on the WAN | Set the time of day, which moves the timestamps of handshakes forward | Keys, the disk, anything that it has not asked for |
 
 All of them can read the running config, which has no secrets, the state of the router, and random numbers.
 
