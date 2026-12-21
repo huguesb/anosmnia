@@ -1,7 +1,7 @@
 //! The running system and its storage, for the admin service.
 
 /// Length of an encoded [`System`].
-pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN + 1 + 32 + 1;
+pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN + 1 + 32 + 1 + 32;
 /// Room for why the router started.
 pub const LAST_START_LEN: usize = 64;
 
@@ -40,6 +40,8 @@ pub struct System {
     pub on_trial: bool,
     /// Major, minor and patch, if it was started from a slot.
     pub version: Option<[u32; 3]>,
+    /// The SHA-256 of that image without its header, or zeros.
+    pub image: [u8; 32],
     /// State of the disk.
     pub disk: Disk,
     /// Why the router started, as text padded with zeros. A long one is cut off.
@@ -56,7 +58,8 @@ pub struct System {
 
 impl System {
     /// Slot or 255, trial, disk, whether there is a version, the version with the
-    /// low bytes first, the text, the keys, and in two bits the last two.
+    /// low bytes first, the text, the keys, in two bits what is said of the config, and the
+    /// image.
     pub fn encode(&self) -> [u8; SYSTEM_LEN] {
         let mut out = [0; SYSTEM_LEN];
         out[0] = self.slot.unwrap_or(u8::MAX);
@@ -71,6 +74,7 @@ impl System {
         keys[0] = self.keys as u8;
         keys[1..33].copy_from_slice(&self.tunnel_key);
         keys[33] = u8::from(self.config_on_trial) | u8::from(self.config_is_older_form) << 1;
+        keys[34..].copy_from_slice(&self.image);
         out
     }
 
@@ -96,6 +100,7 @@ impl System {
             tunnel_key: core::array::from_fn(|i| b[17 + LAST_START_LEN + i]),
             config_on_trial: b[49 + LAST_START_LEN] & 1 != 0,
             config_is_older_form: b[49 + LAST_START_LEN] & 2 != 0,
+            image: core::array::from_fn(|i| b[50 + LAST_START_LEN + i]),
         }
     }
 }
@@ -175,6 +180,7 @@ mod tests {
             slot: Some(1),
             on_trial: true,
             version: Some([1, 2, 70_000]),
+            image: [9; 32],
             disk: Disk::ReadOnly,
             last_start: [b'x'; LAST_START_LEN],
             keys: Keys::Own,

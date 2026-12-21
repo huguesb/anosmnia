@@ -196,6 +196,8 @@ fn roles_are_enforced_and_strangers_refused() {
         "POST /reboot",
         "PUT /psk/hub-2",
         "DELETE /psk/hub-1",
+        "PUT /psk/hub-2?check=1",
+        "DELETE /psk/hub-1?check=1",
         "POST /psk/discard-damaged",
         "PUT /login/metrics-2",
         "DELETE /login/metrics-1",
@@ -473,6 +475,15 @@ fn preshared_keys_are_stored_under_a_name_that_the_config_may_use() {
         }
     }
     let line = format!("{key}\n");
+    let before = b.router.preshared.clone();
+    for (what, body) in [
+        ("PUT /psk/hub-2", line.as_bytes()),
+        ("DELETE /psk/hub-1", b""),
+    ] {
+        let (code, answer) = b.ask(&mut c, &format!("{what}?check=1"), body);
+        assert!(code == 200 && answer.contains("true"), "{answer}");
+        assert_eq!(b.router.preshared, before);
+    }
     assert_eq!(b.ask(&mut c, "PUT /psk/hub-2", line.as_bytes()).0, 200);
     assert_eq!(b.router.preshared[2].1, [7; 32]);
     assert_eq!(b.ask(&mut c, "DELETE /psk/hub-1", b"").0, 200);

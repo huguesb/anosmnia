@@ -202,6 +202,7 @@ impl Router for Fake {
             version: "1.0.0".parse().unwrap(),
             slot: Some(Slot::A),
             disk: Disk::Good,
+            image: None,
             system_on_trial: false,
             uptime_secs: 5,
             last_reset: "power".try_into().unwrap(),
@@ -332,7 +333,12 @@ impl Router for Fake {
             None => secret(ROUTER),
         })
     }
-    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<bool, Refusal> {
+    fn change_secret(
+        &mut self,
+        kind: SecretKind,
+        change: SecretChange,
+        check: bool,
+    ) -> Result<bool, Refusal> {
         let ring = self.ring(kind);
         match change {
             SecretChange::Add { name, secret }
@@ -344,6 +350,7 @@ impl Router for Fake {
             SecretChange::Add { name, .. } if ring.iter().any(|(n, _)| n == name) => {
                 return Err(Refusal::Secret(kind, SecretRefusal::Exists));
             }
+            _ if check => {}
             SecretChange::Add { name, secret } => {
                 ring.push((name.try_into().unwrap(), secret.to_vec()));
             }

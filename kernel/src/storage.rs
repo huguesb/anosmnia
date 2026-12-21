@@ -341,6 +341,13 @@ impl Keeper {
         const ADD: u32 = SecretChange::Add as u32;
         const REMOVE: u32 = SecretChange::Remove as u32;
         const DISCARD: u32 = SecretChange::DiscardDamaged as u32;
+        const WOULD_ADD: u32 = SecretChange::WouldAdd as u32;
+        const WOULD_REMOVE: u32 = SecretChange::WouldRemove as u32;
+        let (change, only_look) = match change {
+            WOULD_ADD => (ADD, true),
+            WOULD_REMOVE => (REMOVE, true),
+            _ => (change, false),
+        };
         let damaged = self.secret_names(kind).damaged;
         let Some(storage) = self.storage.as_mut().filter(|s| s.status().writable) else {
             return SecretAnswer::CannotStore;
@@ -369,6 +376,7 @@ impl Keeper {
             Ok(()) if change == ADD && storage.read(area_of(kind)) == Some(ring.bytes()) => {
                 return SecretAnswer::Same;
             }
+            Ok(()) if only_look => return SecretAnswer::Done,
             Ok(()) => {}
             Err(Refused::BadName) => return SecretAnswer::BadName,
             Err(Refused::NoSecret) => return SecretAnswer::NoSecret,
@@ -530,6 +538,7 @@ impl Keeper {
             version: status
                 .and_then(|s| s.version)
                 .map(|v| [v.major.into(), v.minor.into(), v.patch]),
+            image: status.and_then(|s| s.image).unwrap_or_default(),
             disk: match status {
                 None => abi::Disk::Missing,
                 Some(s) if s.failing => abi::Disk::Failing,

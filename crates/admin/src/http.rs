@@ -169,8 +169,9 @@ pub enum Request {
     Reboot,
     /// Stores the secret in the body: a key in base64, as `wg` prints it, or the value of
     /// the header `Authorization`.
-    AddSecret(SecretKind, Name),
-    RemoveSecret(SecretKind, Name),
+    /// With true, only say what this would do.
+    AddSecret(SecretKind, Name, bool),
+    RemoveSecret(SecretKind, Name, bool),
     DiscardSecrets(SecretKind),
     Lists,
     /// Whether a name or an address is on them.
@@ -216,7 +217,9 @@ impl Request {
             | Self::Metrics
             | Self::Config
             | Self::Lists
-            | Self::WhyListed(_) => {
+            | Self::WhyListed(_)
+            | Self::AddSecret(_, _, true)
+            | Self::RemoveSecret(_, _, true) => {
                 return None;
             }
             Self::Block { .. } => "block a host",
@@ -227,17 +230,17 @@ impl Request {
             Self::Install { .. } => "install an image",
             Self::ConfirmSystem => "keep this system",
             Self::Reboot => "restart",
-            Self::AddSecret(SecretKind::Preshared, _) => "store a preshared key",
-            Self::RemoveSecret(SecretKind::Preshared, _) => "remove a preshared key",
+            Self::AddSecret(SecretKind::Preshared, _, _) => "store a preshared key",
+            Self::RemoveSecret(SecretKind::Preshared, _, _) => "remove a preshared key",
             Self::DiscardSecrets(SecretKind::Preshared) => "discard the damaged preshared keys",
-            Self::AddSecret(SecretKind::Login, _) => "store a login",
-            Self::RemoveSecret(SecretKind::Login, _) => "remove a login",
+            Self::AddSecret(SecretKind::Login, _, _) => "store a login",
+            Self::RemoveSecret(SecretKind::Login, _, _) => "remove a login",
             Self::DiscardSecrets(SecretKind::Login) => "discard the damaged logins",
-            Self::AddSecret(SecretKind::Tunnel, _) => "store a tunnel key",
-            Self::RemoveSecret(SecretKind::Tunnel, _) => "remove a tunnel key",
+            Self::AddSecret(SecretKind::Tunnel, _, _) => "store a tunnel key",
+            Self::RemoveSecret(SecretKind::Tunnel, _, _) => "remove a tunnel key",
             Self::DiscardSecrets(SecretKind::Tunnel) => "discard the damaged tunnel keys",
-            Self::AddSecret(SecretKind::Router, _) => "store a router key",
-            Self::RemoveSecret(SecretKind::Router, _) => "remove a router key",
+            Self::AddSecret(SecretKind::Router, _, _) => "store a router key",
+            Self::RemoveSecret(SecretKind::Router, _, _) => "remove a router key",
             Self::DiscardSecrets(SecretKind::Router) => "discard the damaged router keys",
             Self::PushLists { force: false } => "use new blocklists",
             Self::PushLists { force: true } => "use new blocklists, however unusual",
@@ -323,8 +326,10 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
         ) => return Err(Refusal::WrongMethod),
         (method, path) if let Some((kind, name)) = secret(path) => match (method, name) {
             (Post, "discard-damaged") => Request::DiscardSecrets(kind),
-            (Put, name) => Request::AddSecret(kind, label(kind, name)?),
-            (Delete, name) => Request::RemoveSecret(kind, label(kind, name)?),
+            (Put, name) => Request::AddSecret(kind, label(kind, name)?, fields.flag("check")?),
+            (Delete, name) => {
+                Request::RemoveSecret(kind, label(kind, name)?, fields.flag("check")?)
+            }
             _ => return Err(Refusal::WrongMethod),
         },
         (_, path) if path.starts_with(HOSTS) => return Err(Refusal::WrongMethod),

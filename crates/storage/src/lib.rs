@@ -264,6 +264,8 @@ pub struct Status {
     pub started: Option<Started>,
     /// Versions of the running image and of what is in the other slot.
     pub version: Option<Version>,
+    /// The SHA-256 of the running image without its header.
+    pub image: Option<[u8; 32]>,
     pub other: Option<Version>,
     pub boot: BootState,
     /// Operations that failed for good.
@@ -303,7 +305,8 @@ pub struct Storage<'m, D> {
     layout: Layout,
     areas: [Stored<'m>; AREAS],
     started: Option<Started>,
-    versions: [Option<Version>; 2],
+    /// Of the images in the slots.
+    headers: [Option<Header>; 2],
     /// What the loader should find, and whether we had a reason to change it.
     boot: BootState,
     boot_changed: bool,
@@ -383,20 +386,20 @@ impl<'m, D: StepDev> Storage<'m, D> {
             let own = rest.split_off_mut(..size).unwrap_or_default();
             Stored::open(&mut disk, region, own)
         });
-        let mut version = |slot| {
+        let mut header = |slot| {
             let mut block = [0; BLOCK];
             let first = layout.slot(slot).first;
             (0..ATTEMPTS).find(|_| disk.read(first, &mut block).is_ok())?;
-            Some(Header::parse(&block)?.version)
+            Header::parse(&block)
         };
-        let versions = [version(Slot::A), version(Slot::B)];
+        let headers = [header(Slot::A), header(Slot::B)];
         let mut storage = Self {
             dev,
             writable,
             layout,
             areas,
             started,
-            versions,
+            headers,
             boot: BootState::UNKNOWN,
             boot_changed: false,
             config: Twice::NEW,
@@ -602,12 +605,14 @@ impl<'m, D: StepDev> Storage<'m, D> {
 
     pub fn status(&self) -> Status {
         let slot = self.started.map_or(self.boot.active, |s| s.slot);
-        let [a, b] = self.versions;
-        let (version, other) = if slot == Slot::A { (a, b) } else { (b, a) };
+        let [a, b] = self.headers;
+        let (own, other) = if slot == Slot::A { (a, b) } else { (b, a) };
+        let own = own.filter(|_| self.started.is_some());
         Status {
             started: self.started,
-            version: version.filter(|_| self.started.is_some()),
-            other,
+            version: own.map(|h| h.version),
+            image: own.map(|h| *h.hash()),
+            other: other.map(|h| h.version),
             boot: self.boot,
             failures: self.failures,
             failing: self.failing,
@@ -681,14 +686,14 @@ impl<'m, D: StepDev> Storage<'m, D> {
             image::Error::Older | image::Error::Device(()) => Refusal::Older,
         })?;
         self.set_boot(boot);
-        *self.other_version(started) = None;
+        *self.other_header(started) = None;
         (self.waiting, self.accepted) = (0, 0);
         self.stage = Stage::Empty(install);
         Ok(())
     }
 
-    fn other_version(&mut self, started: Started) -> &mut Option<Version> {
-        let [a, b] = &mut self.versions;
+    fn other_header(&mut self, started: Started) -> &mut Option<Header> {
+        let [a, b] = &mut self.headers;
         if started.slot == Slot::A { b } else { a }
     }
 
@@ -872,7 +877,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
                         Ok(Need::Done) => {
                             let started = self.started?;
                             self.set_boot(self.boot.finish_update(started.slot));
-                            *self.other_version(started) = Some(install.header().version);
+                            *self.other_header(started) = Some(*install.header());
                             self.stage = Stage::Mark;
                             // The new state is stored first.
                             return None;

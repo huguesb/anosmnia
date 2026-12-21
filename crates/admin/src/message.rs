@@ -389,6 +389,10 @@ pub struct Status {
     pub version: Version,
     /// `None` if it was not started from the disk.
     pub slot: Option<Slot>,
+    /// The SHA-256 of the running image without its header. Two of the same version may
+    /// differ. `None` if it was not started from the disk.
+    #[serde(default)]
+    pub image: Option<HashText>,
     pub disk: Disk,
     /// The running system waits to be confirmed.
     pub system_on_trial: bool,

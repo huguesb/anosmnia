@@ -73,11 +73,13 @@ pub trait Router {
 
     /// Which secrets of this kind are stored.
     fn secrets(&mut self, kind: SecretKind) -> SecretNames;
-    /// Afterwards it is stored for good. Returns whether anything is different now.
+    /// Afterwards it is stored for good. Returns whether anything is different now. With
+    /// `check` the answer is the same, but nothing changes.
     fn change_secret(
         &mut self,
         kind: SecretKind,
         change: SecretChange<'_>,
+        check: bool,
     ) -> Result<bool, Refusal>;
     /// The private key with which the running config wants us to prove who we are, or our
     /// own if there is none with that name. `None` if nobody knows, so that it stays.
@@ -147,6 +149,8 @@ enum Upload {
     Secret {
         kind: SecretKind,
         name: Name,
+        /// Only say what this would do.
+        check: bool,
         len: usize,
         received: usize,
     },
@@ -303,12 +307,13 @@ impl Work {
                 self.system_deadline_ms = None;
             }
             Request::Reboot => {}
-            Request::RemoveSecret(kind, name) => {
-                let changed = router.change_secret(*kind, SecretChange::Remove { name })?;
+            Request::RemoveSecret(kind, name, check) => {
+                let change = SecretChange::Remove { name };
+                let changed = router.change_secret(*kind, change, *check)?;
                 return Ok(Answer::json(200, &Changed { changed }));
             }
             Request::DiscardSecrets(kind) => {
-                let changed = router.change_secret(*kind, SecretChange::DiscardDamaged)?;
+                let changed = router.change_secret(*kind, SecretChange::DiscardDamaged, false)?;
                 return Ok(Answer::json(200, &Changed { changed }));
             }
             Request::Lists => return Ok(Answer::json(200, &router.lists())),
@@ -357,13 +362,16 @@ impl Work {
             return Err(Refusal::Busy);
         }
         let upload = match request {
-            Request::AddSecret(kind, name) if secret_text(*kind).contains(&len) => Upload::Secret {
-                kind: *kind,
-                name: name.clone(),
-                len,
-                received: 0,
-            },
-            Request::AddSecret(kind, _) => {
+            Request::AddSecret(kind, name, check) if secret_text(*kind).contains(&len) => {
+                Upload::Secret {
+                    kind: *kind,
+                    name: name.clone(),
+                    check: *check,
+                    len,
+                    received: 0,
+                }
+            }
+            Request::AddSecret(kind, ..) => {
                 return Err(Refusal::Secret(*kind, SecretRefusal::BadName));
             }
             Request::Apply {
@@ -460,6 +468,7 @@ impl Work {
                 Upload::Secret {
                     kind,
                     name,
+                    check,
                     len,
                     received,
                 },
@@ -479,7 +488,8 @@ impl Work {
                     SecretKind::Login if is_login(text) => text.as_bytes(),
                     SecretKind::Login => return Err(bad),
                 };
-                let result = router.change_secret(*kind, SecretChange::Add { name, secret });
+                let change = SecretChange::Add { name, secret };
+                let result = router.change_secret(*kind, change, *check);
                 key.0.zeroize();
                 // The running config may have waited for this one.
                 self.changed |= *kind == SecretKind::Router;

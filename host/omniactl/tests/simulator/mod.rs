@@ -227,6 +227,8 @@ struct Kernel {
     shared: Arc<Mutex<Shared>>,
     slot: Slot,
     version: image::Version,
+    /// The hash of its payload.
+    image: [u8; 32],
     /// This image never brings the hub tunnel up.
     broken: bool,
     last_reset: &'static str,
@@ -271,6 +273,7 @@ impl Router for Kernel {
             version: self.version,
             slot: Some(self.slot),
             disk: admin::Disk::Good,
+            image: Some(HashText(self.image)),
             system_on_trial: false,
             uptime_secs: (self.born.elapsed() * RATE).as_secs() as u32,
             last_reset: self.last_reset.try_into().unwrap(),
@@ -401,7 +404,12 @@ impl Router for Kernel {
         }
     }
     /// The real rules are in the kernel.
-    fn change_secret(&mut self, kind: SecretKind, change: SecretChange) -> Result<bool, Refusal> {
+    fn change_secret(
+        &mut self,
+        kind: SecretKind,
+        change: SecretChange,
+        check: bool,
+    ) -> Result<bool, Refusal> {
         let mut shared = self.shared();
         let ring = shared.ring(kind);
         match change {
@@ -410,12 +418,14 @@ impl Router for Kernel {
             {
                 return Ok(false);
             }
-            SecretChange::Add { name, secret } => {
-                if ring.iter().any(|(n, _)| n == name) {
-                    return Err(Refusal::Secret(kind, SecretRefusal::Exists));
-                }
-                ring.push((name.into(), secret.to_vec()));
+            SecretChange::Add { name, .. } if ring.iter().any(|(n, _)| n == name) => {
+                return Err(Refusal::Secret(kind, SecretRefusal::Exists));
             }
+            SecretChange::Remove { name } if ring.iter().all(|(n, _)| n != name) => {
+                return Err(Refusal::Secret(kind, SecretRefusal::Unknown));
+            }
+            _ if check => {}
+            SecretChange::Add { name, secret } => ring.push((name.into(), secret.to_vec())),
             SecretChange::Remove { name } => ring.retain(|(n, _)| n != name),
             SecretChange::DiscardDamaged => {
                 return Err(Refusal::Secret(kind, SecretRefusal::NotDamaged));
@@ -568,6 +578,7 @@ fn run(listener: TcpListener, secret: [u8; 32], shared: Arc<Mutex<Shared>>) {
             shared: shared.clone(),
             slot,
             version: header.version,
+            image: *header.hash(),
             broken: name == "lame",
             last_reset,
             born: Instant::now(),

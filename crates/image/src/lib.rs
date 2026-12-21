@@ -184,6 +184,11 @@ impl Header {
             && Sha256::digest(payload).as_slice() == self.hash
     }
 
+    /// The SHA-256 of the payload.
+    pub fn hash(&self) -> &[u8; 32] {
+        &self.hash
+    }
+
     /// Blocks used by header and payload together.
     fn blocks(&self) -> Option<u32> {
         self.len.div_ceil(512).checked_add(1)

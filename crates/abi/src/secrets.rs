@@ -50,6 +50,10 @@ pub enum SecretChange {
     DiscardDamaged = 2,
     /// Ask whether the last change is stored.
     Finish = 3,
+    /// Say what adding this one would do: [`SecretAnswer::Done`] if it is possible.
+    WouldAdd = 4,
+    /// The same for removing one.
+    WouldRemove = 5,
 }
 
 /// The answer to a [`SecretChange`].

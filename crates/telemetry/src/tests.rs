@@ -69,6 +69,7 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
         generation: 9,
         system: System {
             slot: Some(1),
+            image: [0; 32],
             on_trial: false,
             version: Some([1, 2, 3]),
             disk: Disk::Good,

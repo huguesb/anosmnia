@@ -6,9 +6,9 @@ use abi::{
     UpdateAnswer, UpdateStep,
 };
 use admin::{
-    Access, BlockRefusal, ConfigStatus, Counter, Disk, Health, Keys, Link, Lists, ListsRefusal,
-    Refusal, Router, SAVED, SecretChange, SecretKind, SecretNames, SecretRefusal, Sender, Service,
-    Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
+    Access, BlockRefusal, ConfigStatus, Counter, Disk, HashText, Health, Keys, Link, Lists,
+    ListsRefusal, Refusal, Router, SAVED, SecretChange, SecretKind, SecretNames, SecretRefusal,
+    Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, OwnKeys, is_label};
@@ -273,6 +273,7 @@ impl Router for Gate {
         Status {
             version: version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").parse().expect("version")),
             slot: system.slot.map(|s| if s == 0 { Slot::A } else { Slot::B }),
+            image: (system.image != [0; 32]).then_some(HashText(system.image)),
             disk: match system.disk {
                 abi::Disk::Good => Disk::Good,
                 abi::Disk::Failing => Disk::Failing,
@@ -480,11 +481,15 @@ impl Router for Gate {
         &mut self,
         kind: SecretKind,
         change: SecretChange<'_>,
+        check: bool,
     ) -> Result<bool, Refusal> {
+        use abi::SecretChange as Step;
         let (step, name, secret) = match change {
-            SecretChange::Add { name, secret } => (abi::SecretChange::Add, name, secret),
-            SecretChange::Remove { name } => (abi::SecretChange::Remove, name, &[][..]),
-            SecretChange::DiscardDamaged => (abi::SecretChange::DiscardDamaged, "", &[][..]),
+            SecretChange::Add { name, secret } if check => (Step::WouldAdd, name, secret),
+            SecretChange::Add { name, secret } => (Step::Add, name, secret),
+            SecretChange::Remove { name } if check => (Step::WouldRemove, name, &[][..]),
+            SecretChange::Remove { name } => (Step::Remove, name, &[][..]),
+            SecretChange::DiscardDamaged => (Step::DiscardDamaged, "", &[][..]),
         };
         let bad = Refusal::Secret(kind, SecretRefusal::BadName);
         let mut padded = Zeroizing::new([0; abi::LOGIN_LEN]);
@@ -501,7 +506,7 @@ impl Router for Gate {
         let mut answer = ask(step, name);
         if answer == SecretAnswer::Wait {
             let finished = wait_for(STORE_LIMIT_MS, || {
-                let answer = ask(abi::SecretChange::Finish, "");
+                let answer = ask(Step::Finish, "");
                 (answer != SecretAnswer::Wait).then_some(answer)
             });
             answer = finished.unwrap_or(SecretAnswer::Disk);
@@ -510,6 +515,8 @@ impl Router for Gate {
         Err(Refusal::Secret(
             kind,
             match answer {
+                SecretAnswer::Done if check => return Ok(true),
+                SecretAnswer::Same if check => return Ok(false),
                 SecretAnswer::Done => {
                     match change {
                         SecretChange::Add { .. } => abi::log!("{what} {name} is stored"),
