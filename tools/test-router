@@ -188,9 +188,10 @@ def empty_disk(path, sectors=2097152):
         f.truncate(2 << 30)
 
 
-def start(site, info, cores=2, installed=None, writes=None):
+def start(site, info, cores=2, installed=None, writes=None, waits=False):
     """With `installed`, a kernel command line, the loader starts it from its disk.
-    `writes` is a file for all that is written there."""
+    `writes` is a file for all that is written there. With `waits`, nothing runs until
+    qemu(site, "cont")."""
     log = f"{OUT}/{site}.log"
     disk = f"{OUT}/{site}.disk"
     first = ["-kernel", f"{OUT}/{site}.bin"]
@@ -210,7 +211,7 @@ def start(site, info, cores=2, installed=None, writes=None):
         "-qmp", f"unix:{OUT}/{site}.qmp,server=on,wait=off",
         "-global", "virtio-mmio.force-legacy=false",
         *info["sites"][site]["qemu"].split(),
-        *drive, "-device", "virtio-blk-device,drive=disk",
+        *drive, "-device", "virtio-blk-device,drive=disk", *(["-S"] if waits else []),
     ]
     return subprocess.Popen([str(c) for c in command], start_new_session=True)
 
@@ -890,17 +891,22 @@ def trial_and_lease():
     until("the stored config is back", 30, lambda: "[tunnel" in running())
 
 
-def cable(site, side, up):
-    """Plugs the cable into the "wan" or "lan" port, or pulls it out."""
+def qemu(site, command, **arguments):
+    """An order for the QEMU of a router."""
     with socket.socket(socket.AF_UNIX) as s:
         s.connect(f"{OUT}/{site}.qmp")
         with s.makefile("rw") as f:
             f.readline()  # who it is
-            for command, more in (("qmp_capabilities", {}), ("set_link", {"arguments": {"name": side, "up": up}})):
-                f.write(json.dumps({"execute": command} | more) + "\n")
+            for command, more in (("qmp_capabilities", {}), (command, arguments)):
+                f.write(json.dumps({"execute": command, "arguments": more}) + "\n")
                 f.flush()
                 while "return" not in (answer := json.loads(f.readline())):
                     check("event" in answer, f"QEMU takes {command}")
+
+
+def cable(site, side, up):
+    """Plugs the cable into the "wan" or "lan" port, or pulls it out."""
+    qemu(site, "set_link", name=side, up=up)
 
 
 def cables():
@@ -2280,7 +2286,7 @@ def remember():
     # one of the usual series would be seconds away.
     cut_power("a")
     os.unlink(f"{OUT}/a.log")
-    ROUTERS["a"] = start("a", info)
+    ROUTERS["a"] = start("a", info, waits=True)  # or it has a lease before the cable is out
 
     def unplugged():
         with contextlib.suppress(OSError):  # QEMU is not there yet
@@ -2288,6 +2294,7 @@ def remember():
             return True
 
     until("a starts without its WAN cable", 10, unplugged)
+    qemu("a", "cont")
     time.sleep(6)
     cable("a", "wan", True)
     said = lambda what: re.search(rf"\[ *([\d.]+)\] {what}", log("a"))
