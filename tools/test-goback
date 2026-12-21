@@ -2,7 +2,7 @@
 """Practise docs/migration.md, sections 5 and 6: a site moves from an old router to a new
 one with our system, and goes back.
 
-  tools/test-goback qemu
+  tools/test-goback qemu [--rounds N]
   tools/test-goback bench --routers FILE --openwrt IMAGE --packages DIR
 
 The site is "b" of tools/lab, with a LAN, an internet provider and the hub around it. The
@@ -22,6 +22,8 @@ need, from the same release: kernel modules fit only the kernel that they were b
 OpenWrt has to be set up after each start, for which an installed one needs no time. That is
 shown apart. The new router only restarts there where it loses its power in QEMU. At the end
 both routers start what is installed on them: on b that is the system of this practice.
+
+--rounds only changes the routers, there and back N times, to measure how long that takes.
 """
 import argparse
 import contextlib
@@ -162,7 +164,7 @@ class Change:
         print(f"  {self.steps[-1][0]:5.1f} s: {what}", flush=True)
 
     def end(self):
-        self.without = {name: p.silence(self.began - 1) for name, p in self.probes.items()}
+        self.without = {name: p.silence(self.began) for name, p in self.probes.items()}
 
 
 # --- The hosts of the site ---
@@ -515,8 +517,6 @@ set -e
 cd /tmp/old
 apk add --allow-untrusted --no-network --repositories-file /dev/null ./*.apk
 modprobe wireguard
-# Each port answers only for its own address: they share a wire here.
-sysctl -w net.ipv4.conf.all.arp_ignore=1
 cp network dhcp firewall /etc/config/
 /etc/init.d/dnsmasq restart
 /etc/init.d/network restart
@@ -641,7 +641,7 @@ def change(title, asks, off, router, wan, hub, keys):
     return c
 
 
-def practice(info, old, new):
+def practice(info, old, new, rounds=0):
     keys = {"old": info["sites"]["b"]["key"], "far": info["sites"]["a"]["key"]}
     unplug("b-pc")
     keys["new"] = prepare_new(new)
@@ -670,6 +670,13 @@ def practice(info, old, new):
         asks = probes()
         until("everything is measured", 20, lambda: all(len(p.times) > 5 for p in asks.values()))
 
+        for _ in range(rounds):
+            time.sleep(3)  # so that nothing of the last change is left
+            changes.append(change("from the old router to the new one", asks, old, new, NEW_WAN, "forward-b", (keys["old"], keys["new"])))
+            time.sleep(3)
+            changes.append(change("back from the new router to the old one", asks, new, old, OLD_WAN, "back-b", (keys["new"], keys["old"])))
+        if rounds:
+            return
         changes.append(change("from the old router to the new one", asks, old, new, NEW_WAN, "forward-b", (keys["old"], keys["new"])))
         section_3(NEW_WAN)
         out = omniactl("status")
@@ -695,6 +702,11 @@ def practice(info, old, new):
         section_3(OLD_WAN)
     finally:
         forwarder.terminate()
+        if changes:
+            table(asks, changes)
+
+
+def table(asks, changes):
     print("\nseconds without           " + "".join(f"{name:>26}" for name in asks))
     for c in changes:
         print(f"{c.title[:44]}\n{'':26}" + "".join(f"{t:>26.1f}" for t in c.without.values()))
@@ -766,13 +778,13 @@ def with_keys(now, info, keep):
     return info
 
 
-def in_qemu():
+def in_qemu(rounds):
     try:
         lab_up()
         info = json.loads(test.lab("info"))
         new_config(info)
         make_disk("virt")
-        practice(info, Standin(info), Virtual(info))
+        practice(info, Standin(info), Virtual(info), rounds)
         found = sh(*test.LAB, "check")
         check(found.returncode == 0, f"on the WAN: {found.stdout.strip()}")
     finally:
@@ -782,6 +794,7 @@ def in_qemu():
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("where", choices=["qemu", "bench"])
+    p.add_argument("--rounds", type=int, default=0)
     p.add_argument("--routers")
     p.add_argument("--openwrt")
     p.add_argument("--packages")
@@ -800,7 +813,7 @@ def main():
     if sh("cargo", "build", "--release", "-p", "hubd", "-p", "omniactl", "-p", "mkdisk", cwd=ROOT).returncode:
         raise Failed("hubd, omniactl or mkdisk does not build")
     test.time_servers()
-    on_bench(args) if args.where == "bench" else in_qemu()
+    on_bench(args) if args.where == "bench" else in_qemu(args.rounds)
     print("passed")
 
 
