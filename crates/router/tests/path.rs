@@ -1838,3 +1838,31 @@ fn the_direct_path_does_not_go_to_private_addresses() {
         assert_eq!(!to.is_empty(), allowed, "sent {to:?}");
     }
 }
+
+/// Devices that knew another router with our address must hear of us, and the WAN not.
+#[test]
+fn the_lan_hears_where_the_router_is() {
+    let mut a = site(1);
+    let heard = |a: &mut Site, seconds: u64| {
+        for _ in 0..seconds * 10 {
+            a.now += 100;
+            a.router.poll(&mut a.io, a.now);
+        }
+        assert!(a.io.sent.is_empty());
+        for (to, arp) in &a.io.requests {
+            assert_eq!((*to, arp.sender_mac), (LAN, mac(1, LAN)));
+            assert_eq!((arp.sender, arp.target), (ip("10.1.0.1"), ip("10.1.0.1")));
+            assert_eq!(arp.op, Op::Request);
+        }
+        a.io.requests.drain(..).count()
+    };
+    assert_eq!(heard(&mut a, 60), 6, "after the start");
+    let mut settings = Settings::NONE;
+    settings.translate(&config(1)).unwrap();
+    let tunnels = Some(a.tunnels);
+    assert!(a.router.configure(&mut a.io, &settings, tunnels, a.now));
+    a.router.set_lease(None);
+    assert_eq!(heard(&mut a, 60), 0, "with the same address, or no WAN");
+    a.router.announce();
+    assert_eq!(heard(&mut a, 60), 6, "after a cable was plugged in");
+}

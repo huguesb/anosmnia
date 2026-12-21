@@ -406,6 +406,7 @@ impl Forwarder {
             return;
         }
         self.next_link_check = now + LINK_CHECK_US;
+        let mut lan_connected = false;
         for (i, device) in self.ports.devices.iter_mut().enumerate() {
             let up = device.as_mut().is_some_and(NetDev::link_up);
             if core::mem::replace(&mut self.ports.links[i], up) != up {
@@ -415,8 +416,13 @@ impl Forwarder {
             // The first device has the socket of the WAN, the other those of the LAN.
             let speeds = device.iter().flat_map(NetDev::speeds);
             for (to, speed) in SPEEDS[i..].iter().zip(speeds) {
-                to.store(speed, Ordering::Relaxed);
+                let before = to.swap(speed, Ordering::Relaxed);
+                let was_up = !matches!(before, abi::Network::DOWN | abi::Network::NO_SOCKET);
+                lan_connected |= i == usize::from(router::LAN.0) && speed > 0 && !was_up;
             }
+        }
+        if lan_connected && let Some(router) = &mut self.router {
+            router.announce();
         }
         if let Some(router) = &self.router {
             let firewall = router.firewall();

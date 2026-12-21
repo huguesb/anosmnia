@@ -379,6 +379,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         for iface in [HUB, SITE] {
             self.fw.set_addr(iface, own.map(|a| (a, 32))).ok()?;
         }
+        let is_new = self.addrs[1] != Some(address);
         self.addrs = [self.addrs[0], Some(address), own, own];
         if let Some(t) = &settings.tunnel {
             // These exist whether the tunnel is up or not, so that its traffic
@@ -397,6 +398,9 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         self.links[1]
             .neighbours
             .set_addr(self.lan.map(|p| (address, p)));
+        if is_new {
+            self.announce();
+        }
         self.is_shaping = settings.shape.is_some();
         self.shaper.configure(settings.shape.unwrap_or(NO_SHAPE));
         // Another site may be behind the tunnel now.
@@ -408,6 +412,12 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         self.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
         self.pending.iter_mut().for_each(Deque::clear);
         Some(())
+    }
+
+    /// Tells the LAN a few times where our address is, for when a cable was plugged in
+    /// there. The devices may have known another router with it. The WAN hears nothing.
+    pub fn announce(&mut self) {
+        self.links[1].neighbours.announce();
     }
 
     /// Changes the WAN address.

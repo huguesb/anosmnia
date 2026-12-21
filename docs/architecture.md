@@ -211,6 +211,8 @@ Only core 1 touches the ring's ends, the devices, the firewall and the routes. S
 
 A packet that must go into a tunnel without a session waits, up to 16 for each tunnel and at most 5 seconds. DHCP, with its checks for addresses in use, bypasses the firewall in both directions, between the ports and the two DHCP services; only a request to renew the WAN lease is sent like any other packet of the router.
 
+**Its own address.** When the router starts or somebody plugs a cable into a LAN port, the LAN hears by ARP six times within 31 seconds which Ethernet address the router's own has. Devices that knew another router with this address, such as the one it replaces, would otherwise go on sending to that one for about half a minute. Six times, because a switch in between may need time before it passes anything on. The WAN hears no such thing.
+
 A gigabit link carries about 81,000 full-size (1500-byte) packets per second in each direction, so one 1.6 GHz core has roughly 9,800 cycles per packet with both directions full. Small packets are far tighter: 1.49 million per second per direction is the theoretical maximum. The design goal is full-size gigabit; the small-packet rate will be measured and reported.
 
 ### 5.2 Buffer ownership

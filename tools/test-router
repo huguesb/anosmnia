@@ -207,6 +207,7 @@ def start(site, info, cores=2, installed=None, writes=None):
         *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", cores,
         "-m", "256M", "-display", "none", "-monitor", "none", *first,
         "-chardev", f"socket,id=c,path={OUT}/{site}.sock,server=on,wait=off,logfile={log}", "-serial", "chardev:c",
+        "-qmp", f"unix:{OUT}/{site}.qmp,server=on,wait=off",
         "-global", "virtio-mmio.force-legacy=false",
         *info["sites"][site]["qemu"].split(),
         *drive, "-device", "virtio-blk-device,drive=disk",
@@ -887,6 +888,48 @@ def trial_and_lease():
     trial.wait(90)
     time.sleep(max(0, start + 65 - time.monotonic()))
     until("the stored config is back", 30, lambda: "[tunnel" in running())
+
+
+def cable(site, side, up):
+    """Plugs the cable into the "wan" or "lan" port, or pulls it out."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(f"{OUT}/{site}.qmp")
+        with s.makefile("rw") as f:
+            f.readline()  # who it is
+            for command, more in (("qmp_capabilities", {}), ("set_link", {"arguments": {"name": side, "up": up}})):
+                f.write(json.dumps({"execute": command} | more) + "\n")
+                f.flush()
+                while "return" not in (answer := json.loads(f.readline())):
+                    check("event" in answer, f"QEMU takes {command}")
+
+
+def cables():
+    """When a cable comes back, the LAN hears where the router's address is, and the WAN not:
+    the devices may have known another router with it."""
+    own = "arp and ether broadcast and arp[14:4] == arp[24:4]"  # it asks for the sender's own address
+    log = lambda: open(f"{OUT}/a.log", errors="replace").read()
+
+    def again(side, device):
+        for up, word in ((False, "down"), (True, "up")):
+            before = log().count(f"{device}: link {word}")
+            cable("a", side, up)
+            until(f"the {side} cable of a is {'in' if up else 'out'}", 5, lambda: log().count(f"{device}: link {word}") > before)
+
+    time.sleep(32)  # until those after the start are over
+    for side, device, wanted in (("lan", "net1", 3), ("wan", "net0", 0)):
+        hears = subprocess.Popen([*LAB, "exec", "--root", "a-nas", "timeout", "7", "tcpdump", "-lntei", "eth0", own],
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        hears.stderr.readline(), hears.stderr.readline()  # it listens
+        again(side, device)
+        lines = hears.communicate()[0].split("\n")
+        lines = [line for line in lines if line.strip()]
+        good = all("who-has 10.1.0.1 tell 10.1.0.1" in line for line in lines)
+        # The fourth comes after seven seconds.
+        check(good and wanted <= len(lines) <= wanted + 1, f"after that the LAN hears {len(lines)} announcements{'' if good else f': {lines}'}")
+    out = on("isp", "tcpdump", "-nr", f"/run/omnia-lab/{NAME}/wan-a.pcap", own, root=True)
+    check(out is not None and not out.strip(), "the WAN has never heard one")
+    until("the LAN has the internet again", 20, lambda: ping("a-pc", WEB))
+    tunnels_up()
 
 
 def reboot():
@@ -2531,7 +2574,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -2541,7 +2584,7 @@ GROUPS = (
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("tunnel_load", "shaping"),
     ("hub_moves", "forged_dns", "administration"),
-    ("dhcp_silent", "dhcp_refuse", "wan_link", "reboot", "updates"),
+    ("dhcp_silent", "dhcp_refuse", "wan_link", "cables", "reboot", "updates"),
     ("first_start",),
     ("attack", "trial_and_lease"),
     ("older_system",),

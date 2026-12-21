@@ -26,6 +26,10 @@ const SETTLE_MS: u64 = 1_000;
 /// Requests for new neighbours: sustained rate and burst.
 const REQUESTS_PER_SECOND: u64 = 100;
 const REQUEST_BURST: u64 = 50;
+/// An announcement is repeated after this long, then after twice as long each time, up to
+/// the second. A switch may take half a minute before it passes anything on.
+const FIRST_PAUSE_MS: u64 = 1_000;
+const LAST_PAUSE_MS: u64 = 16_000;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -123,6 +127,8 @@ pub struct Neighbours<P, const SETS: usize> {
     /// Request allowance in thousandths, and when it was last topped up.
     allowance: u64,
     topped_up: u64,
+    /// When to announce our address again, and the pause after that.
+    announce: Option<(u64, u64)>,
 }
 
 impl<P, const SETS: usize> Neighbours<P, SETS> {
@@ -135,7 +141,14 @@ impl<P, const SETS: usize> Neighbours<P, SETS> {
             cursor: 0,
             allowance: REQUEST_BURST * 1000,
             topped_up: 0,
+            announce: None,
         }
+    }
+
+    /// Tells all stations a few times, through `poll`, which Ethernet address our address
+    /// has. Those that knew another router with it would go on sending to that one.
+    pub fn announce(&mut self) {
+        self.announce = Some((0, FIRST_PAUSE_MS));
     }
 
     /// Changes our address. Forgets all neighbours if it is a different one;
@@ -295,6 +308,15 @@ impl<P, const SETS: usize> Neighbours<P, SETS> {
     /// Retries and expires entries. Call every 100 ms or so, and each time
     /// until it returns `None`.
     pub fn poll(&mut self, now: u64) -> Option<Timer<P>> {
+        if let Some((due, pause)) = self.announce
+            && due <= now
+            && let Some((own, _)) = self.addr
+        {
+            let again = (now.saturating_add(pause), pause.saturating_mul(2));
+            self.announce = (pause <= LAST_PAUSE_MS).then_some(again);
+            // A request for our own address, as in RFC 5227: nobody answers it.
+            return Some(Timer::Request(self.request(own)?, Mac::BROADCAST));
+        }
         for _ in 0..SETS.saturating_mul(WAYS) {
             let i = self.cursor;
             let next = i.wrapping_add(1);
@@ -436,6 +458,39 @@ mod tests {
         }
         assert_eq!(drain(&mut c, 124_000), []);
         assert_eq!(c.lookup(ip(9)), None);
+    }
+
+    #[test]
+    fn announces_our_address_a_few_times() {
+        let mut c = Neighbours::<u32, 64>::new(US);
+        let times = |c: &mut Neighbours<u32, 64>, from: u64| {
+            let mut times = Vec::new();
+            for t in (from..from + 100_000).step_by(100) {
+                for work in drain(c, t) {
+                    let Timer::Request(r, Mac::BROADCAST) = work else {
+                        panic!("{work:?}")
+                    };
+                    assert_eq!((r.op, r.sender_mac), (Op::Request, US));
+                    assert_eq!((r.sender, r.target), (OWN, OWN));
+                    times.push(t - from);
+                }
+            }
+            times
+        };
+        // Not without an address, and not unless asked.
+        c.announce();
+        assert_eq!(times(&mut c, 0), []);
+        c.set_addr(Some((OWN, Prefix::new(OWN, 24).unwrap())));
+        assert_eq!(
+            times(&mut c, 100_000),
+            [0, 1000, 3000, 7000, 15_000, 31_000]
+        );
+        assert_eq!(times(&mut c, 200_000), []);
+        // It begins anew if asked again in between.
+        c.announce();
+        assert_eq!(drain(&mut c, 300_000).len(), 1);
+        c.announce();
+        assert_eq!(times(&mut c, 300_100).len(), 6);
     }
 
     #[test]
