@@ -185,9 +185,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
             preshared_key,
             endpoint,
         };
-        handshaker
-            .add(peer.into(), identity)
-            .expect("peer, whose key is also ours or the other's");
+        add_peer(&mut handshaker, peer, identity);
         None
     };
     let waiting = [
@@ -225,6 +223,15 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         }
     }
     Some(tunnel)
+}
+
+/// Leaves out a peer that has our own key. The router refuses such a config, but the first one
+/// on a new disk has been checked by nobody, and the other tunnel may work.
+fn add_peer(handshaker: &mut Handshaker<2>, peer: u8, identity: PeerIdentity) {
+    if handshaker.add(peer.into(), identity).is_err() {
+        let who = PEERS[usize::from(peer)];
+        abi::log!("the tunnel to {who} STAYS DOWN: its public key is also ours, or not a key");
+    }
 }
 
 /// The router's private key. If the config names one that is not stored or cannot be read,
@@ -277,9 +284,7 @@ impl Tunnel {
                 preshared_key: Some(key),
                 endpoint: waiting.endpoint,
             };
-            self.handshaker
-                .add(peer.into(), identity)
-                .expect("peer, whose key is also ours or the other's");
+            add_peer(&mut self.handshaker, peer, identity);
             *place = None;
             if let Some(report) = report(peer) {
                 self.handshaker.resume(now, &report);

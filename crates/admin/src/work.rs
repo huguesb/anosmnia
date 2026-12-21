@@ -29,10 +29,6 @@ const TRIAL_SECONDS: core::ops::RangeInclusive<u16> = 10..=600;
 /// Room for one lease as JSON.
 const LEASE_MAX: usize = 176;
 
-/// The rest of the router reports why in its log.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Failed;
-
 /// What the admin interface needs from the rest of the router.
 pub trait Router {
     /// Who may do what in the running config.
@@ -64,7 +60,8 @@ pub trait Router {
     /// Runs a config without storing it, and goes back by itself some time after this
     /// many seconds if neither `store` nor `restore` is called, even if we have failed.
     /// `bytes` is the whole document. After an error, `restore` follows.
-    fn apply(&mut self, document: &Document<'_>, bytes: &[u8], seconds: u16) -> Result<(), Failed>;
+    fn apply(&mut self, document: &Document<'_>, bytes: &[u8], seconds: u16)
+    -> Result<(), Refusal>;
     /// Stores the document that is running now.
     fn store(&mut self) -> Result<(), Refusal>;
     /// Runs the config that is stored.
@@ -599,9 +596,9 @@ impl Work {
             hash: HashText(document.hash),
             seconds,
         };
-        if applied.is_err() {
+        if let Err(why) = applied {
             self.restore(router);
-            return Err(Refusal::NotApplied);
+            return Err(why);
         }
         self.trial = Some(trial);
         self.changed = true;

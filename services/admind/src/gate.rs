@@ -6,9 +6,9 @@ use abi::{
     UpdateAnswer, UpdateStep,
 };
 use admin::{
-    Access, BlockRefusal, ConfigStatus, Counter, Disk, Failed, Health, Keys, Link, Lists,
-    ListsRefusal, Refusal, Router, SAVED, SecretChange, SecretKind, SecretNames, SecretRefusal,
-    Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
+    Access, BlockRefusal, ConfigStatus, Counter, Disk, Health, Keys, Link, Lists, ListsRefusal,
+    Refusal, Router, SAVED, SecretChange, SecretKind, SecretNames, SecretRefusal, Sender, Service,
+    Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, OwnKeys, is_label};
@@ -408,10 +408,14 @@ impl Router for Gate {
         &self.document[..len]
     }
 
-    fn apply(&mut self, _: &Document<'_>, bytes: &[u8], seconds: u16) -> Result<(), Failed> {
-        abi::stage_config(0, bytes).map_err(|_| Failed)?;
-        abi::run_config(bytes.len(), seconds).map_err(|_| Failed)?;
-        self.load().ok_or(Failed)?;
+    fn apply(&mut self, _: &Document<'_>, bytes: &[u8], seconds: u16) -> Result<(), Refusal> {
+        let why = |e| match e {
+            Error::PeerKey => Refusal::PeerKey,
+            _ => Refusal::NotApplied, // the log says why
+        };
+        abi::stage_config(0, bytes).map_err(why)?;
+        abi::run_config(bytes.len(), seconds).map_err(why)?;
+        self.load().ok_or(Refusal::NotApplied)?;
         Ok(())
     }
 

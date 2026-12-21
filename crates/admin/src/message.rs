@@ -137,6 +137,8 @@ pub enum Refusal {
     Invalid(String<96>),
     /// The config could not be applied, and the old one was restored.
     NotApplied,
+    /// The router's tunnel key is also that of the hub or of the other site.
+    PeerKey,
     /// There is nothing to confirm.
     NoTrial,
     /// A different config is on trial.
@@ -247,6 +249,7 @@ impl Refusal {
             | Self::OldConnection
             | Self::OlderImage
             | Self::OwnKey
+            | Self::PeerKey
             | Self::MissingSecret(..) => 409,
             Self::Secret(_, SecretRefusal::BadName) => 422,
             Self::Secret(_, SecretRefusal::Damaged) => 500,
@@ -301,6 +304,9 @@ impl fmt::Display for Refusal {
                 "in this config, your key does not have the role admin any more: if you mean it, confirm with another key, with --confirm-with or ?without_me=1"
             }
             Self::NotApplied => "the config could not be applied; the old one is back",
+            Self::PeerKey => {
+                "the router's tunnel key is also the key of the hub or of the other site"
+            }
             Self::NoTrial => "nothing is on trial",
             Self::OtherConfig => "a different config is on trial",
             Self::OldConnection => "confirming needs a connection made after the change",

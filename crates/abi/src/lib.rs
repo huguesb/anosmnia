@@ -113,7 +113,7 @@
 //! | [`sys::REMEMBERED`] | buffer, capacity | length, `Empty` or `TooLong`; needs permission |
 //! | [`sys::CONFIG`] | buffer, capacity | length, `Empty` or `TooLong` |
 //! | [`sys::STAGE_CONFIG`] | offset, part, length | 0 or `TooLong`; needs permission |
-//! | [`sys::CHANGE_CONFIG`] | [`ConfigChange`], length of the document | 0, `Refused`, `Unavailable` or `Pending`; needs permission |
+//! | [`sys::CHANGE_CONFIG`] | [`ConfigChange`], length of the document | 0, `Refused`, `PeerKey`, `Unavailable` or `Pending`; needs permission |
 //! | [`sys::READ_LOG`] | buffer, capacity | length; needs permission |
 //! | [`sys::SYSTEM`] | buffer of [`SYSTEM_LEN`] bytes, length | 0 |
 //! | [`sys::UPDATE`] | [`UpdateStep`], data, length | [`UpdateAnswer`] and the number of bytes taken; needs permission |
@@ -253,6 +253,8 @@ pub enum Error {
     Refused = -5,
     /// It has begun but is not finished. Ask again later.
     Pending = -6,
+    /// The router's tunnel key is also that of the hub or of the other site.
+    PeerKey = -7,
 }
 
 /// What to do with a new configuration.

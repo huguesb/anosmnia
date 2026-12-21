@@ -62,7 +62,7 @@ pub use lists::{
 };
 pub use message::*;
 pub use server::{MAX_OUT, Server, Step};
-pub use work::{Failed, Router};
+pub use work::Router;
 
 #[cfg(test)]
 mod lockout;

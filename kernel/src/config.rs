@@ -233,14 +233,40 @@ impl Store {
 
     /// Run the staged document for so many seconds. The admin service ends that, and we
     /// do so a little later if it does not. If this fails, the old one keeps running.
-    pub fn run(&mut self, len: usize, secs: u32, now: u64, net: &mut Host) -> Result<(), Error> {
+    pub fn run(
+        &mut self,
+        len: usize,
+        secs: u32,
+        now: u64,
+        net: &mut Host,
+        keeper: &Keeper,
+    ) -> Result<(), Error> {
         let spare = self.spare();
         if len > MAX_DOCUMENT || secs > LONGEST_TRIAL_SECS {
             return Err(Error::Refused);
         }
         self.lengths[spare] = len;
+        if self.has_peer_key(spare, keeper) {
+            log!("config: the router's tunnel key is also that of the hub or of the other site");
+            return Err(Error::PeerKey);
+        }
         self.until = now + u64::from(secs + GRACE_SECS) * 1_000_000;
         self.switch(spare, net)
+    }
+
+    /// Whether the router would have the same tunnel key as somebody whom it calls. Such a
+    /// tunnel cannot work.
+    #[inline(never)] // it needs much of the stack
+    fn has_peer_key(&self, which: usize, keeper: &Keeper) -> bool {
+        let Ok(document) = Document::parse(&self.documents[which][..self.lengths[which]]) else {
+            return false; // refused later
+        };
+        let [name, _] = document.config.own_keys();
+        let (Some(tunnel), Some(own)) = (&document.config.tunnel, keeper.public_tunnel_key(name))
+        else {
+            return false;
+        };
+        tunnel.hub.key.0 == own || tunnel.site.as_ref().is_some_and(|s| s.key.0 == own)
     }
 
     /// Store the document that is running. It stays on trial until this returns

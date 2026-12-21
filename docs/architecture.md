@@ -340,6 +340,7 @@ They work like preshared keys: up to four of each kind, stored under names, neve
 
 - **Without a name** the router uses the key that it made at its first start.
 - **A tunnel key that is named but missing** keeps all tunnels down, until it is stored. The router does not use its own instead, since the hub does not know that one. **A missing router key** is replaced by its own: otherwise nobody could log in to store the right one. The console shows which public key counts.
+- **The key of the hub or of the other site** cannot be this router's as well. The router refuses a config in which that is so. In the first config on a new disk, which nobody has checked, only the tunnel to that one stays down, and the log says why.
 - **Another tunnel key ends all sessions.** Otherwise the old ones would go on for minutes, and a wrong key would seem to work.
 - **For programs:** nothing is asked, the secret comes from a file or standard input, storing the same again under the same name writes nothing, and `--json` says whether anything changed and what the public key is.
 - **An older system** does not know this section. If one starts from the other slot, it uses the key that the router made itself. Its tunnels stay down then, and its admin key is another one: the pin from the first start, which is worth keeping. It has the rest of the config (section 7). So after the first config with `[keys]`, bring both slots to a system that knows it.

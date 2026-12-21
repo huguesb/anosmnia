@@ -1031,7 +1031,7 @@ fn system_call(
             done(store.stage(a0 as usize, part))
         }
         sys::CHANGE_CONFIG if p.service.admin => done(match a0 {
-            n if n == ConfigChange::Run as u32 => store.run(a1 as usize, a2, now, net),
+            n if n == ConfigChange::Run as u32 => store.run(a1 as usize, a2, now, net, keeper),
             n if n == ConfigChange::Keep as u32 => store.keep(keeper),
             _ => {
                 store.restore(net, keeper);

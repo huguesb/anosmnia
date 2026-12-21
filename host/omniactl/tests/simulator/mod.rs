@@ -371,7 +371,7 @@ impl Router for Kernel {
     fn running(&mut self) -> &[u8] {
         &self.document
     }
-    fn apply(&mut self, document: &Document<'_>, bytes: &[u8], _: u16) -> Result<(), Failed> {
+    fn apply(&mut self, document: &Document<'_>, bytes: &[u8], _: u16) -> Result<(), Refusal> {
         self.config = document.config.clone();
         self.document = bytes.to_vec();
         self.shared().trials += 1;

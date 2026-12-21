@@ -291,10 +291,10 @@ impl Router for Fake {
     fn running(&mut self) -> &[u8] {
         &self.running
     }
-    fn apply(&mut self, _: &Document<'_>, bytes: &[u8], _: u16) -> Result<(), Failed> {
+    fn apply(&mut self, _: &Document<'_>, bytes: &[u8], _: u16) -> Result<(), Refusal> {
         assert!(!self.remembered.is_empty());
         if self.refuse_apply {
-            return Err(Failed);
+            return Err(Refusal::NotApplied);
         }
         self.running = bytes.to_vec();
         Ok(())

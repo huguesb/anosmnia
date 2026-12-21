@@ -442,16 +442,21 @@ impl Keeper {
         self.announce_keys();
     }
 
+    /// The public key of the tunnel key with this name, or of the router's own.
+    pub fn public_tunnel_key(&self, name: Option<&config::Name>) -> Option<[u8; 32]> {
+        let key = self.key(Key::Tunnel, name).ok()?;
+        Some(SecretKey::from_bytes(*key).public().0)
+    }
+
     /// Say on the console who this router is to the other tunnels, once that is certain.
     /// The admin service does the same with its key.
     fn announce_keys(&mut self) {
         if self.public.is_some() {
             return;
         }
-        let Ok(tunnel) = self.key(Key::Tunnel, self.tunnel_key.as_ref()) else {
+        let Some(tunnel) = self.public_tunnel_key(self.tunnel_key.as_ref()) else {
             return;
         };
-        let tunnel = SecretKey::from_bytes(*tunnel).public().0;
         let origin = match Key::Admin.in_image() {
             Some(_) => abi::Keys::Image,
             None => abi::Keys::Own,

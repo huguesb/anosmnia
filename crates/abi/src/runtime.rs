@@ -85,6 +85,7 @@ fn result(r0: u32) -> Result<usize, Error> {
         -4 => Err(Error::Unavailable),
         -5 => Err(Error::Refused),
         -6 => Err(Error::Pending),
+        -7 => Err(Error::PeerKey),
         _ => Ok(r0 as usize),
     }
 }
