@@ -9,21 +9,30 @@
 //!    with `mark_stored`.
 //! 3. Until then no timestamp at or above the stored mark is handed out, so the
 //!    first handshake after a start waits for one write.
+//!
+//! Another router may have used the same key, and will again if somebody goes back to it.
+//! It takes the time of day, so `follow` brings ours there: ahead at once if we are
+//! behind. If we are ahead, ours stand still until the time has caught up.
 
-/// How far ahead of the present a new mark is placed.
-const AHEAD_S: u64 = 3600;
+/// How far ahead of the present a new mark is placed. After a restart we are ahead of the
+/// time by up to this much.
+const AHEAD_S: u64 = 600;
 /// Ask for a new mark when less than this is left.
-const MARGIN_S: u64 = 600;
+const MARGIN_S: u64 = 120;
 /// TAI64 label of 1970, plus the ten seconds TAI was ahead then.
 const TAI64_EPOCH: u64 = (1 << 62) + 10;
 
 /// No clock gets this far (the year 2242). A mark beyond it is not ours, and close to
 /// the largest number there would be no timestamps left.
 pub const MARK_LIMIT_S: u64 = 1 << 33;
+/// A time that is later than this after the build is not believed. The other ends would
+/// remember it, and refuse everybody who has this key and the right time.
+const BELIEVED_S: u64 = 5 * 366 * 86_400;
 
 pub struct Timestamps {
-    base_s: u64,
-    started: u64,
+    base_ms: u64,
+    /// When the base was right, on the caller's clock.
+    since: u64,
     /// Last value handed out: seconds and nanoseconds.
     last: (u64, u32),
     mark_s: u64,
@@ -34,17 +43,32 @@ impl Timestamps {
     /// past date.
     pub fn new(now_ms: u64, mark_s: u64) -> Self {
         Self {
-            base_s: mark_s,
-            started: now_ms,
+            base_ms: mark_s.saturating_mul(1000),
+            since: now_ms,
             last: (mark_s, 0),
             mark_s,
         }
     }
 
     fn at(&self, now_ms: u64) -> (u64, u32) {
-        let passed = now_ms.saturating_sub(self.started);
-        let ns = (passed % 1000).wrapping_mul(1_000_000) as u32;
-        (self.base_s.saturating_add(passed / 1000), ns)
+        let ms = self
+            .base_ms
+            .saturating_add(now_ms.saturating_sub(self.since));
+        let ns = (ms % 1000).wrapping_mul(1_000_000) as u32;
+        (ms / 1000, ns)
+    }
+
+    /// Takes over the time of day, in milliseconds since 1970, as often as the caller likes.
+    /// Nothing that was handed out or stored is taken back. Returns whether the timestamps
+    /// were behind it by a second or more, so that others may have refused them so far.
+    pub fn follow(&mut self, now_ms: u64, time_ms: u64, built_s: u64) -> bool {
+        let time_s = time_ms / 1000;
+        if time_s < built_s || time_s > built_s.saturating_add(BELIEVED_S) {
+            return false;
+        }
+        let (before, _) = self.at(now_ms).max(self.last);
+        (self.base_ms, self.since) = (time_ms, now_ms);
+        time_s > before.saturating_add(1)
     }
 
     /// The mark to store now, if one is needed.
@@ -106,11 +130,93 @@ mod tests {
     #[test]
     fn withholds_at_the_mark() {
         let mut t = Timestamps::new(0, 1000);
-        assert_eq!(t.mark_due(0), Some(4600));
-        t.mark_stored(4600);
-        assert_eq!(t.mark_due(2_999_000), None);
-        assert_eq!(t.mark_due(3_000_000), Some(7600));
-        assert!(t.next(3_599_999).is_some());
-        assert!(t.next(3_600_000).is_none());
+        assert_eq!(t.mark_due(0), Some(1600));
+        t.mark_stored(1600);
+        assert_eq!(t.mark_due(479_000), None);
+        assert_eq!(t.mark_due(480_000), Some(2080));
+        assert!(t.next(599_999).is_some());
+        assert!(t.next(600_000).is_none());
+    }
+
+    const BUILT: u64 = 1_700_000_000;
+
+    fn store(t: &mut Timestamps, now: u64) {
+        while let Some(mark) = t.mark_due(now) {
+            t.mark_stored(mark);
+        }
+    }
+
+    fn seconds(t: &mut Timestamps, now: u64) -> u64 {
+        let next = t.next(now).unwrap();
+        u64::from_be_bytes(*next.first_chunk().unwrap()) - TAI64_EPOCH
+    }
+
+    #[test]
+    fn a_key_from_another_router_goes_on_from_its_time() {
+        let mut t = Timestamps::new(0, BUILT);
+        store(&mut t, 0);
+        assert_eq!(seconds(&mut t, 0), BUILT);
+        let real = BUILT + 40 * 86_400;
+        assert!(t.follow(5_000, real * 1000, BUILT));
+        assert_eq!(t.next(5_000), None, "nothing before the mark is stored");
+        assert_eq!(t.mark_due(5_000), Some(real + AHEAD_S));
+        store(&mut t, 5_000);
+        assert_eq!(seconds(&mut t, 6_000), real + 1);
+        // The same again, and a little back and forth, is no news.
+        assert!(!t.follow(6_000, real * 1000 + 1_400, BUILT));
+        assert!(!t.follow(7_000, real * 1000 + 1_900, BUILT));
+    }
+
+    /// After restarts we are ahead. The time catches up while the router runs, so the
+    /// other router can have the key back.
+    #[test]
+    fn what_restarts_add_goes_away() {
+        let (mut real, mut stored, mut last) = (BUILT + 1_000, BUILT, [0; 12]);
+        for _ in 0..5 {
+            let mut t = Timestamps::new(0, stored);
+            for now in [0, 2_000, 3_000] {
+                if now == 2_000 {
+                    t.follow(now, (real + 2) * 1000, BUILT);
+                }
+                while let Some(mark) = t.mark_due(now) {
+                    stored = mark;
+                    t.mark_stored(mark);
+                }
+                let next = t.next(now).unwrap();
+                assert!(next > last);
+                last = next;
+            }
+            real += 3;
+        }
+        let ahead = stored - real;
+        assert!((4 * AHEAD_S..=5 * AHEAD_S).contains(&ahead), "{ahead}");
+
+        let mut t = Timestamps::new(0, stored);
+        store(&mut t, 0);
+        t.follow(0, real * 1000, BUILT);
+        let mark = t.mark_s;
+        for minute in 0..ahead / 60 {
+            assert_eq!(t.mark_due(minute * 60_000), None);
+            let next = t.next(minute * 60_000).unwrap();
+            assert!(next > last);
+            last = next;
+            assert_eq!(seconds(&mut t, minute * 60_000), stored);
+        }
+        let later = (ahead + 60) * 1000;
+        assert_eq!(t.mark_s, mark);
+        assert_eq!(seconds(&mut t, later), real + ahead + 60);
+    }
+
+    #[test]
+    fn a_time_that_cannot_be_right_changes_nothing() {
+        for wrong in [0, BUILT - 1, BUILT + BELIEVED_S + 1, u64::MAX / 1000] {
+            let mut t = Timestamps::new(0, BUILT);
+            store(&mut t, 0);
+            assert!(!t.follow(1_000, wrong * 1000, BUILT));
+            assert_eq!(seconds(&mut t, 2_000), BUILT + 2);
+        }
+        let mut t = Timestamps::new(0, BUILT);
+        assert!(t.follow(0, (BUILT + BELIEVED_S) * 1000, BUILT));
+        assert!(t.mark_due(0).unwrap() < MARK_LIMIT_S);
     }
 }

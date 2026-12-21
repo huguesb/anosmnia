@@ -3,7 +3,8 @@
 //!
 //! The kernel keeps the router's key. It also stores the mark above which no
 //! handshake timestamp has been used. Before there is one, the timestamps start at
-//! the time of the build.
+//! the time of the build. As soon as the time service knows the time of day, they follow
+//! it, because another router may have used this key until a moment ago.
 //!
 //! The kernel also stores where the hub and the other site have last proven their keys.
 //! After a restart of the router that is a first guess, in case that the hub is down.
@@ -65,6 +66,9 @@ struct Tunnel {
     next_key_check: u64,
     /// A mark for the handshake timestamps that is not on the disk yet.
     new_mark: Option<u64>,
+    /// When this system was built, in seconds since 1970.
+    built: u64,
+    next_time_check: u64,
     port: u16,
     hub_port: u16,
     hub_fallback: Option<Ipv4Addr>,
@@ -99,6 +103,7 @@ fn main(mut env: Env) -> ! {
         ];
         let next = next.into_iter().flatten().fold(now + CHECK_MS, u64::min);
         abi::wait(INPUTS, next);
+        tunnel.follow_time(abi::now_ms());
         tunnel.store_mark();
         tunnel.look_for_keys(abi::now_ms());
         tunnel.remember(abi::now_ms());
@@ -194,6 +199,8 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         waiting,
         next_key_check: 0,
         new_mark: None,
+        built,
+        next_time_check: 0,
         port: config.port,
         hub_port: config.hub.port,
         hub_fallback: config.hub.fallback,
@@ -249,6 +256,26 @@ impl Tunnel {
             *place = None;
             if let Some(report) = report(peer) {
                 self.handshaker.resume(now, &report);
+            }
+        }
+    }
+
+    /// Whoever had this key before took the time of day for his handshakes, and the peers
+    /// refuse what is not later. Without the time, a key of our own works all the same.
+    fn follow_time(&mut self, now: u64) {
+        if self.next_time_check > now {
+            return;
+        }
+        self.next_time_check = now + CHECK_MS;
+        let Some(clock) = abi::clock() else { return };
+        let time = clock.at(abi::now_us()) / 1000;
+        if !self.handshaker.timestamps().follow(now, time, self.built) {
+            return;
+        }
+        abi::log!("handshakes have the time of day from now on");
+        for peer in [HUB, SITE] {
+            if report(peer).is_some_and(|r| r.session_age.is_none()) {
+                self.handshaker.retry(now, peer);
             }
         }
     }

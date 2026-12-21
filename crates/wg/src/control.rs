@@ -223,6 +223,14 @@ impl<const PEERS: usize> Handshaker<PEERS> {
         }
     }
 
+    /// Begins again at once, because the last tries could not succeed.
+    pub fn retry(&mut self, now: u64, peer: u8) {
+        if let Some(peer) = self.peer(peer.into()) {
+            peer.trying_since = Some(now);
+            peer.next_try = now;
+        }
+    }
+
     /// Uses a new address for a peer, from DNS or the lookup service. Pass
     /// `Command::SetEndpoint` to the data path as well.
     pub fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
