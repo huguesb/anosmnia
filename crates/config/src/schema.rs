@@ -79,6 +79,7 @@ pub struct Config {
     pub blocklists: Option<Blocklists>,
     #[serde(default)]
     pub telemetry_tls: Option<TelemetryTls>,
+    // New in schema 3.
     #[serde(default)]
     pub keys: Option<OwnKeys>,
 }

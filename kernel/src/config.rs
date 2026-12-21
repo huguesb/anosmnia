@@ -285,6 +285,13 @@ impl Store {
             Some((from, len)) if from == which => len,
             _ => {
                 let document = Document::parse(&documents[which][..self.lengths[which]]);
+                if let Ok(d) = &document
+                    && d.config.keys.is_some()
+                {
+                    log!(
+                        "config: an older system would not know its [keys]. It would use its own, with the tunnels down"
+                    );
+                }
                 document
                     .and_then(|d| d.write_previous(out))
                     .inspect_err(|e| log!("config for older systems: {e}"))

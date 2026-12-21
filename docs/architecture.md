@@ -342,7 +342,7 @@ They work like preshared keys: up to four of each kind, stored under names, neve
 - **A tunnel key that is named but missing** keeps all tunnels down, until it is stored. The router does not use its own instead, since the hub does not know that one. **A missing router key** is replaced by its own: otherwise nobody could log in to store the right one. The console shows which public key counts.
 - **Another tunnel key ends all sessions.** Otherwise the old ones would go on for minutes, and a wrong key would seem to work.
 - **For programs:** nothing is asked, the secret comes from a file or standard input, storing the same again under the same name writes nothing, and `--json` says whether anything changed and what the public key is.
-- **An older system** does not know this section. If one starts from the other slot, it uses the key that the router made itself. Its tunnels stay down then, and its admin key is another one: the pin from the first start.
+- **An older system** does not know this section. If one starts from the other slot, it uses the key that the router made itself. Its tunnels stay down then, and its admin key is another one: the pin from the first start, which is worth keeping. It has the rest of the config (section 7). So after the first config with `[keys]`, bring both slots to a system that knows it.
 
 How to rotate keys and replace a router is in [install.md](install.md), "Keys from outside". `brought_keys` in `tools/test-router` tries a rotation through the hub with the right key and one that the hub does not know, and a new router that takes over everything from an old one.
 
@@ -481,7 +481,7 @@ Because routers report their own address, `hubd` does not read WireGuard's state
 
 **Format.** The admin edits TOML. `omniactl` validates it and sends a typed binary form (`postcard`) together with the original text. The router repeats all validation and stores both, so `config get` returns the file as written, comments included. There is no text parser on the router. If text and binary ever disagree, the binary is what runs. `omniactl` compares them when it reads the config, and warns.
 
-**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. Firmware reads its own schema version and the previous one.
+**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. Firmware reads its own schema version and the older ones.
 
 **Apply, then confirm or revert:**
 
@@ -515,8 +515,9 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 - Only if both records are damaged, an older form with a higher generation is used: that config was confirmed, or may have been. Then, and when a system cannot read the config, both stay as they are until an administrator applies a new one. The older form lacks `[keys]`, so the router uses its own keys: the tunnels are down, and the pin is the one from the first start. The log and `omniactl status` say so. Applying the same config again from the LAN repairs it.
 - An older system that starts right after such a power cut may use a config whose confirmation was not answered. The administrator had asked for it, and it had passed its trial.
 - If leaving something out would allow more than the config says, the older form must have something stricter instead (`Document::write_previous`). A test has to show this for every field that is left out.
-- Only one step back is possible: a system whose schema is two older finds no config.
-- There is only schema 1 so far. Until there is another, both forms are the same, and the second one helps against damage. The tests use a build that pretends to have schema 2.
+- A config is written in the oldest schema that has room for all of it. So a config without `[keys]` is in schema 2, exactly as systems before `[keys]` write it, and its copy is in schema 1. One with `[keys]` is in schema 3, and its copy in schema 2.
+- **What an older system lacks:** `[keys]` if it knows only schema 2. It has all the rest, but uses the keys that the router made itself, so its tunnels are down and its pin is the one from the first start. The log says so whenever such a config is stored. A system that knows only schema 1 also lacks telemetry, the list of time servers, blocklists and keys with the role `lists`, and finds no config at all if there is `[keys]`: only one step back is possible.
+- The tests use a build that pretends to have schema 4.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 

@@ -29,20 +29,33 @@ pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
 pub use schema::*;
 pub use value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey, public_key};
 
-/// The schema this code writes. It also reads the previous one, and can write it for
-/// an older system in the other slot.
+/// The newest schema that this code knows. It reads the older ones too, and writes a config in
+/// the oldest one that has room for all of it, so that older systems can read it if possible.
+/// For those that cannot, it writes the one before.
 ///
 /// | Schema | New |
 /// |---|---|
 /// | 1 | |
-/// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, `keys`, the role `lists` |
-pub const SCHEMA: u16 = if NEXT { 3 } else { 2 };
-const PREVIOUS: u16 = SCHEMA - 1;
-/// Builds for a test pretend that there is a newer schema. It has the same contents.
+/// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, the role `lists` |
+/// | 3 | `keys` |
+///
+/// Nothing is written in schema 1 except as a copy for older systems.
+pub const SCHEMA: u16 = if NEXT { 4 } else { 3 };
+/// Builds for a test pretend that there is a newer schema, and use it for every config. It has
+/// the same contents.
 const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
 /// Upper limit for a whole document. The binary part alone cannot exceed
 /// 36 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
+
+/// The schema that a config needs.
+fn needed(config: &Config) -> u16 {
+    match config.keys {
+        _ if NEXT => SCHEMA,
+        None => 2,
+        Some(_) => 3,
+    }
+}
 
 pub type Hash = [u8; 32];
 
@@ -134,7 +147,7 @@ impl<'a> Document<'a> {
             return Err(Error::Malformed);
         }
         let schema = u16::from_le_bytes([s0, s1]);
-        if schema != SCHEMA && schema != PREVIOUS {
+        if !(1..=SCHEMA).contains(&schema) {
             return Err(Error::UnknownSchema(schema));
         }
         let size = |b| usize::try_from(u32::from_le_bytes(b)).map_err(|_| Error::Malformed);
@@ -147,8 +160,12 @@ impl<'a> Document<'a> {
             return Err(Error::Malformed);
         }
         // What is new is at the end, and a zero for each says that it is absent. The first
-        // systems with schema 2 did not have the last three.
-        let absent = if schema < 2 { &[0; 5][..] } else { &[0; 3] };
+        // systems with schema 2 did not have its last two.
+        let absent = match schema {
+            1 => &[0; 5][..],
+            2 => &[0; 3],
+            _ => &[],
+        };
         let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
         let config = Config::deserialize(&mut reader).map_err(|_| Error::Malformed)?;
         reader.finalize().map_err(|_| Error::Malformed)?;
@@ -170,15 +187,16 @@ impl<'a> Document<'a> {
         out: &mut [u8],
     ) -> Result<usize, Error> {
         config.check()?;
-        Self::write_as(SCHEMA, generation, config, text, out)
+        Self::write_as(needed(config), generation, config, text, out)
     }
 
-    /// Writes the same for a system that knows only the previous schema, which does
+    /// Writes the same for a system that knows only the schema before, which does
     /// without what is new. If that would allow more than this config does, put
     /// something stricter in its place. Every field that is left out needs a test
     /// that shows this.
     pub fn write_previous(&self, out: &mut [u8]) -> Result<usize, Error> {
-        Self::write_as(PREVIOUS, self.generation, &self.config, self.text, out)
+        let previous = needed(&self.config).saturating_sub(1);
+        Self::write_as(previous, self.generation, &self.config, self.text, out)
     }
 
     fn write_as(
@@ -195,6 +213,7 @@ impl<'a> Document<'a> {
             .ok_or(Error::TooLarge)?;
         let body = match schema {
             ..2 => write_schema_1(config, rest),
+            2 => write_schema_2(config, rest),
             _ => postcard::to_slice(config, rest).map(|b| b.len()),
         };
         let body = body.map_err(|_| Error::TooLarge)?;
@@ -255,6 +274,14 @@ fn write_schema_1(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
     let first = (hostname, wan, lan, dhcp, dns, tunnel);
     let all = (first, nas, firewall, nat, shaping, admin, private);
     postcard::to_slice(&all, out).map(|b| b.len())
+}
+
+/// The same for schema 2, where only the last field is missing.
+fn write_schema_2(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
+    let all = postcard::to_slice(config, out)?.len();
+    let keys = postcard::to_slice(&config.keys, &mut [0; 96])?.len();
+    all.checked_sub(keys)
+        .ok_or(postcard::Error::SerializeBufferFull)
 }
 
 /// Reads one piece of memory after the other. No text may be in both.

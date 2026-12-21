@@ -1121,7 +1121,7 @@ def older_system():
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\3", b"\3"], f"both copies are in the new schema: {found}")
+    check(found == [b"\4", b"\4"], f"both copies are in the new schema: {found}")
     sh("cp", "--sparse=always", f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
