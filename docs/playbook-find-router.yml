@@ -4,7 +4,7 @@
 # the trial must be over, and then the new one. It keeps the one with which the router answers,
 # or else the old one. Nothing but the entry of this router changes.
 #
-# It takes old_key, new_key and stale_key (another one that the hub may have for this router, or
+# It takes old_key ('' if there was none), new_key and stale_key (another one that the hub may have for this router, or
 # ''), over (when a trial of ours has ended for certain, in seconds since 1970), settled (whether
 # to wait for the end of a trial) and search (whether the hub may change). The answer is in
 # "router".
@@ -42,13 +42,13 @@
 - name: Try the old key
   ansible.builtin.command:
     cmd: "{{ hub }} wg set wg0 peer {{ hub_first or new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
-  when: trying and hub_first != old_key
+  when: trying and old_key != '' and hub_first != old_key
   failed_when: false
 # The router begins a handshake every few seconds. An attempt without an answer takes three.
 - name: Ask the router with the old key
   ansible.builtin.command:
     cmd: omniactl status --json
-  when: trying
+  when: trying and old_key != ''
   register: second
   until: second.rc == 0
   retries: 20
@@ -57,13 +57,13 @@
   failed_when: false
 - name: Try the new key
   ansible.builtin.command:
-    cmd: "{{ hub }} wg set wg0 peer {{ old_key }} remove peer {{ new_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
-  when: trying and second.rc != 0
+    cmd: "{{ hub }} wg set wg0 {{ ('peer ' + old_key + ' remove') if old_key else '' }} peer {{ new_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+  when: trying and second.rc | default(1) != 0
   failed_when: false
 - name: Ask the router with the new key
   ansible.builtin.command:
     cmd: omniactl status --json
-  when: trying and second.rc != 0
+  when: trying and second.rc | default(1) != 0
   register: third
   until: third.rc == 0
   retries: 20
@@ -73,7 +73,7 @@
 - name: Leave the hub with the old key
   ansible.builtin.command:
     cmd: "{{ hub }} wg set wg0 peer {{ new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
-  when: trying and second.rc != 0 and third.rc != 0
+  when: trying and old_key != '' and second.rc | default(1) != 0 and third.rc != 0
   register: left
   until: left.rc == 0
   retries: 3
@@ -97,13 +97,15 @@
       UNKNOWN: the router {{ 'has something else on trial' if router else
       'does not answer, with the old or the new key on the hub' if trying else
       'does not answer' }}. THE HUB AND THE ROUTER MAY NOT AGREE.
-      The old key is {{ old_key }}, the new one {{ new_key }}.
+      The old key is {{ old_key or 'none' }}, the new one {{ new_key }}.
       The hub has {{ 'the old one' if hub_now == old_key else 'the new one' if hub_now == new_key else hub_now or 'an unknown one' }}.
-      Once the router can be reached, run this again. If you know that it uses
-      {{ 'the old' if hub_now == new_key else 'the new' }} key, run this as root on the hub first:
-      wg set wg0 peer {{ new_key if hub_now == new_key else old_key }} remove
-      peer {{ old_key if hub_now == new_key else new_key }}
-      preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}
+      Once the router can be reached, run this again.
+      {% if other %}If you know that it uses {{ 'the old' if other == old_key else 'the new' }}
+      key, run this as root on the hub first: wg set wg0
+      {{ 'peer ' ~ leaves ~ ' remove' if leaves else '' }} peer {{ other }}
+      preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}{% endif %}
   when: not router or (settled and router.config.trial is not none)
   vars:
     hub_now: "{{ hub_seen.stdout | default('') | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"
+    other: "{{ old_key if hub_now == new_key else new_key }}"
+    leaves: "{{ new_key if hub_now == new_key else old_key }}"

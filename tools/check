@@ -9,6 +9,10 @@
 A step that depends on a few files only is left out if it passed with the same ones
 before. "--full" leaves out nothing.
 
+"--full" runs docs/playbook.yml with Ansible, but does not install it. Name the program if it is
+not in PATH:  ANSIBLE_PLAYBOOK=/path/to/ansible-playbook tools/check --full
+Without it the step is shown as NOT RUN, also in the last line.
+
 Host tests, the builds for the router and the tests in QEMU run at the same time.
 After a failure no new step is started. Output of a step is in target/check/, and after
 a failure also in target/check/failed-N, with the logs of its test, for the last ten. Every
@@ -38,6 +42,7 @@ STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 TIMES = f"{STATE}/omnia/devloop.tsv"
 ARM = ["--release", "--target", "armv7a-none-eabi"]
 STRICT = ["--", "-D", "warnings"]
+NOT_RUN = 77  # the exit code of a test that lacks a program of others
 # Cargo never removes what it built from older sources. More than this in target/debug goes.
 MOST = 6_000_000_000
 
@@ -89,9 +94,9 @@ def step(name, command, env=None):
     with open(log, "w") as f:
         done = subprocess.run([*polite, *command], cwd=ROOT, stdout=f, stderr=f, env={**os.environ, **(env or {})})
     seconds = time.monotonic() - start
-    if done.returncode:
+    if done.returncode not in (0, NOT_RUN):
         log = f"{keep(command, log, since)}/{os.path.basename(log)}"
-    return name, seconds, done.returncode == 0, log
+    return name, seconds, done.returncode, log
 
 
 def keep(command, log, since):
@@ -169,6 +174,7 @@ class Run:
     def __init__(self, usual, commit, everything):
         self.usual, self.commit, self.everything = usual, commit, everything
         self.good = True
+        self.not_run = []
         self.lock = threading.Lock()
 
     def one(self, name, command, env=None, needs=None):
@@ -183,7 +189,13 @@ class Run:
                 if f.read() == now:
                     print(f"same            {name}", flush=True)
                     return
-        name, seconds, ok, log = step(name, command, env)
+        name, seconds, code, log = step(name, command, env)
+        if code == NOT_RUN:
+            with open(log) as f:
+                print(f"NOT RUN         {name}: {f.read().strip().removeprefix('not run: ')}", flush=True)
+            self.not_run.append(name)
+            return
+        ok = code == 0
         if needs and ok:
             with open(passed, "w") as f:
                 f.write(now)
@@ -308,7 +320,6 @@ def main():
                   ("two routers with every disturbance", ["tools/soak", "try"]),
                   ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"]),
                   ("loader and updates", ["tools/test-loader", "--no-build"]),
-                  # Says so if there is no Ansible.
                   ("the example playbook", ["tools/test-playbook"])]
     if args.router:
         alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))
@@ -316,7 +327,8 @@ def main():
     run = Run(usual, commit, args.full)
     run.lane([lanes, *alone])
     good = run.good
-    print(f"{'all good' if good else 'FAILED'} after {time.monotonic() - start:.1f} s")
+    missing = f", but NOT RUN: {', '.join(run.not_run)}" if run.not_run else ""
+    print(f"{'all good' if good else 'FAILED'}{missing} after {time.monotonic() - start:.1f} s")
     sys.exit(not good)
 
 

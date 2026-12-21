@@ -1849,7 +1849,7 @@ def playbook():
     fix = "Give the hub the key that the router uses"
     has, now = hub_has("Ask the hub again"), uses("Wait for the router")
     check(has == "" and now == public, "the hub has no key for this router, which uses the old one")
-    ok = task(fix, "hub", root=True, hub_has=has, old=public, new=new, uses=now)[0] == 0
+    ok = task(fix, "hub", root=True, leaves=has, uses=now)[0] == 0
     check(ok and hub_has() == public, "the hub gets it, and removing one that it does not have is no mistake")
     until("the hub tunnel works with the old key", 60, lambda: ping("hub", tunnel))
 
@@ -1896,7 +1896,7 @@ def playbook():
 
     # A hub that has read its old settings again gets the right key.
     for wrong, right in ((new, public), (public, new)):
-        ok = task(fix, "hub", root=True, hub_has=wrong, old=public, new=new, uses=right)[0] == 0
+        ok = task(fix, "hub", root=True, leaves=wrong, uses=right)[0] == 0
         check(ok and hub_has() == right, "the hub gets another key")
     until("the hub tunnel is up", 60, lambda: ping("hub", tunnel))
     with open(values["note"], "w") as f:

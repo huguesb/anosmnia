@@ -9,12 +9,14 @@ or the last message says that they may not. Then the same command has to repair 
 
 The stand-ins follow the rules of omniactl and wg, but the real ones are in
 tools/test-router playbook, which has no Ansible. This tool does not install it either: it
-takes ansible-playbook from PATH or ANSIBLE_PLAYBOOK, and does nothing without.
+takes ansible-playbook from PATH or ANSIBLE_PLAYBOOK. Without one it does nothing, says so,
+and returns 77.
 """
 import concurrent.futures
 import fcntl
 import json
 import os
+import random
 import re
 import shutil
 import signal
@@ -24,6 +26,7 @@ import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+NOT_RUN = 77  # tools/check knows it
 TRIAL = 5  # seconds, for the 300 of the playbook
 TIMES = {"trial": TRIAL, "wait_trial": TRIAL + 4, "wait_answer": 1}
 
@@ -43,7 +46,7 @@ class State:
         fcntl.flock(self.file, fcntl.LOCK_EX)
         self.all = json.load(self.file)
         trial = self.all["trial"]
-        if trial and time.time() > trial["until"]:
+        if trial and not self.all["hold"] and time.time() > trial["until"]:
             self.all["trial"] = None
         return self
 
@@ -238,7 +241,7 @@ class Bench:
         with open(f"{folder}/state.json", "w") as f:
             stored = {"name": "a-1", "key": self.first}
             json.dump({"stored": stored, "trial": None, "keys": {"a-1": self.first}, "hub": {self.first: True},
-                       "faults": faults or {}, "count": {}, "through_hub": through_hub}, f)
+                       "faults": faults or {}, "count": {}, "through_hub": through_hub, "hold": False}, f)
         self.environment = {
             **os.environ, "STANDIN": folder, "HOME": f"{folder}/home", "PATH": f"{folder}/bin:{os.environ['PATH']}",
             "ANSIBLE_LOCAL_TEMP": f"{folder}/home/tmp", "ANSIBLE_NOCOLOR": "1", "PYTHONWARNINGS": "ignore",
@@ -294,12 +297,39 @@ class Bench:
         self.check(doubt or self.agrees() and self.state["uses"] == self.first, "it should say that they do not agree")
         return doubt
 
+    def inventory(self, old, new):
+        """Another value in the inventory."""
+        with open(f"{self.folder}/inventory", "r+") as f:
+            text = f.read()
+            assert text.count(old + "\n") == 1, old
+            f.seek(0)
+            f.truncate()
+            f.write(text.replace(old, new))
+
+    def note(self, text):
+        with open(f"{self.folder}/build/tunnel-key.change", "w") as f:
+            f.write(text)
+
+    def stops(self, *words):
+        """It says why, and has changed neither the router nor the hub."""
+        before = self.state | {"count": 0}
+        sets = self.sets() if os.path.exists(f"{self.folder}/log") else 0
+        self.check(self.rotate() != 0 and all(w in self.said for w in words), f"it should say {words}")
+        same = {**self.state, "keys": 0, "count": 0} == {**before, "keys": 0}
+        self.check(same and self.sets() == sets and "try" not in self.state["count"], "nothing has changed")
+
+    def trial_over(self):
+        end = time.monotonic() + 60
+        while self.state["trial"]:
+            assert time.monotonic() < end, "the trial does not end"
+            time.sleep(0.1)
+
     def repaired_from_any_state(self):
         """If the router is back to the old key by then, or still on trial, the change begins anew."""
         self.change(faults={})
         if self.rotate() != 0:
             self.check("Something is on trial" in self.said, "only a trial may stop it")
-            time.sleep(TRIAL + 0.5)
+            self.trial_over()
         self.repaired()
 
     def repaired(self):
@@ -356,10 +386,10 @@ def unknown_key(b):
     """The next run finds a hub with a key that is neither of the two. It is not touched."""
     b.change(faults={"confirm 1+": "down", "revert 1": "down", "status 2+": "down"}, through_hub=True)
     b.fails("UNKNOWN")
-    third, sets = "A" * 43 + "=", b.sets()
-    b.change(hub={third: True})
-    b.check(b.rotate() != 0 and "MAY NOT AGREE" in b.said and third in b.said, "it should say so")
-    b.check(b.state["hub"] == {third: True} and b.sets() == sets, "the hub stays as it is")
+    sets = b.sets()
+    b.change(hub={THIRD: True})
+    b.check(b.rotate() != 0 and "MAY NOT AGREE" in b.said and THIRD in b.said, "it should say so")
+    b.check(b.state["hub"] == {THIRD: True} and b.sets() == sets, "the hub stays as it is")
     b.change(hub={b.first: True})
     b.repaired()
 
@@ -372,6 +402,115 @@ def note_stays(b):
     b.fails("UNKNOWN", "The hub has the old one")
     b.check(b.state["uses"] == b.key() != b.state["owner"], "they do not agree")
     b.repaired()
+
+
+def template(b):
+    """The template has the name of a key instead of the variable."""
+    for wrong in ("a-1", "a-22 and b-a-2"):
+        with open(f"{b.folder}/router.toml.j2", "w") as f:
+            f.write(wrong)
+        b.stops("The config has no a-2")
+        b.check("Run this again" not in b.said, "that would not help")
+    with open(f"{b.folder}/router.toml.j2", "w") as f:
+        f.write("{{ tunnel_key }}\n")
+    b.repaired()
+
+
+def bad_note(b):
+    """A note that is damaged, about another router, or from the future."""
+    b.check(b.run(key="a-1") == 0, "the ordinary play")
+    good = {"router": "router-a", "old": b.first, "new": THIRD, "over": 0}
+    command = "A;touch${IFS}$STANDIN/injected;#"
+    for wrong in ("", "{", "[]", "{}", json.dumps({**good, "router": "router-b"}), json.dumps({**good, "old": command}),
+                  json.dumps({**good, "new": ""}), json.dumps({**good, "over": 4102444800}), json.dumps(good)[:-9]):
+        b.note(wrong)
+        b.stops("tunnel-key.change is damaged, or about another router than router-a")
+    b.check(not os.path.exists(f"{b.folder}/injected"), "no command from there")
+    b.note(json.dumps(good))
+    b.repaired()
+
+
+def not_our_network(b):
+    """A mistake in the inventory would take a network from another router."""
+    for old, new in (("tunnel_ip=10.99.0.2", "tunnel_ip=10.99.0.3"), ("lan=10.1.0.0/24", "lan=10.1.0.0/24,10.99.0.20/32")):
+        b.inventory(old, new)
+        b.stops("The hub has 10.99.0.20/32 10.99.0.3/32 for the key b", "wrong in the inventory")
+        b.check(b.rotate("--check") != 0 and "wrong in the inventory" in b.said, "--check says so too")
+        b.inventory(new, old)
+    # An older key of ours has exactly our networks.
+    b.change(hub={THIRD: True}, keys={"a-0": THIRD, "a-1": b.first})
+    b.repaired()
+
+
+def bad_inventory(b):
+    """Nothing but addresses and names gets to the shell of the hub."""
+    for old, new in (("lan=10.1.0.0/24", 'lan="10.1.0.0/24, 10.1.9.0/24"'), ("lan=10.1.0.0/24", "lan='10.1.0.0/24;touch $STANDIN/injected'"),
+                     ("lan=10.1.0.0/24", "lan="), ("tunnel_ip=10.99.0.2", "tunnel_ip=10.99.0.2/32"), ("hub_psk=hub-1", "hub_psk='hub-1 $(touch $STANDIN/injected)'")):
+        b.inventory(old, new)
+        b.stops("In the inventory, tunnel_ip must be like")
+        b.inventory(new, old)
+    b.check(not os.path.exists(f"{b.folder}/injected"), "no command from there")
+    b.repaired()
+
+
+def bad_router(b):
+    """A router that answers with something else than its key."""
+    b.change(stored={"name": "a-1", "key": "A;touch${IFS}$STANDIN/injected;#"}, faults={"confirm 1+": "no handshake"})
+    b.check(b.fails("the router has no tunnel key"), "they do not agree")
+    b.check(not os.path.exists(f"{b.folder}/injected"), "no command from there")
+    b.repaired()
+
+
+def first_key(faults):
+    """Neither the router nor the hub has a key for it."""
+    def case(b):
+        b.change(keys={}, hub={}, stored={"name": "a-1", "key": None}, faults=faults)
+        if faults:
+            b.check(b.fails(), "the hub has a key that the router has not")
+        b.repaired()
+        with open(f"{b.folder}/log") as f:
+            b.check(re.search(r"wg set wg0 peer \S+ preshared-key", f.read()), "no other key was removed")
+    return case
+
+
+def both(delay, second, through_hub):
+    """Two runs at once, also for different keys."""
+    def case(b):
+        b.change(through_hub=through_hub)
+        one = b.begin("--tags", "rotate")
+        time.sleep(delay)
+        two = b.begin("--tags", "rotate", key=second)
+        b.said = one.communicate()[0] + two.communicate()[0]
+        b.trial_over()
+        s = b.state
+        b.check(s["uses"] == s["owner"] or "MAY NOT AGREE" in b.said, "it should say that they do not agree")
+        b.new = second
+        b.repaired_from_any_state()
+    return case
+
+
+def made_up(seed):
+    """Up to four failures, and perhaps an end in the middle. "random 7" can have any number."""
+    def case(b):
+        r, faults = random.Random(seed), {}
+        for _ in range(r.randint(1, 4)):
+            what = r.choice(["tunnel-key", "status", "status", "try", "confirm", "revert", "hub", "hub"])
+            more = {"try": ["nothing arrives"], "confirm": ["no handshake"]}.get(what, [])
+            faults[f"{what} {r.randint(1, 5)}{r.choice(['', '', '+'])}"] = r.choice(["down", "lost", "refuse", *more])
+        b.change(faults=faults, through_hub=r.random() < 0.6)
+        process = b.begin("--tags", "rotate")
+        try:
+            b.said = process.communicate(timeout=r.uniform(3, 25) if r.random() < 0.4 else 300)[0]
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, r.choice([signal.SIGINT, signal.SIGKILL, signal.SIGTERM]))
+            b.said = process.communicate()[0]
+        else:
+            b.trial_over()
+            s = b.state
+            b.check(s["uses"] == s["owner"] or "MAY NOT AGREE" in b.said, f"it should say that they do not agree: {faults}")
+            b.check(process.returncode or b.agrees() and s["uses"] == b.key(), f"it should have worked: {faults}")
+        b.repaired_from_any_state()
+    return case
 
 
 def not_mine(b):
@@ -394,8 +533,8 @@ def left_over(b):
 def interrupted(moment, nth=1, faults=None, through_hub=False):
     """Ctrl-C, and the same command at once and later. Through the hub, at once must do."""
     def case(b):
-        # Else it would be too quick.
-        b.change(faults=faults or ({"confirm 1+": "no handshake"} if moment == "config confirm" else {}), through_hub=through_hub)
+        # Else it would be too quick. The trial lasts for as long as we look at it.
+        b.change(hold=not through_hub, faults=faults or ({"confirm 1+": "no handshake"} if moment == "config confirm" else {}), through_hub=through_hub)
         process = b.begin("--tags", "rotate")
         end = time.monotonic() + 60
         log = f"{b.folder}/log"
@@ -409,13 +548,15 @@ def interrupted(moment, nth=1, faults=None, through_hub=False):
             return b.repaired_from_any_state()
         if b.state["trial"]:
             owner = b.state["owner"]
-            b.check(b.rotate() != 0 and ("Something is on trial" in b.said or b.agrees()), "the first trial still runs")
-            b.check("Something is on trial" not in b.said or b.state["owner"] == owner, "the hub stays as it is")
-        time.sleep(TRIAL + 0.5)
+            b.check(b.rotate() != 0 and "Something is on trial" in b.said, "the first trial still runs")
+            b.check(b.state["owner"] == owner, "the hub stays as it is")
+        b.change(hold=False)
+        b.trial_over()
         b.repaired()
     return case
 
 
+THIRD = "A" * 43 + "="
 NOT_CHANGED = "The tunnel key was not changed"
 # The router does not answer until the trial is over: it has gone back, or it had confirmed.
 GONE = {"confirm 1+": "down", "revert 1": "down"}
@@ -469,6 +610,18 @@ CASES = {
     "through the hub, back once": fault({**GONE, "hub 4+": "down"}, "MAY NOT AGREE", doubt=True, through_hub=True),
     "hub with an unknown key": unknown_key,
     "note stays": note_stays,
+    "template": template,
+    "bad note": bad_note,
+    "not our network": not_our_network,
+    "bad inventory": bad_inventory,
+    "bad router": bad_router,
+    "first key": first_key({}),
+    "first key, refused": first_key({"confirm 1": "refuse"}),
+    "two runs": both(1.5, "a-2", False),
+    "two runs through the hub": both(3, "a-2", True),
+    "two runs with two keys": both(3, "a-3", False),
+    "two runs with two keys through the hub": both(1.5, "a-3", True),
+    **{f"random {n}": made_up(n) for n in range(6)},
     "interrupted before the hub": interrupted("config try"),
     "interrupted after the hub": interrupted("wg set"),
     "interrupted during the trial": interrupted("config confirm"),
@@ -499,9 +652,12 @@ if __name__ == "__main__":
     if called in ("omniactl", "wg", "ssh", "mkdisk"):
         sys.exit(stand_in(called, sys.argv[1:]))
     if sys.argv[1:2] == ["--in"]:
-        sys.exit(CASES[sys.argv[3]](Bench(sys.argv[2])))
+        case = CASES.get(sys.argv[3]) or made_up(int(sys.argv[3].split()[1]))
+        sys.exit(case(Bench(sys.argv[2])))
     if not ANSIBLE:
-        sys.exit(print("skipped: there is no ansible-playbook here"))
+        print("not run: there is no ansible-playbook in PATH or ANSIBLE_PLAYBOOK")
+        sys.exit(NOT_RUN)
+    CASES |= {name: made_up(int(name.split()[1])) for name in sys.argv[1:] if re.fullmatch(r"random \d+", name)}
     if unknown := set(sys.argv[1:]) - set(CASES):
         sys.exit(f"no such case: {unknown}. There are: {', '.join(CASES)}")
     with concurrent.futures.ThreadPoolExecutor(12) as pool:

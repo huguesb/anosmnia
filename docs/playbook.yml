@@ -159,14 +159,38 @@
     # The two public keys, for the next run if this one is interrupted. After a change the hub
     # has only one of them.
     note: "{{ build }}/tunnel-key.change"
-    old: "{{ (before.stdout | from_json)['keys'].tunnel }}"
+    # Or '', if the router has none. Nothing else than a key must get into a command for the hub.
+    old: "{{ (before.stdout | from_json)['keys'].tunnel | default('', true) | regex_search('^[A-Za-z0-9+/]{43}=\\Z') or '' }}"
     new: "{{ (next.stdout | from_json).public_key }}"
     # Lines of "KEY<tab>ADDRESS ADDRESS...".
-    owner: "^(\\S+)\\s(?:.*\\s)?{{ tunnel_ip | regex_escape }}/32(?:\\s|$)"
+    owner: "^([A-Za-z0-9+/]{43}=)\\s(?:.*\\s)?{{ tunnel_ip | regex_escape }}/32(?:\\s|$)"
     hub_had: "{{ hub_before.stdout | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"
     hub_has: "{{ hub_after.stdout | default('') | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"
-    uses: "{{ router['keys'].tunnel }}"
+    # What the hub has to forget, also if it could not be asked.
+    leaves: "{{ hub_has or (new if uses == old else old) }}"
+    uses: "{{ router['keys'].tunnel | default('', true) | regex_search('^[A-Za-z0-9+/]{43}=\\Z') or '' }}"
   tasks:
+    # These get into commands for the shell of the hub.
+    - name: Check the inventory
+      ansible.builtin.assert:
+        that:
+          - tunnel_ip is match('^[0-9]{1,3}([.][0-9]{1,3}){3}\Z')
+          - lan is match('^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}(,[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2})*\Z')
+          - hub_secrets is match('^[A-Za-z0-9_./~-]+\Z')
+          - hub_psk is match('^[A-Za-z0-9_.-]+\Z')
+        fail_msg: >-
+          Nothing was changed. In the inventory, tunnel_ip must be like 10.99.0.2, lan like
+          10.1.0.0/24, or several with commas and no spaces, and hub_secrets and hub_psk may have
+          letters, digits and _ . - only, hub_secrets also / and ~.
+        quiet: true
+    - name: Check that the config names the next key
+      ansible.builtin.fail:
+        msg: >-
+          Nothing was changed. The config has no {{ tunnel_key }}, so the router would keep its
+          key. In the template, take the name in [keys] from the variable tunnel_key.
+      when: >-
+        lookup('ansible.builtin.file', build ~ '/router.toml')
+        is not search('(?<![A-Za-z0-9_-])' ~ (tunnel_key | regex_escape) ~ '(?![A-Za-z0-9_-])')
     - name: Look for a change that was interrupted
       ansible.builtin.command:
         cmd: cat {{ note }}
@@ -174,6 +198,18 @@
       changed_when: false
       failed_when: false
       check_mode: false
+    # No trial ends later than one that begins now.
+    - name: Stop if the note is not one
+      ansible.builtin.fail:
+        msg: >-
+          {{ note }} is damaged, or about another router than {{ inventory_hostname }}. Nothing
+          was changed. See which key the router uses (omniactl status) and whether the hub has
+          the same, then remove that file.
+      when: >-
+        not ansible_check_mode and noted.rc == 0 and
+        (noted.stdout is not match('^{"router": "' ~ (inventory_hostname | regex_escape)
+        ~ '", "old": "([A-Za-z0-9+/]{43}=)?", "new": "[A-Za-z0-9+/]{43}=", "over": [0-9]{1,11}}\Z')
+        or (noted.stdout | from_json).over > now().timestamp() + wait_trial | int)
     - name: Find the router after it
       ansible.builtin.include_tasks: playbook-find-router.yml
       when: not ansible_check_mode and noted.rc == 0
@@ -220,12 +256,27 @@
       register: hub_before
       changed_when: false
       check_mode: false
+    # Else a mistake in the inventory would cut off another router. An older key of this one has
+    # exactly these networks.
+    - name: Stop if a network belongs to another router
+      ansible.builtin.fail:
+        msg: >-
+          Nothing was changed. The hub has {{ item.split()[1:] | join(' ') }} for the key
+          {{ item.split() | first }}, which is not one of this router. Its tunnel_ip or lan is
+          wrong in the inventory: {{ wanted | join(' ') }}.
+      loop: "{{ hub_before.stdout_lines }}"
+      when:
+        - item.split() | first not in [old, new | default('')]
+        - item.split()[1:] | intersect(wanted) | length > 0
+        - item.split()[1:] | sort != wanted | sort
+      vars:
+        wanted: "{{ [tunnel_ip ~ '/32'] + lan.split(',') }}"
     - name: Say when a trial would be over
       ansible.builtin.set_fact:
         over: "{{ now().timestamp() | int + wait_trial | int }}"
     - name: Note both keys
       ansible.builtin.copy:
-        content: "{{ {'old': old, 'new': new, 'over': over | int} | to_json }}"
+        content: "{{ {'router': inventory_hostname, 'old': old, 'new': new, 'over': over | int} | to_json }}"
         dest: "{{ note }}"
         mode: "0600"
       when: not ansible_check_mode and old != new
@@ -242,7 +293,7 @@
         # The file with the preshared key is one on the hub.
         - name: Give the hub the new key
           ansible.builtin.command:
-            cmd: "{{ hub }} wg set wg0 peer {{ hub_had or old }} remove peer {{ new }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+            cmd: "{{ hub }} wg set wg0 {{ ('peer ' + (hub_had or old) + ' remove') if hub_had or old else '' }} peer {{ new }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
         # The other site does not know the key yet, hence --allow-loss. The hub does, so this
         # waits for a handshake with it. 3 and 6 mean "not yet", as long as the trial runs.
         - name: Confirm the trial
@@ -286,17 +337,18 @@
       failed_when: false
     - name: Give the hub the key that the router uses
       ansible.builtin.command:
-        cmd: "{{ hub }} wg set wg0 peer {{ hub_has or (new if uses == old else old) }} remove peer {{ uses }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
-      when: not ansible_check_mode and hub_has != uses
+        cmd: "{{ hub }} wg set wg0 {{ ('peer ' + leaves + ' remove') if leaves else '' }} peer {{ uses }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+      when: not ansible_check_mode and uses != '' and hub_has != uses
       register: corrected
       failed_when: false
     - name: Stop if the hub does not have that key
       ansible.builtin.fail:
         msg: >-
-          THE HUB AND THE ROUTER MAY NOT AGREE: the router uses {{ uses }}, but the hub could
-          not be changed. {{ corrected.stderr }}.
+          THE HUB AND THE ROUTER MAY NOT AGREE: {{
+          'the router uses ' ~ uses ~ ', but the hub could not be changed. ' ~ corrected.stderr | default('')
+          if uses else 'the router has no tunnel key, but the hub has ' ~ hub_has }}.
           Run this again.
-      when: not ansible_check_mode and hub_has != uses and corrected.rc != 0
+      when: not ansible_check_mode and hub_has != uses and corrected.rc | default(1) != 0
     - name: Forget the note
       ansible.builtin.file:
         path: "{{ note }}"
@@ -307,7 +359,7 @@
       ansible.builtin.fail:
         msg: >-
           The tunnel key was not changed. The router and the hub both have the old one,
-          {{ uses }}. Run this again.
+          {{ uses or 'none' }}. Run this again.
       when: not ansible_check_mode and uses != new
     # Next, put the new public key into the config of the other site and into the hub's own
     # provisioning, and run the play above for the other router. Once "omniactl status" says
