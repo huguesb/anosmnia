@@ -1653,7 +1653,9 @@ def brought_keys():
     install("a", image, final)
     ROUTERS["a"] = start("a", info, installed="")
     until("the new router says that it waits for the key", 30, lambda: "STAY DOWN: the tunnel key a-1 is not stored" in console())
-    own = re.search(r"public keys: admin (\S+)", console())[1]
+    shown = lambda: re.search(r"public keys: admin (\S+)", console())
+    until("and shows its own key", 20, shown)
+    own = shown()[1]
     until("the administrator gets in with the key from the console", 20, lambda: ask("status", node="a-pc", key=own)[0])
     out = ask("status", node="a-pc", key=own)[1]
     check(out.count("IS NOT STORED") == 4, "status says what is missing")
