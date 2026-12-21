@@ -851,8 +851,11 @@ def attack():
         times = []
         for _ in range(10):
             start = time.monotonic()
-            if admin(node, address, "status", wait=5)[0]:
+            ok, out = admin(node, address, "status", wait=5)
+            if ok:
                 times.append(time.monotonic() - start)
+            else:
+                print(f"  {node}: kept out after {time.monotonic() - start:.1f} s, load {os.getloadavg()[0]:.0f}: {out.strip()[-300:]}")
             time.sleep(0.3)
         slowest, problem = session.communicate("go\n")
         if host.poll() is not None:
