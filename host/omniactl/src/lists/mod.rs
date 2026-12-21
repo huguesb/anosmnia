@@ -21,6 +21,7 @@ use clap::Subcommand;
 use serde::Deserialize;
 
 use crate::client::Client;
+use crate::failure::OrUsage;
 use crate::{Result, files, hosts, show};
 use fetch::Sources;
 use read::{Entries, Kind};
@@ -93,7 +94,7 @@ pub fn run(command: &ListsCommand, connect: impl Fn() -> Result<Client>) -> Resu
             accept_changes,
         } => make(sources, file, *accept_changes),
         ListsCommand::Check { file } => {
-            println!("{}", describe(&check(file)?));
+            println!("{}", describe(&check(file).or_usage()?));
             Ok(())
         }
         ListsCommand::Why {
@@ -218,7 +219,7 @@ impl Names {
 }
 
 fn make(path: &Path, out: &Path, accept_changes: bool) -> Result<()> {
-    let (plan, sources) = Plan::read(path)?;
+    let (plan, sources) = Plan::read(path).or_usage()?;
     let _lock = sources.lock()?;
     let (suffixes, _) = sources.get(&plan.public_suffixes, accept_changes, Suffixes::read)?;
     let never = NEVER
@@ -293,8 +294,8 @@ fn make(path: &Path, out: &Path, accept_changes: bool) -> Result<()> {
 
 /// Does not trouble the router with a bad file.
 fn push(connect: impl Fn() -> Result<Client>, file: &Path, force: bool) -> Result<()> {
-    let bytes = read_file(file)?;
-    println!("{}", describe(&check_bytes(file, &bytes)?));
+    let bytes = read_file(file).or_usage()?;
+    println!("{}", describe(&check_bytes(file, &bytes).or_usage()?));
     router::push(&mut connect()?, &bytes, force)
 }
 

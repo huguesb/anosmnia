@@ -2,34 +2,16 @@
 
 use std::time::Duration;
 
-use admin::{HashText, Health, Refusal, Status};
-use config::{Config, Document, MAX_DOCUMENT};
-use image::{Header, Trust, Version};
+use admin::{HashText, Health, Refusal, SecretKind, Status};
+use config::{Config, Document, MAX_DOCUMENT, Role};
+use image::{Header, Slot, Trust, Version};
+use serde::Serialize;
 use store::BLOCK;
-use tls::{Pin, PrivateKey};
 
 use crate::Result;
 use crate::client::{Client, Refused, Target};
+use crate::failure::{Kind, OrUsage, failure, kind};
 use crate::time::{self, Stopwatch};
-
-/// The outcome is certain, so there is no point in trying again.
-#[derive(Debug)]
-struct Final(String);
-
-impl std::fmt::Display for Final {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
-    }
-}
-
-impl std::error::Error for Final {}
-
-fn is_final(error: &crate::Error) -> bool {
-    match error.downcast_ref::<Refused>() {
-        Some(refused) => refused.is_final(),
-        None => error.is::<Final>(),
-    }
-}
 
 const PAUSE: Duration = Duration::from_millis(500);
 
@@ -60,109 +42,402 @@ pub fn pack(generation: u32, config: &Config, text: &str) -> Result<Vec<u8>> {
 }
 
 /// What an administrator may say about a new config.
+#[derive(Default)]
 pub struct Options {
     pub seconds: Option<u16>,
-    /// Where the router is then.
-    pub new_address: Option<String>,
-    /// The key to confirm with, if ours is not in the config any more.
-    pub new_key: Option<PrivateKey>,
-    /// The router's key after the change, if that changes.
-    pub new_router_key: Option<Pin>,
+    /// It need not name our key as an administrator's.
+    pub without_me: bool,
+    /// Only say what would happen.
+    pub check: bool,
+    /// Print for programs.
+    pub json: bool,
+}
+
+/// What a new config must show before it is kept.
+#[derive(Clone, Copy)]
+pub struct Proof {
+    /// Whatever stopped working may stay so.
     pub allow_loss: bool,
+    /// These must work, also if they did not before.
+    pub needs: Health,
+}
+
+impl Proof {
+    /// What is still missing, if anything.
+    fn missing(&self, lost: Health, now: &Health) -> Option<String> {
+        if lost != Health::default() && !self.allow_loss {
+            return Some(Refusal::Unhealthy(lost).to_string());
+        }
+        let missing = self.needs.lost(now);
+        let names = [
+            (missing.wan, "WAN"),
+            (missing.hub, "hub"),
+            (missing.site, "site"),
+        ];
+        let names: Vec<&str> = names.iter().filter(|n| n.0).map(|n| n.1).collect();
+        (!names.is_empty()).then(|| format!("needed but not working: {}", names.join(" ")))
+    }
+}
+
+/// What has become of a config, for programs.
+#[derive(Serialize)]
+pub struct Outcome {
+    pub changed: bool,
+    /// Of the config, stored or on trial.
+    pub generation: u32,
+    /// The router goes back after this many seconds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seconds: Option<u16>,
+}
+
+/// The config that a router runs, stored or not.
+pub struct Running {
+    pub generation: u32,
+    pub text: String,
+    /// `None` if the text is not what really runs, or we cannot read it.
+    pub config: Option<Config>,
+}
+
+pub fn running(client: &mut Client) -> Result<Running> {
+    let answer = client.get("/config")?;
+    let header = |name| answer.header(name).ok_or("an incomplete answer");
+    let generation: u32 = header("Config-Generation")?.parse()?;
+    let hash: HashText = header("Config-Hash")?.parse()?;
+    let text = String::from_utf8(answer.body.clone())?;
+    // The router runs the binary form, whatever the text says.
+    let config: Option<Config> = toml::from_str(&text).ok();
+    let config =
+        config.filter(|c| pack(generation, c, &text).is_ok_and(|packed| packed.ends_with(&hash.0)));
+    Ok(Running {
+        generation,
+        text,
+        config,
+    })
+}
+
+/// Whether the router has stored this config and runs it. Comments do not count.
+fn is_in_place(client: &mut Client, status: &Status, config: &Config) -> Result<bool> {
+    if status.config.trial.is_some() {
+        return Ok(false);
+    }
+    match running(client) {
+        Ok(running) => {
+            let same = running.config.as_ref() == Some(config);
+            Ok(same && running.generation == status.config.generation)
+        }
+        // It may have none yet.
+        Err(e) if e.is::<Refused>() => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// What the router would refuse, or what it has to get first.
+fn foresee(target: &Target, status: &Status, config: &Config, without_me: bool) -> Result<()> {
+    let refused = |why: Refusal| Err(failure(Kind::Refused, format!("refused: {why}")));
+    if status.system_on_trial {
+        return refused(Refusal::SystemOnTrial);
+    }
+    if status.config.trial.is_some() {
+        return refused(Refusal::Busy);
+    }
+    let me = target.key.public().id();
+    let mut keys = config.admin.key.iter();
+    if !without_me && !keys.any(|k| k.role == Role::Admin && k.ssh == me) {
+        return refused(Refusal::OwnKey);
+    }
+    let [tunnel_key, router_key] = config.own_keys();
+    let preshared = config.tunnel.iter().flat_map(|t| t.preshared_keys());
+    let preshared = preshared
+        .flatten()
+        .map(|name| (SecretKind::Preshared, name));
+    let others = [
+        (SecretKind::Tunnel, tunnel_key),
+        (SecretKind::Router, router_key),
+        (SecretKind::Login, config.login()),
+    ];
+    let others = others
+        .into_iter()
+        .filter_map(|(kind, name)| Some((kind, name?)));
+    for (kind, name) in preshared.chain(others) {
+        let stored = match kind {
+            SecretKind::Preshared => &status.preshared,
+            SecretKind::Tunnel => &status.tunnel_keys,
+            SecretKind::Router => &status.router_keys,
+            SecretKind::Login => &status.logins,
+        };
+        // It may come before the config does.
+        if !stored.stored.contains(name) {
+            eprintln!("warning: {}", Refusal::MissingSecret(kind, name.clone()));
+        }
+    }
+    Ok(())
+}
+
+/// How it went to put a config on trial.
+enum Begun {
+    InPlace,
+    WouldBegin,
+    /// For this long. False if it was on trial already.
+    OnTrial(Duration, bool),
+}
+
+/// Puts a config on trial unless it is in place. Returns the generation before.
+fn begin(
+    target: &Target,
+    (config, text): &(Config, String),
+    options: &Options,
+) -> Result<(u32, Begun)> {
+    let mut client = Client::connect(target)?;
+    let status = client.status()?;
+    let base = status.config.generation;
+    if is_in_place(&mut client, &status, config)? {
+        return Ok((base, Begun::InPlace));
+    }
+    let document = pack(base + 1, config, text)?;
+    if let Some(trial) = &status.config.trial
+        && document.ends_with(&trial.hash.0)
+    {
+        let left = Duration::from_secs(trial.seconds_left.into());
+        return Ok((base, Begun::OnTrial(left, false)));
+    }
+    if options.check {
+        foresee(target, &status, config, options.without_me)?;
+        return Ok((base, Begun::WouldBegin));
+    }
+    let seconds = match client.apply(&document, options.seconds, options.without_me) {
+        Ok(applied) => applied.seconds,
+        Err(e) if e.is::<Refused>() => return Err(e),
+        // The change may have cut this very connection.
+        Err(_) => options.seconds.unwrap_or(config.admin.confirm_secs),
+    };
+    let limit = Duration::from_secs(seconds.into());
+    Ok((base, Begun::OnTrial(limit, true)))
+}
+
+/// Puts a config on trial and ends. `confirm_step` is for later.
+pub fn try_config(
+    target: &Target,
+    config: &(Config, String),
+    options: &Options,
+) -> Result<Outcome> {
+    let (base, begun) = begin(target, config, options)?;
+    let say = |text: String| say(options.json, &text);
+    let next = base + 1;
+    let (changed, generation, seconds) = match begun {
+        Begun::InPlace => {
+            say(format!("nothing to do: generation {base} is this config"));
+            (false, base, None)
+        }
+        Begun::WouldBegin => {
+            say(format!("this config would run as generation {next}"));
+            (true, next, None)
+        }
+        Begun::OnTrial(limit, new) => {
+            let seconds = limit.as_secs();
+            let state = if new { "runs" } else { "is already" };
+            say(format!(
+                "generation {next} {state} on trial for {seconds} s: keep it with \"config confirm\""
+            ));
+            (new, next, Some(u16::try_from(seconds)?))
+        }
+    };
+    Ok(Outcome {
+        changed,
+        generation,
+        seconds,
+    })
 }
 
 /// Applies a config, then confirms it over new connections, as someone would who comes
-/// later.
+/// later. That one finds the router at `then`.
 pub fn apply(
-    target: &mut Target,
-    (config, text): &(Config, String),
-    options: Options,
-) -> Result<()> {
-    let Options {
-        seconds,
-        new_address,
-        new_key,
-        new_router_key,
-        allow_loss,
-    } = options;
-    let mut client = Client::connect(target)?;
-    let base = client.status()?.config.generation;
-    let document = pack(base + 1, config, text)?;
-    let hash = HashText(*document.last_chunk().ok_or("empty document")?);
-
+    target: &Target,
+    then: &Target,
+    config: &(Config, String),
+    options: &Options,
+    proof: Proof,
+) -> Result<Outcome> {
+    let (base, begun) = begin(target, config, options)?;
     let started = Stopwatch::start();
-    let limit = match client.apply(&document, seconds, new_key.is_some()) {
-        Ok(applied) => Duration::from_secs(applied.seconds.into()),
-        Err(e) if e.is::<Refused>() => return Err(e),
-        Err(_) => {
-            // The change may have cut this very connection.
-            let default = seconds.unwrap_or(config.admin.confirm_secs);
-            Duration::from_secs(default.into())
-        }
+    let say = |text: String| say(options.json, &text);
+    let next = base + 1;
+    let outcome = |changed, generation| Outcome {
+        changed,
+        generation,
+        seconds: None,
     };
-    drop(client);
-    println!(
-        "running generation {} for up to {} s",
-        base + 1,
+    let limit = match begun {
+        Begun::InPlace => {
+            say(format!("nothing to do: generation {base} is this config"));
+            return Ok(outcome(false, base));
+        }
+        Begun::WouldBegin => {
+            say(format!("this config would become generation {next}"));
+            return Ok(outcome(true, next));
+        }
+        Begun::OnTrial(limit, _) if options.check => {
+            let seconds = limit.as_secs();
+            say(format!(
+                "generation {next} is on trial for another {seconds} s"
+            ));
+            return Ok(outcome(true, next));
+        }
+        Begun::OnTrial(limit, _) => limit,
+    };
+    say(format!(
+        "running generation {next} for up to {} s",
         limit.as_secs()
-    );
-    if let Some(address) = new_address {
-        target.address = address;
-    }
-    if let Some(key) = new_key {
-        target.key = key;
-    }
-    if let Some(key) = new_router_key {
-        target.router_key = key;
-    }
+    ));
 
     let mut last = String::from("never reached");
     while started.elapsed() < limit {
-        match confirm(target, base, hash, allow_loss) {
-            Ok(None) => {
-                println!("confirmed: generation {} is stored", base + 1);
-                return Ok(());
+        match confirm(then, config, proof) {
+            Ok(_) => {
+                say(format!("confirmed: generation {next} is stored"));
+                return Ok(outcome(true, next));
             }
-            Ok(Some(waiting)) => last = waiting,
             // The router's time can end during an attempt. The reason is known already.
-            Err(e) if e.is::<Final>() => {
-                return Err(format!("not confirmed, and {e}: {last}").into());
+            Err(e) if kind(&e) == Kind::NotKept => {
+                return Err(failure(
+                    Kind::NotKept,
+                    format!("not confirmed, and {e}: {last}"),
+                ));
             }
-            Err(e) if is_final(&e) => return Err(e),
+            Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::is_final) => {
+                return Err(failure(Kind::NotKept, format!("not confirmed: {e}")));
+            }
             Err(e) => last = e.to_string(),
         }
         time::sleep(PAUSE);
     }
-    Err(format!("not confirmed, so the router returns to generation {base}: {last}").into())
+    let text = format!("not confirmed, so the router returns to generation {base}: {last}");
+    Err(failure(Kind::NotKept, text))
 }
 
-/// One attempt. `Ok(Some(_))` says what is still missing.
-fn confirm(target: &Target, base: u32, hash: HashText, allow_loss: bool) -> Result<Option<String>> {
+/// One attempt to keep a config that is on trial, over a connection of its own. The router
+/// refuses that on one from before the change. Returns the generation, and whether it was
+/// still on trial.
+fn confirm(
+    target: &Target,
+    (config, text): &(Config, String),
+    proof: Proof,
+) -> Result<(u32, bool)> {
     let mut client = Client::connect(target)?;
     let status = client.status()?;
-    let Some(trial) = status.config.trial else {
+    let base = status.config.generation;
+    let Some(trial) = &status.config.trial else {
         // An earlier attempt may have succeeded without its answer arriving.
-        if status.config.generation == base + 1 {
-            return Ok(None);
+        if is_in_place(&mut client, &status, config)? {
+            return Ok((base, false));
         }
         let text = format!("the router has already returned to generation {base}");
-        return Err(Final(text).into());
+        return Err(failure(Kind::NotKept, text));
     };
-    if trial.lost != Health::default() && !allow_loss {
-        return Ok(Some(Refusal::Unhealthy(trial.lost).to_string()));
+    if !pack(base + 1, config, text)?.ends_with(&trial.hash.0) {
+        let text = format!("refused: {}", Refusal::OtherConfig);
+        return Err(failure(Kind::Refused, text));
     }
-    client.confirm(hash, allow_loss)?;
-    Ok(None)
+    if let Some(missing) = proof.missing(trial.lost, &status.health) {
+        return Err(failure(Kind::NotProven, missing));
+    }
+    match client.confirm(trial.hash, proof.allow_loss) {
+        Ok(()) => Ok((base + 1, true)),
+        Err(e) => Err(match e.downcast_ref::<Refused>().map(|r| r.code) {
+            // Something else has stopped working just now, or the router is busy.
+            Some(412 | 503) => failure(Kind::NotProven, e.to_string()),
+            // The time is over, or the router cannot store the config and has given it up.
+            Some(409 | 500 | 507) => {
+                let text = format!("the router has returned to generation {base} ({e})");
+                failure(Kind::NotKept, text)
+            }
+            _ => e,
+        }),
+    }
+}
+
+/// The same as a step of its own.
+pub fn confirm_step(
+    target: &Target,
+    config: &(Config, String),
+    proof: Proof,
+    json: bool,
+) -> Result<Outcome> {
+    let (generation, changed) = confirm(target, config, proof)?;
+    say(
+        json,
+        &match changed {
+            true => format!("confirmed: generation {generation} is stored"),
+            false => format!("nothing to do: generation {generation} is stored already"),
+        },
+    );
+    Ok(Outcome {
+        changed,
+        generation,
+        seconds: None,
+    })
+}
+
+/// What an update has done, for programs.
+#[derive(Serialize)]
+pub struct Flashed {
+    pub changed: bool,
+    pub version: String,
 }
 
 /// Installs an image, restarts the router, and confirms the new system once it
-/// is as healthy as the old one was.
-pub fn flash(target: &Target, image: &[u8], allow_older: bool, limit: Duration) -> Result<()> {
+/// is as healthy as the old one was. Nothing happens if it runs already.
+pub fn flash(
+    target: &Target,
+    image: &[u8],
+    allow_older: bool,
+    limit: Duration,
+    options: &Options,
+) -> Result<Flashed> {
+    // The router checks this as well, but only once it has replaced what was in the slot.
+    let (block, payload) = image
+        .split_first_chunk::<BLOCK>()
+        .ok_or("not an image")
+        .or_usage()?;
+    let header = Header::parse(block).ok_or("not an image").or_usage()?;
+    if !header.matches(payload) {
+        return Err(failure(Kind::Usage, "the image is damaged"));
+    }
+    let say = |text: String| say(options.json, &text);
+    let flashed = |changed| Flashed {
+        changed,
+        version: header.version.to_string(),
+    };
+
     let mut client = Client::connect(target)?;
     let before = client.status()?;
+    let version = header.version;
+    let same = before.version == version && before.image == Some(HashText(*header.hash()));
+    if same && !before.system_on_trial {
+        say(format!("nothing to do: version {version} is this image"));
+        return Ok(flashed(false));
+    }
+    if options.check {
+        let refusal = if before.system_on_trial {
+            Some(Refusal::SystemOnTrial)
+        } else if before.config.trial.is_some() {
+            Some(Refusal::Busy)
+        } else if version < before.version && !allow_older {
+            Some(Refusal::OlderImage)
+        } else {
+            None
+        };
+        if let Some(refusal) = refusal {
+            return Err(failure(Kind::Refused, format!("refused: {refusal}")));
+        }
+        say(format!(
+            "version {version} would replace {}, with a restart",
+            before.version
+        ));
+        return Ok(flashed(true));
+    }
     let older = if allow_older { "?older=1" } else { "" };
     client.ask("PUT", &format!("/image{older}"), image)?;
-    println!("written and checked; restarting");
+    say("written and checked; restarting".into());
     let _ = client.post("/reboot"); // the answer may get lost
     drop(client);
 
@@ -171,43 +446,61 @@ pub fn flash(target: &Target, image: &[u8], allow_older: bool, limit: Duration) 
     while started.elapsed() < limit {
         time::sleep(PAUSE);
         match confirm_system(target, &before, started) {
-            Ok(None) => return Ok(()),
-            Ok(Some(waiting)) => last = waiting,
-            Err(e) if is_final(&e) => return Err(e),
+            Ok(Ok(slot)) => {
+                say(format!(
+                    "confirmed: version {version} runs from slot {slot:?}"
+                ));
+                return Ok(flashed(true));
+            }
+            Ok(Err(waiting)) => last = waiting,
+            Err(e) if kind(&e) == Kind::NotKept => return Err(e),
+            Err(e) if e.downcast_ref::<Refused>().is_some_and(Refused::is_final) => {
+                return Err(failure(Kind::NotKept, format!("not confirmed: {e}")));
+            }
             Err(e) => last = e.to_string(),
         }
     }
-    Err(format!("not confirmed, so the old system will return: {last}").into())
+    let text = format!("not confirmed, so the old system will return: {last}");
+    Err(failure(Kind::NotKept, text))
 }
 
-fn confirm_system(target: &Target, before: &Status, since: Stopwatch) -> Result<Option<String>> {
+/// Returns the slot of the new system, or what is still missing.
+fn confirm_system(
+    target: &Target,
+    before: &Status,
+    since: Stopwatch,
+) -> Result<std::result::Result<Slot, String>> {
     let mut client = Client::connect(target)?;
     let status = client.status()?;
     if status.slot == before.slot {
         // Without a restart it would have been up for this long.
         let without = u64::from(before.uptime_secs) + since.elapsed().as_secs();
         if u64::from(status.uptime_secs) + 2 >= without {
-            return Ok(Some("the router has not restarted yet".into()));
+            return Ok(Err("the router has not restarted yet".into()));
         }
         let why = format!(
             "the new system failed and the old one is back (last reset: {})",
             status.last_reset
         );
-        return Err(Final(why).into());
+        return Err(failure(Kind::NotKept, why));
     }
     let lost = before.health.lost(&status.health);
     if lost != Health::default() {
-        return Ok(Some(Refusal::Unhealthy(lost).to_string()));
+        return Ok(Err(Refusal::Unhealthy(lost).to_string()));
     }
     if status.system_on_trial {
         client.post("/image/confirm")?;
     }
-    let slot = status.slot.ok_or("not started from a slot")?;
-    println!(
-        "confirmed: version {} runs from slot {slot:?}",
-        status.version
-    );
-    Ok(None)
+    Ok(Ok(status.slot.ok_or("not started from a slot")?))
+}
+
+/// Tells people what happens. For programs there is one line of JSON, so the rest goes to
+/// standard error.
+pub fn say(json: bool, text: &str) {
+    match json {
+        true => eprintln!("{text}"),
+        false => println!("{text}"),
+    }
 }
 
 /// Signs a payload and returns the complete image.

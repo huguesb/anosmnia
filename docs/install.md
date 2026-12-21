@@ -175,6 +175,26 @@ A key has to change at three places: the router, the hub and the other site. In 
 
 `omniactl router-key add a-router-2 FILE`, then `omniactl config apply --new-router-key PIN FILE` with the new name. No tunnel is interrupted. Without the option `omniactl` does not confirm, and the old key returns.
 
+## For playbooks
+
+Every command that changes a router can be repeated: what is as it should be already stays. That holds for `config apply` and `config try`, `flash`, and `add` and `remove` for `psk`, `login`, `tunnel-key` and `router-key`.
+
+- `--json` prints one line to standard output, with `"changed": true` or `false`. Everything else goes to standard error. `status`, `keys` and `router-key show` have it too.
+- `--check` says what would happen and changes nothing. The router itself answers for secrets, as nobody else can tell whether a stored one is the same. A config that names a secret which is not there yet only gives a warning, because the secret may come first. `remove` is refused as long as the config that runs now needs the secret.
+- `flash` does nothing if the running image has the same version and the same contents. An image on trial does not count.
+
+| Exit code | Meaning | What to do |
+|---|---|---|
+| 0 | Done, or nothing to do | |
+| 1 | Something else | Read the message |
+| 2 | Wrong usage, or a file that is missing or wrong. No router was changed | Correct it |
+| 3 | No router with the expected key answers, or the connection broke off. A change that had begun may have been made | Try again |
+| 4 | The router refused, for instance because it does not know the SSH key, or something else is on trial | Correct it |
+| 5 | Not confirmed. The old config or system is back, or returns by itself. Also from `config confirm` if that config is not on trial any more, or never was | Find out why, and begin again |
+| 6 | Only from `config confirm`: still on trial, but something does not work yet | Try again, until it is 0 or 5 |
+
+The lists of blocked names have commands of their own (architecture, section 8.5), which are not meant to be compared with anything.
+
 ## What the running system writes
 
 | Who | When | Where |

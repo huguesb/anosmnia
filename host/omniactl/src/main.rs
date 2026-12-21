@@ -3,6 +3,7 @@
 
 mod change;
 mod client;
+mod failure;
 mod files;
 mod hosts;
 mod keys;
@@ -15,20 +16,22 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-use admin::{Changed, HashText, Lease};
-use clap::{ArgGroup, Args, Parser, Subcommand};
-use config::{Config, Key};
+use admin::{Changed, Health, Lease};
+use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use config::Key;
 use image::Version;
 use serde::Serialize;
 
-use client::{Client, Target};
+use change::{Options, Proof, say};
+use client::{Client, Refused, Target};
+use failure::OrUsage;
 
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 
 /// Configures, updates and inspects Omnia routers.
 #[derive(Parser)]
-#[command(version)]
+#[command(version, after_help = failure::EXIT_CODES)]
 struct Cli {
     #[command(flatten)]
     target: TargetArgs,
@@ -51,18 +54,18 @@ struct TargetArgs {
 
 impl TargetArgs {
     fn target(&self) -> Result<Target> {
-        let router = self.router.as_deref().ok_or("say which router: --router")?;
-        let router_key = self.router_key.as_deref().ok_or("missing --router-key")?;
-        let key = self.ssh_key()?;
+        let router = self.router.as_deref().ok_or("say which router: --router");
+        let router_key = self.router_key.as_deref().ok_or("missing --router-key");
+        let (router, router_key) = (router.or_usage()?, router_key.or_usage()?);
         Ok(Target {
             address: with_port(router),
-            router_key: router_key.parse()?,
-            key: keys::Identity::read(key)?.key()?,
+            router_key: router_key.parse().or_usage()?,
+            key: identity(self.ssh_key()?)?,
         })
     }
 
     fn ssh_key(&self) -> Result<&Path> {
-        Ok(self.key.as_deref().ok_or("missing --key")?)
+        self.key.as_deref().ok_or("missing --key").or_usage()
     }
 
     fn connect(&self) -> Result<Client> {
@@ -70,11 +73,59 @@ impl TargetArgs {
     }
 }
 
+fn identity(path: &Path) -> Result<tls::PrivateKey> {
+    let key = keys::Identity::read(path).and_then(|identity| identity.key());
+    key.or_usage()
+}
+
 fn with_port(address: &str) -> String {
     if address.contains(':') {
         address.into()
     } else {
         format!("{address}:{}", admin::PORT)
+    }
+}
+
+/// For playbooks and other programs.
+#[derive(Args, Clone, Copy)]
+struct Output {
+    /// Print one line of JSON, which says whether anything has changed: "changed".
+    #[arg(long)]
+    json: bool,
+    /// Change nothing, and say what would happen.
+    #[arg(long)]
+    check: bool,
+}
+
+/// What must work before a config is kept.
+#[derive(Args)]
+struct ProofArgs {
+    /// Keep the config even if something no longer works.
+    #[arg(long)]
+    allow_loss: bool,
+    /// Keep it only once this works, also if it did not work before. Can be repeated.
+    #[arg(long, value_enum)]
+    needs: Vec<Need>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum Need {
+    Wan,
+    Hub,
+    Site,
+}
+
+impl ProofArgs {
+    fn proof(&self) -> Proof {
+        let needs = |need| self.needs.contains(&need);
+        Proof {
+            allow_loss: self.allow_loss,
+            needs: Health {
+                wan: needs(Need::Wan),
+                hub: needs(Need::Hub),
+                site: needs(Need::Site),
+            },
+        }
     }
 }
 
@@ -119,7 +170,11 @@ enum Command {
         json: bool,
     },
     /// Show the router's public keys, which the hub and the other site need.
-    Keys,
+    Keys {
+        /// For programs.
+        #[arg(long)]
+        json: bool,
+    },
     /// List the addresses given to LAN clients, except fixed ones.
     Leases,
     /// List the devices on the LAN with what they sent and received through the router,
@@ -154,7 +209,8 @@ enum Command {
     Logs,
     /// Print numbers about the router, in the format of Prometheus.
     Metrics,
-    /// Install an image, restart, and confirm it once everything works again.
+    /// Install an image, restart, and confirm it once everything works again. Does nothing
+    /// if the router runs just this image already.
     Flash {
         image: PathBuf,
         /// Accept an image older than the running one.
@@ -163,6 +219,8 @@ enum Command {
         /// Seconds to wait for the new system.
         #[arg(long, default_value_t = 300)]
         wait: u64,
+        #[command(flatten)]
+        output: Output,
     },
     /// Keep the running system, whatever its health.
     FlashConfirm,
@@ -203,12 +261,15 @@ enum PskCommand {
     Add {
         name: String,
         file: PathBuf,
-        /// For programs.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: Output,
     },
     /// Remove a key that no config needs any more.
-    Remove { name: String },
+    Remove {
+        name: String,
+        #[command(flatten)]
+        output: Output,
+    },
     /// Give up all keys, if the router cannot read them any more.
     DiscardDamaged,
 }
@@ -221,12 +282,15 @@ enum TunnelKeyCommand {
     Add {
         name: String,
         file: PathBuf,
-        /// For programs.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: Output,
     },
     /// Remove a key that no config needs any more.
-    Remove { name: String },
+    Remove {
+        name: String,
+        #[command(flatten)]
+        output: Output,
+    },
     /// Give up all these keys, if the router cannot read them any more.
     DiscardDamaged,
 }
@@ -240,14 +304,22 @@ enum RouterKeyCommand {
     Add {
         name: String,
         file: PathBuf,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Print what --router-key takes for this key, without contacting a router.
+    Show {
+        file: PathBuf,
         /// For programs.
         #[arg(long)]
         json: bool,
     },
-    /// Print what --router-key takes for this key, without contacting a router.
-    Show { file: PathBuf },
     /// Remove a key that no config needs any more.
-    Remove { name: String },
+    Remove {
+        name: String,
+        #[command(flatten)]
+        output: Output,
+    },
     /// Give up all these keys, if the router cannot read them any more.
     DiscardDamaged,
 }
@@ -269,12 +341,15 @@ enum LoginCommand {
         #[arg(long, group = "kind")]
         token: bool,
         file: PathBuf,
-        /// For programs.
-        #[arg(long)]
-        json: bool,
+        #[command(flatten)]
+        output: Output,
     },
     /// Remove a login that no config needs any more.
-    Remove { name: String },
+    Remove {
+        name: String,
+        #[command(flatten)]
+        output: Output,
+    },
     /// Give up all logins, if the router cannot read them any more.
     DiscardDamaged,
 }
@@ -292,7 +367,8 @@ enum ConfigCommand {
         #[arg(long)]
         generation: u32,
     },
-    /// Run a config, and keep it once everything works again.
+    /// Run a config, and keep it once everything works again. Does nothing if the router has
+    /// it already, whatever the comments in it say.
     Apply {
         file: PathBuf,
         /// How long to try before the router goes back to the old config.
@@ -309,9 +385,34 @@ enum ConfigCommand {
         /// sha256//..., from "router-key show".
         #[arg(long)]
         new_router_key: Option<String>,
-        /// Keep the config even if something no longer works.
+        #[command(flatten)]
+        proof: ProofArgs,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Only begin: run a config and end at once. The router goes back to the old one unless
+    /// "config confirm" keeps it in time. Between the two, the hub can be changed.
+    Try {
+        file: PathBuf,
+        /// How long to try before the router goes back to the old config.
         #[arg(long)]
-        allow_loss: bool,
+        seconds: Option<u16>,
+        /// Accept a config in which your key is no administrator's. Only another key can
+        /// confirm it.
+        #[arg(long)]
+        without_me: bool,
+        #[command(flatten)]
+        output: Output,
+    },
+    /// Keep a config that is on trial, if everything works again. Ends at once: with exit
+    /// code 6, try again.
+    Confirm {
+        file: PathBuf,
+        #[command(flatten)]
+        proof: ProofArgs,
+        /// For programs.
+        #[arg(long)]
+        json: bool,
     },
     /// Give up a config that is on trial.
     Revert,
@@ -331,61 +432,70 @@ fn store(
     (kind, name): (&str, &str),
     body: &str,
     public_key: Option<String>,
-    json: bool,
+    output: Output,
 ) -> Result<()> {
-    let resource = secret(kind, name)?;
+    let resource = secret(kind, name, output)?;
     let answer = target.connect()?.ask("PUT", &resource, body.as_bytes())?;
     // An older system only says that it is done.
     let changed = client::parse(&answer.body).map_or(true, |c: Changed| c.changed);
+    let text = match (changed, output.check) {
+        (true, false) => format!("{name} is stored"),
+        (true, true) => format!("{name} would be stored"),
+        (false, _) => format!("{name} was stored already, nothing has changed"),
+    };
+    say(output.json, &text);
+    if let Some(key) = &public_key {
+        say(output.json, &format!("public key: {key}"));
+    }
     let stored = Stored {
         changed,
         public_key,
     };
-    if json {
-        println!("{}", serde_json::to_string(&stored)?);
-        return Ok(());
-    }
-    match changed {
-        true => println!("{name} is stored"),
-        false => println!("{name} was stored already, nothing has changed"),
-    }
-    if let Some(key) = stored.public_key {
-        println!("public key: {key}");
-    }
-    Ok(())
+    print_json(output.json, &stored)
 }
 
-fn remove(target: &TargetArgs, kind: &str, name: &str) -> Result<()> {
-    let resource = secret(kind, name)?;
-    target.connect()?.ask("DELETE", &resource, &[])?;
-    println!("{name} is gone");
+/// Removes a secret, if there is one with this name.
+fn remove(target: &TargetArgs, kind: &str, name: &str, output: Output) -> Result<()> {
+    let resource = secret(kind, name, output)?;
+    let removed = target.connect()?.ask("DELETE", &resource, &[]);
+    let changed = match removed {
+        Err(e) if e.downcast_ref::<Refused>().is_some_and(|r| r.code == 404) => false,
+        removed => removed.map(|_| true)?,
+    };
+    let text = match (changed, output.check) {
+        (true, false) => format!("{name} is gone"),
+        (true, true) => format!("{name} would be removed"),
+        (false, _) => format!("there is no {name}, nothing has changed"),
+    };
+    say(output.json, &text);
+    print_json(output.json, &Changed { changed })
+}
+
+fn print_json(wanted: bool, value: &impl Serialize) -> Result<()> {
+    if wanted {
+        println!("{}", serde_json::to_string(value)?);
+    }
     Ok(())
 }
 
 /// Where a router has a secret of this kind.
-fn secret(kind: &str, name: &str) -> Result<String> {
+fn secret(kind: &str, name: &str, output: Output) -> Result<String> {
     if !config::is_label(name) {
-        return Err("a name has lower-case letters, digits and inner hyphens".into());
+        return Err("a name has lower-case letters, digits and inner hyphens").or_usage();
     }
-    Ok(format!("/{kind}/{name}"))
+    let check = if output.check { "?check=1" } else { "" };
+    Ok(format!("/{kind}/{name}{check}"))
 }
 
 fn read_image(path: &Path) -> Result<Vec<u8>> {
-    files::read(path, "an image", layout::SLOT_SIZE)
+    files::read(path, "an image", layout::SLOT_SIZE).or_usage()
 }
 
 fn get_config(mut client: Client) -> Result<()> {
-    let answer = client.get("/config")?;
-    let header = |name| answer.header(name).ok_or("an incomplete answer");
-    let generation: u32 = header("Config-Generation")?.parse()?;
-    let hash: HashText = header("Config-Hash")?.parse()?;
-    let text = std::str::from_utf8(&answer.body)?;
-    eprintln!("# generation {generation}");
-    std::io::stdout().write_all(text.as_bytes())?;
-    // The router runs the binary form, whatever the text says.
-    let config: Option<Config> = toml::from_str(text).ok();
-    let packed = config.and_then(|c| change::pack(generation, &c, text).ok());
-    if packed.is_none_or(|p| !p.ends_with(&hash.0)) {
+    let running = change::running(&mut client)?;
+    eprintln!("# generation {}", running.generation);
+    std::io::stdout().write_all(running.text.as_bytes())?;
+    if running.config.is_none() {
         return Err("this text does not match what the router really runs".into());
     }
     Ok(())
@@ -393,7 +503,7 @@ fn get_config(mut client: Client) -> Result<()> {
 
 /// Makes a key and a certificate for curl, and says how to use them.
 fn curl_key(target: &TargetArgs, folder: &Path) -> Result<()> {
-    let (certificate, key) = keys::for_curl(target.ssh_key()?, folder)?;
+    let (certificate, key) = keys::for_curl(target.ssh_key()?, folder).or_usage()?;
     let router = with_port(target.router.as_deref().unwrap_or("ROUTER"));
     let pin = target.router_key.as_deref().unwrap_or("sha256//ROUTER-KEY");
     println!(
@@ -417,8 +527,8 @@ fn curl_key(target: &TargetArgs, folder: &Path) -> Result<()> {
 fn run(cli: Cli) -> Result<()> {
     let target = &cli.target;
     match cli.command {
-        Command::Keygen { file } => println!("{}", keys::generate(&file)?),
-        Command::Pubkey { file } => println!("{}", keys::public(&file)?),
+        Command::Keygen { file } => println!("{}", keys::generate(&file).or_usage()?),
+        Command::Pubkey { file } => println!("{}", keys::public(&file).or_usage()?),
         Command::CurlKey { folder } => curl_key(target, &folder)?,
         Command::Certificate => {
             let client = target.connect()?;
@@ -433,15 +543,15 @@ fn run(cli: Cli) -> Result<()> {
             kernel,
             image,
         }) => {
-            let version: Version = version.parse()?;
-            let key = keys::signing(&signing_key)?;
+            let version: Version = version.parse().or_usage()?;
+            let key = keys::signing(&signing_key).or_usage()?;
             let signed = change::sign(
                 &platform,
                 version,
-                &files::read(&kernel, "a kernel", layout::SLOT_SIZE - store::BLOCK)?,
+                &files::read(&kernel, "a kernel", layout::SLOT_SIZE - store::BLOCK).or_usage()?,
                 &key,
             )?;
-            std::fs::write(&image, signed)?;
+            std::fs::write(&image, signed).or_usage()?;
             println!("{}: {platform} {version}", image.display());
         }
         Command::Image(ImageCommand::Check {
@@ -449,18 +559,18 @@ fn run(cli: Cli) -> Result<()> {
             public_key,
             image,
         }) => {
-            let key: Key = public_key.parse()?;
-            let header = change::check(&read_image(&image)?, &platform, key)?;
+            let key: Key = public_key.parse().or_usage()?;
+            let header = change::check(&read_image(&image)?, &platform, key).or_usage()?;
             println!("good: {platform} {}, {} bytes", header.version, header.len);
         }
 
         Command::Config(ConfigCommand::Check { file }) => {
-            change::read_config(&file)?;
+            change::read_config(&file).or_usage()?;
             println!("{}: good", file.display());
         }
         Command::Config(ConfigCommand::Get) => get_config(target.connect()?)?,
         Command::Config(ConfigCommand::Pack { file, generation }) => {
-            let (config, text) = change::read_config(&file)?;
+            let (config, text) = change::read_config(&file).or_usage()?;
             std::io::stdout().write_all(&change::pack(generation, &config, &text)?)?;
         }
         Command::Config(ConfigCommand::Apply {
@@ -469,18 +579,52 @@ fn run(cli: Cli) -> Result<()> {
             new_address,
             confirm_with,
             new_router_key,
-            allow_loss,
+            proof,
+            output: Output { json, check },
         }) => {
-            let config = change::read_config(&file)?;
-            let new_key = confirm_with.map(|file| keys::Identity::read(&file)?.key());
-            let options = change::Options {
-                seconds,
-                new_address: new_address.as_deref().map(with_port),
-                new_key: new_key.transpose()?,
-                new_router_key: new_router_key.map(|key| key.parse()).transpose()?,
-                allow_loss,
+            let config = change::read_config(&file).or_usage()?;
+            let target = target.target()?;
+            // Whoever comes later finds the router there.
+            let then = Target {
+                address: new_address.map_or(target.address.clone(), |a| with_port(&a)),
+                key: match &confirm_with {
+                    Some(file) => identity(file)?,
+                    None => target.key.clone(),
+                },
+                router_key: match new_router_key {
+                    Some(key) => key.parse().or_usage()?,
+                    None => target.router_key,
+                },
             };
-            change::apply(&mut target.target()?, &config, options)?;
+            let options = Options {
+                seconds,
+                without_me: confirm_with.is_some(),
+                check,
+                json,
+            };
+            let done = change::apply(&target, &then, &config, &options, proof.proof())?;
+            print_json(json, &done)?;
+        }
+        Command::Config(ConfigCommand::Try {
+            file,
+            seconds,
+            without_me,
+            output: Output { json, check },
+        }) => {
+            let config = change::read_config(&file).or_usage()?;
+            let options = Options {
+                seconds,
+                without_me,
+                check,
+                json,
+            };
+            let begun = change::try_config(&target.target()?, &config, &options)?;
+            print_json(json, &begun)?;
+        }
+        Command::Config(ConfigCommand::Confirm { file, proof, json }) => {
+            let config = change::read_config(&file).or_usage()?;
+            let done = change::confirm_step(&target.target()?, &config, proof.proof(), json)?;
+            print_json(json, &done)?;
         }
         Command::Config(ConfigCommand::Revert) => {
             target.connect()?.post("/config/revert")?;
@@ -489,10 +633,16 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::Lists(command) => lists::run(&command, || target.connect())?,
 
-        Command::Psk(PskCommand::Add { name, file, json }) => {
-            store(target, ("psk", &name), &keys::preshared(&file)?, None, json)?;
+        Command::Psk(PskCommand::Add { name, file, output }) => {
+            store(
+                target,
+                ("psk", &name),
+                &keys::preshared(&file).or_usage()?,
+                None,
+                output,
+            )?;
         }
-        Command::Psk(PskCommand::Remove { name }) => remove(target, "psk", &name)?,
+        Command::Psk(PskCommand::Remove { name, output }) => remove(target, "psk", &name, output)?,
         Command::Psk(PskCommand::DiscardDamaged) => {
             target.connect()?.post("/psk/discard-damaged")?;
             println!("the router has no preshared keys now");
@@ -502,41 +652,47 @@ fn run(cli: Cli) -> Result<()> {
             name,
             user,
             file,
-            json,
+            output,
             ..
         }) => {
-            let login = keys::login(user.as_deref(), &file)?;
-            store(target, ("login", &name), &login, None, json)?;
+            let login = keys::login(user.as_deref(), &file).or_usage()?;
+            store(target, ("login", &name), &login, None, output)?;
         }
-        Command::Login(LoginCommand::Remove { name }) => remove(target, "login", &name)?,
+        Command::Login(LoginCommand::Remove { name, output }) => {
+            remove(target, "login", &name, output)?
+        }
         Command::Login(LoginCommand::DiscardDamaged) => {
             target.connect()?.post("/login/discard-damaged")?;
             println!("the router has no logins now");
         }
 
-        Command::TunnelKey(TunnelKeyCommand::Add { name, file, json }) => {
-            let (key, public) = keys::tunnel(&file)?;
+        Command::TunnelKey(TunnelKeyCommand::Add { name, file, output }) => {
+            let (key, public) = keys::tunnel(&file).or_usage()?;
             let public = Some(public.to_string());
-            store(target, ("tunnel-key", &name), &key, public, json)?;
+            store(target, ("tunnel-key", &name), &key, public, output)?;
         }
-        Command::TunnelKey(TunnelKeyCommand::Remove { name }) => {
-            remove(target, "tunnel-key", &name)?;
+        Command::TunnelKey(TunnelKeyCommand::Remove { name, output }) => {
+            remove(target, "tunnel-key", &name, output)?;
         }
         Command::TunnelKey(TunnelKeyCommand::DiscardDamaged) => {
             target.connect()?.post("/tunnel-key/discard-damaged")?;
             println!("the router has no tunnel keys now but the one that it made");
         }
 
-        Command::RouterKey(RouterKeyCommand::Add { name, file, json }) => {
-            let (key, public) = keys::router(&file)?;
+        Command::RouterKey(RouterKeyCommand::Add { name, file, output }) => {
+            let (key, public) = keys::router(&file).or_usage()?;
             let public = Some(public.to_string());
-            store(target, ("router-key", &name), &key, public, json)?;
+            store(target, ("router-key", &name), &key, public, output)?;
         }
-        Command::RouterKey(RouterKeyCommand::Show { file }) => {
-            println!("{}", keys::router(&file)?.1);
+        Command::RouterKey(RouterKeyCommand::Show { file, json }) => {
+            let pin = keys::router(&file).or_usage()?.1.to_string();
+            match json {
+                true => print_json(true, &serde_json::json!({ "public_key": pin }))?,
+                false => println!("{pin}"),
+            }
         }
-        Command::RouterKey(RouterKeyCommand::Remove { name }) => {
-            remove(target, "router-key", &name)?;
+        Command::RouterKey(RouterKeyCommand::Remove { name, output }) => {
+            remove(target, "router-key", &name, output)?;
         }
         Command::RouterKey(RouterKeyCommand::DiscardDamaged) => {
             target.connect()?.post("/router-key/discard-damaged")?;
@@ -550,13 +706,18 @@ fn run(cli: Cli) -> Result<()> {
                 false => print!("{}", show::status(&status)),
             }
         }
-        Command::Keys => {
+        Command::Keys { json } => {
             let keys = target.connect()?.status()?.keys;
             // The connection is the proof that the router has this one.
-            println!(
-                "admin   {}",
-                target.router_key.as_deref().unwrap_or_default()
-            );
+            let admin = target.router_key.as_deref().unwrap_or_default();
+            if json {
+                let (tunnel, in_image) = (keys.tunnel, keys.in_image);
+                let all = serde_json::json!({
+                    "admin": admin, "tunnel": tunnel, "in_image": in_image,
+                });
+                return print_json(true, &all);
+            }
+            println!("admin   {admin}");
             match keys.tunnel {
                 Some(key) => println!("tunnel  {key}"),
                 None => println!("tunnel  none"),
@@ -602,9 +763,17 @@ fn run(cli: Cli) -> Result<()> {
             image,
             allow_older,
             wait,
+            output: Output { json, check },
         } => {
             let limit = Duration::from_secs(wait);
-            change::flash(&target.target()?, &read_image(&image)?, allow_older, limit)?;
+            let image = read_image(&image)?;
+            let options = Options {
+                check,
+                json,
+                ..Options::default()
+            };
+            let done = change::flash(&target.target()?, &image, allow_older, limit, &options)?;
+            print_json(json, &done)?;
         }
         Command::FlashConfirm => {
             target.connect()?.post("/image/confirm")?;
@@ -620,7 +789,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("omniactl: {e}");
-            ExitCode::FAILURE
+            ExitCode::from(failure::kind(&e) as u8)
         }
     }
 }

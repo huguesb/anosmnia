@@ -10,6 +10,7 @@ use serde_json::from_slice;
 use tls::client::rustls::{ClientConnection, Error as TlsError, StreamOwned};
 use tls::{Pin, PrivateKey};
 
+use crate::failure::{Kind, failure};
 use crate::{Result, keys};
 
 const CONNECT: Duration = Duration::from_secs(3);
@@ -80,15 +81,21 @@ fn header<'a>(head: &'a str, name: &str) -> Option<&'a str> {
 fn explain(e: std::io::Error) -> crate::Error {
     let inner = e.get_ref().and_then(|e| e.downcast_ref::<TlsError>());
     match inner {
-        Some(TlsError::InvalidCertificate(_)) => "the router does not have the expected key".into(),
-        Some(TlsError::AlertReceived(_)) => "the router does not know your key".into(),
-        _ => e.into(),
+        Some(TlsError::InvalidCertificate(_)) => failure(
+            Kind::Unreachable,
+            "the router does not have the expected key",
+        ),
+        Some(TlsError::AlertReceived(_)) => {
+            failure(Kind::Refused, "the router does not know your key")
+        }
+        _ => failure(Kind::Unreachable, e.to_string()),
     }
 }
 
 impl Client {
     pub fn connect(target: &Target) -> Result<Self> {
-        let fail = |e: std::io::Error| format!("{}: {e}", target.address);
+        let fail =
+            |e: std::io::Error| failure(Kind::Unreachable, format!("{}: {e}", target.address));
         let mut stream = Err(std::io::Error::other("no IPv4 or IPv6 address found"));
         for address in target.address.to_socket_addrs().map_err(fail)? {
             stream = TcpStream::connect_timeout(&address, CONNECT);
@@ -104,8 +111,10 @@ impl Client {
         let provider = tls::provider(keys::random);
         let mut tls = tls::client::connect(&provider, &target.key, target.router_key)?;
         while tls.is_handshaking() {
-            tls.complete_io(&mut stream)
-                .map_err(|e| format!("{}: {}", target.address, explain(e)))?;
+            tls.complete_io(&mut stream).map_err(|e| {
+                let e = explain(e);
+                failure(crate::failure::kind(&e), format!("{}: {e}", target.address))
+            })?;
         }
         Ok(Self {
             stream: StreamOwned::new(tls, stream),
@@ -140,7 +149,7 @@ impl Client {
         let mut part = [0; 16384];
         let count = self.stream.read(&mut part).map_err(explain)?;
         if count == 0 {
-            return Err(std::io::Error::from(ErrorKind::UnexpectedEof).into());
+            return Err(explain(ErrorKind::UnexpectedEof.into()));
         }
         self.rest.extend(&part[..count]);
         Ok(())
@@ -163,7 +172,7 @@ impl Client {
         socket.set_nonblocking(false)?;
         match arrived {
             Err(e) if e.kind() == ErrorKind::WouldBlock => Ok(false),
-            Err(e) => Err(e.into()),
+            Err(e) => Err(explain(e)),
             Ok(_) => Ok(true),
         }
     }

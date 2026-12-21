@@ -17,10 +17,14 @@ struct Bench {
     environment: Vec<(&'static str, String)>,
 }
 
-fn tool(arguments: &[&str], environment: &[(&str, String)]) -> (bool, String) {
+fn run(arguments: &[&str], environment: &[(&str, String)]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_omniactl"));
     command.args(arguments).envs(environment.iter().cloned());
-    let output = command.output().unwrap();
+    command.output().unwrap()
+}
+
+fn tool(arguments: &[&str], environment: &[(&str, String)]) -> (bool, String) {
+    let output = run(arguments, environment);
     let text = [output.stdout, output.stderr].concat();
     (output.status.success(), String::from_utf8(text).unwrap())
 }
@@ -91,6 +95,17 @@ impl Bench {
     fn fails(&self, arguments: &[&str], why: &str) {
         let (ok, text) = self.run(arguments);
         assert!(!ok && text.contains(why), "{arguments:?}: {text}");
+    }
+
+    /// The exit code, and what programs would read.
+    fn json(&self, arguments: &[&str]) -> (i32, String) {
+        let output = run(arguments, &self.environment);
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code().unwrap(), text.trim().into())
+    }
+
+    fn code(&self, arguments: &[&str]) -> i32 {
+        self.json(arguments).0
     }
 
     /// Writes a config that differs from the example, and returns its path.
@@ -195,6 +210,181 @@ fn a_config_is_applied_confirmed_and_read_back() {
         leases.contains("10.1.0.77       02:00:00:00:00:07   1000 s printer"),
         "{leases}"
     );
+}
+
+#[test]
+fn what_is_in_place_already_stays() {
+    let b = Bench::new();
+    let same = b.dir.path().join("1.toml").to_str().unwrap().to_string();
+    let apply = |more: &[&str]| b.json(&[&["config", "apply", "--json"], more].concat());
+    let unchanged = |generation| {
+        (
+            0,
+            format!("{{\"changed\":false,\"generation\":{generation}}}"),
+        )
+    };
+    let changed = |generation| {
+        (
+            0,
+            format!("{{\"changed\":true,\"generation\":{generation}}}"),
+        )
+    };
+    assert_eq!(apply(&[&same]), unchanged(1));
+    let new = b.config("lease_secs = 43200", "lease_secs = 3600");
+    assert_eq!(apply(&["--check", &new]), changed(2));
+    b.status_has("generation 1\n");
+    assert_eq!(apply(&[&new]), changed(2));
+    assert_eq!(apply(&[&new]), unchanged(2));
+    // Only what the router would do counts, not how it is written.
+    let text = std::fs::read_to_string(&new).unwrap();
+    std::fs::write(&new, format!("# Made by hand\n{text}")).unwrap();
+    assert_eq!(apply(&[&new]), unchanged(2));
+    b.status_has("generation 2\n");
+
+    // What the router would refuse is no change, and what comes later is mentioned.
+    let stranger = b.dir.path().join("stranger").to_str().unwrap().to_string();
+    let other = config_text(&ssh_key("ed25519", &stranger));
+    std::fs::write(&new, other).unwrap();
+    assert_eq!(b.code(&["config", "apply", "--check", &new]), 4);
+    let later = b.config("\"hub-1\"", "\"hub-2\"");
+    let (ok, text) = b.run(&["config", "apply", "--check", &later]);
+    assert!(ok && text.contains("preshared key hub-2, which"), "{text}");
+}
+
+#[test]
+fn secrets_say_whether_they_would_change() {
+    let b = Bench::new();
+    let path = |name: &str| b.dir.path().join(name).to_str().unwrap().to_string();
+    let (psk, key) = (path("psk"), path("router"));
+    std::fs::write(&psk, config::Key([5; 32]).to_string()).unwrap();
+    allow(&psk, 0o600);
+    ssh_key("ed25519", &key);
+    let pin = good(&["router-key", "show", &key]);
+    let shown = good(&["router-key", "show", "--json", &key]);
+    assert_eq!(shown, format!("{{\"public_key\":\"{pin}\"}}"));
+    let answer = |changed| (0, format!("{{\"changed\":{changed}}}"));
+    for (kind, file) in [
+        (&["psk"][..], &psk),
+        (&["login"], &psk),
+        (&["router-key"], &key),
+    ] {
+        let run = |what: &str, more: &[&str]| {
+            let user = ["--token"];
+            let user = if kind == ["login"] && what == "add" {
+                &user[..]
+            } else {
+                &[]
+            };
+            let (code, text) = b.json(&[kind, &[what, "x-2", "--json"], user, more].concat());
+            (
+                code,
+                text.replace(&format!(",\"public_key\":\"{pin}\""), ""),
+            )
+        };
+        assert_eq!(run("add", &[file, "--check"]), answer(true));
+        assert_eq!(
+            run("add", &[file, "--check"]),
+            answer(true),
+            "it did something"
+        );
+        assert_eq!(run("remove", &[]), answer(false));
+        assert_eq!(run("add", &[file]), answer(true));
+        assert_eq!(run("add", &[file, "--check"]), answer(false));
+        assert_eq!(run("add", &[file]), answer(false));
+        assert_eq!(run("remove", &["--check"]), answer(true));
+        assert_eq!(run("remove", &[]), answer(true));
+        assert_eq!(run("remove", &["--check"]), answer(false));
+        assert_eq!(run("remove", &[]), answer(false));
+    }
+    assert_eq!(b.code(&["psk", "add", "hub-1", &psk, "--check"]), 4);
+    let (code, keys) = b.json(&["keys", "--json"]);
+    let tunnel = config::Key([7; 32]);
+    let start = format!("{{\"admin\":\"{}\"", b.environment[1].1);
+    assert!(code == 0 && keys.starts_with(&start), "{keys}");
+    assert!(keys.contains(&format!("\"tunnel\":\"{tunnel}\"")), "{keys}");
+}
+
+#[test]
+fn a_trial_begins_and_is_confirmed_in_steps() {
+    let b = Bench::new();
+    let new = b.config("lease_secs = 43200", "lease_secs = 3600");
+    let begin = ["config", "try", "--json", "--seconds", "600", &new];
+    let confirm = ["config", "confirm", "--json", &new];
+    // Nothing was begun.
+    assert_eq!(b.code(&confirm), 5);
+    let on_trial = "{\"changed\":true,\"generation\":2,\"seconds\":600}";
+    assert_eq!(b.json(&begin), (0, on_trial.into()));
+    b.status_has("ON TRIAL");
+    let (code, again) = b.json(&begin);
+    let expected = "{\"changed\":false,\"generation\":2,\"seconds\":";
+    assert!(code == 0 && again.starts_with(expected), "{again}");
+    // Somebody else's config is neither taken nor confirmed.
+    let mine = std::fs::read_to_string(&new).unwrap();
+    std::fs::write(&new, mine.replace("3600", "7200")).unwrap();
+    assert_eq!((b.code(&begin), b.code(&confirm)), (4, 4));
+    std::fs::write(&new, mine).unwrap();
+    let confirmed = |changed| (0, format!("{{\"changed\":{changed},\"generation\":2}}"));
+    assert_eq!(b.json(&confirm), confirmed(true));
+    assert_eq!(b.json(&confirm), confirmed(false));
+    let unchanged = "{\"changed\":false,\"generation\":2}";
+    assert_eq!(b.json(&begin), (0, unchanged.into()));
+}
+
+/// The hub tunnel of the simulated router is up whenever the config has one, and there is
+/// no other site.
+#[test]
+fn a_trial_that_has_not_proven_itself_is_not_confirmed() {
+    let b = Bench::new();
+    let text = std::fs::read_to_string(b.dir.path().join("1.toml")).unwrap();
+    let start = text.find("[tunnel]").unwrap();
+    let end = text.find("[[firewall.set]]").unwrap();
+    let bare = b.config(&text[start..end], "");
+    assert_eq!(b.code(&["config", "try", &bare]), 0);
+    assert_eq!(b.code(&["config", "confirm", &bare]), 6);
+    // Whoever allows the loss can still say what he needs.
+    let confirm = ["config", "confirm", "--allow-loss", &bare, "--needs"];
+    assert_eq!(b.code(&[&confirm[..], &["hub"]].concat()), 6);
+    b.status_has("ON TRIAL");
+    b.good(&[&confirm[..], &["wan"]].concat());
+    // Now the hub tunnel was down before, so nothing is lost.
+    let new = std::fs::read_to_string(&bare)
+        .unwrap()
+        .replace("43200", "3600");
+    std::fs::write(&bare, new).unwrap();
+    assert_eq!(b.code(&["config", "try", "--seconds", "10", &bare]), 0);
+    assert_eq!(b.code(&["config", "confirm", "--needs", "hub", &bare]), 6);
+    returns_to(&b, "generation 2\n");
+    assert_eq!(b.code(&["config", "confirm", &bare]), 5);
+}
+
+#[test]
+fn the_exit_code_says_what_went_wrong() {
+    let b = Bench::new();
+    let missing = b.dir.path().join("none").to_str().unwrap().to_string();
+    let new = b.config("lease_secs = 43200", "lease_secs = 3600");
+    for usage in [
+        &["statsu"][..],
+        &["--router-key", "sha256//x", "status"],
+        &["--key", &missing, "status"],
+        &["config", "apply", &missing],
+        &["config", "check", &missing],
+        &["psk", "add", "Hub", &missing],
+        &["flash", &missing],
+        &["flash", &new],
+        &["lists", "push", &missing],
+    ] {
+        assert_eq!(b.code(usage), 2, "{usage:?}");
+    }
+    assert_eq!(run(&["status"], &[]).status.code(), Some(2));
+    let wrong = tls::PrivateKey::ed25519(&[5; 32]).pin().to_string();
+    assert_eq!(b.code(&["--router-key", &wrong, "status"]), 3);
+    assert_eq!(b.code(&["--router", "127.0.0.1:9", "status"]), 3);
+    let stranger = b.dir.path().join("stranger").to_str().unwrap().to_string();
+    ssh_key("ed25519", &stranger);
+    assert_eq!(b.code(&["--key", &stranger, "status"]), 4);
+    assert_eq!(b.code(&["config", "revert"]), 4);
+    let away = b.config("10.1.0.1/24", "10.1.0.2/24");
+    assert_eq!(b.code(&["config", "apply", "--seconds", "10", &away]), 5);
 }
 
 #[test]
@@ -356,9 +546,9 @@ fn own_keys_come_from_outside_and_change_like_the_others() {
     );
     std::fs::write(&file, "cAdtCnMYpX08FsFyUbJmRd9ML5LrwJkqwXf7pR25LGo=\n").unwrap();
     let add = ["tunnel-key", "add", "b-1", &file, "--json"];
-    let changed = format!("{{\"changed\":true,\"public_key\":\"{public}\"}}\n");
-    assert_eq!(b.good(&add), changed);
-    assert_eq!(b.good(&add), changed.replace("true", "false"));
+    let changed = format!("{{\"changed\":true,\"public_key\":\"{public}\"}}");
+    assert_eq!(b.json(&add), (0, changed.clone()));
+    assert_eq!(b.json(&add), (0, changed.replace("true", "false")));
     b.fails(
         &["tunnel-key", "add", "a-tunnel-1", &file],
         "under a new name",
@@ -515,6 +705,8 @@ fn strangers_get_nothing_and_readers_cannot_write() {
     b.good(&["config", "apply", &new]);
     b.good(&["--key", &key, "status"]);
     b.fails(&["--key", &key, "reboot"], "does not have the role");
+    let text = std::fs::read_to_string(&new).unwrap();
+    std::fs::write(&new, text.replace("43200", "3600")).unwrap();
     b.fails(
         &["--key", &key, "config", "apply", &new],
         "does not have the role",
@@ -577,7 +769,23 @@ fn a_good_image_is_installed_and_confirmed() {
     let older = b.image("good", "1.0.5");
     b.fails(&["flash", &older], "older than the running system");
     b.status_has("1.1.0 in slot B\n");
-    b.good(&["flash", "--allow-older", &older]);
+    assert_eq!(b.code(&["flash", "--check", &older]), 4);
+    let flash = ["flash", "--json", "--allow-older", &older];
+    let answer = |changed| {
+        (
+            0,
+            format!("{{\"changed\":{changed},\"version\":\"1.0.5\"}}"),
+        )
+    };
+    assert_eq!(b.json(&[&flash[..], &["--check"]].concat()), answer(true));
+    b.status_has("1.1.0 in slot B\n");
+    assert_eq!(b.json(&flash), answer(true));
+    let starts = b.router.started().len();
+    assert_eq!(b.json(&flash), answer(false));
+    // Another one that has the same version.
+    b.image("more", "1.0.5");
+    assert_eq!(b.json(&[&flash[..], &["--check"]].concat()), answer(true));
+    assert_eq!(b.router.started().len(), starts);
     b.status_has("1.0.5 in slot A\n");
 }
 

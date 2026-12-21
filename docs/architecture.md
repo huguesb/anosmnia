@@ -506,6 +506,15 @@ flowchart TB
 
 A crash of the kernel or a power cut during the trial also returns to the old config, because the new one was never stored. The kernel keeps the deadline, so a crash of the admin service changes nothing about it (section 9.4). An existing connection cannot confirm, since it may survive a change that blocks new ones. An admin who expects a tunnel to stay down can override the health check explicitly.
 
+**Nothing to do.** `config apply` first compares the file with the config that the router runs and has stored, in the form that counts, without comments and layout. If they are the same, it ends, and the generation stays. So a change of nothing but comments does not reach the router until something else changes too.
+
+**In two steps.** `omniactl config try FILE` ends right after step 4, and `omniactl config confirm FILE` is one attempt at step 5. In between, somebody can change the hub or the other site. The rules are the same:
+
+- The router does not confirm over a connection from before the change. Every `config confirm` makes a new one.
+- It does not confirm while something is down that worked before. If the change concerns the tunnels or their key, the old sessions end with it, so an old one does not count as proof. Exit code 6 says that the config is still on trial, and that another attempt may succeed.
+- A tunnel that was down already before the trial is not missed, for instance at a second attempt right after a failed one. And `--allow-loss`, which a change of the tunnel key needs because of the other site, asks for nothing at all. So whoever changes a tunnel says what must work: `--needs hub`. `omniactl` checks that with the status, over the same connection.
+- `config confirm` gets the file, and confirms nothing else.
+
 **Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read.
 
 **Going back to an older system.** The loader may start the other slot long after an update was confirmed, when the new system fails three times or its image is damaged. The system there may know only the previous schema. So the kernel stores every config twice: as it is, and in the previous schema, in an area of its own. The rules:
@@ -718,7 +727,7 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 
 | Request | Role | |
 |---|---|---|
-| `GET /status`, `/leases`, `/keys` | read | JSON. The status has version, slot, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state, services, who is connected and who applied the config |
+| `GET /status`, `/leases`, `/keys` | read | JSON. The status has version, slot, hash of the running image, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state, services, who is connected and who applied the config |
 | `GET /metrics` | read | Numbers about the router as text for Prometheus (section 9.6) |
 | `GET /logs`, `/config` | read | Text. The config as it was written, with its generation in a header; it has no secrets |
 | `PUT /config?seconds=N`, `&without_me=1` | admin | Starts a trial (section 7). Without the second field, a config is refused in which the client's key is no administrator any more (section 9.2). The body is what `omniactl config pack --generation N FILE` prints |
@@ -734,6 +743,7 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 | `PUT /psk/NAME`, `DELETE /psk/NAME`, `POST /psk/discard-damaged` | admin | Preshared keys (section 6.1.2). The answer says whether anything changed |
 | The same with `/tunnel-key` and `/router-key` | admin | The router's own private keys (section 6.1.3) |
 | `PUT /login/NAME`, `DELETE /login/NAME`, `POST /login/discard-damaged` | admin | Logins for servers (section 9.6). The body is what the header `Authorization` will say |
+| `PUT` or `DELETE` of one of these with `?check=1` | admin | The same answer, but nothing changes |
 | `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). The header block is checked before the rest is taken. The answer comes when the image has been read back |
 | `POST /image/confirm`, `/reboot` | admin | |
 

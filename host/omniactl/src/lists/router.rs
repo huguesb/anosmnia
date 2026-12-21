@@ -6,6 +6,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use admin::{Arrival, Kept, Lists, OUTDATED_SECS, Refusal, Why, is_ahead};
 
 use crate::client::{self, Client};
+use crate::failure::{Kind, failure};
 use crate::{Result, show};
 
 /// The router checks the largest lists in seconds, and stores them in less than a minute.
@@ -24,7 +25,10 @@ pub fn push(client: &mut Client, file: &[u8], force: bool) -> Result<()> {
     loop {
         let lists = get(client)?;
         match lists.arrival {
-            Arrival::Refused(why) => return Err(Refusal::Lists(why).to_string().into()),
+            Arrival::Refused(why) => {
+                let text = Refusal::Lists(why).to_string();
+                return Err(failure(Kind::Refused, text));
+            }
             Arrival::Used if !used => {
                 println!("the router uses them");
                 used = true;
