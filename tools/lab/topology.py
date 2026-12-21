@@ -189,9 +189,12 @@ class Lab:
                 self.ip("sw", "link", "set", port, "master", "bench", "up")
         self.ip("sw", "link", "set", adapter, "up")
         for segment, address in addresses.items():
+            # Several, if routers take turns there.
+            several = [address] if isinstance(address, str) else address
             port = f"from-{segment}"
             self.ip("sw", "link", "add", "link", adapter, "name", port, "type", "macvlan", "mode", "source", "nodst")
-            self.ip("sw", "link", "set", "dev", port, "type", "macvlan", "macaddr", "add", address)
+            for a in several:
+                self.ip("sw", "link", "set", "dev", port, "type", "macvlan", "macaddr", "add", a)
             self.ip("sw", "link", "set", port, "master", segment, "up")
 
     def join(self, segment, node, dev):

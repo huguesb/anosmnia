@@ -1,0 +1,812 @@
+#!/usr/bin/env python3
+"""Practise docs/migration.md, sections 5 and 6: a site moves from an old router to a new
+one with our system, and goes back.
+
+  tools/test-goback qemu
+  tools/test-goback bench --routers FILE --openwrt IMAGE --packages DIR
+
+The site is "b" of tools/lab, with a LAN, an internet provider and the hub around it. The
+other site keeps a router like OpenWrt, made of Linux parts (tools/lab/standin.py). With the
+old router, with the new one, after a restart of the new one, and with the old one again,
+everything that section 3 lists is tried. At the end it says for how long there was no
+internet and no tunnel. Nobody has to move cables or to type here, so that time comes on top.
+
+qemu: the old router is a stand-in too, and the new one runs in QEMU.
+
+bench: router a is the old one. It runs OpenWrt's initramfs image from RAM with a made-up
+config; nothing is written to its eMMC, its flash chip or U-Boot's settings. Router b is the
+new one, and THIS ERASES ITS eMMC (tools/install-router). The one that is switched off waits
+at U-Boot's prompt. FILE is the same as for tools/soak. The initramfs image of 25.12.6 has no
+WireGuard, so DIR must have the packages kmod-wireguard, wireguard-tools and all that they
+need, from the same release: kernel modules fit only the kernel that they were built with.
+OpenWrt has to be set up after each start, for which an installed one needs no time. That is
+shown apart. The new router only restarts there where it loses its power in QEMU. At the end
+both routers start what is installed on them: on b that is the system of this practice.
+"""
+import argparse
+import contextlib
+import fcntl
+import glob
+import hashlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tarfile
+import threading
+import time
+import zlib
+
+sys.dont_write_bytecode = True
+import identity
+import limit
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def tool_module(name):
+    loader = importlib.machinery.SourceFileLoader(name.replace("-", "_"), f"{ROOT}/tools/{name}")
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader(loader.name, loader))
+    loader.exec_module(module)
+    return module
+
+
+test, hwboot = tool_module("test-router"), tool_module("hwboot")
+check, until, on, sh, Failed = test.check, test.until, test.on, test.sh, test.Failed
+NAME = f"{test.NAME}back"  # beside those of tools/test-router
+OUT = test.OUT = f"{ROOT}/target/test-goback"
+test.LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
+LAB = f"/run/omnia-lab/{NAME}"
+SITE, FAR = test.SITES["b"], test.SITES["a"]  # the one that moves, and the other
+ROUTER = f"{SITE['lan']}.1"
+PORT = 51900
+# The provider gives another address to another router, and the old one gets its own back.
+OLD_WAN, NEW_WAN, FAR_WAN = "203.0.113.100", "203.0.113.101", "198.51.100.100"
+FORWARDER = 5353  # stands for the hub's own DNS server
+ADDRESSES = f"{SITE['tunnel']}/32,{SITE['lan']}.0/24"
+
+NAMES = r"""
+import sys, time
+sys.path.insert(0, sys.argv[1])
+from net import dns_ask
+n = 0
+while True:
+    n += 1  # a new name each time, which is in no cache
+    if dns_ask(sys.argv[2], f"n{n}.www.example.net", timeout=0.5):
+        print(f"[{time.time()}] answer from", flush=True)
+    time.sleep(0.2)
+"""
+SEND = "import socket, sys\nwith socket.create_connection((sys.argv[1], 5400), 5) as s, open(sys.argv[2], 'rb') as f: s.sendfile(f)"
+TAKE = r"""
+import hashlib, socket
+s = socket.create_server(("", 5400))
+s.settimeout(60)
+print("ready", flush=True)
+c, h = s.accept()[0], hashlib.sha256()
+c.settimeout(60)
+while data := c.recv(1 << 16):
+    h.update(data)
+print(h.hexdigest())
+"""
+
+
+def root(node, *args):
+    out = on(node, *args, root=True)
+    if out is None:
+        raise Failed(f"{node}: {' '.join(map(str, args))}")
+    return out
+
+
+def secret(name, text):
+    with open(os.open(f"{OUT}/{name}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(text)
+    return f"{OUT}/{name}"
+
+
+def omniactl(*args, node="b-nas", wait=60):
+    ok, out = test.admin(node, ROUTER, *args, site="b", wait=wait)
+    if not ok:
+        raise Failed(f"omniactl {' '.join(map(str, args))}: {out}")
+    return out
+
+
+# --- What is measured all the time ---
+
+
+class Probe:
+    """Asks five times a second, and remembers when there was an answer."""
+
+    def __init__(self, node, *command):
+        self.times = [time.time()]
+        self.process = subprocess.Popen([*test.LAB, "exec", node, *command], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        threading.Thread(target=self.read, daemon=True).start()
+
+    def read(self):
+        for line in self.process.stdout:
+            if found := re.match(r"\[([\d.]+)\] .* from", line):
+                self.times.append(float(found[1]))
+
+    def silence(self, since):
+        """The longest time without an answer after that moment, also if it still goes on."""
+        times = self.times[:]
+        before = [t for t in times if t <= since][-1:]
+        times = before + [t for t in times if t > since] + [time.time()]
+        return max(b - a for a, b in zip(times, times[1:]))
+
+
+def probes():
+    ping = lambda node, to: Probe(node, "ping", "-n", "-D", "-i", "0.2", to)
+    # One device was left alone, the other is connected again when the routers have changed.
+    return {"internet, left alone": ping("b-pc", test.WEB),
+            "internet, reconnected": ping("b-nas", test.WEB),
+            "names of the internet": Probe("b-pc", sys.executable, "-B", "-c", NAMES, f"{ROOT}/tools/lab", ROUTER),
+            "tunnel to the hub": ping("hub", SITE["tunnel"]),
+            "tunnel to the other site": ping("a-pc", ROUTER)}
+
+
+class Change:
+    """One of the changes, with the time of each step."""
+
+    def __init__(self, title, probes):
+        self.title, self.probes, self.steps, self.began = title, probes, [], time.time()
+        print(f"\n{title}", flush=True)
+
+    def step(self, what):
+        self.steps.append((time.time() - self.began, what))
+        print(f"  {self.steps[-1][0]:5.1f} s: {what}", flush=True)
+
+    def end(self):
+        self.without = {name: p.silence(self.began - 1) for name, p in self.probes.items()}
+
+
+# --- The hosts of the site ---
+
+
+def unplug(node):
+    """Stops the DHCP client, and takes the address."""
+    for pid in sh("sudo", "ip", "netns", "pids", f"{NAME}-{node}").stdout.split():
+        with contextlib.suppress(OSError), open(f"/proc/{pid}/cmdline") as f:
+            if "dhcpc" in f.read().split("\0"):
+                sh("sudo", "kill", pid)
+    root(node, "ip", "addr", "flush", "dev", "eth0")
+
+
+def plug(node):
+    """Connects a device, which then asks for an address."""
+    subprocess.Popen([*test.LAB, "exec", "--root", node, sys.executable, "-B", f"{ROOT}/tools/lab/services.py",
+                      "dhcpc", LAB, "eth0", node, node[2:]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def address(node):
+    out = on(node, "ip", "-j", "-4", "addr", "show", "dev", "eth0")
+    return next((a["local"] for dev in json.loads(out) for a in dev.get("addr_info", ())), "")
+
+
+def file_between(node, to, to_node):
+    taker = subprocess.Popen([*test.LAB, "exec", to_node, sys.executable, "-c", TAKE], stdout=subprocess.PIPE, text=True)
+    taker.stdout.readline()
+    began = time.monotonic()
+    sent = on(node, sys.executable, "-c", SEND, to, f"{OUT}/file") is not None
+    got = taker.communicate()[0].strip()
+    with open(f"{OUT}/file.sha256") as f:
+        good = sent and got == f.read()
+    size = os.path.getsize(f"{OUT}/file")
+    check(good, f"a file of {size >> 20} MiB from {node} to {to_node}, {size * 8e-6 / (time.monotonic() - began):.0f} Mbit/s")
+
+
+def section_3(wan):
+    """Everything that others rely on, and a device that asks for an address."""
+    unplug("b-nas")
+    plug("b-nas")
+    until("a device that is connected again gets its fixed address", 20, lambda: address("b-nas") == f"{SITE['lan']}.10")
+    dig = lambda node, server, name, *more: (on(node, "dig", f"@{server}", "+short", "+time=2", "+tries=2", *more, name) or "").strip()
+    own, far, nas = "nas.b.home.arpa", "nas.a.home.arpa", f"{SITE['lan']}.10"
+    pc = address("b-pc")
+    check(pc.startswith(f"{SITE['lan']}.1"), "the computer has an address")
+    # Its name is there only after the next time that it renews its lease.
+    until("the router knows its name", 90, lambda: dig("b-pc", ROUTER, "pc.b.home.arpa") == pc)
+    check(address("b-pc") == pc, "which is still the same address")
+    check(on("b-pc", "curl", "-sf", "-m", 5, f"http://{test.WEB}/") == wan, f"a web page is there, for {wan}")
+    check(dig("b-pc", ROUTER, "www.example.net") == test.WEB, "and names of the internet")
+    check(test.ping("hub", SITE["tunnel"]), "the hub pings the router's tunnel address")
+    check(dig("hub", SITE["tunnel"], own) == nas and dig("hub", SITE["tunnel"], own, "+tcp") == nas, "the hub asks it for a name, over UDP and TCP")
+    check(dig("hub", test.HUB, own, "-p", FORWARDER) == nas, "and the hub's DNS server does")
+    check(test.ping("hub", nas), "the hub reaches a device")
+    check(test.ping("a-pc", ROUTER), "the other site pings the router")
+    check(dig("a-pc", f"{FAR['lan']}.1", own) == nas, "the other site finds a name of this one")
+    check(dig("b-pc", ROUTER, far) == f"{FAR['lan']}.10", "and this one a name there")
+    file_between("a-pc", nas, "b-nas")
+    file_between("b-pc", f"{FAR['lan']}.10", "a-nas")
+    until("the NAS devices have their own tunnel, through that of the sites", 30, lambda: test.ping("a-nas", "10.3.0.2"))
+    for port in (53, 4747, 80):
+        check(test.tcp("inet", wan, port) != "open", f"port {port} is not open for the internet")
+
+
+# --- The routers ---
+
+
+class Standin:
+    """An old router made of Linux parts, in the place of router b."""
+
+    def __init__(self, info):
+        self.process = None
+
+    def ready(self):
+        pass
+
+    def switch_on(self, site="b", at=f"{FAR_WAN}:{PORT}"):
+        psk = f"{OUT}/hub-old.psk" if site == "b" else "/dev/null"
+        for side in ("wan", "lan"):
+            root(f"{site}-rt", "ip", "link", "set", side, "up")
+        with open(f"{OUT}/standin-{site}.log", "a") as log:
+            self.process = subprocess.Popen(
+                [*test.LAB, "exec", "--root", f"{site}-rt", sys.executable, "-B", f"{ROOT}/tools/lab/standin.py", LAB, site,
+                 psk, f"{OUT}/site.psk", at], stdout=log, stderr=log)
+
+    def switch_off(self):
+        # Both links first, or what is underway would leave by the wrong one.
+        for side in ("wan", "lan"):
+            root("b-rt", "ip", "link", "set", side, "down")
+        node = f"{NAME}-b-rt"
+        for pid in sh("sudo", "ip", "netns", "pids", node).stdout.split():
+            sh("sudo", "kill", "-9", pid)
+        self.process.wait()
+        for args in (("ip", "link", "del", "wg0"), ("ip", "addr", "flush", "dev", "lan"), ("ip", "addr", "flush", "dev", "wan"), ("nft", "flush", "ruleset")):
+            root("b-rt", *args)
+
+
+class Virtual:
+    """The new router, in QEMU."""
+    platform = "virt"
+
+    def __init__(self, info):
+        self.info = info
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(f"{OUT}/b.log")
+
+    def ready(self):
+        pass
+
+    def switch_on(self):
+        test.ROUTERS["b"] = test.start("b", self.info, installed="")
+
+    def switch_off(self):
+        test.cut_power("b")
+
+    def console(self):
+        with contextlib.suppress(FileNotFoundError), open(f"{OUT}/b.log", errors="replace") as f:
+            return f.read()
+        return ""
+
+
+class Board:
+    """A real router. While it is switched off, it is at U-Boot's prompt."""
+
+    def __init__(self, name, routers):
+        self.name, self.mine = name, routers[name]
+        self.lock = hwboot.take_lock(name, 60)
+        self.con = hwboot.Console(name)
+
+    def ready(self):
+        pass
+
+    def switch_on(self):
+        self.con.mark()
+        self.con.line("boot")
+
+    def switch_off(self):
+        hwboot.reboot(self.con)
+        hwboot.stop_autoboot(self.con)
+
+    def hold(self):
+        """Stops whatever runs there, and proves that it is the right router."""
+        self.switch_off()
+        hwboot.check_unit(self.con, self.mine["unit"])
+
+
+class New(Board):
+    platform = "omnia"
+
+    def __init__(self, routers, since):
+        super().__init__("b", routers)
+        self.since = since
+
+    def console(self):
+        with open(self.mine["console"], "rb") as f:
+            f.seek(self.since)
+            return f.read().decode(errors="replace").replace("\r", "")
+
+
+class OpenWrt(Board):
+    """Runs from RAM, so that it has to be loaded and set up each time."""
+    AT = 0x10000000
+    GATEWAY = "203.0.113.1"  # the provider, which has the file as well
+
+    def __init__(self, routers, image):
+        super().__init__("a", routers)
+        with open(image, "rb") as f:
+            self.image = f.read()
+        shutil.copy(image, f"{OUT}/tftp/openwrt.bin")
+        self.setup = []  # seconds, each time
+        self.runs = False
+
+    def ready(self):
+        """Loads the image. The router has no address of the site meanwhile."""
+        do = lambda line, wait=5: hwboot.command(self.con, line, wait)
+        do(f"setenv ipaddr 203.0.113.250; setenv serverip {self.GATEWAY}; setenv ethact ethernet@34000")
+        do(f"tftpboot {self.AT:#x} openwrt.bin", 90)
+        found = re.search(rb"==> (\w{8})", do(f"crc32 {self.AT:#x} {len(self.image):#x}", 10))
+        check(found and int(found[1], 16) == zlib.crc32(self.image), "OpenWrt is in the memory of router a")
+
+    def switch_on(self):
+        con = self.con
+        con.mark()
+        con.line(f"setenv bootargs console=ttyS0,115200; bootm {self.AT:#x}")
+        if not con.expect(rb"Please press Enter to activate this console", 120):
+            raise Failed(f"OpenWrt does not start: {con.seen[-1000:]}")
+        began = time.monotonic()
+        con.keys("Enter")
+        if not con.expect(rb"root@[^\n]*# ", 20):
+            raise Failed("OpenWrt has no shell on the console")
+        # Its own DHCP server must not answer anybody before it has the right config. The lab
+        # knows the ports of the router by their addresses, which may differ from ours.
+        self.shell("/etc/init.d/dnsmasq stop")
+        self.shell(f"ip link set eth2 address {self.mine['wan']}")
+        self.shell(f"until ip link set br-lan address {self.mine['lan']}; do sleep 1; done")
+        root("b-rt", "ip", "addr", "replace", "192.168.1.2/24", "dev", "lan")
+        server = subprocess.Popen([*test.LAB, "exec", "b-rt", sys.executable, "-m", "http.server", "-d", f"{OUT}/web", "-b", "192.168.1.2", "8000"],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            self.shell("cd /tmp && until wget -qO old.tar http://192.168.1.2:8000/old.tar; do sleep 1; done; tar xf old.tar", 60)
+            self.shell("sh old/setup", 90)
+        finally:
+            root("b-rt", "ip", "addr", "flush", "dev", "lan")
+            sh("sudo", "pkill", "-P", server.pid)
+            server.wait()
+        self.runs = True
+        self.setup.append(time.monotonic() - began)
+        print(f"  OpenWrt was set up in {self.setup[-1]:.0f} s", flush=True)
+
+    def shell(self, line, wait=30):
+        self.con.mark()
+        self.con.line(f"{line}; echo status=$?")
+        found = self.con.expect(rb"status=(\d+)", wait)
+        if not found or found[1] != b"0":
+            raise Failed(f"OpenWrt: {line}: {self.con.seen[-1500:].decode(errors='replace')}")
+
+    def switch_off(self):
+        if self.runs:
+            self.shell("ifdown wan")
+            self.runs = False
+        super().switch_off()
+
+
+# --- The config of the old router ---
+
+
+def openwrt_files(info, mac, packages):
+    """Everything for OpenWrt in one archive. The keys are only for this test."""
+    read = lambda path: sh("sudo", "cat", path).stdout.strip()
+    files = {"network": f"""
+config interface loopback
+	option device lo
+	option proto static
+	option ipaddr 127.0.0.1
+	option netmask 255.0.0.0
+config device
+	option name br-lan
+	option type bridge
+	option macaddr {mac['lan']}
+{''.join(f'	list ports lan{n}' + chr(10) for n in range(5))}
+config device
+	option name eth2
+	option macaddr {mac['wan']}
+config interface lan
+	option device br-lan
+	option proto static
+	option ipaddr {ROUTER}
+	option netmask 255.255.255.0
+config interface wan
+	option device eth2
+	option proto dhcp
+	option peerdns 0
+config interface wg0
+	option proto wireguard
+	option private_key {read(f'{LAB}/b.key')}
+	option listen_port {PORT}
+	list addresses {SITE['tunnel']}/32
+config wireguard_wg0
+	option public_key {info['hub']['key']}
+	option preshared_key {read(f'{OUT}/hub-old.psk')}
+	option endpoint_host hub.example.net
+	option endpoint_port 51820
+	option persistent_keepalive 25
+	option route_allowed_ips 1
+	list allowed_ips 10.99.0.0/24
+config wireguard_wg0
+	option public_key {info['sites']['a']['key']}
+	option preshared_key {read(f'{OUT}/site.psk')}
+	option endpoint_host {FAR_WAN}
+	option endpoint_port {PORT}
+	option persistent_keepalive 25
+	option route_allowed_ips 1
+	list allowed_ips {FAR['lan']}.0/24
+	list allowed_ips {FAR['tunnel']}/32
+""", "dhcp": f"""
+config dnsmasq
+	option domainneeded 1
+	option rebind_protection 1
+	list rebind_domain a.home.arpa
+	option local /b.home.arpa/
+	option domain b.home.arpa
+	option expandhosts 1
+	option authoritative 1
+	option leasefile /tmp/dhcp.leases
+	option localservice 0
+	option noresolv 1
+	list server /a.home.arpa/{FAR['lan']}.1
+	list server 1.1.1.1
+	list server 9.9.9.9
+config dhcp lan
+	option interface lan
+	option start 100
+	option limit 100
+	option leasetime 2m
+config dhcp wan
+	option interface wan
+	option ignore 1
+config host
+	option name nas
+	option mac {info['sites']['b']['nas_mac']}
+	option ip {SITE['lan']}.10
+# All ports are on one wire here, so the WAN port hears our own DHCP server.
+config host
+	option mac {mac['wan']}
+	option ip ignore
+""", "firewall": f"""
+config defaults
+	option input REJECT
+	option output ACCEPT
+	option forward REJECT
+config zone
+	option name lan
+	list network lan
+	option input ACCEPT
+	option output ACCEPT
+	option forward ACCEPT
+config zone
+	option name vpn
+	list network wg0
+	option input ACCEPT
+	option output ACCEPT
+	option forward REJECT
+	option mtu_fix 1
+config zone
+	option name wan
+	list network wan
+	option input REJECT
+	option output ACCEPT
+	option forward REJECT
+	option masq 1
+	option mtu_fix 1
+{''.join(f'''config forwarding
+	option src {a}
+	option dest {b}
+''' for a, b in (('lan', 'wan'), ('lan', 'vpn'), ('vpn', 'lan')))}
+config rule
+	option src wan
+	option proto udp
+	option dest_port {PORT}
+	option target ACCEPT
+config rule
+	option src wan
+	option proto icmp
+	option icmp_type echo-request
+	option family ipv4
+	option target ACCEPT
+""", "setup": """
+set -e
+cd /tmp/old
+apk add --allow-untrusted --no-network --repositories-file /dev/null ./*.apk
+modprobe wireguard
+# Each port answers only for its own address: they share a wire here.
+sysctl -w net.ipv4.conf.all.arp_ignore=1
+cp network dhcp firewall /etc/config/
+/etc/init.d/dnsmasq restart
+/etc/init.d/network restart
+/etc/init.d/firewall restart
+# The tunnel needs the address of the hub.
+n=0
+until nslookup hub.example.net 127.0.0.1; do n=$((n + 1)); [ $n -lt 40 ]; sleep 1; done
+ifup wg0
+""" }
+    os.makedirs(f"{OUT}/web", mode=0o700, exist_ok=True)
+    with tarfile.open(f"{OUT}/web/old.tar", "w") as tar:
+        for name, text in files.items():
+            entry = tarfile.TarInfo(f"old/{name}")
+            entry.size = len(text.encode())
+            tar.addfile(entry, io.BytesIO(text.encode()))
+        for path in packages:
+            tar.add(path, f"old/{os.path.basename(path)}")
+
+
+# --- The practice ---
+
+
+def new_config(info):
+    """As section 5 wants it between the moves: preshared keys, and no [nas]."""
+    text = test.config("b", info).replace("lease_secs = 43200", "lease_secs = 120")
+    text = identity.administrator(text, identity.ssh(f"{OUT}/laptop"))
+    for name in ("hub-1", "site-1"):
+        assert f'# preshared_key = "{name}"' in text
+        text = text.replace(f'# preshared_key = "{name}"', f'preshared_key = "{name}"')
+    text = re.sub(r"\n\[nas\]\n[^\[]*", "\n", text)
+    with open(f"{OUT}/b.toml", "w") as f:
+        f.write(text)
+
+
+def make_disk(platform):
+    """As after an installation: no keys in the image, the same one in both slots."""
+    env = {n: v for n, v in os.environ.items() if n not in ("CONFIG", "TUNNEL_KEY", "ADMIN_KEY")} | {"BUILD_DIR": f"{ROOT}/target/without-keys"}
+    keys, kernel = f"{ROOT}/target/test-keys", f"{env['BUILD_DIR']}/kernel-virt.bin"
+    if platform == "omnia":
+        keys, kernel = f"{hwboot.STATE}/test-keys", f"{env['BUILD_DIR']}/kernel-omnia-write.bin"
+        env |= {"DISK_WRITE": "1", "IMAGE_KEYS": ",".join(sh(test.OMNIACTL, "pubkey", f"{keys}/{k}.key").stdout.strip() for k in ("one", "two"))}
+
+    def must(*args, **kw):
+        done = sh(*args, **kw)
+        if done.returncode:
+            raise Failed(f"{args[0]}: {(done.stderr or done.stdout)[-2000:]}")
+
+    os.makedirs(f"{ROOT}/target/test-router", exist_ok=True)
+    with open(f"{ROOT}/target/test-router/lock", "w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        must(f"{ROOT}/tools/build-loader", platform, env=env)
+        must(f"{ROOT}/tools/build", platform, env=env)
+        must(test.OMNIACTL, "image", "sign", "--platform", platform, "--version", "1.0.0", "--signing-key", f"{keys}/one.key", kernel, f"{OUT}/new.img")
+    must(test.OMNIACTL, "config", "check", f"{OUT}/b.toml")
+    must(f"{ROOT}/target/release/mkdisk", f"{OUT}/b.disk", "--loader", f"{ROOT}/target/loader-{platform}.bin",
+         "--slot-a", f"{OUT}/new.img", "--slot-b", f"{OUT}/new.img", "--config", f"{OUT}/b.toml")
+
+
+def lab_up(wire=None):
+    test.lab("down")
+    more = ("--wire", "bench") if wire else ()
+    done = sh(*test.LAB, "up", "--no-standin", "a", "--no-standin", "b", *more, input=json.dumps(wire))
+    if done.returncode:
+        raise Failed(f"the lab: {done.stderr}")
+
+
+def hub_file(name, gone, new, psk):
+    """The commands of section 4, as they are there."""
+    with open(f"{OUT}/{name}", "w") as f:
+        f.write(f"set -e\nwg set wg0 peer {gone} remove\nwg set wg0 peer {new} preshared-key {psk} allowed-ips {ADDRESSES}\n")
+
+
+def other_site(gone, new, wan):
+    """What its owner changes on the OpenWrt there."""
+    root("a-rt", "wg", "set", "wg0", "peer", gone, "remove")
+    root("a-rt", "wg", "set", "wg0", "peer", new, "preshared-key", f"{OUT}/site.psk", "allowed-ips", ADDRESSES,
+         "endpoint", f"{wan}:{PORT}", "persistent-keepalive", 25)
+
+
+def prepare_new(new):
+    """Section 4, on the bench: its keys, and the preshared ones."""
+    print("\nthe new router is prepared", flush=True)
+    new.switch_on()
+    keys = lambda: dict(re.findall(r"public keys: (\w+) (\S+)\s*\n", new.console()))
+    until("it says its public keys", 90, lambda: {"admin", "tunnel"} <= keys().keys())
+    test.ROUTER_KEYS["b"] = keys()["admin"]
+    until("a computer gets an address", 60, lambda: address("b-nas") == f"{SITE['lan']}.10")
+    until("the administrator gets in", 60, lambda: test.admin("b-nas", ROUTER, "status", site="b")[0])
+    check("IS NOT STORED" in omniactl("status"), "status says that the preshared keys are missing")
+    omniactl("psk", "add", "hub-1", f"{OUT}/hub-new.psk")
+    omniactl("psk", "add", "site-1", f"{OUT}/site.psk")
+    out = omniactl("status")
+    check("hub uses hub-1" in out and "site uses site-1" in out and "NOT STORED" not in out, "and then that they are there")
+    new.switch_off()
+    return keys()["tunnel"]
+
+
+def change(title, asks, off, router, wan, hub, keys):
+    """Sections 5 and 6 are the same up to the order of the routers."""
+    router.ready()
+    c = Change(title, asks)
+    unplug("b-nas")
+    off.switch_off()
+    c.step("the router in use is off")
+    test.lab("fault", "address", "b", wan)
+    router.switch_on()
+    c.step("the other one is switched on")
+    plug("b-nas")
+    until("a computer that is connected again has the internet", 180, lambda: on("b-nas", "curl", "-sf", "-m", 2, f"http://{test.WEB}/") == wan)
+    c.step("the internet is there")
+    root("hub", "sh", f"{OUT}/{hub}")
+    c.step(f"the hub has the other key: {hub}")
+    until("the tunnel to the hub is up", 90, lambda: test.ping("hub", SITE["tunnel"]))
+    c.step("the tunnel to the hub is up")
+    other_site(*keys, wan)
+    c.step("the other site has the other key and address")
+    until("the tunnel to the other site is up", 90, lambda: test.ping("a-pc", ROUTER))
+    c.step("the tunnel to the other site is up")
+    # A device that was left alone still sends to the Ethernet address of the other router.
+    until("all answers come again", 120, lambda: all(time.time() - p.times[-1] < 1 for p in asks.values()))
+    c.end()
+    return c
+
+
+def practice(info, old, new):
+    keys = {"old": info["sites"]["b"]["key"], "far": info["sites"]["a"]["key"]}
+    unplug("b-pc")
+    keys["new"] = prepare_new(new)
+    other = Standin(info)
+    other.switch_on("a", f"{OLD_WAN}:{PORT}")
+    # The hub reaches the LANs. Only the site that moves has a preshared key here.
+    for site, own, key, more in (("a", FAR, keys["far"], ()), ("b", SITE, keys["old"], ("preshared-key", f"{OUT}/hub-old.psk"))):
+        root("hub", "wg", "set", "wg0", "peer", key, *more, "allowed-ips", f"{own['tunnel']}/32,{own['lan']}.0/24")
+        root("hub", "ip", "route", "replace", f"{own['lan']}.0/24", "dev", "wg0")
+    forwarder = subprocess.Popen([*test.LAB, "exec", "--root", "hub", "dnsmasq", "--keep-in-foreground", "--conf-file=/dev/null", "--pid-file=", "--user=root",
+                                  f"--port={FORWARDER}", f"--listen-address={test.HUB}", "--bind-interfaces", "--no-hosts", "--no-resolv", "--cache-size=0",
+                                  f"--server=/b.home.arpa/{SITE['tunnel']}"], stderr=subprocess.DEVNULL)
+    changes = []
+    try:
+        print("\nthe old router", flush=True)
+        old.ready()
+        old.switch_on()
+        plug("b-pc")
+        until("the tunnels are up", 90, lambda: test.ping("hub", SITE["tunnel"]) and test.ping("a-pc", ROUTER))
+        section_3(OLD_WAN)
+
+        # As the page says: save the key first, since the hub forgets it with the peer.
+        saved = dict(line.split() for line in root("hub", "wg", "show", "wg0", "preshared-keys").splitlines())
+        hub_file("forward-b", keys["old"], keys["new"], f"{OUT}/hub-new.psk")
+        hub_file("back-b", keys["new"], keys["old"], secret("saved.psk", saved[keys["old"]] + "\n"))
+        asks = probes()
+        until("everything is measured", 20, lambda: all(len(p.times) > 5 for p in asks.values()))
+
+        changes.append(change("from the old router to the new one", asks, old, new, NEW_WAN, "forward-b", (keys["old"], keys["new"])))
+        section_3(NEW_WAN)
+        out = omniactl("status")
+        with open(f"{OUT}/status.txt", "w") as f:
+            f.write(out)
+        for word in ("NOT STORED", "ON TRIAL", "PUBLIC RESOLVERS", "NOT A PUBLIC ADDRESS"):
+            check(word not in out, f"omniactl status does not say {word}")
+
+        c = Change("the new router loses its power for a moment", asks)
+        new.switch_off()
+        new.switch_on()
+        until("both tunnels and the internet are back", 180, lambda: test.wan("b") == NEW_WAN and test.ping("hub", SITE["tunnel"]) and test.ping("a-pc", ROUTER))
+        until("all answers come again", 60, lambda: all(time.time() - p.times[-1] < 1 for p in asks.values()))
+        c.end()
+        changes.append(c)
+        section_3(NEW_WAN)
+        with open(f"{OUT}/logs.txt", "w") as f:
+            f.write(omniactl("logs"))
+        bad = re.findall(r".*(?:PANIC|FAULT|DAMAGED|stuck|service \w+ failed).*", new.console())
+        check(not bad, f"the new router has no complaints{'; '.join(bad[:5])}")
+
+        changes.append(change("back from the new router to the old one", asks, new, old, OLD_WAN, "back-b", (keys["new"], keys["old"])))
+        section_3(OLD_WAN)
+    finally:
+        forwarder.terminate()
+    print("\nseconds without           " + "".join(f"{name:>26}" for name in asks))
+    for c in changes:
+        print(f"{c.title[:44]}\n{'':26}" + "".join(f"{t:>26.1f}" for t in c.without.values()))
+
+
+def on_bench(args):
+    with open(args.routers) as f:
+        routers = json.load(f)
+    packages = sorted(glob.glob(f"{args.packages}/*.apk"))
+    for name in ("kmod-wireguard", "wireguard-tools"):
+        if not any(os.path.basename(p).startswith(f"{name}-") for p in packages):
+            raise Failed(f"no package {name} in {args.packages}")
+    os.makedirs(f"{OUT}/tftp", exist_ok=True)
+    since = os.path.getsize(routers["b"]["console"])
+    held, boards = None, []
+
+    def begin(wire=None):
+        lab_up(wire)
+        return json.loads(test.lab("info"))
+
+    try:
+        # The disk needs the public keys of the lab, which are new each time. So the lab is
+        # there before the installation, which borrows the adapter, and not yet on the wire.
+        info = begin()
+        keep = {n: sh("sudo", "cat", f"{LAB}/{n}.key").stdout for n in ("hub", "a", "b")}
+        test.lab("down")
+        new_config(info)
+        make_disk("omnia")
+        subprocess.run([f"{ROOT}/tools/install-router", "b", f"{OUT}/b.disk", "--unit-file", routers["b"]["unit"]], check=True)
+        boards = [New(routers, since), OpenWrt(routers, args.openwrt)]
+        for board in boards:
+            board.hold()
+        held = subprocess.Popen([*test.LAB, "hw", "lock", "--wait", "60", "--timeout", "1e8", "--", "cat"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        held.stdin.write("held\n")
+        held.stdin.flush()
+        if not held.stdout.readline():
+            raise Failed("the network adapter of the bench is not free: see lab hw status")
+        now = begin({f"{side}-b": [routers[r][side] for r in "ab"] for side in ("wan", "lan")})
+        info = with_keys(now, info, keep)
+        openwrt_files(info, routers["a"], packages)
+        # U-Boot gets OpenWrt from the provider's router.
+        tftp = subprocess.Popen([*test.LAB, "exec", "--root", "isp", "dnsmasq", "--keep-in-foreground", "--conf-file=/dev/null", "--pid-file=", "--user=root",
+                                 "--port=0", "--enable-tftp", f"--tftp-root={OUT}/tftp", f"--listen-address={OpenWrt.GATEWAY}", "--bind-interfaces"], stderr=subprocess.DEVNULL)
+        practice(info, boards[1], boards[0])
+        tftp.terminate()
+        print(f"OpenWrt was set up in {', '.join(f'{s:.0f}' for s in boards[1].setup)} s, which an installed one does not need")
+    finally:
+        test.lab("down")
+        for board in boards:
+            with contextlib.suppress(hwboot.Failure):
+                # What is installed there starts again.
+                board.hold()
+                board.switch_on()
+            board.lock.close()
+        if held:
+            held.stdin.close()
+            held.wait()
+
+
+def with_keys(now, info, keep):
+    """The lab makes new keys each time. It gets those that the new router's disk knows."""
+    for name, key in keep.items():
+        path = secret(f"{name}.key", key)
+        sh("sudo", "cp", path, f"{LAB}/{name}.key")
+    root("hub", "wg", "set", "wg0", "private-key", f"{LAB}/hub.key")
+    for site in test.SITES:
+        root("hub", "wg", "set", "wg0", "peer", now["sites"][site]["key"], "remove")
+    sh("sudo", "tee", f"{LAB}/info.json", input=json.dumps(info))
+    return info
+
+
+def in_qemu():
+    try:
+        lab_up()
+        info = json.loads(test.lab("info"))
+        new_config(info)
+        make_disk("virt")
+        practice(info, Standin(info), Virtual(info))
+        found = sh(*test.LAB, "check")
+        check(found.returncode == 0, f"on the WAN: {found.stdout.strip()}")
+    finally:
+        test.lab("down")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("where", choices=["qemu", "bench"])
+    p.add_argument("--routers")
+    p.add_argument("--openwrt")
+    p.add_argument("--packages")
+    args = p.parse_args()
+    if args.where == "bench" and not (args.routers and args.openwrt and args.packages):
+        p.error("bench needs --routers, --openwrt and --packages")
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # so that everything is given back
+    sys.stdout.reconfigure(line_buffering=True)
+    os.makedirs(OUT, exist_ok=True)
+    for name in ("hub-old", "hub-new", "site"):
+        secret(f"{name}.psk", sh("wg", "genpsk").stdout)
+    data = os.urandom((200 if args.where == "bench" else 10) << 20)
+    with open(f"{OUT}/file", "wb") as f, open(f"{OUT}/file.sha256", "w") as h:
+        f.write(data)
+        h.write(hashlib.sha256(data).hexdigest())
+    if sh("cargo", "build", "--release", "-p", "hubd", "-p", "omniactl", "-p", "mkdisk", cwd=ROOT).returncode:
+        raise Failed("hubd, omniactl or mkdisk does not build")
+    test.time_servers()
+    on_bench(args) if args.where == "bench" else in_qemu()
+    print("passed")
+
+
+if __name__ == "__main__":
+    limit.memory()
+    try:
+        main()
+    except (Failed, hwboot.Failure) as e:
+        sys.exit(f"FAILED: {e}")

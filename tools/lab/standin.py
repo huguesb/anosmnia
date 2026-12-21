@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""A router made of Linux parts: standin.py DIR SITE
+"""A router made of Linux parts: standin.py DIR SITE [HUB-PSK SITE-PSK ENDPOINT]
 
 It behaves as docs/architecture.md asks of our own router, so that the lab and
 its scenarios are proven before our kernel is attached. It uses the kernel's
 WireGuard, nftables and dnsmasq inside its own namespace. It does not have the
 direct NAS path of section 6.1.1: that flow uses the site tunnel.
+
+With the files of two preshared keys (/dev/null: none) and the ADDRESS:PORT of the other
+site, it is like the OpenWrt routers that docs/migration.md replaces: it knows the other
+site only from there, and nobody can look it up at the hub.
 """
 
 import os
@@ -55,8 +59,9 @@ table ip router {
 
 
 class Router:
-    def __init__(self, lab, site):
-        self.lab, self.site = lab, site
+    def __init__(self, lab, site, hub_psk="/dev/null", site_psk="/dev/null", endpoint=None):
+        self.lab, self.site, self.at = lab, site, endpoint
+        self.psk = {"hub": hub_psk, "site": site_psk}
         info = load(f"{lab}/info.json")
         self.hub, self.me = info["hub"], info["sites"][site]
         self.peer_name = "b" if site == "a" else "a"
@@ -69,15 +74,19 @@ class Router:
         net = lambda s: s["lan"] + "/24"
         run("ip", "addr", "add", f"{me['router']}/24", "dev", "lan")
         run("ip", "link", "add", "wg0", "type", "wireguard")
+        keepalive = 25 if self.at else 5
         run("wg", "set", "wg0", "listen-port", ROUTER_PORT, "private-key", f"{self.lab}/{self.site}.key",
-            "peer", hub["key"], "allowed-ips", hub["net"], "persistent-keepalive", 5,
-            "peer", peer["key"], "allowed-ips", f"{net(peer)},{peer['tunnel']}/32",
-            "persistent-keepalive", 5)
+            "peer", hub["key"], "preshared-key", self.psk["hub"], "allowed-ips", hub["net"], "persistent-keepalive", keepalive,
+            "peer", peer["key"], "preshared-key", self.psk["site"], "allowed-ips", f"{net(peer)},{peer['tunnel']}/32",
+            "persistent-keepalive", keepalive, *(("endpoint", self.at) if self.at else ()))
         run("ip", "addr", "add", f"{me['tunnel']}/32", "dev", "wg0")
         run("ip", "link", "set", "wg0", "mtu", 1420, "up")
         run("ip", "route", "add", hub["net"], "dev", "wg0")
         run("ip", "route", "add", net(peer), "dev", "wg0", "src", me["router"])
-        rules = RULES.replace("PEER_NET", net(peer)).replace("PEER_WG", peer["tunnel"])
+        # Like the present routers, that one lets the hub reach its DNS and the LAN.
+        from_tunnel = f"{net(peer)}, {hub['net']}" if self.at else net(peer)
+        rules = RULES.replace("{ PEER_NET,", f"{{ {from_tunnel},").replace("ip saddr PEER_NET", f"ip saddr {{ {from_tunnel} }}")
+        rules = rules.replace("PEER_WG", peer["tunnel"])
         rules = rules.replace("PASSIVE", PASSIVE.replace("PORT", "ROUTER_PORT") if self.site == "b" else "")
         rules = rules.replace("ROUTER_PORT", str(ROUTER_PORT))
         run("nft", "-f", "-", input=rules)
@@ -162,7 +171,7 @@ class Router:
             lease = load(f"{self.lab}/lease-wan-{self.site}.json")
             if lease:
                 self.probe_hub()
-                if self.failures == 0:
+                if self.failures == 0 and not self.at:
                     self.lookup_peer(lease["address"])
             save(f"{self.lab}/router-{self.site}.json", {
                 "wan": lease and lease["address"], "hub_up": bool(self.hub_up),
@@ -173,7 +182,7 @@ class Router:
 
 if __name__ == "__main__":
     require_namespace()
-    if len(sys.argv) != 3:
+    if len(sys.argv) not in (3, 6):
         sys.exit(__doc__)
     router = Router(*sys.argv[1:])
     router.setup()
