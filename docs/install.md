@@ -186,13 +186,15 @@ A key has to change at three places: the router, the hub and the other site. In 
 6. `omniactl status` on both, since `--allow-loss` switches off the check of all connections but those that `--needs` names. Without `--needs hub`, it would even confirm a key that the hub does not know, if you are in the LAN.
 7. `omniactl tunnel-key remove a-tunnel-1`, and the new key in the provisioning of the hub.
 
-Scripts do step 3 in two parts, each of which ends at once: `omniactl config try --seconds 300 FILE`, then step 4, then `omniactl config confirm --allow-loss --needs hub FILE` until its exit code is neither 3 nor 6.
+Scripts do step 3 in two parts, each of which ends at once: `omniactl config try --seconds 300 FILE`, then step 4, then `omniactl config confirm --allow-loss --needs hub FILE` until its exit code is neither 3 nor 6. [playbook.yml](playbook.yml) has the whole sequence, and what to do if it fails.
 
 ### Another router key
 
 `omniactl router-key add a-router-2 FILE`, then `omniactl config apply --new-router-key PIN FILE` with the new name. No tunnel is interrupted. Without the option `omniactl` does not confirm, and the old key returns.
 
 ## For playbooks
+
+[playbook.yml](playbook.yml) is an example for Ansible with made-up names. `tools/test-router playbook` runs its commands against a router in QEMU, but not Ansible itself.
 
 Every command that changes a router can be repeated: what is as it should be already stays. That holds for `config apply` and `config try`, `flash`, and `add` and `remove` for `psk`, `login`, `tunnel-key` and `router-key`.
 

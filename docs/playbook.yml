@@ -1,0 +1,212 @@
+# An example for Ansible: all names, addresses and folders are made up. See install.md, "For
+# playbooks". tools/test-router playbook runs the commands in here as they are.
+#
+#   ansible-playbook -i INVENTORY playbook.yml                          keep the routers as they should be
+#   ansible-playbook -i INVENTORY playbook.yml --check                  say what would change
+#   ansible-playbook -i INVENTORY playbook.yml --tags disk --limit router-a    a disk for a new router
+#   ansible-playbook -i INVENTORY playbook.yml --tags rotate --limit router-a  its next tunnel key
+#
+# The inventory, or group_vars and host_vars, has for each router:
+#   address     where it is for the administrator: 10.1.0.1
+#   tunnel_ip   its address in the hub's tunnel: 10.99.0.2
+#   lan         its LAN: 10.1.0.0/24
+#   secrets     the folder with its keys, which only the administrator can read
+#   build       a folder for what is made here, also not for others
+#   admin_key   the administrator's private SSH key
+#   image       the signed image that it should run
+#   loader      the loader, for a disk
+#   hub_secrets the folder on the hub with its copies of the preshared keys
+#   router_key, tunnel_key, hub_psk, site_psk, metrics_login
+#               the names of its secrets, which are also those of the files. The template of
+#               the config uses the same variables. For a new secret, take a new name.
+
+- name: Files on this computer
+  hosts: routers
+  connection: local
+  gather_facts: false
+  tags: [always]
+  tasks:
+    - name: Make the router key
+      ansible.builtin.command:
+        cmd: ssh-keygen -q -t ed25519 -N '' -C '' -f {{ secrets }}/{{ router_key }}
+        creates: "{{ secrets }}/{{ router_key }}"
+    - name: Make the tunnel key
+      ansible.builtin.shell:
+        cmd: umask 077 && wg genkey > {{ secrets }}/{{ tunnel_key }}
+        creates: "{{ secrets }}/{{ tunnel_key }}"
+    # The preshared keys and the password have another end, so they come from a vault.
+    - name: Write the config
+      ansible.builtin.template:
+        src: router.toml.j2
+        dest: "{{ build }}/router.toml"
+        mode: "0600"
+      check_mode: false
+    - name: Check the config
+      ansible.builtin.command:
+        cmd: omniactl config check {{ build }}/router.toml
+      changed_when: false
+      check_mode: false
+    - name: Read the pin
+      ansible.builtin.command:
+        cmd: omniactl router-key show --json {{ secrets }}/{{ router_key }}
+      register: pin
+      changed_when: false
+      check_mode: false
+
+- name: A disk for a new router
+  hosts: routers
+  connection: local
+  gather_facts: false
+  tags: [never, disk]
+  tasks:
+    # The router that starts with it has all its secrets, and the pin that we know already.
+    # Delete the disk as soon as it is installed.
+    - name: Make the disk
+      ansible.builtin.command:
+        cmd: >-
+          mkdisk {{ build }}/router.disk --loader {{ loader }}
+          --slot-a {{ image }} --slot-b {{ image }} --config {{ build }}/router.toml
+          --router-key {{ router_key }}={{ secrets }}/{{ router_key }}
+          --tunnel-key {{ tunnel_key }}={{ secrets }}/{{ tunnel_key }}
+          --psk {{ hub_psk }}={{ secrets }}/{{ hub_psk }}
+          --psk {{ site_psk }}={{ secrets }}/{{ site_psk }}
+          --login {{ metrics_login }}=router:{{ secrets }}/{{ metrics_login }}
+
+- name: Keep the routers as they should be
+  hosts: routers
+  connection: local
+  gather_facts: false
+  # One after the other, so that a mistake does not reach both.
+  serial: 1
+  any_errors_fatal: true
+  vars:
+    look: "{{ '--check' if ansible_check_mode else '' }}"
+  environment: &router
+    OMNIA_ROUTER: "{{ address }}"
+    OMNIA_ROUTER_KEY: "{{ (pin.stdout | from_json).public_key }}"
+    OMNIA_KEY: "{{ admin_key }}"
+  tasks:
+    - name: Install the image
+      ansible.builtin.command:
+        cmd: omniactl flash --json {{ look }} {{ image }}
+      register: result
+      changed_when: result.rc == 0 and (result.stdout | from_json).changed
+      check_mode: false
+    - name: Store the preshared key for the hub
+      ansible.builtin.command:
+        cmd: omniactl psk add --json {{ look }} {{ hub_psk }} {{ secrets }}/{{ hub_psk }}
+      register: result
+      changed_when: result.rc == 0 and (result.stdout | from_json).changed
+      check_mode: false
+    - name: Store the preshared key for the other site
+      ansible.builtin.command:
+        cmd: omniactl psk add --json {{ look }} {{ site_psk }} {{ secrets }}/{{ site_psk }}
+      register: result
+      changed_when: result.rc == 0 and (result.stdout | from_json).changed
+      check_mode: false
+    - name: Store the login
+      ansible.builtin.command:
+        cmd: omniactl login add --json {{ look }} {{ metrics_login }} --user router {{ secrets }}/{{ metrics_login }}
+      register: result
+      changed_when: result.rc == 0 and (result.stdout | from_json).changed
+      check_mode: false
+    - name: Store the tunnel key
+      ansible.builtin.command:
+        cmd: omniactl tunnel-key add --json {{ look }} {{ tunnel_key }} {{ secrets }}/{{ tunnel_key }}
+      register: result
+      changed_when: result.rc == 0 and (result.stdout | from_json).changed
+      check_mode: false
+    # Waits until all that worked before works again, or the router has taken it back. With
+    # a new tunnel key that is always the end, since the hub does not know it: see below.
+    - name: Apply the config
+      ansible.builtin.command:
+        cmd: omniactl config apply --json {{ look }} {{ build }}/router.toml
+      register: result
+      changed_when: result.rc == 0 and (result.stdout | from_json).changed
+      check_mode: false
+
+- name: Another tunnel key
+  hosts: routers
+  connection: local
+  gather_facts: false
+  tags: [never, rotate]
+  serial: 1
+  any_errors_fatal: true
+  environment: *router
+  # Before this, give tunnel_key a new name. The router must run what the play above has given
+  # it, apart from that name.
+  tasks:
+    - name: Store the next tunnel key
+      ansible.builtin.command:
+        cmd: omniactl tunnel-key add --json {{ tunnel_key }} {{ secrets }}/{{ tunnel_key }}
+      register: next
+      changed_when: (next.stdout | from_json).changed
+    - name: Ask for the key in use
+      ansible.builtin.command:
+        cmd: omniactl keys --json
+      register: present
+      changed_when: false
+    - name: Change the router and the hub
+      when: not ansible_check_mode
+      vars:
+        # The same as the new one if this was interrupted during a trial, or is done already.
+        old: "{{ (present.stdout | from_json).tunnel }}"
+        new: "{{ (next.stdout | from_json).public_key }}"
+      block:
+        # Both tunnels of the router drop now. If the rest does not follow within five
+        # minutes, it goes back to the old key by itself.
+        - name: Begin the trial
+          ansible.builtin.command:
+            cmd: omniactl config try --json --seconds 300 {{ build }}/router.toml
+          register: begun
+          changed_when: begun.rc == 0 and (begun.stdout | from_json).changed
+        # Over a way that does not use this router's tunnel. The addresses move to the new
+        # key at once. The file with the preshared key is one on the hub.
+        - name: Give the hub the new key
+          ansible.builtin.command:
+            cmd: wg set wg0 peer {{ new }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}
+          when: "'seconds' in (begun.stdout | from_json)"
+          delegate_to: hub
+          connection: ssh
+          become: true
+        # The other site does not know the key yet, hence --allow-loss. The hub does, so this
+        # waits for a handshake with it. 3 and 6 mean "not yet".
+        - name: Confirm the trial
+          ansible.builtin.command:
+            cmd: omniactl config confirm --json --allow-loss --needs wan --needs hub {{ build }}/router.toml
+          register: kept
+          when: "'seconds' in (begun.stdout | from_json)"
+          until: kept is skipped or kept.rc not in [3, 6]
+          retries: 100
+          delay: 3
+        - name: Remove the old key from the hub
+          ansible.builtin.command:
+            cmd: wg set wg0 peer {{ old }} remove
+          when: old != new
+          delegate_to: hub
+          connection: ssh
+          become: true
+      rescue:
+        - name: Take the config back
+          ansible.builtin.command:
+            cmd: omniactl config revert
+          failed_when: false
+        - name: Give the hub the old key again
+          ansible.builtin.command:
+            cmd: wg set wg0 peer {{ old }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}
+          delegate_to: hub
+          connection: ssh
+          become: true
+        - name: Remove the new key from the hub
+          ansible.builtin.command:
+            cmd: wg set wg0 peer {{ new }} remove
+          when: old != new
+          delegate_to: hub
+          connection: ssh
+          become: true
+        - name: Say so
+          ansible.builtin.fail:
+            msg: The tunnel key was not changed. The router and the hub have the old one.
+    # Next, put the new public key into the config of the other site and into the hub's own
+    # provisioning, and run the play above for the other router. Once "omniactl status" says
+    # that all tunnels are up, remove the old key:  omniactl tunnel-key remove --json NAME

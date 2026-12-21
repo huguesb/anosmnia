@@ -1680,6 +1680,196 @@ def brought_keys():
     check(not any(f in said for f in forms), "no private key or password is on the console or in an answer")
 
 
+def playbook():
+    """The commands of docs/playbook.yml, as Ansible would run them: a disk with all secrets,
+    then everything again without a change, a new image, and the next tunnel key in steps. A
+    trial that has not proven itself is never confirmed."""
+    lan, tunnel, info = "10.1.0.1", "10.99.0.2", json.loads(lab("info"))
+    folder, log = f"{OUT}/playbook", f"{OUT}/a.log"
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder, 0o700)
+    console = lambda: open(log, errors="replace").read() if os.path.exists(log) else ""
+    image = common_image()
+    values = {
+        "secrets": folder, "build": folder, "hub_secrets": folder, "image": image, "look": "",
+        "loader": f"{ROOT}/target/loader-virt.bin", "tunnel_ip": tunnel, "lan": "10.1.0.0/24", "router_key": "a-router-1",
+        "tunnel_key": "a-tunnel-1", "hub_psk": "hub-1", "site_psk": "site-1", "metrics_login": "metrics-1",
+    }
+    with open(f"{ROOT}/docs/playbook.yml") as f:
+        lines = f.read().splitlines()
+    commands, name = {}, None
+    for n, line in enumerate(lines):
+        text = line.strip()
+        if text.startswith("- name: "):
+            name = text.removeprefix("- name: ")
+        elif text.startswith("cmd: "):
+            # "cmd: >-" goes on for as long as the lines are further in.
+            depth = len(line) - len(line.lstrip())
+            more = [""] if text == "cmd: >-" else [text.removeprefix("cmd: ")]
+            for later in lines[n + 1:] if text == "cmd: >-" else ():
+                if len(later) - len(later.lstrip()) <= depth:
+                    break
+                more.append(later.strip())
+            assert name not in commands, name
+            commands[name] = " ".join(more).strip()
+    said, done_tasks = "", set()
+
+    def task(name, node="a-pc", address=lan, root=False, **more):
+        """Returns the exit code, and the answer if it is JSON."""
+        nonlocal said
+        done_tasks.add(name)
+        command = re.sub(r"{{ (\w+) }}", lambda m: (values | more)[m[1]], commands[name])
+        assert "{{" not in command, command
+        path = f"{ROOT}/target/release:{os.environ['PATH']}"
+        where = {"PATH": path, "OMNIA_ROUTER": address, "OMNIA_ROUTER_KEY": pin, "OMNIA_KEY": f"{OUT}/laptop"}
+        done = sh(*LAB, "exec", *(["--root"] if root else []), node, "env", *(f"{k}={v}" for k, v in where.items()),
+                  "timeout", 100, "sh", "-c", command)
+        said += done.stdout + done.stderr
+        answer = json.loads(done.stdout) if "--json" in command and done.stdout else done.stdout + done.stderr
+        return done.returncode, answer
+
+    def is_changed(name, wanted, **more):
+        code, answer = task(name, **more)
+        check(code == 0 and answer["changed"] is wanted, f"{name}{' (--check)' if more.get('look') else ''}: "
+              f"{'changed' if wanted else 'nothing to do'}{'' if code == 0 else f': {code}, {answer}'}")
+        return answer
+
+    def write_config():
+        """What the template does."""
+        text = open(f"{OUT}/a.toml").read()
+        metrics = ('[telemetry]\nserver = "10.1.0.10:8443"\n\n[telemetry_tls]\nname = "metrics.example.org"\n'
+                   f'trust = {{ key = "{pin}" }}\nlogin = "{values["metrics_login"]}"\n\n[tunnel]')
+        for old, new in (("[tunnel]", metrics), ('# preshared_key = "hub-1"', f'preshared_key = "{values["hub_psk"]}"'),
+                         ('# preshared_key = "site-1"', f'preshared_key = "{values["site_psk"]}"')):
+            assert old in text
+            text = text.replace(old, new, 1)
+        with open(f"{folder}/router.toml", "w") as f:
+            f.write(f'{text}\n[keys]\ntunnel = "{values["tunnel_key"]}"\nrouter = "{values["router_key"]}"\n')
+
+    def areas():
+        """The blocks with secrets that were brought, of all four kinds."""
+        with open(f"{OUT}/a.disk", "rb") as f:
+            return [f.seek(at * 512) and f.read(size * 512) for at, size in ((PRESHARED[0], 1024), (262144 + 24576, 3072))]
+
+    # Files on this computer.
+    pin = ""
+    check(task("Make the router key")[0] == 0 and task("Make the tunnel key")[0] == 0, "the keys are made")
+    pin = task("Read the pin")[1]["public_key"]
+    password = binascii.b2a_hex(os.urandom(12)).decode()
+    for secret, text in (("hub-1", sh("wg", "genpsk").stdout), ("site-1", sh("wg", "genpsk").stdout), ("metrics-1", password)):
+        with open(os.open(f"{folder}/{secret}", os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            f.write(text)
+    write_config()
+    check(task("Check the config")[0] == 0, "the config is good")
+
+    # The hub and the other site get everything before the router exists.
+    public = sh("wg", "pubkey", input=open(f"{folder}/a-tunnel-1").read()).stdout.strip()
+    old, info["sites"]["a"]["key"] = info["sites"]["a"]["key"], public
+    on("hub", "wg", "set", "wg0", "peer", old, "remove", root=True)
+    check(task("Give the hub the new key", "hub", root=True, new=public)[0] == 0, "the hub has the key of the new router")
+    ok, out = admin("b-pc", "10.2.0.1", "psk", "add", "site-1", f"{folder}/site-1", site="b")
+    check(ok, f"so has the other site{'' if ok else ': ' + out}")
+    there = ((old, public), ('# preshared_key = "site-1"', 'preshared_key = "site-1"'))
+    ok, out = admin("b-pc", "10.2.0.1", "config", "apply", "--allow-loss", changed("b-new", *there, site="b"), site="b")
+    check(ok, f"in its config too{'' if ok else ': ' + out}")
+
+    cut_power("a")
+    code, out = task("Make the disk")
+    check(code == 0 and f"router key a-router-1: {pin}" in out and f"tunnel key a-tunnel-1: {public}" in out, f"the disk is made{f': {out}' if code else ''}")
+    check(os.stat(f"{folder}/router.disk").st_mode & 0o777 == 0o600 and "PRIVATE KEYS" in out, "for nobody else, with a warning")
+    os.replace(f"{folder}/router.disk", f"{OUT}/a.disk")
+    os.unlink(log)
+    ROUTERS["a"] = start("a", info, installed="")
+    until("the router starts with the pin that was known before", 30, lambda: pin in console())
+    until("the administrator gets in", 20, lambda: task("Ask for the key in use")[0] == 0)
+    check(task("Ask for the key in use")[1]["tunnel"] == public, "it has the tunnel key too")
+    until("the hub tunnel works by itself", 60, lambda: ping("hub", tunnel))
+    until("so does the site tunnel", 60, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
+    out = admin("a-pc", lan, "status", key=pin)[1]
+    check("IS NOT STORED" not in out and "generation 1\n" in out and "telemetry uses metrics-1\n" in out, "nothing is missing")
+    ROUTER_KEYS["a"] = pin
+
+    # Keep the router as it should be.
+    keep = [n for n in commands if n == "Install the image" or n.startswith("Store the ") and "next" not in n] + ["Apply the config"]
+    assert len(keep) == 6, keep
+    before = areas()
+    for look in ("--check", ""):
+        for name in keep:
+            is_changed(name, False, look=look)
+    check(areas() == before and generation() == 1, "and nothing was written")
+    values["image"] = f"{folder}/next.img"
+    done = sh(OMNIACTL, "image", "sign", "--platform", "virt", "--version", "1.1.0", "--signing-key",
+              f"{ROOT}/target/test-keys/one.key", f"{ROOT}/target/without-keys/kernel-virt.bin", values["image"])
+    check(done.returncode == 0, f"there is a new image{done.stderr}")
+    is_changed(keep[0], True, look="--check")
+    is_changed(keep[0], True)
+    is_changed(keep[0], False)
+    is_changed(keep[0], False, look="--check")
+    until("the tunnels are back", 60, lambda: ping("hub", tunnel) and ping("a-pc", pc("b")))
+
+    # The next tunnel key. First the hub does not take part.
+    values["tunnel_key"] = "a-tunnel-2"
+    task("Make the tunnel key")
+    write_config()
+    is_changed("Store the tunnel key", True, look="--check")
+    check(areas() == before, "which writes nothing")
+    code, out = task("Apply the config", look="--check")
+    check(code == 0 and out == {"changed": True, "generation": 2}, "a config for a secret that comes later passes --check")
+    check(task("Apply the config")[0] == 4 and generation() == 1, "without --check it is refused with code 4")
+    new = is_changed("Store the next tunnel key", True)["public_key"]
+    is_changed("Store the next tunnel key", False)
+    commands["quick trial"] = commands["Begin the trial"].replace("300", "20")
+    is_changed("quick trial", True)
+    task("Remove the old key from the hub", "hub", root=True, old=public)
+    begin, codes = time.monotonic(), []
+    while (code := task("Confirm the trial")[0]) != 5 and time.monotonic() - begin < 60:
+        codes.append(code)
+        time.sleep(0.5)
+    check(code == 5 and len(codes) > 5 and set(codes) == {6}, f"{len(codes)} attempts to confirm it without the hub get 6, then 5")
+    # The hub knows no key of this router now, so the tunnel is down before the next trial.
+    until("the old key is back", 10, lambda: task("Ask for the key in use")[1]["tunnel"] == public)
+    is_changed("quick trial", True)
+    lost = json.loads(admin("a-pc", lan, "status", "--json")[1])["config"]["trial"]["lost"]
+    check(not lost["hub"], "in a second trial the router does not miss the hub")
+    check([task("Confirm the trial")[0] for _ in range(5)] == [6] * 5, "but --needs asks for it all the same")
+    check(task("Take the config back")[0] == 0 and task("Confirm the trial")[0] == 5, "it is taken back")
+    task("Give the hub the old key again", "hub", root=True, old=public)
+    until("the hub tunnel works with the old key", 60, lambda: ping("hub", tunnel))
+
+    # Now as it should be, by an administrator who comes through the hub.
+    through = {"node": "hub", "address": tunnel}
+    begin = time.monotonic()
+    code, out = task("Begin the trial", **through)
+    check(code == 0 and out["changed"] and out["seconds"] == 300, f"the trial has begun, after {time.monotonic() - begin:.1f} s")
+    check(task("Confirm the trial", **through)[0] == 3, "the hub tunnel is down, so the router cannot be reached")
+    check(task("Give the hub the new key", "hub", root=True, new=new)[0] == 0, "the hub gets the new key")
+    until("the trial is confirmed", 60, lambda: task("Confirm the trial", **through)[0] == 0)
+    print(f"  the whole change took {time.monotonic() - begin:.1f} s")
+    check(task("Remove the old key from the hub", "hub", root=True, old=public)[0] == 0 and ping("hub", tunnel), "the old one is gone from the hub")
+    check(task("Ask for the key in use", **through)[1]["tunnel"] == new, "the router uses the new one")
+    code, out = task("Begin the trial", **through)
+    check(code == 0 and out == {"changed": False, "generation": 2}, "beginning again has nothing to do")
+    ok, out = admin("b-pc", "10.2.0.1", "config", "apply", changed("b-next", (old, new), *there[1:], site="b"), site="b")
+    check(ok, f"the other site gets the new key{'' if ok else ': ' + out}")
+    until("all tunnels are up", 60, lambda: ping("hub", tunnel) and ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
+    for wanted in (True, False):
+        ok, out = admin("a-pc", lan, "tunnel-key", "remove", "--json", "a-tunnel-1")
+        check(ok and '{"changed":%s}' % str(wanted).lower() in out, f"the old key is removed: {'changed' if wanted else 'nothing to do'}")
+    for name in keep:
+        is_changed(name, False)
+
+    # What the rescue does.
+    for name, more in (("Give the hub the old key again", {"old": public}), ("Remove the new key from the hub", {"new": public})):
+        check(task(name, "hub", root=True, **more)[0] == 0, name)
+    check(task("Give the hub the new key", "hub", root=True, new=new)[0] == 0, "the hub has the right one")
+    until("the hub tunnel is up", 60, lambda: ping("hub", tunnel))
+    check(done_tasks - {"quick trial"} == set(commands) - {"quick trial"}, "every command was tried")
+
+    said += console()
+    secret = [open(f"{folder}/{n}").read().strip() for n in ("a-tunnel-1", "a-tunnel-2", "hub-1", "site-1", "metrics-1")]
+    check(not any(text in said for text in secret), "no private key or password is on the console or in an answer")
+
+
 def stored_addresses(disk):
     """Where the hub and the other site were last, by the newest valid record."""
     found = -1, None
@@ -2914,7 +3104,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -2933,6 +3123,7 @@ GROUPS = (
     ("brought_keys",),
     ("damaged_keys",),
     ("key_memory",),
+    ("playbook",),
     ("remember",),
     ("keep_address",),
     ("https",),
