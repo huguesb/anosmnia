@@ -307,7 +307,9 @@ def main():
                   ("two routers", ["tools/test-router"]),
                   ("two routers with every disturbance", ["tools/soak", "try"]),
                   ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"]),
-                  ("loader and updates", ["tools/test-loader", "--no-build"])]
+                  ("loader and updates", ["tools/test-loader", "--no-build"]),
+                  # Says so if there is no Ansible.
+                  ("the example playbook", ["tools/test-playbook"])]
     if args.router:
         alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))
     start = time.monotonic()

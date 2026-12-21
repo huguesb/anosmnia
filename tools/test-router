@@ -1694,6 +1694,7 @@ def playbook():
         "secrets": folder, "build": folder, "hub_secrets": folder, "image": image, "look": "",
         "loader": f"{ROOT}/target/loader-virt.bin", "tunnel_ip": tunnel, "lan": "10.1.0.0/24", "router_key": "a-router-1",
         "tunnel_key": "a-tunnel-1", "hub_psk": "hub-1", "site_psk": "site-1", "metrics_login": "metrics-1",
+        "hub": "", "ansible_check_mode": False,
     }
     with open(f"{ROOT}/docs/playbook.yml") as f:
         lines = f.read().splitlines()
@@ -1705,7 +1706,7 @@ def playbook():
         elif text.startswith("cmd: "):
             # "cmd: >-" goes on for as long as the lines are further in.
             depth = len(line) - len(line.lstrip())
-            more = [""] if text == "cmd: >-" else [text.removeprefix("cmd: ")]
+            more = [""] if text == "cmd: >-" else [text.removeprefix("cmd: ").strip('"')]
             for later in lines[n + 1:] if text == "cmd: >-" else ():
                 if len(later) - len(later.lstrip()) <= depth:
                     break
@@ -1718,7 +1719,8 @@ def playbook():
         """Returns the exit code, and the answer if it is JSON."""
         nonlocal said
         done_tasks.add(name)
-        command = re.sub(r"{{ (\w+) }}", lambda m: (values | more)[m[1]], commands[name])
+        # What the playbook has in there means the same in Python.
+        command = re.sub(r"{{ (.+?) }}", lambda m: eval(m[1], {}, values | more), commands[name])
         assert "{{" not in command, command
         path = f"{ROOT}/target/release:{os.environ['PATH']}"
         where = {"PATH": path, "OMNIA_ROUTER": address, "OMNIA_ROUTER_KEY": pin, "OMNIA_KEY": f"{OUT}/laptop"}
@@ -1751,6 +1753,16 @@ def playbook():
         with open(f"{OUT}/a.disk", "rb") as f:
             return [f.seek(at * 512) and f.read(size * 512) for at, size in ((PRESHARED[0], 1024), (262144 + 24576, 3072))]
 
+    def uses(name="Ask the router", **more):
+        code, answer = task(name, **more)
+        return answer["keys"]["tunnel"] if code == 0 else None
+
+    def hub_has(name="Ask the hub"):
+        code, answer = task(name, "hub", root=True)
+        found = re.search(rf"^(\S+)\s(?:.*\s)?{re.escape(tunnel)}/32(?:\s|$)", answer, re.M)
+        check(code == 0, "the hub says which key has the address")
+        return found[1] if found else ""
+
     # Files on this computer.
     pin = ""
     check(task("Make the router key")[0] == 0 and task("Make the tunnel key")[0] == 0, "the keys are made")
@@ -1765,8 +1777,7 @@ def playbook():
     # The hub and the other site get everything before the router exists.
     public = sh("wg", "pubkey", input=open(f"{folder}/a-tunnel-1").read()).stdout.strip()
     old, info["sites"]["a"]["key"] = info["sites"]["a"]["key"], public
-    on("hub", "wg", "set", "wg0", "peer", old, "remove", root=True)
-    check(task("Give the hub the new key", "hub", root=True, new=public)[0] == 0, "the hub has the key of the new router")
+    check(task("Give the hub the new key", "hub", root=True, hub_had=hub_has(), old=old, new=public)[0] == 0, "the hub has the key of the new router")
     ok, out = admin("b-pc", "10.2.0.1", "psk", "add", "site-1", f"{folder}/site-1", site="b")
     check(ok, f"so has the other site{'' if ok else ': ' + out}")
     there = ((old, public), ('# preshared_key = "site-1"', 'preshared_key = "site-1"'))
@@ -1781,8 +1792,8 @@ def playbook():
     os.unlink(log)
     ROUTERS["a"] = start("a", info, installed="")
     until("the router starts with the pin that was known before", 30, lambda: pin in console())
-    until("the administrator gets in", 20, lambda: task("Ask for the key in use")[0] == 0)
-    check(task("Ask for the key in use")[1]["tunnel"] == public, "it has the tunnel key too")
+    until("the administrator gets in", 20, lambda: task("Ask the router")[0] == 0)
+    check(uses() == public, "it has the tunnel key too")
     until("the hub tunnel works by itself", 60, lambda: ping("hub", tunnel))
     until("so does the site tunnel", 60, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
     out = admin("a-pc", lan, "status", key=pin)[1]
@@ -1820,20 +1831,25 @@ def playbook():
     is_changed("Store the next tunnel key", False)
     commands["quick trial"] = commands["Begin the trial"].replace("300", "20")
     is_changed("quick trial", True)
-    task("Remove the old key from the hub", "hub", root=True, old=public)
+    sh(*LAB, "exec", "--root", "hub", "wg", "set", "wg0", "peer", public, "remove")
     begin, codes = time.monotonic(), []
     while (code := task("Confirm the trial")[0]) != 5 and time.monotonic() - begin < 60:
         codes.append(code)
         time.sleep(0.5)
     check(code == 5 and len(codes) > 5 and set(codes) == {6}, f"{len(codes)} attempts to confirm it without the hub get 6, then 5")
     # The hub knows no key of this router now, so the tunnel is down before the next trial.
-    until("the old key is back", 10, lambda: task("Ask for the key in use")[1]["tunnel"] == public)
+    until("the old key is back", 10, lambda: uses() == public)
     is_changed("quick trial", True)
     lost = json.loads(admin("a-pc", lan, "status", "--json")[1])["config"]["trial"]["lost"]
     check(not lost["hub"], "in a second trial the router does not miss the hub")
     check([task("Confirm the trial")[0] for _ in range(5)] == [6] * 5, "but --needs asks for it all the same")
     check(task("Take the config back")[0] == 0 and task("Confirm the trial")[0] == 5, "it is taken back")
-    task("Give the hub the old key again", "hub", root=True, old=public)
+    is_changed("Take the config back", False)
+    fix = "Give the hub the key that the router uses"
+    has, now = hub_has("Ask the hub again"), uses("Ask the router again")
+    check(has == "" and now == public, "the hub has no key for this router, which uses the old one")
+    ok = task(fix, "hub", root=True, hub_has=has, old=public, new=new, uses=now)[0] == 0
+    check(ok and hub_has() == public, "the hub gets it, and removing one that it does not have is no mistake")
     until("the hub tunnel works with the old key", 60, lambda: ping("hub", tunnel))
 
     # Now as it should be, by an administrator who comes through the hub.
@@ -1842,11 +1858,13 @@ def playbook():
     code, out = task("Begin the trial", **through)
     check(code == 0 and out["changed"] and out["seconds"] == 300, f"the trial has begun, after {time.monotonic() - begin:.1f} s")
     check(task("Confirm the trial", **through)[0] == 3, "the hub tunnel is down, so the router cannot be reached")
-    check(task("Give the hub the new key", "hub", root=True, new=new)[0] == 0, "the hub gets the new key")
+    ok = task("Give the hub the new key", "hub", root=True, hub_had=hub_has(), old=public, new=new)[0] == 0
+    peers = sh(*LAB, "exec", "--root", "hub", "wg", "show", "wg0", "peers").stdout
+    check(ok and hub_has() == new and public not in peers, "the hub gets the new key for the old one")
     until("the trial is confirmed", 60, lambda: task("Confirm the trial", **through)[0] == 0)
     print(f"  the whole change took {time.monotonic() - begin:.1f} s")
-    check(task("Remove the old key from the hub", "hub", root=True, old=public)[0] == 0 and ping("hub", tunnel), "the old one is gone from the hub")
-    check(task("Ask for the key in use", **through)[1]["tunnel"] == new, "the router uses the new one")
+    check(uses("Ask the router again", **through) == new and ping("hub", tunnel), "the router uses the new one")
+    check(task("Take the config back", **through)[0] == 4 and uses(**through) == new, "what is stored is not taken back")
     code, out = task("Begin the trial", **through)
     check(code == 0 and out == {"changed": False, "generation": 2}, "beginning again has nothing to do")
     ok, out = admin("b-pc", "10.2.0.1", "config", "apply", changed("b-next", (old, new), *there[1:], site="b"), site="b")
@@ -1858,10 +1876,10 @@ def playbook():
     for name in keep:
         is_changed(name, False)
 
-    # What the rescue does.
-    for name, more in (("Give the hub the old key again", {"old": public}), ("Remove the new key from the hub", {"new": public})):
-        check(task(name, "hub", root=True, **more)[0] == 0, name)
-    check(task("Give the hub the new key", "hub", root=True, new=new)[0] == 0, "the hub has the right one")
+    # A hub that has read its old settings again gets the right key.
+    for wrong, right in ((new, public), (public, new)):
+        ok = task(fix, "hub", root=True, hub_has=wrong, old=public, new=new, uses=right)[0] == 0
+        check(ok and hub_has() == right, "the hub gets another key")
     until("the hub tunnel is up", 60, lambda: ping("hub", tunnel))
     check(done_tasks - {"quick trial"} == set(commands) - {"quick trial"}, "every command was tried")
 

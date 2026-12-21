@@ -73,6 +73,7 @@ tools/hwboot b loader.bin --unit-file FILE --wait 'starting slot'
 The loader must be built with `DISK_WRITE=1` and the right `IMAGE_KEYS`. On the build machine:
 
 ```
+umask 077  # with keys from outside (see below), these files are secret
 mkdisk disk --loader target/loader-omnia.bin --slot-a IMAGE --config FIRST.toml
 dd if=disk of=area.bin bs=512 skip=262144 count=176128
 dd if=disk of=entry.bin bs=1 skip=478 count=16
@@ -160,7 +161,7 @@ mkdisk DISK --loader target/loader-omnia.bin --slot-a IMAGE --slot-b IMAGE --con
 
 `--token NAME=FILE` is for a login with a token. The names are those in the config; `mkdisk` warns if it names one that is not there. Secrets come from files only, which others must not be able to read. The command prints the pin and the public tunnel key.
 
-- **Such a disk is secret.** It is a new file that only its owner can read. Delete it, and what was cut from it (`area.bin`), as soon as the router is installed. `tools/install-router` sends it over the cable of the lab without encryption.
+- **Such a disk is secret.** It is a new file that only its owner can read. Delete it, and what was cut from it (`area.bin`), as soon as the router is installed. `tools/install-router` sends it over the cable of the lab without encryption. Meanwhile a copy is in `~/.local/state/omnia/tftp`, in a folder that nobody else can enter. It is removed at the end, also after Ctrl-C or `kill`; after `kill -9` or a loss of power, the next run for the same router removes it.
 - **The router uses its tunnel key from the first start on.** If another router with that key is still running, leave `--tunnel-key` out and store that key last, or keep the WAN cable unplugged ([migration.md](migration.md)).
 - The images in the slots have no keys, as before: `RELEASE=1` refuses to build one with them.
 
@@ -173,11 +174,10 @@ Switch the failed one off for good. Install the new one with the same config, an
 A key has to change at three places: the router, the hub and the other site. In this order:
 
 1. `omniactl tunnel-key add a-tunnel-2 FILE`. Nothing is interrupted.
-2. Write the hub's commands to a file on the hub. In WireGuard an address belongs to one key only, so they must not run early:
+2. Write the hub's command to a file on the hub. In WireGuard an address belongs to one key only, so it must not run early. As a single command it works completely or not at all:
 
    ```
-   wg set INTERFACE peer OLD-KEY remove
-   wg set INTERFACE peer NEW-KEY preshared-key HUB-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN
+   wg set INTERFACE peer OLD-KEY remove peer NEW-KEY preshared-key HUB-PSK-FILE allowed-ips ROUTER-TUNNEL/32,SITE-LAN
    ```
 
 3. `omniactl config apply --allow-loss --needs hub --seconds 300 FILE` with the new name in `[keys]`. **Both tunnels of this router drop now.** Whoever comes through the hub loses the connection, and `omniactl` keeps trying.
@@ -186,7 +186,11 @@ A key has to change at three places: the router, the hub and the other site. In 
 6. `omniactl status` on both, since `--allow-loss` switches off the check of all connections but those that `--needs` names. Without `--needs hub`, it would even confirm a key that the hub does not know, if you are in the LAN.
 7. `omniactl tunnel-key remove a-tunnel-1`, and the new key in the provisioning of the hub.
 
-Scripts do step 3 in two parts, each of which ends at once: `omniactl config try --seconds 300 FILE`, then step 4, then `omniactl config confirm --allow-loss --needs hub FILE` until its exit code is neither 3 nor 6. [playbook.yml](playbook.yml) has the whole sequence, and what to do if it fails.
+Scripts do step 3 in two parts, each of which ends at once: `omniactl config try --seconds 300 FILE`, then step 4, then `omniactl config confirm --allow-loss --needs hub FILE` until its exit code is neither 3 nor 6. [playbook.yml](playbook.yml) has the whole sequence.
+
+**If it fails**, ask the router which key it uses: `omniactl keys`, or `status`, which also says whether the trial still runs. The hub needs the same key. The command above gives it to the hub, in either direction. **If you reach the router only through the hub, it cannot answer while the hub has the other key.** Then give the hub the old key once the 300 seconds are over, and ask again. If there is still no answer, either the router has kept the new one, so the hub needs that, or it cannot be reached at all.
+
+`omniactl config revert FILE` ends the trial early. With the file it ends no other trial than that of this config, and does nothing if the router has gone back already. Without a file it ends any trial, also somebody else's.
 
 ### Another router key
 
@@ -194,23 +198,34 @@ Scripts do step 3 in two parts, each of which ends at once: `omniactl config try
 
 ## For playbooks
 
-[playbook.yml](playbook.yml) is an example for Ansible with made-up names. `tools/test-router playbook` runs its commands against a router in QEMU, but not Ansible itself.
+[playbook.yml](playbook.yml) is an example for Ansible with made-up names. `tools/test-router playbook` runs its commands against a router in QEMU and a real hub, without Ansible. `tools/test-playbook` runs it with Ansible against stand-ins for both, where every step fails once and the same command then has to repair it. It needs an `ansible-playbook` that is there already.
+
+**After a change of the tunnel key** the playbook has asked the router which key it uses, and has given the hub that one, whether all went well or not. If it cannot do so, its last message says that the two may not agree. In every case the same command can be run again:
+
+- It stops while anything is on trial, also its own trial from before, and says for how long.
+- It repairs a hub that has another key than the router, for instance because the hub has read its old settings again.
+- After Ctrl-C nothing is cleaned up. The router goes back to the old key within five minutes, unless it had confirmed the new one. The hub keeps what it has. So wait five minutes and run it again. From the LAN that always works. Whoever comes through the hub may first have to give the hub the other key by hand: see "If it fails" above.
 
 Every command that changes a router can be repeated: what is as it should be already stays. That holds for `config apply` and `config try`, `flash`, and `add` and `remove` for `psk`, `login`, `tunnel-key` and `router-key`.
 
 - `--json` prints one line to standard output, with `"changed": true` or `false`. Everything else goes to standard error. `status`, `keys` and `router-key show` have it too.
 - `--check` says what would happen and changes nothing. The router itself answers for secrets, as nobody else can tell whether a stored one is the same. A config that names a secret which is not there yet only gives a warning, because the secret may come first. `remove` is refused as long as the config that runs now needs the secret.
-- `flash` does nothing if the running image has the same version and the same contents. An image on trial does not count.
+- What `--check` does not foresee, because only a real attempt shows it: an image with the wrong signature or for another router; a new tunnel key that is also that of the hub or the other site; a config that the packet path refuses; a disk that fails; another administrator who sends something at the same moment. It cannot say either whether all tunnels will work.
+- `ansible-playbook --check` skips what needs a key that it would have to make first.
+- `flash` does nothing if the running image has the same version and the same contents. An image on trial does not count. If another image waits for a restart, because an update was interrupted, `status` shows it (`waiting` in JSON). `flash` then sees to it that it does not start, which is a change without a restart. If it is the wanted one, it is not sent again.
+- `config try` prints `"answered": false` if all of the config was sent but the router has not answered since. That is normal if the change cuts the way to the router. `config confirm` then finds out: 5 means that it has not arrived, or is over.
 
 | Exit code | Meaning | What to do |
 |---|---|---|
 | 0 | Done, or nothing to do | |
 | 1 | Something else | Read the message |
 | 2 | Wrong usage, or a file that is missing or wrong. No router was changed | Correct it |
-| 3 | No router with the expected key answers, or the connection broke off. A change that had begun may have been made | Try again |
+| 3 | No router with the expected key answers, or the connection broke off. A change that had begun may have been made, but not one from `config try` | Try again |
 | 4 | The router refused, for instance because it does not know the SSH key, or something else is on trial | Correct it |
 | 5 | Not confirmed. The old config or system is back, or returns by itself. Also from `config confirm` if that config is not on trial any more, or never was | Find out why, and begin again |
 | 6 | Only from `config confirm`: still on trial, but something does not work yet | Try again, until it is 0 or 5 |
+
+`config revert FILE` also returns 4 if this config is stored already, so that it cannot be taken back.
 
 The lists of blocked names have commands of their own (architecture, section 8.5), which are not meant to be compared with anything.
 

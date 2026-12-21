@@ -1,0 +1,440 @@
+#!/usr/bin/env python3
+"""Run docs/playbook.yml with Ansible against stand-ins for a router and the hub.
+
+  tools/test-playbook [CASE...]
+
+Every step of the change of the tunnel key fails once, before and after it took effect, and
+the playbook is interrupted. After each run either the hub and the router have the same key,
+or the last message says that they may not. Then the same command has to repair it.
+
+The stand-ins follow the rules of omniactl and wg, but the real ones are in
+tools/test-router playbook, which has no Ansible. This tool does not install it either: it
+takes ansible-playbook from PATH or ANSIBLE_PLAYBOOK, and does nothing without.
+"""
+import concurrent.futures
+import fcntl
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+TRIAL = 5  # seconds, for the 300 of the playbook
+
+
+# The stand-ins. Links to this file have their names.
+
+class State:
+    """What the router and the hub know, and what goes wrong: "try 1": "lost" is about the
+    first "config try". "down": it does not arrive. "lost": it does, but not the answer.
+    "refuse": the other side says no. "confirm 2+": from the second one on."""
+
+    def __enter__(self):
+        folder = os.environ["STANDIN"]
+        self.log = f"{folder}/log"
+        self.file = open(f"{folder}/state.json", "r+")
+        fcntl.flock(self.file, fcntl.LOCK_EX)
+        self.all = json.load(self.file)
+        trial = self.all["trial"]
+        if trial and time.time() > trial["until"]:
+            self.all["trial"] = None
+        return self
+
+    def __exit__(self, *_):
+        self.file.seek(0)
+        self.file.truncate()
+        json.dump(self.all, self.file)
+        self.file.close()
+
+    def fault(self, what):
+        n = self.all["count"][what] = self.all["count"].get(what, 0) + 1
+        for name, how in self.all["faults"].items():
+            which, number = name.rsplit(" ", 1)
+            if which == what and (int(number[:-1]) <= n if number[-1] == "+" else int(number) == n):
+                return how
+
+    def running(self):
+        return (self.all["trial"] or self.all["stored"])["key"]
+
+    def owner(self):
+        return next((key for key, routed in self.all["hub"].items() if routed), None)
+
+    def say(self, text):
+        with open(self.log, "a") as f:
+            f.write(text + "\n")
+
+
+def public(path):
+    try:
+        with open(path) as f:
+            done = subprocess.run(["/usr/bin/wg", "pubkey"], stdin=f, capture_output=True, text=True)
+    except OSError:
+        return None
+    return done.stdout.strip() or None
+
+
+def omniactl(args):
+    json_answer = lambda **all: (0, json.dumps(all))
+    if args[:2] == ["config", "check"]:
+        return 0, "good"
+    if args[:2] == ["router-key", "show"]:
+        return json_answer(public_key="pin")
+    check, plain = "--check" in args, [a for a in args if not a.startswith("--")]
+    if args[0] in ("flash", "psk", "login") or args[:2] == ["config", "apply"]:
+        return json_answer(changed=False)
+    with State() as s:
+        what = args[1] if args[0] == "config" else args[0]
+        fault = s.fault(what)
+        lost = fault == "lost"
+        unseen = s.all["through_hub"] and s.owner() != s.running()
+        if fault == "down" or unseen:
+            return 3, "omniactl: 10.1.0.1:4747: timed out"
+        if fault == "refuse":
+            return 4, "omniactl: refused: made up"
+
+        def answer(code, text):
+            """The change may have cut the way."""
+            away = lost or s.all["through_hub"] and s.owner() != s.running()
+            return (3, "omniactl: 10.1.0.1:4747: unexpected end of file") if away else (code, text)
+
+        if what == "tunnel-key":
+            name, path = plain[2:4]
+            if not (key := public(path)):
+                return 2, f"omniactl: {path}: not a private key"
+            new = name not in s.all["keys"]
+            if not check:
+                s.all["keys"][name] = key
+            return answer(*json_answer(changed=new, public_key=key))
+        trial, stored = s.all["trial"], s.all["stored"]
+        if what == "status":
+            left = trial and {"seconds_left": int(trial["until"] - time.time()) + 1}
+            return answer(*json_answer(keys={"tunnel": s.running()}, config={"trial": left}))
+        with open(plain[-1]) as f:
+            name = f.read().strip()
+        if what == "try":
+            if trial:
+                return 4, "omniactl: refused: the router is busy with another change"
+            if stored["name"] == name:
+                return json_answer(changed=False, generation=1)
+            begun = dict(changed=True, generation=2, seconds=300)
+            if fault == "nothing arrives":
+                return json_answer(**begun, answered=False)
+            s.all["trial"] = {"name": name, "key": s.all["keys"][name], "until": time.time() + TRIAL}
+            code, text = answer(*json_answer(**begun))
+            return json_answer(**begun, answered=False) if code else (code, text)
+        if what == "confirm":
+            if not trial:
+                return json_answer(changed=False, generation=2) if stored["name"] == name else (5, "omniactl: the router has already returned")
+            if trial["name"] != name:
+                return 4, "omniactl: refused: a different config is on trial"
+            if s.owner() != trial["key"] or fault == "no handshake":
+                return 6, "omniactl: needed but not working: hub"
+            s.all["stored"], s.all["trial"] = trial, None
+            return answer(*json_answer(changed=True, generation=2))
+        if what == "revert":
+            if trial and trial["name"] != name or not trial and stored["name"] == name:
+                return 4, "omniactl: refused"
+            s.all["trial"] = None
+            return answer(*json_answer(changed=bool(trial), generation=1))
+        return 2, f"omniactl: {args}?"
+
+
+def wg(args):
+    if args[0] == "genkey":
+        with State() as s:
+            if s.fault("genkey"):
+                return 1, "wg: made up"
+    if args[0] not in ("show", "set"):
+        os.execv("/usr/bin/wg", ["wg", *args])
+    with State() as s:
+        hub = s.all["hub"]
+        if args[0] == "show":
+            assert args[1:] == ["wg0", "allowed-ips"], args
+            routes = {True: "10.99.0.2/32 10.1.0.0/24", False: "(none)"}
+            return 0, "".join(f"{key}\t{routes[routed]}\n" for key, routed in {**hub, "other": False}.items()) + "b\t10.99.0.20/32 10.99.0.3/32\n"
+        # All of a command is read before anything of it is done.
+        new, words = dict(hub), args[2:]
+        while words:
+            _, key, *words = words
+            assert re.fullmatch(r"[A-Za-z0-9+/]{43}=", key), key
+            if words[0] == "remove":
+                new.pop(key, None)
+                words = words[1:]
+            else:
+                a, psk, b, routes, *words = words
+                assert (a, b, routes) == ("preshared-key", "allowed-ips", "10.99.0.2/32,10.1.0.0/24"), args
+                if not os.path.exists(psk):
+                    return 1, "fopen: No such file or directory"
+                new = {k: False for k in new} | {key: True}
+        s.all["hub"] = new
+        return 0, ""
+
+
+def ssh(args):
+    with State() as s:
+        fault = s.fault("hub")
+    if fault == "down":
+        return 255, "ssh: connect to host hub port 22: No route to host"
+    refuses = {"STANDIN_REFUSES": "1"} if fault == "refuse" else {}
+    done = subprocess.run(["sh", "-c", " ".join(args[1:])], env={**os.environ, **refuses}, capture_output=True, text=True)
+    if fault == "lost":
+        return 255, "Connection to hub closed by remote host."
+    sys.stderr.write(done.stderr)
+    return done.returncode, done.stdout.rstrip("\n")
+
+
+def stand_in(name, args):
+    if name == "mkdisk":
+        code, text = 0, ""
+    elif name == "wg" and os.environ.get("STANDIN_REFUSES"):
+        code, text = 1, "Unable to modify interface: made up"
+    else:
+        code, text = {"omniactl": omniactl, "wg": wg, "ssh": ssh}[name](args)
+    if name != "ssh":
+        with State() as s:
+            short = " ".join(a.replace(os.environ["STANDIN"], "") for a in args)
+            s.say(f"{name} {short}\n    -> {code} {text.strip()}")
+    # As omniactl does with --json.
+    print(text, file=sys.stderr if code else sys.stdout, flush=True)
+    return code
+
+
+# The tests.
+
+class Bench:
+    def __init__(self, folder, faults=None, through_hub=False):
+        self.folder, self.new, self.commands = folder, "a-2", ""
+        for name in ("bin", "secrets", "build", "home"):
+            os.mkdir(f"{folder}/{name}", 0o700)
+        for name in ("omniactl", "wg", "ssh", "mkdisk"):
+            os.symlink(os.path.abspath(__file__), f"{folder}/bin/{name}")
+        with open(f"{folder}/router.toml.j2", "w") as f:
+            f.write("{{ tunnel_key }}\n")
+        with open(f"{ROOT}/docs/playbook.yml") as f:
+            text = f.read()
+        assert text.count("delay: 3\n") == 2
+        with open(f"{folder}/playbook.yml", "w") as f:
+            f.write(text.replace("delay: 3\n", "delay: 0\n"))
+        secrets = f"{folder}/secrets"
+        subprocess.run(f"umask 077; /usr/bin/wg genkey > {secrets}/a-1; echo x > {secrets}/hub-1", shell=True, check=True)
+        self.first = public(f"{secrets}/a-1")
+        with open(f"{folder}/inventory", "w") as f:
+            f.write(f"[routers]\nrouter-a\n[all:vars]\nansible_python_interpreter={sys.executable}\nhub=ssh hub\n"
+                    f"address=10.1.0.1\ntunnel_ip=10.99.0.2\nlan=10.1.0.0/24\nsecrets={secrets}\nbuild={folder}/build\n"
+                    f"admin_key=x\nimage=x\nloader=x\nhub_secrets={secrets}\nrouter_key=r-1\nhub_psk=hub-1\nsite_psk=s-1\nmetrics_login=m-1\n")
+        with open(f"{folder}/state.json", "w") as f:
+            stored = {"name": "a-1", "key": self.first}
+            json.dump({"stored": stored, "trial": None, "keys": {"a-1": self.first}, "hub": {self.first: True},
+                       "faults": faults or {}, "count": {}, "through_hub": through_hub}, f)
+        self.environment = {
+            **os.environ, "STANDIN": folder, "HOME": f"{folder}/home", "PATH": f"{folder}/bin:{os.environ['PATH']}",
+            "ANSIBLE_LOCAL_TEMP": f"{folder}/home/tmp", "ANSIBLE_NOCOLOR": "1", "PYTHONWARNINGS": "ignore",
+            "ANSIBLE_CONFIG": f"{folder}/none", "ANSIBLE_LOCALHOST_WARNING": "0", "ANSIBLE_FORCE_COLOR": "0", "PYTHONDONTWRITEBYTECODE": "1",
+        }
+
+    def begin(self, *more, key=None):
+        command = [ANSIBLE, "-i", f"{self.folder}/inventory", f"{self.folder}/playbook.yml", "-e", f"tunnel_key={key or self.new}", *more]
+        return subprocess.Popen(command, env=self.environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+
+    def run(self, *more, key=None):
+        process = self.begin(*more, key=key)
+        self.said = process.communicate()[0]
+        return process.returncode
+
+    def rotate(self, *more):
+        return self.run("--tags", "rotate", *more)
+
+    @property
+    def state(self):
+        with State() as s:
+            return s.all | {"uses": s.running(), "owner": s.owner()}
+
+    def change(self, **more):
+        with State() as s:
+            s.all |= more
+
+    def key(self):
+        return public(f"{self.folder}/secrets/{self.new}")
+
+    def check(self, good, what):
+        if not good:
+            with open(f"{self.folder}/log") as f:
+                raise AssertionError(f"{what}\n{self.said}\n{json.dumps(self.state, indent=1)}\n{f.read()}")
+
+    def agrees(self):
+        s = self.state
+        return not s["trial"] and s["uses"] == s["owner"] and list(s["hub"]) == [s["owner"]]
+
+    def succeeds(self):
+        self.check(self.rotate() == 0 and self.agrees() and self.state["uses"] == self.key(), "it should work")
+
+    def fails(self, *words):
+        """Either both have the same key, or it says that they may not."""
+        self.check(self.rotate() != 0, "it should fail")
+        doubt = "MAY NOT AGREE" in self.said
+        self.check(all(w in self.said for w in words), f"it should say {words}")
+        self.check(doubt or self.agrees() and self.state["uses"] == self.first, "it should say that they do not agree")
+        return doubt
+
+    def repaired(self):
+        self.change(faults={})
+        self.succeeds()
+        before = self.state["count"]
+        self.check(self.rotate() == 0 and "changed=0" in self.said, "there should be nothing to do")
+        self.check(self.state["count"].get("try") == before.get("try"), "no other trial")
+
+
+def usual(b):
+    """The next key, the one after that, and what does not change in between."""
+    b.check(b.run(key="a-1") == 0 and "failed=0" in b.said, "the ordinary play")
+    before = b.state | {"count": 0}
+    b.check(b.run("--check") == 0, "--check of the ordinary play with a key that is not there yet")
+    b.check(b.rotate("--check") == 0, "--check of the change with a key that is not there yet")
+    b.check(b.state | {"count": 0} == before and not b.key(), "--check changes nothing")
+    b.repaired()
+    b.check(b.rotate("--check") == 0 and "changed=0" in b.said, "--check has nothing to do")
+    b.check(b.run("--tags", "disk") == 0, "a disk")
+    b.first, b.new = b.key(), "a-3"
+    b.succeeds()
+
+
+def no_key(b):
+    """A failure while the key is made leaves nothing that looks like one."""
+    b.change(faults={"genkey 1": "refuse"})
+    b.check(b.rotate() != 0 and not os.path.exists(f"{b.folder}/secrets/a-2") and b.agrees(), "no key")
+    b.repaired()
+
+
+def fault(faults, *words, doubt=False, through_hub=False, helped=None):
+    def case(b):
+        b.change(faults=faults, through_hub=through_hub)
+        if words == ("works",):
+            b.succeeds()
+        else:
+            b.check(b.fails(*words) == doubt, f"doubt: {not doubt}")
+        if helped:
+            helped(b)
+        b.repaired()
+    return case
+
+
+def by_hand(b):
+    """What install.md says for somebody who can reach the router through the hub only."""
+    b.change(faults={}, hub={b.first: True})
+
+
+def not_mine(b):
+    """Something else is on trial, before or during ours. It stays."""
+    other = {"name": "other", "key": b.first, "until": time.time() + 60}
+    b.change(trial=other)
+    b.check(b.rotate() != 0 and "Something is on trial" in b.said, "it should stop")
+    b.check(b.state["trial"] == other and list(b.state["hub"]) == [b.first] and "try" not in b.state["count"], "nothing has changed")
+    b.change(trial=None)
+    b.repaired()
+
+
+def left_over(b):
+    """The hub has read its old settings again after a change."""
+    b.succeeds()
+    b.change(hub={b.first: True})
+    b.succeeds()
+
+
+def interrupted(moment):
+    """Ctrl-C, and the same command at once and later."""
+    def case(b):
+        # Else it would be too quick.
+        b.change(faults={"confirm 1+": "no handshake"} if moment == "config confirm" else {})
+        process = b.begin("--tags", "rotate")
+        end = time.monotonic() + 60
+        log = f"{b.folder}/log"
+        while not (os.path.exists(log) and moment in open(log).read()):
+            assert time.monotonic() < end and process.poll() is None, process.communicate()[0]
+            time.sleep(0.02)
+        os.killpg(process.pid, signal.SIGINT)
+        b.said = process.communicate()[0]
+        b.check(process.returncode != 0 and "PLAY RECAP" not in b.said, "it should end at once")
+        if b.state["trial"]:
+            owner = b.state["owner"]
+            b.check(b.rotate() != 0 and ("Something is on trial" in b.said or b.agrees()), "the first trial still runs")
+            b.check(b.state["owner"] == owner, "the hub stays as it is")
+        time.sleep(TRIAL + 0.5)
+        b.repaired()
+    return case
+
+
+NOT_CHANGED = "The tunnel key was not changed"
+CASES = {
+    "usual": usual,
+    "no key": no_key,
+    "not mine": not_mine,
+    "left over": left_over,
+    "store down": fault({"tunnel-key 1": "down"}, "timed out"),
+    "store lost": fault({"tunnel-key 1": "lost"}, "end of file"),
+    "store refused": fault({"tunnel-key 1": "refuse"}, "refused"),
+    "status down": fault({"status 1": "down"}, "timed out"),
+    "try refused": fault({"try 1": "refuse"}, NOT_CHANGED),
+    "try down": fault({"try 1": "down"}, NOT_CHANGED),
+    "try lost": fault({"try 1": "lost"}, "works"),
+    "try gone": fault({"try 1": "nothing arrives"}, NOT_CHANGED),
+    "confirm down": fault({"confirm 1": "down", "confirm 2": "down"}, "works"),
+    "confirm lost": fault({"confirm 1": "lost"}, "works"),
+    "confirm lost, then down": fault({"confirm 1": "lost", "confirm 2+": "down", "revert 1": "down"}, "works"),
+    "confirm refused": fault({"confirm 1": "refuse"}, NOT_CHANGED),
+    "confirm refused, no way back": fault({"confirm 1": "refuse", "revert 1": "down"}, NOT_CHANGED),
+    "confirm refused, revert lost": fault({"confirm 1": "refuse", "revert 1": "lost"}, NOT_CHANGED),
+    "no handshake": fault({"confirm 1+": "no handshake"}, NOT_CHANGED),
+    "status down for a while": fault({f"status {n}": "down" for n in range(2, 8)}, "works"),
+    "router gone for good": fault({"confirm 1+": "down", "revert 1": "down", "status 2+": "down"}, "UNKNOWN", doubt=True),
+    "router gone after the answer was lost": fault({"confirm 1": "lost", "confirm 2+": "down", "revert 1": "down", "status 2+": "down"}, "UNKNOWN", doubt=True),
+    "hub down at first": fault({"hub 1": "down"}, "No route"),
+    "hub refuses at first": fault({"hub 1": "refuse"}, "made up"),
+    "hub down for the new key": fault({"hub 2": "down"}, NOT_CHANGED),
+    "hub lost for the new key": fault({"hub 2": "lost"}, NOT_CHANGED),
+    "hub refuses the new key": fault({"hub 2": "refuse"}, NOT_CHANGED),
+    "hub down for good": fault({"hub 2+": "down"}, "MAY NOT AGREE", doubt=True),
+    "hub lost, then down": fault({"hub 2": "lost", "hub 3+": "down"}, "MAY NOT AGREE", doubt=True),
+    "hub down at the end": fault({"confirm 1": "refuse", "hub 3+": "down"}, "MAY NOT AGREE", doubt=True),
+    "hub cannot be asked": fault({"confirm 1": "refuse", "hub 3": "down"}, NOT_CHANGED),
+    "hub refuses the old key": fault({"confirm 1": "refuse", "hub 4": "refuse"}, "MAY NOT AGREE", "made up", doubt=True),
+    "hub lost for the old key": fault({"confirm 1": "refuse", "hub 4": "lost"}, "MAY NOT AGREE", doubt=True),
+    "through the hub": fault({}, "works", through_hub=True),
+    "through the hub, which refuses": fault({"hub 2": "refuse"}, NOT_CHANGED, through_hub=True),
+    "through the hub, back in between": fault({"confirm 1+": "down", "revert 1": "down"}, "UNKNOWN", doubt=True, through_hub=True, helped=by_hand),
+    "interrupted before the hub": interrupted("config try"),
+    "interrupted after the hub": interrupted("wg set"),
+    "interrupted during the trial": interrupted("config confirm"),
+    "interrupted at the end": interrupted('"changed": true, "generation": 2}'),
+}
+
+
+def run(name):
+    begun = time.monotonic()
+    with tempfile.TemporaryDirectory(prefix="playbook-") as folder:
+        # State needs to know where it is, also here.
+        done = subprocess.run([sys.executable, __file__, "--in", folder, name], env={**os.environ, "STANDIN": folder}, capture_output=True, text=True)
+    print(f"{'ok    ' if done.returncode == 0 else 'FAILED'} {time.monotonic() - begun:5.1f} s  {name}", flush=True)
+    return done.returncode == 0 or print(done.stdout + done.stderr)
+
+
+ANSIBLE = os.environ.get("ANSIBLE_PLAYBOOK") or shutil.which("ansible-playbook")
+
+if __name__ == "__main__":
+    called = os.path.basename(sys.argv[0])
+    if called in ("omniactl", "wg", "ssh", "mkdisk"):
+        sys.exit(stand_in(called, sys.argv[1:]))
+    if sys.argv[1:2] == ["--in"]:
+        sys.exit(CASES[sys.argv[3]](Bench(sys.argv[2])))
+    if not ANSIBLE:
+        sys.exit(print("skipped: there is no ansible-playbook here"))
+    if unknown := set(sys.argv[1:]) - set(CASES):
+        sys.exit(f"no such case: {unknown}. There are: {', '.join(CASES)}")
+    with concurrent.futures.ThreadPoolExecutor(12) as pool:
+        good = list(pool.map(run, sys.argv[1:] or CASES))
+    print(f"{len(good)} cases, {len(good) - sum(map(bool, good))} failed")
+    sys.exit(not all(good))
