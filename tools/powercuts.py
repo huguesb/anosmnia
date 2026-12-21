@@ -102,7 +102,7 @@ class PowerCuts:
         self.next_config = 0
         self.storing = False
         self.gone = False  # until it has started again
-        self.stored = 0  # how often a config was
+        self.writes = 0  # of the config; a new one is written twice
         self.cut_at = None  # when to ask for the next cut
         self.asked = False
         self.hits, self.results, self.remarks = collections.Counter(), collections.Counter(), []
@@ -354,22 +354,36 @@ class PowerCuts:
                 state[name] = self.r.crc(self.bench.RAM, count * 512)
         return state
 
-    def is_torn(self, block):
-        """Whether a copy of a record (crates/store) does not match its checksum."""
+    def look_at(self, block):
+        """A copy of a record (crates/store): whether it matches its checksum, and a checksum of
+        its contents alone. None if nothing was ever written there."""
         ram, dump = self.bench.RAM, lambda at, n: bytes.fromhex(
             "".join(re.findall(r"^\w{8}: ((?:\w\w ){1,16})", self.r(f"md.b {at:#x} {n:#x}"), re.M)))
         self.r.mmc("read", ram, block, 1)
         header = dump(ram, 48)
         if header[:4] != b"OREC":
-            return False  # never written
+            return None
         length = int.from_bytes(header[4:8], "little")
-        self.stored = max(self.stored, int.from_bytes(header[8:16], "little"))
+        self.writes = max(self.writes, int.from_bytes(header[8:16], "little"))
         self.check(length <= 65536, "the header of a config makes no sense")
         self.r.mmc("read", ram, block, 1 + -(-length // 512))
         self.r(f"cp.b {ram:#x} {ram + 512 - 16:#x} 0x10")
-        found = re.search(r"==> (\w+)", self.r(f"hash sha256 {ram + 512 - 16:#x} {length + 16:#x}"))
-        self.check(found, "U-Boot has no command 'hash sha256'")
-        return bytes.fromhex(found[1]) != header[16:]
+        found = [re.search(r"==> (\w+)", self.r(f"hash sha256 {ram + 512 - more:#x} {length + more:#x}")) for more in (16, 0)]
+        self.check(all(found), "U-Boot has no command 'hash sha256'")
+        return bytes.fromhex(found[0][1]) == header[16:], found[1][1]
+
+    def check_config(self):
+        """The copies of the config, some seconds after a start."""
+        config, older = ([self.look_at(form + at) for at in (0, 4096)] for form in (self.bench.CONFIG, self.bench.OLDER_CONFIG))
+        # If a cut has torn one copy, or came before the second was written, the router has made
+        # them alike again.
+        self.check(all(config) and config[0][0] and config[0] == config[1], "the config is not there twice")
+        # The form for older systems is only written again with the next config.
+        torn = [copy and not copy[0] for copy in older]
+        self.check(not all(torn), "both copies of the config for older systems are damaged")
+        if any(torn):
+            print("    one copy of the config for older systems was only partly written, the other one is good", flush=True)
+            self.results["a torn copy of the config for older systems, beside a good one"] += 1
 
     def check_neighbours(self, all_of_it=False):
         """Restart to U-Boot's prompt, look, and start again. A version that nobody
@@ -380,15 +394,11 @@ class PowerCuts:
         try:
             self.bench.hwboot.stop_autoboot(self.con)
             found = self.neighbours(all_of_it)
-            torn, older = ([self.is_torn(form + at) for at in (0, 4096)] for form in (self.bench.CONFIG, self.bench.OLDER_CONFIG))
+            self.check_config()
         except self.bench.hwboot.Failure:
             raise Gone from None
         for name, value in found.items():
             self.check(value == self.before[name], f"the area {name} has changed")
-        self.check(not all(torn) and not all(older), "both copies of the config are damaged")
-        if any(torn) or any(older):
-            print("    one copy of the config was only partly written, the other one is good", flush=True)
-            self.results["the good one of two copies of the config, the other being torn"] += 1
         self.con.mark()
         self.con.line("reset")
         self.wait_until_up()
@@ -540,7 +550,7 @@ class PowerCuts:
             for name, n in counter.most_common():
                 if n:
                     print(f"  {n:3}  {title}: {name}")
-        print(f"  a config was stored {self.stored} times")
+        print(f"  the config was written {self.writes} times, each new one twice")
         for text in self.remarks:
             print(f"  note, {text}")
         print(f"  the console's output is in {self.log.name}", flush=True)

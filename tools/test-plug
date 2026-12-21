@@ -5,8 +5,10 @@ and a plug that is a file. Takes a few seconds.
   tools/test-plug [CUTS]     default 40
 """
 import contextlib
+import hashlib
 import io
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -90,6 +92,66 @@ class Prompt:
 
     def prepare(self, _):
         pass
+
+
+class UBoot:
+    """The commands that look at the copies of the config, and a disk in memory."""
+    RAM = 0x10000000
+
+    def __init__(self, disk):
+        self.disk, self.ram = disk, bytearray(1 << 20)
+
+    def mmc(self, _, ram, block, count):
+        at, data = ram - self.RAM, self.disk[block * 512:(block + count) * 512]
+        self.ram[at:at + len(data)] = data
+
+    def __call__(self, line):
+        name, *numbers = re.fullmatch(r"(md\.b|cp\.b|hash sha256) (\w+) (\w+) ?(\w+)?", line).groups()
+        at, to, size = (int(n or "0", 16) for n in numbers)
+        at -= self.RAM
+        if name == "cp.b":
+            self.ram[to - self.RAM:to - self.RAM + size] = self.ram[at:at + size]
+            return ""
+        data = self.ram[at:at + to]
+        if name == "md.b":
+            return "".join(f"{self.RAM + at + n:08x}: {data[n:n + 16].hex(' ')}    ................\n" for n in range(0, to, 16))
+        return f"sha256 for {at:08x} ... {at + to - 1:08x} ==> {hashlib.sha256(data).hexdigest()}\n"
+
+
+def record(sequence, text):
+    """As crates/store writes it, on whole blocks."""
+    head = b"OREC" + len(text).to_bytes(4, "little") + sequence.to_bytes(8, "little")
+    out = (head + hashlib.sha256(head + text).digest()).ljust(512, b"\0") + text
+    return out.ljust(-(-len(out) // 512) * 512, b"\0")
+
+
+def copies_of_the_config():
+    """The right disks are good, and each wrong one is noticed."""
+    old, new, older = b"old" * 700, b"new" * 500, b"form" * 300
+    torn = record(1, old)[:512] + b"new" + record(1, old)[515:]
+    alike, not_twice = "the config was written 4 times", "not there twice"
+    for name, wanted, copies in (
+        ("both are alike", alike, (record(3, new), record(4, new), record(1, older), record(2, old))),
+        ("a torn one for older systems", "a torn copy", (record(3, new), record(4, new), record(2, older), torn)),
+        ("only written once", not_twice, (record(3, new), record(2, old), record(1, older), record(2, older))),
+        ("a torn one that is still there", not_twice, (torn, record(4, new), record(1, older), record(2, older))),
+        ("one that was never written", not_twice, (record(1, new), b"", record(1, older), b"")),
+        ("both torn for older systems", "older systems are damaged", (record(3, new), record(4, new), torn, torn)),
+    ):
+        disk = bytearray(20 << 20)
+        for at, data in zip((0, 4096, 8192, 12288), copies):
+            disk[at * 512:at * 512 + len(data)] = data
+        with tempfile.TemporaryDirectory() as folder, contextlib.redirect_stdout(io.StringIO()) as text:
+            test = Test(folder, "true", "true")
+            test.r = UBoot(disk)
+            test.bench = types.SimpleNamespace(CONFIG=0, OLDER_CONFIG=8192, RAM=UBoot.RAM)
+            try:
+                test.check_config()
+                test.summary()
+            except Failed as e:
+                print(e)
+        assert wanted in text.getvalue(), f"{name}: {text.getvalue()}"
+        print(f"  {name}")
 
 
 class Test(powercuts.PowerCuts):
@@ -214,6 +276,9 @@ def main():
     test, ended, text = run(5, on="exit 1")
     assert "THE PLUG MAY STILL BE OFF" in text and "Switch it on with: exit 1" in text, text
     print("  it cannot be switched on again, and says so")
+
+    print("the copies of the config:")
+    copies_of_the_config()
 
     print("interrupted while the plug is off, or about to be:")
     for name, signals in (("Ctrl-C", [signal.SIGINT]), ("Ctrl-C again and again", [signal.SIGINT] * 5),
