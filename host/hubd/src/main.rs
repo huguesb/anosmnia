@@ -28,6 +28,9 @@ struct Router {
     name: String,
     tunnel: Ipv4Addr,
     lookup: Vec<String>,
+    /// Where it is on the internet, if it does not say so itself because it runs another
+    /// system. What a router says counts more than this.
+    address: Option<SocketAddrV4>,
 }
 
 fn name(text: &str) -> Result<Name, String> {
@@ -39,6 +42,16 @@ fn open(config: &Config) -> std::io::Result<UdpSocket> {
     socket.bind_device(Some(config.interface.as_bytes()))?;
     socket.bind(&config.listen.into())?;
     Ok(socket.into())
+}
+
+/// An address from the config is as good as one that was just seen, until the router says
+/// another one.
+fn keep_fixed(seen: &mut Option<(SocketAddrV4, u64)>, fixed: Option<SocketAddrV4>, now: u64) {
+    if let Some(fixed) = fixed
+        && seen.is_none_or(|(at, _)| at == fixed)
+    {
+        *seen = Some((fixed, now));
+    }
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -79,10 +92,32 @@ fn main() -> Result<(), Box<dyn Error>> {
             continue;
         };
         let now = u64::try_from(start.elapsed().as_millis())?;
+        for (entry, router) in routers.iter_mut().zip(&config.router) {
+            keep_fixed(&mut entry.seen, router.address, now);
+        }
         if let Some(reply) = peerlookup::answer(&mut routers, now, *source.ip(), &buffer[..len])
             && let Err(e) = socket.send_to(&reply, from)
         {
             eprintln!("reply to {from}: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fixed_address_holds_until_the_router_says_another() {
+        let at = |n| SocketAddrV4::new([192, 0, 2, n].into(), 51820);
+        let mut seen = None;
+        keep_fixed(&mut seen, None, 5);
+        assert_eq!(seen, None);
+        keep_fixed(&mut seen, Some(at(1)), 5);
+        keep_fixed(&mut seen, Some(at(1)), 7);
+        assert_eq!(seen, Some((at(1), 7)));
+        seen = Some((at(2), 8));
+        keep_fixed(&mut seen, Some(at(1)), 9);
+        assert_eq!(seen, Some((at(2), 8)));
     }
 }

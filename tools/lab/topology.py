@@ -75,6 +75,7 @@ class Lab:
     def __init__(self, name="omlab"):
         self.name = name
         self.dir = f"/run/omnia-lab/{name}"
+        self.fixed = {}
 
     # --- plumbing ---
 
@@ -263,6 +264,8 @@ class Lab:
             f.write(f'listen = "{HUB["tunnel"]}:{HUB["lookup_port"]}"\ninterface = "wg0"\n')
             for s, other in (("a", "b"), ("b", "a")):
                 f.write(f'\n[[router]]\nname = "{s}"\ntunnel = "{sites[s]["tunnel"]}"\nlookup = ["{other}"]\n')
+                if s in self.fixed:
+                    f.write(f'address = "{self.fixed[s]}"\n')
         self.spawn("hub", "hubd", hubd, f"{self.dir}/hubd.toml")
 
     def set_peer(self, site, key):

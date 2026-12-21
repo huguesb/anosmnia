@@ -160,7 +160,10 @@ def main():
             up.add_argument("--hubd")
             up.add_argument("--wire", choices=["qemu", "bench"])
             up.add_argument("--long", action="store_true")
+            # Where a router is that does not tell the hub itself: SITE=ADDRESS:PORT.
+            up.add_argument("--fixed", action="append", default=[])
             o = up.parse_args(rest)
+            lab.fixed = dict(f.split("=") for f in o.fixed)
             wire = {"qemu": {}, "bench": json.load(sys.stdin) if o.wire == "bench" else {}}.get(o.wire)
             lab.up([s for s in SITES if s not in o.no_standin], me()[0], o.hubd, wire, o.long)
         case "down":
