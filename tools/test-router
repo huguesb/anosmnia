@@ -1750,6 +1750,155 @@ def new_addresses():
         until("both hub tunnels are back", 5, lambda: all(ping("hub", tunnel[s]) for s in SITES))
 
 
+def damaged_keys():
+    """Damage to the config that names the router's keys, and to the keys, and a key that
+    belongs to somebody else. The router uses the right ones, or says why it cannot."""
+    lan, tunnel, info = "10.1.0.1", "10.99.0.2", json.loads(lab("info"))
+    log, disk, config, older = f"{OUT}/a.log", f"{OUT}/a.disk", 4096, 14336
+    console = lambda: open(log, errors="replace").read() if os.path.exists(log) else ""
+    ask = lambda *args, **more: admin("a-pc", lan, *args, **more)
+
+    def must(what, *args, **more):
+        ok, out = ask(*args, **more)
+        check(ok, f"{what}{'' if ok else ': ' + out}")
+        return out
+
+    def named(name, tunnel, *more):
+        file = changed(name, ("[tunnel]", f"{TELEMETRY}[tunnel]"), *more)
+        with open(file, "a") as f:
+            f.write(f'\n[keys]\ntunnel = "{tunnel}"\nrouter = "r-1"\n')
+        return file
+
+    def restart(change, installed=None):
+        cut_power("a")
+        change()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(log)
+        ROUTERS["a"] = start("a", info, **({} if installed is None else {"installed": installed}))
+        until("a runs", 30, lambda: "public keys: admin" in console())
+
+    key, router = f"{OUT}/damaged-1", f"{OUT}/damaged-router"
+    for old in (key, router, f"{router}.pub"):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(old)
+    with open(os.open(key, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+        f.write(private := sh("wg", "genkey").stdout)
+    public = sh("wg", "pubkey", input=private).stdout.strip()
+    sh("ssh-keygen", "-q", "-N", "", "-C", "", "-t", "ed25519", "-f", router)
+    pin, own = sh(OMNIACTL, "router-key", "show", router).stdout.strip(), ROUTER_KEYS["a"]
+    must("a tunnel key is stored", "tunnel-key", "add", "a-1", key)
+    must("and a router key", "router-key", "add", "r-1", router)
+    info["sites"]["a"]["key"] = public
+    hub_peer("a", info)
+    both = named("damaged", "a-1")
+    must("a config names them", "config", "apply", both, "--allow-loss", "--new-router-key", pin)
+    ROUTER_KEYS["a"] = pin
+    until("the hub tunnel works with it", 60, lambda: ping("hub", tunnel))
+    check("would not know its [keys]" in console(), "the log says what an older system would lack")
+    twice = lambda: len({g for g, _ in valid(disk, config)}) == 1 == len(valid(disk, config)) - 1
+    until("the config is on the disk twice", 10, twice)
+
+    restart(lambda: damage(disk, config))
+    until("with one record damaged, the hub tunnel works", 60, lambda: ping("hub", tunnel))
+    out = must("the pin is the same", "status")
+    check("OLDER SYSTEMS" not in out and "tunnel key a-1\n" in out, "and all keys are in use")
+    until("the damaged record is written again", 10, twice)
+
+    restart(lambda: damage(disk, config, all=True))
+    check("COPY FOR OLDER SYSTEMS" in console(), "with both damaged, the log says that something is missing")
+    out = must("the pin is that of the first start", "status", key=own)
+    check("THE COPY FOR OLDER SYSTEMS" in out and "a-1 is not used" in out, "the status says so too")
+    check('house="mine"' in ask("metrics", key=own)[1], "but the rest of the config is there")
+    must("the same config is applied again", "config", "apply", both, "--allow-loss", "--new-router-key", pin, key=own)
+    until("the hub tunnel is back", 60, lambda: ping("hub", tunnel))
+    check("OLDER SYSTEMS" not in ask("status")[1], "nothing is missing any more")
+
+    def damage_ring():
+        with open(disk, "r+b") as f:
+            for at in (25600, 26112):
+                f.seek((262144 + at) * 512 + 20)
+                f.write(b"damaged")
+
+    restart(damage_ring)
+    until("with both copies of the tunnel keys damaged, the log says so", 20, lambda: "STAY DOWN: the tunnel key a-1 CANNOT BE READ" in console())
+    must("they are given up", "tunnel-key", "discard-damaged")
+    must("and the key is stored again", "tunnel-key", "add", "a-1", key)
+    until("the hub tunnel works without a restart", 30, lambda: ping("hub", tunnel))
+
+    must("the key of the other site is stored by mistake", "tunnel-key", "add", "a-2", f"{OUT}/b.key")
+    ok, out = ask("config", "apply", named("damaged-2", "a-2"), "--allow-loss")
+    check(not ok and "also the key of the hub or of the other site" in out, f"a config that names it is refused{'' if not ok else '!'}")
+    until("nothing has changed", 10, lambda: ping("hub", tunnel) and "tunnel key a-1\n" in ask("status")[1])
+
+    # The first config on a disk has been checked by nobody.
+    first = named("damaged-3", "a-1", (info["sites"]["b"]["key"], public))
+    image = common_image()
+    restart(lambda: install("a", image, first), installed="")
+    own = re.search(r"public keys: admin (\S+)", console())[1]
+    must("a new router with our own key as that of the other site gets the key", "tunnel-key", "add", "a-1", key, key=own)
+    until("it says that this tunnel stays down", 20, lambda: "the tunnel to the other site STAYS DOWN: its public key is also ours" in console())
+    until("the hub tunnel works", 60, lambda: ping("hub", tunnel))
+    until("no service has failed, so the system counts as good", 60, lambda: "all is well" in console())
+    check("service tunnel failed" not in console(), "not even once")
+
+
+def key_memory():
+    """A private key that is not needed any more is neither in the memory nor on the disk."""
+    lan, tunnel, info = "10.1.0.1", "10.99.0.2", json.loads(lab("info"))
+    ask = lambda *args: admin("a-pc", lan, *args)
+
+    def memory():
+        out = f"{OUT}/memory"
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(out)
+        with socket.socket(socket.AF_UNIX) as s:
+            s.connect(f"{OUT}/a.qmp")
+            f = s.makefile("rw")
+            f.readline()
+            save = {"execute": "pmemsave", "arguments": {"val": 0x40000000, "size": 256 << 20, "filename": out}}
+            for command in ({"execute": "qmp_capabilities"}, save):
+                f.write(json.dumps(command) + "\n")
+                f.flush()
+                while "return" not in (answer := json.loads(f.readline())):
+                    if "error" in answer:
+                        raise Failed(str(answer))
+        with open(out, "rb") as f:
+            data = f.read()
+        os.unlink(out)
+        return data
+
+    def places(text):
+        """How often the key is there: each half of it, and its text."""
+        raw, data = binascii.a2b_base64(text), memory()
+        return [data.count(part) for part in (raw[:16], raw[16:], text.strip()[4:24].encode())]
+
+    def on_disk(text):
+        with open(f"{OUT}/a.disk", "rb") as f:
+            f.seek(262144 * 512)
+            return f.read(45056 * 512).count(binascii.a2b_base64(text))
+
+    def key(name):
+        with open(os.open(f"{OUT}/{name}", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+            f.write(text := sh("wg", "genkey").stdout)
+        return f"{OUT}/{name}", text
+
+    file, text = key("memory-1")
+    check(ask("tunnel-key", "add", "m-1", file)[0], "a tunnel key is stored")
+    check(places(text)[0] > 0 and places(text)[2] == 0 and on_disk(text) == 2, "the memory has it, though not as text, and the disk twice")
+    check(ask("tunnel-key", "remove", "m-1")[0], "it is removed")
+    check(places(text) == [0, 0, 0] and on_disk(text) == 0, "nothing is left of it")
+    file, text = key("memory-2")
+    check(ask("tunnel-key", "add", "m-2", file)[0], "another one is stored")
+    config = changed("memory")
+    with open(config, "a") as f:
+        f.write('\n[keys]\ntunnel = "m-2"\n')
+    check(not ask("config", "apply", config, "--seconds", "10")[0], "it is tried, and nobody confirms it")
+    until("the old key is back", 60, lambda: ping("hub", tunnel))
+    check(places(text)[0] > 0, "this one is still stored")
+    check(ask("tunnel-key", "remove", "m-2")[0], "until it is removed")
+    check(places(text) == [0, 0, 0] and on_disk(text) == 0, "nothing is left of it, although services have used it")
+
+
 def remember():
     """Both routers restart while the hub is down, and find each other where they were.
     What they have stored may be old or damaged, and power may fail while they write."""
@@ -2763,7 +2912,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -2780,6 +2929,8 @@ GROUPS = (
     ("config_cuts",),
     ("preshared_keys",),
     ("brought_keys",),
+    ("damaged_keys",),
+    ("key_memory",),
     ("remember",),
     ("keep_address",),
     ("https",),

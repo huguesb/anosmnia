@@ -207,6 +207,61 @@ mod tests {
         assert_eq!(seconds(&mut t, later), real + ahead + 60);
     }
 
+    /// Restarts, marks that reach the disk or do not, and right and wrong times, by chance.
+    #[test]
+    fn no_timestamp_goes_back_or_beyond_the_mark_on_the_disk() {
+        let mut state = 88_172_645_463_325_252u64;
+        let mut random = move |n: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % n
+        };
+        let mut handed = 0;
+        for _ in 0..300 {
+            let mut real = BUILT + random(100 * 86_400);
+            let (mut stored, mut last, mut now) = (0, [0; 12], random(1000));
+            let mut t = Timestamps::new(now, BUILT);
+            let mut pending = None;
+            for _ in 0..400 {
+                match random(12) {
+                    0 => {
+                        (pending, now) = (None, random(100_000));
+                        let mark = Some(stored).filter(|m| *m < MARK_LIMIT_S);
+                        t = Timestamps::new(now, mark.unwrap_or(0).max(BUILT));
+                    }
+                    1 => {
+                        let passed = [1, 1000, 3_600_000, 90_000_000][random(4) as usize];
+                        (now, real) = (now + passed, real + passed / 1000);
+                    }
+                    2 => drop(t.follow(now, random(u64::MAX), BUILT)),
+                    3 => {
+                        let wrong = BUILT + random(6 * 366 * 86_400);
+                        t.follow(now, wrong * 1000, BUILT);
+                    }
+                    4 | 5 => drop(t.follow(now, real * 1000 + random(2000), BUILT)),
+                    6 | 7 => pending = pending.or_else(|| t.mark_due(now)),
+                    8 | 9 => {
+                        // The service may stop before it hears that the mark is stored.
+                        stored = pending.unwrap_or(stored);
+                        if random(3) > 0
+                            && let Some(mark) = pending.take()
+                        {
+                            t.mark_stored(mark);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(next) = t.next(now) {
+                    let seconds = u64::from_be_bytes(*next.first_chunk().unwrap()) - TAI64_EPOCH;
+                    assert!(next > last && seconds < stored);
+                    (last, handed) = (next, handed + 1);
+                }
+            }
+        }
+        assert!(handed > 1000);
+    }
+
     #[test]
     fn a_time_that_cannot_be_right_changes_nothing() {
         for wrong in [0, BUILT - 1, BUILT + BELIEVED_S + 1, u64::MAX / 1000] {

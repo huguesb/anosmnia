@@ -345,7 +345,7 @@ They work like preshared keys: up to four of each kind, stored under names, neve
 - **For programs:** nothing is asked, the secret comes from a file or standard input, storing the same again under the same name writes nothing, and `--json` says whether anything changed and what the public key is.
 - **An older system** does not know this section. If one starts from the other slot, it uses the key that the router made itself. Its tunnels stay down then, and its admin key is another one: the pin from the first start, which is worth keeping. It has the rest of the config (section 7). So after the first config with `[keys]`, bring both slots to a system that knows it.
 
-How to rotate keys and replace a router is in [install.md](install.md), "Keys from outside". `brought_keys` in `tools/test-router` tries a rotation through the hub with the right key and one that the hub does not know, and a new router that takes over everything from an old one.
+How to rotate keys and replace a router is in [install.md](install.md), "Keys from outside". `brought_keys` in `tools/test-router` tries a rotation through the hub with the right key and one that the hub does not know, and a new router that takes over everything from an old one. `damaged_keys` damages the config and the keys, and names a key that belongs to the other site. `key_memory` looks for a removed key in the router's memory and on its disk.
 
 ### 6.2 Measuring throughput early
 
