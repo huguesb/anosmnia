@@ -3,7 +3,7 @@
 one with our system, and goes back.
 
   tools/test-goback qemu [--rounds N]
-  tools/test-goback bench --routers FILE --openwrt IMAGE --packages DIR
+  tools/test-goback bench --routers FILE --openwrt IMAGE --packages DIR [--rounds N]
 
 The site is "b" of tools/lab, with a LAN, an internet provider and the hub around it. The
 other site keeps a router like OpenWrt, made of Linux parts (tools/lab/standin.py). With the
@@ -14,14 +14,15 @@ internet and no tunnel. Nobody has to move cables or to type here, so that time 
 qemu: the old router is a stand-in too, and the new one runs in QEMU.
 
 bench: router a is the old one. It runs OpenWrt's initramfs image from RAM with a made-up
-config; nothing is written to its eMMC, its flash chip or U-Boot's settings. Router b is the
-new one, and THIS ERASES ITS eMMC (tools/install-router). The one that is switched off waits
-at U-Boot's prompt. FILE is the same as for tools/soak. The initramfs image of 25.12.6 has no
-WireGuard, so DIR must have the packages kmod-wireguard, wireguard-tools and all that they
-need, from the same release: kernel modules fit only the kernel that they were built with.
-OpenWrt has to be set up after each start, for which an installed one needs no time. That is
-shown apart. The new router only restarts there where it loses its power in QEMU. At the end
-both routers start what is installed on them: on b that is the system of this practice.
+config. Nothing is written to its eMMC, its flash chip or U-Boot's settings: OpenWrt gets a
+device tree in which these do not exist, and their checksums are compared at the end. Router
+b is the new one, and THIS ERASES ITS eMMC (tools/install-router). The one that is switched
+off waits at U-Boot's prompt. FILE is the same as for tools/soak. The initramfs image of
+25.12.6 has no WireGuard, so DIR must have the packages kmod-wireguard, wireguard-tools and
+all that they need, from the same release: kernel modules fit only the kernel that they were
+built with. OpenWrt installs them at each start, which an installed one need not do. The new
+router only restarts there where it loses its power in QEMU. At the end both routers start
+what is installed on them: on b that is the system of this practice.
 
 --rounds only changes the routers, there and back N times, to measure how long that takes.
 """
@@ -32,7 +33,6 @@ import glob
 import hashlib
 import importlib.machinery
 import importlib.util
-import io
 import json
 import os
 import re
@@ -40,7 +40,6 @@ import shutil
 import signal
 import subprocess
 import sys
-import tarfile
 import threading
 import time
 import zlib
@@ -157,7 +156,7 @@ class Change:
 
     def __init__(self, title, probes):
         self.title, self.probes, self.steps, self.began = title, probes, [], time.time()
-        print(f"\n{title}", flush=True)
+        print(f"\n{title} ({time.strftime('%H:%M:%S')})", flush=True)
 
     def step(self, what):
         self.steps.append((time.time() - self.began, what))
@@ -209,8 +208,9 @@ def section_3(wan):
     until("a device that is connected again gets its fixed address", 20, lambda: address("b-nas") == f"{SITE['lan']}.10")
     dig = lambda node, server, name, *more: (on(node, "dig", f"@{server}", "+short", "+time=2", "+tries=2", *more, name) or "").strip()
     own, far, nas = "nas.b.home.arpa", "nas.a.home.arpa", f"{SITE['lan']}.10"
+    # OpenWrt looks for some seconds whether an address is free, before it gives it away.
+    until("the computer has an address", 20, lambda: address("b-pc").startswith(f"{SITE['lan']}.1"))
     pc = address("b-pc")
-    check(pc.startswith(f"{SITE['lan']}.1"), "the computer has an address")
     # Its name is there only after the next time that it renews its lease.
     until("the router knows its name", 90, lambda: dig("b-pc", ROUTER, "pc.b.home.arpa") == pc)
     check(address("b-pc") == pc, "which is still the same address")
@@ -240,6 +240,9 @@ class Standin:
         self.process = None
 
     def ready(self):
+        pass
+
+    def started(self):
         pass
 
     def switch_on(self, site="b", at=f"{FAR_WAN}:{PORT}"):
@@ -275,6 +278,9 @@ class Virtual:
     def ready(self):
         pass
 
+    def started(self):
+        pass
+
     def switch_on(self):
         test.ROUTERS["b"] = test.start("b", self.info, installed="")
 
@@ -287,13 +293,24 @@ class Virtual:
         return ""
 
 
+class Console(hwboot.Console):
+    def line(self, text):
+        """In pieces: the serial input of a router keeps only 16 characters."""
+        for at in range(0, len(text), 12):
+            piece = text[at:at + 12]
+            # tmux takes a semicolon at the end for its own.
+            self.tmux("send-keys", "-t", self.target, "-l", "--", piece[:-1] + "\\;" if piece.endswith(";") else piece)
+            time.sleep(0.005)
+        self.keys("Enter")
+
+
 class Board:
     """A real router. While it is switched off, it is at U-Boot's prompt."""
 
     def __init__(self, name, routers):
         self.name, self.mine = name, routers[name]
         self.lock = hwboot.take_lock(name, 60)
-        self.con = hwboot.Console(name)
+        self.con = Console(name)
 
     def ready(self):
         pass
@@ -301,6 +318,9 @@ class Board:
     def switch_on(self):
         self.con.mark()
         self.con.line("boot")
+
+    def started(self):
+        pass
 
     def switch_off(self):
         hwboot.reboot(self.con)
@@ -310,6 +330,14 @@ class Board:
         """Stops whatever runs there, and proves that it is the right router."""
         self.switch_off()
         hwboot.check_unit(self.con, self.mine["unit"])
+
+    def leave(self):
+        """What is installed there starts as after a loss of power."""
+        self.hold()
+        self.con.mark()
+        self.con.line("reset")
+        if not self.con.expect(rb"packets are handled by core", 90):
+            raise Failed(f"the system on router {self.name} does not start")
 
 
 class New(Board):
@@ -326,54 +354,80 @@ class New(Board):
 
 
 class OpenWrt(Board):
-    """Runs from RAM, so that it has to be loaded and set up each time."""
-    AT = 0x10000000
-    GATEWAY = "203.0.113.1"  # the provider, which has the file as well
+    """Runs from RAM, so that it has to be loaded each time."""
+    GATEWAY = "203.0.113.1"  # the provider, which has the files as well
+    PLACES = {"openwrt.dtb": 0x0f000000, "openwrt.bin": 0x10000000, "openwrt.cpio": 0x12000000}
+    # Without these it has no driver that could write to the eMMC, U-Boot's flash or the clock.
+    ABSENT = "/soc/internal-regs/sdhci@d8000", "/soc/spi@10600", "/soc/internal-regs/rtc@a3800"
 
     def __init__(self, routers, image):
         super().__init__("a", routers)
-        with open(image, "rb") as f:
-            self.image = f.read()
-        shutil.copy(image, f"{OUT}/tftp/openwrt.bin")
-        self.setup = []  # seconds, each time
         self.runs = False
+        shutil.copy(image, f"{OUT}/tftp/openwrt.bin")
+        tree = f"{OUT}/tftp/openwrt.dtb"
+        for args in (("dumpimage", "-T", "flat_dt", "-p", 1, "-o", tree, image), *(("fdtput", "-t", "s", tree, node, "status", "disabled") for node in self.ABSENT)):
+            if sh(*args).returncode:
+                raise Failed(f"{' '.join(map(str, args))}")
+        os.chmod(tree, 0o644)  # or the TFTP server refuses it
+
+    def storage(self):
+        """Checksums of the start of the eMMC, with all that we use of it, and of the flash chip."""
+        do = lambda line: hwboot.command(self.con, line, 60)
+        ram, size, sums = 0x20000000, 64 << 20, []
+        if b"mmc0(part 0) is current device" not in do("mmc dev 0 0"):
+            raise Failed("U-Boot does not select the eMMC")
+        reads = [f"mmc read {ram:#x} {n * size // 512:#x} {size // 512:#x}" for n in range(18)]
+        if b"SF: Detected" not in do("sf probe"):
+            raise Failed("U-Boot does not find its flash chip")
+        for line in (*reads, f"sf read {ram:#x} 0 0x800000"):
+            do(f"mw.b {ram:#x} 0xa5 {size:#x}")
+            if b"OK" not in do(line):
+                raise Failed(f"U-Boot: {line}")
+            sums.append(re.search(rb"==> (\w{8})", do(f"crc32 {ram:#x} {size:#x}"))[1])
+        return sums
 
     def ready(self):
-        """Loads the image. The router has no address of the site meanwhile."""
+        """Loads the files. The router has no address of the site meanwhile."""
         do = lambda line, wait=5: hwboot.command(self.con, line, wait)
         do(f"setenv ipaddr 203.0.113.250; setenv serverip {self.GATEWAY}; setenv ethact ethernet@34000")
-        do(f"tftpboot {self.AT:#x} openwrt.bin", 90)
-        found = re.search(rb"==> (\w{8})", do(f"crc32 {self.AT:#x} {len(self.image):#x}", 10))
-        check(found and int(found[1], 16) == zlib.crc32(self.image), "OpenWrt is in the memory of router a")
+        for name, at in self.PLACES.items():
+            with open(f"{OUT}/tftp/{name}", "rb") as f:
+                data = f.read()
+            do(f"tftpboot {at:#x} {name}", 90)
+            found = re.search(rb"==> (\w{8})", do(f"crc32 {at:#x} {len(data):#x}", 10))
+            if not found or int(found[1], 16) != zlib.crc32(data):
+                raise Failed(f"{name} did not arrive")
+        size = os.path.getsize(f"{OUT}/tftp/openwrt.cpio")
+        # Linux unpacks our files over those in the image.
+        do(f"setenv bootargs console=ttyS0,115200 initrd={self.PLACES['openwrt.cpio']:#x},{size:#x}")
 
     def switch_on(self):
-        con = self.con
-        con.mark()
-        con.line(f"setenv bootargs console=ttyS0,115200; bootm {self.AT:#x}")
-        if not con.expect(rb"Please press Enter to activate this console", 120):
-            raise Failed(f"OpenWrt does not start: {con.seen[-1000:]}")
-        began = time.monotonic()
-        con.keys("Enter")
-        if not con.expect(rb"root@[^\n]*# ", 20):
-            raise Failed("OpenWrt has no shell on the console")
-        # Its own DHCP server must not answer anybody before it has the right config. The lab
-        # knows the ports of the router by their addresses, which may differ from ours.
-        self.shell("/etc/init.d/dnsmasq stop")
-        self.shell(f"ip link set eth2 address {self.mine['wan']}")
-        self.shell(f"until ip link set br-lan address {self.mine['lan']}; do sleep 1; done")
-        root("b-rt", "ip", "addr", "replace", "192.168.1.2/24", "dev", "lan")
-        server = subprocess.Popen([*test.LAB, "exec", "b-rt", sys.executable, "-m", "http.server", "-d", f"{OUT}/web", "-b", "192.168.1.2", "8000"],
-                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        try:
-            self.shell("cd /tmp && until wget -qO old.tar http://192.168.1.2:8000/old.tar; do sleep 1; done; tar xf old.tar", 60)
-            self.shell("sh old/setup", 90)
-        finally:
-            root("b-rt", "ip", "addr", "flush", "dev", "lan")
-            sh("sudo", "pkill", "-P", server.pid)
-            server.wait()
+        self.con.mark()
+        self.con.line(f"bootm {self.PLACES['openwrt.bin']:#x} - {self.PLACES['openwrt.dtb']:#x}")
+        if not self.con.expect(rb"Linux version", 30):
+            raise Failed(f"OpenWrt does not start: {self.con.seen[-1000:]}")
+
+    def quiet(self):
+        """Gets the shell. What is typed gets lost while Linux writes."""
+        self.con.keys("Enter")
+        for _ in range(10):
+            self.con.mark()
+            self.con.line("dmesg -n 1; echo quiet=$?")
+            if self.con.expect(rb"quiet=0", 3):
+                return
+        raise Failed("OpenWrt has no shell on the console")
+
+    def state(self):
+        """What it looks like from inside, for when something fails."""
+        self.quiet()
+        lines = "cat /root/install.log", "ip -4 addr; ip route", "wg show", "nslookup hub.example.net 127.0.0.1", "logread | grep -v kern | tail -n 60"
+        return "\n".join(self.shell(f"{line}; true", 60).replace("\r", "") for line in lines)
+
+    def started(self):
+        self.quiet()
+        self.shell("! ls /dev/mmc* /dev/mtd* 2>/dev/null")
+        self.shell("cd /root; [ -e installed ] || { cat install.log; false; }")
         self.runs = True
-        self.setup.append(time.monotonic() - began)
-        print(f"  OpenWrt was set up in {self.setup[-1]:.0f} s", flush=True)
 
     def shell(self, line, wait=30):
         self.con.mark()
@@ -381,19 +435,50 @@ class OpenWrt(Board):
         found = self.con.expect(rb"status=(\d+)", wait)
         if not found or found[1] != b"0":
             raise Failed(f"OpenWrt: {line}: {self.con.seen[-1500:].decode(errors='replace')}")
+        return self.con.seen.decode(errors="replace")
 
     def switch_off(self):
         if self.runs:
-            self.shell("ifdown wan")
             self.runs = False
+            self.con.mark()
+            self.con.line("ifdown wan; echo done=$?")
+            self.con.expect(rb"done=\d", 10)
         super().switch_off()
+
+    def peer_changes(self, asks):
+        """What the tunnel to the hub notices when the entry of the other site changes."""
+        peer = "network.@wireguard_wg0[1]"
+        key = re.search(r"key (\S{43}=)", self.shell(f"echo key $(uci get {peer}.public_key)"))[1]
+        other = sh("wg", "pubkey", input=sh("wg", "genkey").stdout).stdout.strip()
+
+        def inside():
+            """The number of the interface, and whether it has the key that the settings have."""
+            out = self.shell(f"echo wg0 is $(cat /sys/class/net/wg0/ifindex) $(wg show wg0 peers | grep -cxF $(uci get {peer}.public_key))")
+            return re.search(r"wg0 is (\d+) (\d)", out).groups()
+
+        def step(title, *lines):
+            before, c = inside()[0], Change(title, asks)
+            for line in lines:
+                self.shell(line)
+            time.sleep(15)
+            until("the tunnel to the hub is up", 60, lambda: time.time() - asks["tunnel to the hub"].times[-1] < 1)
+            c.end()
+            now, applied = inside()
+            print(f"  the key is {'in use' if applied == '1' else 'NOT in use'}, and WireGuard's interface {'the same' if now == before else 'a NEW one'}; silence: "
+                  f"tunnel to the hub {c.without['tunnel to the hub']:.1f} s, internet {c.without['internet, left alone']:.1f} s", flush=True)
+
+        for what, value in (("another", other), ("the right", key)):
+            step(f"the other site gets {what} key in OpenWrt's settings", f"uci set {peer}.public_key={value}", "uci commit network", "/etc/init.d/network reload")
+            step("the interface starts again", "ifup wg0")
+        until("the tunnel to the other site is up", 60, lambda: test.ping("a-pc", ROUTER))
 
 
 # --- The config of the old router ---
 
 
 def openwrt_files(info, mac, packages):
-    """Everything for OpenWrt in one archive. The keys are only for this test."""
+    """Everything for OpenWrt in one archive, which Linux unpacks before it starts. The keys
+    are only for this test."""
     read = lambda path: sh("sudo", "cat", path).stdout.strip()
     files = {"network": f"""
 config interface loopback
@@ -445,6 +530,8 @@ config dnsmasq
 	option domainneeded 1
 	option rebind_protection 1
 	list rebind_domain a.home.arpa
+# The addresses of the lab's internet are not public ones either.
+	list rebind_domain example.net
 	option local /b.home.arpa/
 	option domain b.home.arpa
 	option expandhosts 1
@@ -512,28 +599,24 @@ config rule
 	option icmp_type echo-request
 	option family ipv4
 	option target ACCEPT
-""", "setup": """
-set -e
-cd /tmp/old
-apk add --allow-untrusted --no-network --repositories-file /dev/null ./*.apk
-modprobe wireguard
-cp network dhcp firewall /etc/config/
-/etc/init.d/dnsmasq restart
-/etc/init.d/network restart
-/etc/init.d/firewall restart
-# The tunnel needs the address of the hub.
-n=0
-until nslookup hub.example.net 127.0.0.1; do n=$((n + 1)); [ $n -lt 40 ]; sleep 1; done
-ifup wg0
-""" }
-    os.makedirs(f"{OUT}/web", mode=0o700, exist_ok=True)
-    with tarfile.open(f"{OUT}/web/old.tar", "w") as tar:
-        for name, text in files.items():
-            entry = tarfile.TarInfo(f"old/{name}")
-            entry.size = len(text.encode())
-            tar.addfile(entry, io.BytesIO(text.encode()))
-        for path in packages:
-            tar.add(path, f"old/{os.path.basename(path)}")
+"""}
+    shutil.rmtree(f"{OUT}/openwrt", ignore_errors=True)
+    for folder in ("etc/config", "etc/uci-defaults", "root"):
+        os.makedirs(f"{OUT}/openwrt/{folder}", mode=0o700)
+    for name, text in files.items():
+        with open(f"{OUT}/openwrt/etc/config/{name}", "w") as f:
+            f.write(text)
+    for path in packages:
+        shutil.copy(path, f"{OUT}/openwrt/root")
+    # Runs once at the start, before the network does.
+    with open(f"{OUT}/openwrt/etc/uci-defaults/99-wireguard", "w") as f:
+        f.write("(cd /root && apk add --allow-untrusted --force-non-repository --no-network --repositories-file /dev/null ./*.apk"
+                " && modprobe wireguard && touch installed) >/root/install.log 2>&1\n")
+    # Only the files: the folders are in the image, with their own rights.
+    names = "".join(f"{os.path.relpath(os.path.join(at, n), f'{OUT}/openwrt')}\n" for at, _, found in os.walk(f"{OUT}/openwrt") for n in found)
+    done = sh("cpio", "-o", "-H", "newc", "-R", "0:0", "-F", f"{OUT}/tftp/openwrt.cpio", cwd=f"{OUT}/openwrt", input=names)
+    if done.returncode:
+        raise Failed(f"cpio: {done.stderr}")
 
 
 # --- The practice ---
@@ -638,6 +721,7 @@ def change(title, asks, off, router, wan, hub, keys):
     # A device that was left alone still sends to the Ethernet address of the other router.
     until("all answers come again", 120, lambda: all(time.time() - p.times[-1] < 1 for p in asks.values()))
     c.end()
+    router.started()
     return c
 
 
@@ -661,6 +745,7 @@ def practice(info, old, new, rounds=0):
         old.switch_on()
         plug("b-pc")
         until("the tunnels are up", 90, lambda: test.ping("hub", SITE["tunnel"]) and test.ping("a-pc", ROUTER))
+        old.started()
         section_3(OLD_WAN)
 
         # As the page says: save the key first, since the hub forgets it with the peer.
@@ -670,6 +755,8 @@ def practice(info, old, new, rounds=0):
         asks = probes()
         until("everything is measured", 20, lambda: all(len(p.times) > 5 for p in asks.values()))
 
+        if isinstance(old, OpenWrt):
+            old.peer_changes(asks)
         for _ in range(rounds):
             time.sleep(3)  # so that nothing of the last change is left
             changes.append(change("from the old router to the new one", asks, old, new, NEW_WAN, "forward-b", (keys["old"], keys["new"])))
@@ -739,6 +826,7 @@ def on_bench(args):
         boards = [New(routers, since), OpenWrt(routers, args.openwrt)]
         for board in boards:
             board.hold()
+        before = boards[1].storage()
         held = subprocess.Popen([*test.LAB, "hw", "lock", "--wait", "60", "--timeout", "1e8", "--", "cat"], text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
         held.stdin.write("held\n")
         held.stdin.flush()
@@ -750,16 +838,22 @@ def on_bench(args):
         # U-Boot gets OpenWrt from the provider's router.
         tftp = subprocess.Popen([*test.LAB, "exec", "--root", "isp", "dnsmasq", "--keep-in-foreground", "--conf-file=/dev/null", "--pid-file=", "--user=root",
                                  "--port=0", "--enable-tftp", f"--tftp-root={OUT}/tftp", f"--listen-address={OpenWrt.GATEWAY}", "--bind-interfaces"], stderr=subprocess.DEVNULL)
-        practice(info, boards[1], boards[0])
+        try:
+            practice(info, boards[1], boards[0], args.rounds)
+        except Failed:
+            with contextlib.suppress(Failed):
+                print(boards[1].state(), flush=True)
+            raise
         tftp.terminate()
-        print(f"OpenWrt was set up in {', '.join(f'{s:.0f}' for s in boards[1].setup)} s, which an installed one does not need")
+        boards[1].switch_off()
+        check(boards[1].storage() == before, "router a's eMMC and flash chip are as they were")
     finally:
         test.lab("down")
         for board in boards:
-            with contextlib.suppress(hwboot.Failure):
-                # What is installed there starts again.
-                board.hold()
-                board.switch_on()
+            try:
+                board.leave()
+            except (Failed, hwboot.Failure) as e:
+                print(f"router {board.name}: {e}", flush=True)
             board.lock.close()
         if held:
             held.stdin.close()
