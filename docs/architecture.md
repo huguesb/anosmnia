@@ -474,7 +474,7 @@ This gives strangers nothing: only the hub, inside its tunnel, can name an addre
 - **Reply:** the nonce, the peer's last registered address and port, and the age of that entry.
 - **Authentication** is by tunnel source address, which WireGuard ties to the sender's key. A table on the hub states which address may register and look up which name.
 - **State** is in memory only. After a restart it refills within one interval.
-- **A router with another system** does not register. For one, the table can have a fixed `address = "IP:PORT"`, which is given as if it had just been seen, until that router registers another one.
+- **A router with another system** does not register. For one, the table can have a fixed `address = "IP:PORT"`, which is given as if it had just been seen, until that router registers another one. If it then stays silent for five minutes, as after going back to the other system, the fixed address counts again. `hubd` does not start with an address that routers ignore, such as `0.0.0.0` or port 0.
 
 Because routers report their own address, `hubd` does not read WireGuard's state and needs no privileges. Requests and replies have fixed, equal sizes. A lying hub can break the site tunnel but cannot impersonate a site, because the peer's key is in the router config.
 

@@ -116,7 +116,7 @@ impl Message {
 
 /// Whether an address could be the WAN endpoint of a router. Private and
 /// carrier-NAT ranges are allowed, since an ISP may route them between sites.
-fn plausible(endpoint: &SocketAddrV4) -> bool {
+pub fn plausible(endpoint: &SocketAddrV4) -> bool {
     let ip = endpoint.ip();
     endpoint.port() != 0
         && !ip.is_unspecified()

@@ -29,7 +29,7 @@ struct Router {
     tunnel: Ipv4Addr,
     lookup: Vec<String>,
     /// Where it is on the internet, if it does not say so itself because it runs another
-    /// system. What a router says counts more than this.
+    /// system. What a router has said in the last minutes counts more than this.
     address: Option<SocketAddrV4>,
 }
 
@@ -44,11 +44,15 @@ fn open(config: &Config) -> std::io::Result<UdpSocket> {
     Ok(socket.into())
 }
 
-/// An address from the config is as good as one that was just seen, until the router says
-/// another one.
+/// Routers register every 30 seconds. One that has been silent for this long and has an address
+/// in the config may run another system again.
+const SILENT_MS: u64 = 5 * 60_000;
+
+/// An address from the config is as good as one that was just seen, as long as the router does
+/// not say another one.
 fn keep_fixed(seen: &mut Option<(SocketAddrV4, u64)>, fixed: Option<SocketAddrV4>, now: u64) {
     if let Some(fixed) = fixed
-        && seen.is_none_or(|(at, _)| at == fixed)
+        && seen.is_none_or(|(at, when)| at == fixed || now.saturating_sub(when) > SILENT_MS)
     {
         *seen = Some((fixed, now));
     }
@@ -64,6 +68,13 @@ fn main() -> Result<(), Box<dyn Error>> {
         .iter()
         .map(|r| r.lookup.iter().map(|n| name(n)).collect())
         .collect::<Result<Vec<Vec<_>>, _>>()?;
+    // The routers would ignore it without a word.
+    for router in &config.router {
+        if let Some(address) = router.address.filter(|a| !peerlookup::plausible(a)) {
+            let name = &router.name;
+            return Err(format!("{path}: router '{name}' cannot be at {address}").into());
+        }
+    }
     let mut routers = Vec::new();
     for (router, lookup) in config.router.iter().zip(&lookups) {
         routers.push(Entry {
@@ -108,7 +119,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_fixed_address_holds_until_the_router_says_another() {
+    fn a_fixed_address_holds_while_the_router_says_no_other() {
         let at = |n| SocketAddrV4::new([192, 0, 2, n].into(), 51820);
         let mut seen = None;
         keep_fixed(&mut seen, None, 5);
@@ -117,7 +128,16 @@ mod tests {
         keep_fixed(&mut seen, Some(at(1)), 7);
         assert_eq!(seen, Some((at(1), 7)));
         seen = Some((at(2), 8));
-        keep_fixed(&mut seen, Some(at(1)), 9);
+        for now in [9, 8 + SILENT_MS] {
+            keep_fixed(&mut seen, Some(at(1)), now);
+            assert_eq!(seen, Some((at(2), 8)));
+        }
+        // Without an address in the config, the last one is the best guess for ever.
+        keep_fixed(&mut seen, None, u64::MAX);
         assert_eq!(seen, Some((at(2), 8)));
+        // It went back to the other system.
+        let now = 9 + SILENT_MS;
+        keep_fixed(&mut seen, Some(at(1)), now);
+        assert_eq!(seen, Some((at(1), now)));
     }
 }

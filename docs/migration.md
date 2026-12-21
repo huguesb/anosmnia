@@ -214,7 +214,8 @@ Takes a few minutes. Someone without experience can do steps 2 and 3, after whic
    ```
 
    with everything as it was before. Leave out the preshared key, the endpoint or the keepalive if there was none. Restarting the WireGuard interface does the same, on OpenWrt with `ifup INTERFACE`, and interrupts its other tunnels for a moment: on the bench 0.8 s. If the other site has the new system already, restart that router instead: it only keeps the last handshake in memory.
-5. [ ] Section 3 again.
+5. [ ] If the other site has the new system: it finds this one through `hubd`, which gives out the fixed `address` of this site again five minutes after the new router has stopped. So `address` must be in its config, and right. Without it, `hubd` goes on with the last address of the new router, which is right too if the WAN address is the same.
+6. [ ] Section 3 again.
 
 If only the hub tunnel fails, the site still has internet, and DNS uses public resolvers. That is no reason to hurry. Look for the cause first: `omniactl logs`, and `wg show` on the hub.
 
