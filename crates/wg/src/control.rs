@@ -18,6 +18,10 @@ pub const HANDSHAKE_MAX: usize = INITIATION_LEN;
 /// A peer may start a handshake no more often than this.
 const INITIATION_INTERVAL: u64 = 20;
 
+/// A new address of our own leads to a try at once, though the last one was just before, no
+/// more often than this. Else an address that comes and goes would double their number.
+const MOVE_INTERVAL: u64 = 60_000;
+
 /// Who a peer is. Peers are numbered in the order given to `Handshaker::new`. A peer
 /// whose preshared key should be there but is not must be left out: `None` means that
 /// it has none.
@@ -71,6 +75,8 @@ struct Peer {
     trying_since: Option<u64>,
     next_try: u64,
     last_sent: Option<u64>,
+    /// When a new address of our own last led to a try at once.
+    moved: Option<u64>,
     /// Newest timestamp accepted from the peer, and when it arrived.
     timestamp: [u8; TIMESTAMP_LEN],
     last_initiation: Option<u64>,
@@ -167,6 +173,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
             trying_since: None,
             next_try: 0,
             last_sent: None,
+            moved: None,
             timestamp: [0; TIMESTAMP_LEN],
             last_initiation: None,
         });
@@ -220,6 +227,21 @@ impl<const PEERS: usize> Handshaker<PEERS> {
     pub fn begin(&mut self, now: u64, peer: u8) {
         if let Some(peer) = self.peer(peer.into()) {
             peer.start_trying(now);
+        }
+    }
+
+    /// Begins again at once, as we have another address than for the last tries. If that
+    /// happens again and again, all but one each minute wait as usual.
+    pub fn moved(&mut self, now: u64, peer: u8) {
+        let Some(peer) = self.peer(peer.into()) else {
+            return;
+        };
+        peer.stop_trying();
+        peer.start_trying(now);
+        let lately = |t: u64| t <= now && now.saturating_sub(t) < MOVE_INTERVAL;
+        if !peer.moved.is_some_and(lately) {
+            peer.moved = Some(now);
+            peer.next_try = now;
         }
     }
 
@@ -283,8 +305,8 @@ impl<const PEERS: usize> Handshaker<PEERS> {
                 .saturating_add(jitter);
             let Some(to) = peer.endpoint else { continue };
             let Some(timestamp) = self.timestamps.next(now) else {
-                // Waiting for the caller to store a mark.
-                peer.next_try = now.saturating_add(100);
+                // Waiting for the caller to store a mark, which takes some milliseconds.
+                peer.next_try = now.saturating_add(10);
                 continue;
             };
             let local_index = new_index(id, rng);

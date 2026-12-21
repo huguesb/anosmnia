@@ -26,8 +26,9 @@ const NAMES: Port = Port(3);
 const LEAST_HEAP: usize = 180 << 10;
 /// Packets taken per round.
 const BATCH: usize = 16;
-/// Look this often whether the WAN has an address.
-const WAIT_MS: u64 = 1000;
+/// Look this often whether the WAN has an address, at the start. With a key that another
+/// router had before, the tunnels wait for the time.
+const WAIT_MS: u64 = 100;
 
 struct Io {
     /// Of the latest question for an address.

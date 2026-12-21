@@ -2276,6 +2276,28 @@ def remember():
     address = {s: wan(s) for s in SITES}
     until("both have stored where the others are", 60, lambda: use_tunnels(1) or is_stored(address))
 
+    # The WAN comes up late, as on the real router. So the first tries are over, and the next
+    # one of the usual series would be seconds away.
+    cut_power("a")
+    os.unlink(f"{OUT}/a.log")
+    ROUTERS["a"] = start("a", info)
+
+    def unplugged():
+        with contextlib.suppress(OSError):  # QEMU is not there yet
+            cable("a", "wan", False)
+            return True
+
+    until("a starts without its WAN cable", 10, unplugged)
+    time.sleep(6)
+    cable("a", "wan", True)
+    said = lambda what: re.search(rf"\[ *([\d.]+)\] {what}", log("a"))
+    sessions = "tunnel: session with the hub", "tunnel: session with the other site"
+    until("it has both sessions", 20, lambda: all(map(said, sessions)))
+    leased = float(said("dhcpc: lease:")[1])
+    check(leased > 5 and "trying the hub at" in log("a"), "it knew the hub, but had no lease for long")
+    waited = max(float(said(s)[1]) for s in sessions) - leased
+    check(waited < 1, f"{waited:.2f} s after its lease")
+
     lab("fault", "hub", "down")
     off()
     on_again()

@@ -129,6 +129,8 @@ struct Process {
     asid: u8,
     space: Option<Space>,
     state: State,
+    /// Whether its next wait ends at once, because something has changed since it last looked.
+    woken: bool,
     frame: Frame,
     /// CPU time used in this period.
     used: u32,
@@ -200,6 +202,7 @@ impl Process {
                 State::Unusable
             },
             space,
+            woken: false,
             frame: Frame::default(),
             used: 0,
             used_ever: 0,
@@ -799,7 +802,8 @@ impl Kernel {
     fn call(&mut self, current: usize) {
         let now = platform::now_us();
         let frame = &self.processes[current].frame;
-        let status = match frame.r[12] {
+        let number = frame.r[12];
+        let status = match number {
             sys::SERVICE => self.processes.get(frame.r[0] as usize),
             _ => None,
         };
@@ -818,6 +822,16 @@ impl Kernel {
             Ok(Outcome::Return(value)) => p.frame.r[0] = value,
             Ok(Outcome::Done) => {}
             Err(what) => p.fail(Failure::Forbidden(what), now),
+        }
+        if matches!(number, sys::SET_LEASE | sys::SET_CLOCK) {
+            // Handshakes depend on both, and should not have to wait for the next look.
+            for p in self.processes.iter_mut().filter(|p| p.service.tunnel) {
+                match &mut p.state {
+                    State::Waiting(_, deadline) => *deadline = 0,
+                    // It may have looked just before.
+                    _ => p.woken = true,
+                }
+            }
         }
     }
 }
@@ -871,7 +885,11 @@ fn system_call(
                 return Err("port");
             }
             // The scheduler checks whether it is ready already.
-            p.state = State::Waiting(a0, u64::from(a3) << 32 | u64::from(a2));
+            let deadline = match core::mem::take(&mut p.woken) {
+                true => 0,
+                false => u64::from(a3) << 32 | u64::from(a2),
+            };
+            p.state = State::Waiting(a0, deadline);
             p.run = 0;
             Ok(Outcome::Done)
         }

@@ -40,7 +40,8 @@ const PEERS: [&str; 2] = ["the hub", "the other site"];
 const LOOKUP_PORT: u16 = 5454;
 /// Messages taken per round, so that a flood does not hold up the timers.
 const BATCH: usize = 8;
-/// The WAN address is looked at this often.
+/// The kernel wakes us when the WAN address or the time of day changes. Everything else is
+/// looked at this often.
 const CHECK_MS: u64 = 1_000;
 /// With nothing heard for this long, another endpoint is worth a try. Peers
 /// send something every 25 seconds.
@@ -68,7 +69,6 @@ struct Tunnel {
     new_mark: Option<u64>,
     /// When this system was built, in seconds since 1970.
     built: u64,
-    next_time_check: u64,
     port: u16,
     hub_port: u16,
     hub_fallback: Option<Ipv4Addr>,
@@ -97,7 +97,7 @@ fn main(mut env: Env) -> ! {
     loop {
         let now = abi::now_ms();
         let next = [
-            tunnel.handshaker.next_deadline(),
+            tunnel.wan.and(tunnel.handshaker.next_deadline()),
             tunnel.lookup.as_ref().and_then(|(_, c)| c.next_poll()),
             tunnel.new_mark.map(|_| now + MARK_MS),
         ];
@@ -198,7 +198,6 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         next_key_check: 0,
         new_mark: None,
         built,
-        next_time_check: 0,
         port: config.port,
         hub_port: config.hub.port,
         hub_fallback: config.hub.fallback,
@@ -295,10 +294,6 @@ impl Tunnel {
     /// Whoever had this key before took the time of day for his handshakes, and the peers
     /// refuse what is not later. Without the time, a key of our own works all the same.
     fn follow_time(&mut self, now: u64) {
-        if self.next_time_check > now {
-            return;
-        }
-        self.next_time_check = now + CHECK_MS;
         let Some(clock) = abi::clock() else { return };
         let time = clock.at(abi::now_us()) / 1000;
         if !self.handshaker.timestamps().follow(now, time, self.built) {
@@ -427,11 +422,11 @@ impl Tunnel {
     }
 
     /// With a new address of our own, a handshake tells both peers where we are now,
-    /// before there is traffic for them.
+    /// before there is traffic for them. What was sent before went nowhere.
     fn has_moved(&mut self, now: u64, wan: Option<Ipv4Addr>) {
         if core::mem::replace(&mut self.wan, wan) != wan && wan.is_some() {
-            self.handshaker.begin(now, HUB);
-            self.handshaker.begin(now, SITE);
+            self.handshaker.moved(now, HUB);
+            self.handshaker.moved(now, SITE);
         }
     }
 
@@ -469,9 +464,11 @@ impl Tunnel {
         let wan = abi::network().lease.map(|l| l.address);
         self.has_moved(now, wan);
         let mut out = [0; HANDSHAKE_MAX];
-        while let Some((to, len)) =
-            self.handshaker
-                .poll(now, &mut |b: &mut [u8]| random(b), &mut out)
+        // Without an address of our own, nothing would leave, and the next try would have to wait.
+        while wan.is_some()
+            && let Some((to, len)) =
+                self.handshaker
+                    .poll(now, &mut |b: &mut [u8]| random(b), &mut out)
         {
             send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);
         }

@@ -35,7 +35,8 @@ pub struct Service {
     pub reboot: bool,
     /// Whether it may set the WAN address.
     pub lease: bool,
-    /// Whether it runs the WireGuard handshakes.
+    /// Whether it runs the WireGuard handshakes. It wakes up when the WAN address or the time
+    /// of day is set.
     pub tunnel: bool,
     /// Whether it may change the configuration and look at everything else.
     pub admin: bool,

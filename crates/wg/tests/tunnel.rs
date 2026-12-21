@@ -514,6 +514,41 @@ fn stops_trying_and_starts_again() {
     net.connect();
 }
 
+/// What was sent before we had this address went nowhere, so nobody waits for the next try.
+#[test]
+fn a_new_address_of_our_own_leads_to_a_try_at_once() {
+    let mut net = Net::new(18, Setup::default());
+    net.loss = 100;
+    net.send(0, 100);
+    net.run(1000);
+    assert_eq!(net.nodes[0].sent_handshakes, 1);
+    net.loss = 0;
+    net.nodes[0].address = "198.51.100.7:51820".parse().unwrap();
+    let now = net.time;
+    net.nodes[0].control.as_mut().unwrap().moved(now, 0);
+    net.run(50);
+    assert!(net.session_age(0).is_some() && net.session_age(1).is_some());
+}
+
+#[test]
+fn an_address_that_comes_and_goes_leads_to_few_tries() {
+    let mut net = Net::new(19, Setup::default());
+    net.loss = 100;
+    for pause in [10, 700, 4_900] {
+        net.run(10_000);
+        let before = net.nodes[0].sent_handshakes;
+        net.run_with(60_000, 10, |n| {
+            let now = n.time;
+            if now % pause == 0 {
+                n.nodes[0].control.as_mut().unwrap().moved(now, 0);
+            }
+        });
+        // One each 5 seconds, and at most two at once.
+        let n = net.nodes[0].sent_handshakes - before;
+        assert!((10..=14).contains(&n), "{n} with one each {pause} ms");
+    }
+}
+
 #[test]
 fn starts_without_traffic_as_soon_as_the_endpoint_is_known() {
     let mut net = Net::new(
