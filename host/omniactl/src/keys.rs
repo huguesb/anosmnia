@@ -38,18 +38,11 @@ fn create(path: &Path, contents: &[u8]) -> Result<()> {
 /// Reads a file with a secret, or standard input for "-". Like ssh, refuses a file that
 /// others may read.
 fn read_secret(path: &Path, limit: usize) -> Result<Zeroizing<String>> {
-    if path == Path::new("-") {
-        let text = String::from_utf8(crate::files::read_input("a key", limit)?);
-        return Ok(Zeroizing::new(
-            text.map_err(|_| "standard input: not text")?,
-        ));
-    }
-    if crate::files::is_shared(path) {
+    if path != Path::new("-") && crate::files::is_shared(path) {
         let path = path.display();
         return Err(format!("{path}: others may read this key; run: chmod 600 {path}").into());
     }
-    let text = crate::files::read_text(path, "a key", limit)?;
-    Ok(Zeroizing::new(text))
+    crate::files::read_secret(path, limit)
 }
 
 /// Makes a key to sign images with.
@@ -68,7 +61,7 @@ pub fn signing(path: &Path) -> Result<SigningKey> {
     if crate::files::is_shared(path) {
         eprintln!("warning: others may read {}", path.display());
     }
-    let text = Zeroizing::new(crate::files::read_text(path, "a key", 1024)?);
+    let text = crate::files::read_secret(path, 1024)?;
     let secret = text.trim().strip_prefix(SIGNING);
     let secret = secret.ok_or_else(|| format!("{}: not an {SIGNING}", path.display()))?;
     Ok(SigningKey::from_bytes(&secret.trim().parse::<Key>()?.0))
