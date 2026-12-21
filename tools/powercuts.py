@@ -111,7 +111,7 @@ class PowerCuts:
 
     def poll(self):
         new = self.con.poll()
-        if new:
+        if new.strip(b"\0"):  # those come from the serial line while the power fades
             self.last_output = time.monotonic()
         self.log.write(new)
         self.log.flush()
@@ -431,6 +431,7 @@ class PowerCuts:
                 time.sleep(0.02)
             if RESET in self.con.seen:
                 print(f"    it was without power for {seconds:.0f} s", flush=True)
+                self.asked = False  # that cut is over
                 return
         raise plug.PlugFailed("the plug should be on, but the router does not start")
 
