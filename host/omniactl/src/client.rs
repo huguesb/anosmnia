@@ -57,6 +57,8 @@ pub struct Client {
     rest: Vec<u8>,
     /// How long to wait for an answer.
     patience: Duration,
+    /// Whether all of the last request is on its way.
+    sent: bool,
 }
 
 /// An answer with a good status code.
@@ -120,6 +122,7 @@ impl Client {
             stream: StreamOwned::new(tls, stream),
             rest: Vec::new(),
             patience: ANSWER,
+            sent: false,
         })
     }
 
@@ -187,19 +190,26 @@ impl Client {
             ""
         };
         let len = body.len();
+        self.sent = false;
         let request = format!(
             "{method} {target} HTTP/1.1\r\nHost: {HOST}\r\nContent-Length: {len}\r\n{expect}\r\n"
         );
         self.stream.write_all(request.as_bytes()).map_err(explain)?;
+        self.sent = !waits;
         let (mut code, mut head) = self.head()?;
         if code == 100 {
             self.stream.sock.set_read_timeout(Some(self.patience))?;
-            for part in body.chunks(PIECE) {
+            let pieces = body.len().div_ceil(PIECE);
+            for (n, part) in body.chunks(PIECE).enumerate() {
                 // The router may refuse the rest at any time, and says why.
                 if self.has_answer()? {
                     break;
                 }
-                if let Err(e) = self.stream.write_all(part) {
+                // Only a flush says whether the last bytes could be sent.
+                let done = self.stream.write_all(part);
+                let done = done.and_then(|()| self.stream.flush());
+                self.sent = done.is_ok() && n + 1 == pieces;
+                if let Err(e) = done {
                     // It may have refused and hung up just now. Its reason has arrived then.
                     self.last_words();
                     if self.rest.is_empty() {
@@ -223,6 +233,11 @@ impl Client {
         }
         let why = from_slice(&body).map_or_else(|_| format!("code {code}"), |p: Problem| p.error);
         Err(Refused { code, why }.into())
+    }
+
+    /// Whether the router can have all of the last request, also if its answer is missing.
+    pub fn has_sent(&self) -> bool {
+        self.sent
     }
 
     pub fn get(&mut self, target: &str) -> Result<Answer> {
@@ -259,6 +274,11 @@ impl Client {
     pub fn confirm(&mut self, hash: HashText, force: bool) -> Result<()> {
         let force = if force { "&force=1" } else { "" };
         self.post(&format!("/config/confirm?hash={hash}{force}"))
+    }
+
+    /// Ends the trial of this config, but not of another.
+    pub fn revert(&mut self, hash: HashText) -> Result<()> {
+        self.post(&format!("/config/revert?hash={hash}"))
     }
 }
 

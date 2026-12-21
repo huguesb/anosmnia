@@ -550,6 +550,11 @@ impl Keeper {
             tunnel_key: self.public.as_ref().map_or([0; 32], |k| k.tunnel),
             config_on_trial: false, // see `Store`
             config_is_older_form: false,
+            waiting: self.storage.as_ref().and_then(Storage::waiting).map(|h| {
+                let (version, image) = (h.version, *h.hash());
+                let version = [version.major.into(), version.minor.into(), version.patch];
+                abi::Waiting { version, image }
+            }),
         }
     }
 
@@ -563,6 +568,7 @@ impl Keeper {
         const BEGIN_OLDER: u32 = UpdateStep::BeginOlder as u32;
         const DATA: u32 = UpdateStep::Data as u32;
         const CONFIRM: u32 = UpdateStep::Confirm as u32;
+        const DISCARD: u32 = UpdateStep::Discard as u32;
         let done = |result: Result<(), Refusal>| match result {
             Ok(()) => UpdateAnswer::Done,
             Err(refusal) => answer(refusal),
@@ -589,6 +595,15 @@ impl Keeper {
                     _ if begun != UpdateAnswer::Done => begun,
                     Progress::Failed => UpdateAnswer::Disk,
                     _ => UpdateAnswer::Wait,
+                };
+                (answer, 0)
+            }
+            DISCARD => {
+                let answer = match (storage.discard_update(), storage.progress(Area::Boot)) {
+                    (Err(refusal), _) => answer(refusal),
+                    (Ok(true), _) => UpdateAnswer::Done,
+                    (Ok(false), Progress::Failed) => UpdateAnswer::Disk,
+                    (Ok(false), _) => UpdateAnswer::Wait,
                 };
                 (answer, 0)
             }

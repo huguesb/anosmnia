@@ -8,7 +8,7 @@ use abi::{
 use admin::{
     Access, BlockRefusal, ConfigStatus, Counter, Disk, HashText, Health, Keys, Link, Lists,
     ListsRefusal, Refusal, Router, SAVED, SecretChange, SecretKind, SecretNames, SecretRefusal,
-    Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, WanLease,
+    Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, Waiting, WanLease,
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, OwnKeys, is_label};
@@ -270,7 +270,21 @@ impl Router for Gate {
                 patch,
             })
         });
+        let waiting = system.waiting.and_then(|w| {
+            let [major, minor, patch] = w.version;
+            let (major, minor) = (major.try_into().ok()?, minor.try_into().ok()?);
+            Some(Waiting {
+                version: Version {
+                    major,
+                    minor,
+                    patch,
+                },
+                image: HashText(w.image),
+            })
+        });
         Status {
+            role: None,
+            waiting,
             version: version.unwrap_or_else(|| env!("CARGO_PKG_VERSION").parse().expect("version")),
             slot: system.slot.map(|s| if s == 0 { Slot::A } else { Slot::B }),
             image: (system.image != [0; 32]).then_some(HashText(system.image)),
@@ -581,6 +595,15 @@ impl Router for Gate {
         update(UpdateStep::Confirm, &[], STORE_LIMIT_MS)?;
         abi::log!("this system is confirmed");
         Ok(())
+    }
+
+    fn flash_discard(&mut self) -> Result<bool, Refusal> {
+        let waits = abi::system().waiting.is_some();
+        update(UpdateStep::Discard, &[], STORE_LIMIT_MS)?;
+        if waits {
+            abi::log!("the image that waited for a restart will not be started");
+        }
+        Ok(waits)
     }
 
     fn lists(&mut self) -> Lists {

@@ -1870,6 +1870,136 @@ def playbook():
     check(not any(text in said for text in secret), "no private key or password is on the console or in an answer")
 
 
+def foreseen():
+    """A router with all its keys from the start. A confirm right after a change never keeps
+    what does not work; "--check" says the same as the real command, also during a trial; an
+    image that waits for a restart is seen; and the config is there after any damage."""
+    lan, tunnel, info = "10.1.0.1", "10.99.0.2", json.loads(lab("info"))
+    log, disk, folder = f"{OUT}/a.log", f"{OUT}/a.disk", f"{OUT}/foreseen"
+    ask = lambda *args, **more: admin("a-pc", lan, *args, **more)
+    console = lambda: open(log, errors="replace").read() if os.path.exists(log) else ""
+    first, second = common_image(), f"{OUT}/foreseen-2.img"
+    done = sh(OMNIACTL, "image", "sign", "--platform", "virt", "--version", "2.0.0", "--signing-key",
+              f"{ROOT}/target/test-keys/one.key", f"{ROOT}/target/without-keys/kernel-virt.bin", second)
+    check(done.returncode == 0, f"another image is signed{done.stderr}")
+
+    def answer(*args):
+        """The exit code and the JSON, as a playbook gets them."""
+        command = [OMNIACTL, "--router", lan, "--router-key", ROUTER_KEYS["a"], "--key", f"{OUT}/laptop", *args, "--json"]
+        done = sh(*LAB, "exec", "a-pc", "timeout", 100, *command)
+        return done.returncode, json.loads(done.stdout) if done.stdout else done.stderr.strip().splitlines()[-1]
+
+    def file(name, *changes):
+        text = base
+        for old, new in changes:
+            assert old in text, old
+            text = text.replace(old, new, 1)
+        with open(f"{folder}/{name}.toml", "w") as f:
+            f.write(text)
+        return f"{folder}/{name}.toml"
+
+    def restart(what="", change=lambda: None, installed="", pin=None):
+        cut_power("a")
+        change()
+        os.unlink(log)
+        ROUTERS["a"] = start("a", info, installed=installed)
+        if not pin:
+            until("it says who it is", 40, lambda: re.search(r"public keys: admin (\S+)", console()))
+        ROUTER_KEYS["a"] = pin or re.search(r"public keys: admin (\S+)", console())[1]
+        until(f"a answers{what}", 40, lambda: ask("status")[0])
+
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder, 0o700)
+    router, key, psk = f"{folder}/r-1", f"{folder}/t-1", f"{folder}/p-1"
+    sh("ssh-keygen", "-q", "-N", "", "-C", "", "-t", "ed25519", "-f", router)
+    pin = sh(OMNIACTL, "router-key", "show", router).stdout.strip()
+    # The one that the hub knows.
+    for path, text in ((key, open(f"{OUT}/a.key").read()), (psk, sh("wg", "genpsk").stdout)):
+        with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
+            f.write(text)
+    base = open(f"{OUT}/a.toml").read() + '\n[keys]\ntunnel = "t-1"\nrouter = "r-1"\n'
+
+    def make():
+        done = sh(f"{ROOT}/target/release/mkdisk", disk, "--loader", f"{ROOT}/target/loader-virt.bin", "--slot-a", first,
+                  "--config", file("first"), "--router-key", f"r-1={router}", "--tunnel-key", f"t-1={key}")
+        check(done.returncode == 0 and pin in done.stdout, f"a disk with keys{done.stderr if done.returncode else ''}")
+
+    restart(change=make, pin=pin)
+    until("the hub tunnel works", 60, lambda: ping("hub", tunnel))
+
+    # Two programs that do not wait for each other.
+    hub = re.search(r'\[tunnel\.hub\][^\[]*?key = "([^"]+)"', base)[1]
+    broken = file("broken", (hub, sh("wg", "pubkey", input=sh("wg", "genkey").stdout).stdout.strip()))
+    confirm = lambda *more: f"{OMNIACTL} config confirm --json {' '.join(more)} {broken}; echo code $?"
+    script = "; ".join((f"{OMNIACTL} config try --json --seconds 20 {broken}", confirm("--needs hub"),
+                        confirm("--needs hub", "--allow-loss"), confirm(), f"{OMNIACTL} config revert {broken}; echo code $?"))
+    where = ("env", f"OMNIA_ROUTER={lan}", f"OMNIA_ROUTER_KEY={pin}", f"OMNIA_KEY={OUT}/laptop")
+    for _ in range(8):
+        done = sh(*LAB, "exec", "a-pc", *where, "sh", "-c", script)
+        codes = re.findall(r"code (\d+)", done.stdout)
+        if codes != ["6", "6", "6", "0"]:
+            raise Failed(f"a confirm right after a change that breaks the hub tunnel: {codes}\n{done.stdout}{done.stderr}")
+        until("the hub tunnel is back", 60, lambda: ping("hub", tunnel))
+    check(True, "8 times, no confirm right after a change that breaks the hub tunnel")
+
+    record = lambda n: ("[tunnel]", f'[[dns.record]]\nname = "x1"\naddress = "10.1.0.{n}"\n\n[tunnel]')
+    fine, other = file("fine", record(71)), file("other", record(72))
+    commands = [(("psk", "add", "p-1", psk), 0, True), (("psk", "add", "p-1", psk), 0, False), (("psk", "remove", "p-1"), 0, True),
+                (("psk", "remove", "p-1"), 0, False), (("tunnel-key", "remove", "t-1"), 4, None), (("router-key", "remove", "r-1"), 4, None),
+                (("tunnel-key", "add", "t-1", psk), 2, None)]
+    for on_trial in (False, True):
+        if on_trial:
+            check(answer("config", "try", "--seconds", "100", fine)[0] == 0, "a config is on trial")
+            commands += [(("config", "apply", other), 4, None), (("config", "try", other), 4, None), (("flash", second), 4, None),
+                         (("config", "revert", other), 4, None)]
+        for command, code, is_changed in commands:
+            looks = [answer(*command, "--check")] if command[1] != "revert" else []
+            for found in (*looks, answer(*command)):
+                same = found[0] == code and (is_changed is None or found[1]["changed"] is is_changed)
+                check(same, f"{' '.join(a.split('/')[-1] for a in command)}: {code}{'' if same else f', but got {found}'}")
+    check("ON TRIAL" in ask("status")[1], "the trial goes on")
+    check(answer("config", "revert", fine) == (0, {"changed": True, "generation": 1}), "until it is taken back")
+    check(answer("config", "revert", fine) == (0, {"changed": False, "generation": 1}), "which happens once")
+
+    # Another image was written, and then the administrator's computer has failed.
+    curl_key("curl", "laptop")
+    for wanted, slot in ((first, "1.0.0 in slot A"), (second, "2.0.0 in slot B")):
+        check(curl("a-pc", lan, "-T", second, "/image")[1] == 200, "another image is written, without a restart")
+        check("2.0.0 in slot B IS TRIED AT THE NEXT RESTART" in ask("status")[1], "the status shows it")
+        version = slot.split()[0]
+        for look in (["--check"], []):
+            check(answer("flash", *look, wanted) == (0, {"changed": True, "version": version}), f"{version} is wanted{' (--check)' if look else ''}")
+        check("NEXT RESTART" not in ask("status")[1], "nothing waits any more")
+        restart(" after a loss of power", pin=pin)
+        check(f"{slot}\n" in ask("status")[1], f"the router runs {slot}")
+        check(answer("flash", wanted) == (0, {"changed": False, "version": version}), "nothing is left to do")
+
+    # Damage that tools/test-router damaged_keys does not have.
+    usual, older = 4096, 14336
+    for n in (72, 73):
+        now = file("now", record(n))
+        check(answer("config", "apply", now)[1]["changed"], "a config is stored")
+    for what, change in (("the older form is damaged", lambda: damage(disk, older, all=True)),
+                         ("the older form and one record are", lambda: (damage(disk, older, all=True), damage(disk, usual)))):
+        restart(change=change, pin=pin)
+        repaired = lambda: [g for g, _ in valid(disk, usual)] == [3, 3] and 3 in [g for g, _ in valid(disk, older)]
+        until(f"{what}: it is repaired", 10, repaired)
+        out = ask("status")[1]
+        check("generation 3\n" in out and "OLDER SYSTEMS" not in out and "tunnel key t-1\n" in out, "nothing is missing")
+        check(answer("config", "apply", "--check", now) == (0, {"changed": False, "generation": 3}), "and there is nothing to do")
+
+    # A config that an older system would know completely.
+    restart(change=lambda: install("a", first, f"{OUT}/a.toml"))
+    now = changed("foreseen-plain", record(74))
+    check(answer("config", "apply", "--allow-loss", now)[1] == {"changed": True, "generation": 2}, "a config without [keys]")
+    until("it is there in both forms", 10, lambda: [g for g, _ in valid(disk, usual)] == [2, 2] and 2 in [g for g, _ in valid(disk, older)])
+    restart(change=lambda: damage(disk, usual, all=True))
+    check("OLDER SYSTEMS" in ask("status")[1], "after damage to the usual form, the older one is used")
+    check(answer("config", "apply", "--allow-loss", now)[1] == {"changed": True, "generation": 3}, "so it is applied again")
+    until("the usual form is back", 10, lambda: [g for g, _ in valid(disk, usual)] == [3, 3])
+    check("OLDER SYSTEMS" not in ask("status")[1] and "panic" not in console(), "all is well")
+
+
 def stored_addresses(disk):
     """Where the hub and the other site were last, by the newest valid record."""
     found = -1, None
@@ -3104,7 +3234,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -3124,6 +3254,7 @@ GROUPS = (
     ("damaged_keys",),
     ("key_memory",),
     ("playbook",),
+    ("foreseen",),
     ("remember",),
     ("keep_address",),
     ("https",),

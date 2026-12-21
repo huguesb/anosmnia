@@ -78,6 +78,7 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
             tunnel_key: [0; 32],
             config_on_trial: false,
             config_is_older_form: false,
+            waiting: None,
         },
         network: Network {
             wan_link: true,

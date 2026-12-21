@@ -199,6 +199,8 @@ impl Router for Fake {
     }
     fn status(&mut self) -> Status {
         Status {
+            role: None,
+            waiting: None,
             version: "1.0.0".parse().unwrap(),
             slot: Some(Slot::A),
             disk: Disk::Good,
@@ -382,6 +384,10 @@ impl Router for Fake {
     fn flash_confirm(&mut self) -> Result<(), Refusal> {
         self.flash.push("confirm".into());
         Ok(())
+    }
+    fn flash_discard(&mut self) -> Result<bool, Refusal> {
+        self.flash.push("discard".into());
+        Ok(true)
     }
     fn lists(&mut self) -> Lists {
         self.lists.clone()

@@ -297,7 +297,9 @@ pub use network::{
 pub use secrets::{
     LOGIN_LEN, SECRET_NAME, SECRET_NAMES_LEN, SecretAnswer, SecretChange, SecretNames,
 };
-pub use system::{Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep};
+pub use system::{
+    Disk, Keys, LAST_START_LEN, SYSTEM_LEN, System, UpdateAnswer, UpdateStep, Waiting,
+};
 
 /// The names of what the kernel counts: how much of the packet path's two tables is in
 /// use now, then the packets it has dropped, in the order of `fw::Reason`. The others

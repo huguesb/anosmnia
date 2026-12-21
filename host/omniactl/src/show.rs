@@ -16,6 +16,13 @@ pub fn status(s: &Status) -> String {
         None => "not started from the disk".into(),
     };
     line("system", format!("{} {place}{trial}", s.version));
+    if let Some(waiting) = &s.waiting {
+        let slot = s
+            .slot
+            .map_or(String::new(), |s| format!(" in slot {:?}", s.other()));
+        let text = format!("{}{slot} IS TRIED AT THE NEXT RESTART", waiting.version);
+        line("", text);
+    }
     let disk = match s.disk {
         Disk::Good => "good",
         Disk::Failing => "FAILING",

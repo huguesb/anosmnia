@@ -215,7 +215,14 @@ fn request(i: &mut Input, router: &Fake) -> Vec<u8> {
             let force = i.pick(&["", "&force=1"]);
             (format!("POST /config/confirm?hash={hash}{force}"), vec![])
         }
-        13 => ("POST /config/revert".into(), vec![]),
+        13 => {
+            let which = match i.u8() {
+                0..100 => String::new(),
+                100..200 => format!("?hash={}", hash(&router.running)),
+                _ => format!("?hash={}", hash(&DOCUMENTS[i.below(5)])),
+            };
+            (format!("POST /config/revert{which}"), vec![])
+        }
         14 | 15 => {
             let mut body = vec![7; i.pick(&[512, 511, 600, 5000, 20_000])];
             i.damage(&mut body);

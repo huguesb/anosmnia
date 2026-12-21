@@ -1,7 +1,7 @@
 //! The running system and its storage, for the admin service.
 
 /// Length of an encoded [`System`].
-pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN + 1 + 32 + 1 + 32;
+pub const SYSTEM_LEN: usize = 16 + LAST_START_LEN + 1 + 32 + 1 + 32 + 12 + 32;
 /// Room for why the router started.
 pub const LAST_START_LEN: usize = 64;
 
@@ -31,6 +31,15 @@ pub enum Keys {
     Image = 2,
 }
 
+/// An image that was written and checked, and that the next start tries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Waiting {
+    /// As in [`System`].
+    pub version: [u32; 3],
+    /// As in [`System`].
+    pub image: [u8; 32],
+}
+
 /// The running system.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct System {
@@ -54,37 +63,51 @@ pub struct System {
     pub config_on_trial: bool,
     /// The one that is stored is the copy for older systems, without what they do not know.
     pub config_is_older_form: bool,
+    /// Another image, which the next start tries.
+    pub waiting: Option<Waiting>,
 }
 
 impl System {
     /// Slot or 255, trial, disk, whether there is a version, the version with the
-    /// low bytes first, the text, the keys, in two bits what is said of the config, and the
-    /// image.
+    /// low bytes first, the text, the keys, in two bits what is said of the config and in a
+    /// third whether something waits, the image, and the version and image of what waits.
     pub fn encode(&self) -> [u8; SYSTEM_LEN] {
         let mut out = [0; SYSTEM_LEN];
         out[0] = self.slot.unwrap_or(u8::MAX);
         out[1] = self.on_trial.into();
         out[2] = self.disk as u8;
         out[3] = self.version.is_some().into();
-        for (i, n) in self.version.unwrap_or_default().iter().enumerate() {
-            out[4 + 4 * i..][..4].copy_from_slice(&n.to_le_bytes());
-        }
+        let numbers = |out: &mut [u8], version: [u32; 3]| {
+            for (out, n) in out.as_chunks_mut().0.iter_mut().zip(version) {
+                *out = n.to_le_bytes();
+            }
+        };
+        numbers(&mut out[4..16], self.version.unwrap_or_default());
         let (last_start, keys) = out[16..].split_at_mut(LAST_START_LEN);
         last_start.copy_from_slice(&self.last_start);
         keys[0] = self.keys as u8;
         keys[1..33].copy_from_slice(&self.tunnel_key);
         keys[33] = u8::from(self.config_on_trial) | u8::from(self.config_is_older_form) << 1;
-        keys[34..].copy_from_slice(&self.image);
+        keys[34..66].copy_from_slice(&self.image);
+        if let Some(waiting) = &self.waiting {
+            keys[33] |= 4;
+            numbers(&mut keys[66..78], waiting.version);
+            keys[78..].copy_from_slice(&waiting.image);
+        }
         out
     }
 
     /// The reverse.
     pub fn decode(b: &[u8; SYSTEM_LEN]) -> Self {
-        let number = |i: usize| u32::from_le_bytes(core::array::from_fn(|k| b[4 + 4 * i + k]));
+        let version = |at: usize| {
+            core::array::from_fn(|i| {
+                u32::from_le_bytes(core::array::from_fn(|k| b[at + 4 * i + k]))
+            })
+        };
         Self {
             slot: (b[0] < 2).then_some(b[0]),
             on_trial: b[1] != 0,
-            version: (b[3] != 0).then(|| core::array::from_fn(number)),
+            version: (b[3] != 0).then(|| version(4)),
             disk: match b[2] {
                 0 => Disk::Good,
                 1 => Disk::Failing,
@@ -101,6 +124,10 @@ impl System {
             config_on_trial: b[49 + LAST_START_LEN] & 1 != 0,
             config_is_older_form: b[49 + LAST_START_LEN] & 2 != 0,
             image: core::array::from_fn(|i| b[50 + LAST_START_LEN + i]),
+            waiting: (b[49 + LAST_START_LEN] & 4 != 0).then(|| Waiting {
+                version: version(82 + LAST_START_LEN),
+                image: core::array::from_fn(|i| b[94 + LAST_START_LEN + i]),
+            }),
         }
     }
 }
@@ -120,6 +147,9 @@ pub enum UpdateStep {
     Finish = 3,
     /// Keep the running system. Repeat it until the answer is not `Wait`.
     Confirm = 4,
+    /// Do not start the image that waits for the next start. The slot is empty then. Repeat
+    /// it until the answer is not `Wait`.
+    Discard = 5,
 }
 
 /// The answer to an [`UpdateStep`].
@@ -187,6 +217,10 @@ mod tests {
             tunnel_key: core::array::from_fn(|i| i as u8),
             config_on_trial: true,
             config_is_older_form: false,
+            waiting: Some(Waiting {
+                version: [3, 70_000, 4],
+                image: core::array::from_fn(|i| 200 - i as u8),
+            }),
         };
         let none = System {
             slot: None,
@@ -195,6 +229,7 @@ mod tests {
             keys: Keys::None,
             config_on_trial: false,
             config_is_older_form: true,
+            waiting: None,
             ..some
         };
         for system in [some, none] {

@@ -383,8 +383,20 @@ pub struct Keys {
     pub in_image: bool,
 }
 
+/// An image that was written and checked. The next start tries it.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Waiting {
+    #[serde(with = "as_text")]
+    pub version: Version,
+    /// Its SHA-256, as for the running one.
+    pub image: HashText,
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Status {
+    /// Of whoever asks. Routers did not always say so.
+    #[serde(default)]
+    pub role: Option<Role>,
     #[serde(with = "as_text")]
     pub version: Version,
     /// `None` if it was not started from the disk.
@@ -393,6 +405,9 @@ pub struct Status {
     /// differ. `None` if it was not started from the disk.
     #[serde(default)]
     pub image: Option<HashText>,
+    /// What the next start tries, for instance because an update was interrupted.
+    #[serde(default)]
+    pub waiting: Option<Waiting>,
     pub disk: Disk,
     /// The running system waits to be confirmed.
     pub system_on_trial: bool,

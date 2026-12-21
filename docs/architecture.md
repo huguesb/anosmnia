@@ -513,7 +513,8 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 - The router does not confirm over a connection from before the change. Every `config confirm` makes a new one.
 - It does not confirm while something is down that worked before. If the change concerns the tunnels or their key, the old sessions end with it, so an old one does not count as proof. Exit code 6 says that the config is still on trial, and that another attempt may succeed.
 - A tunnel that was down already before the trial is not missed, for instance at a second attempt right after a failed one. And `--allow-loss`, which a change of the tunnel key needs because of the other site, asks for nothing at all. So whoever changes a tunnel says what must work: `--needs hub`. `omniactl` checks that with the status, over the same connection.
-- `config confirm` gets the file, and confirms nothing else.
+- `config confirm` gets the file, and confirms nothing else. In the same way `config revert FILE` only ends the trial of that config.
+- `config try` only succeeds if all of the config was sent. If the answer is missing, it asks once over a new connection. If the router answers that it runs something else, the config has not arrived. If it does not answer, which is normal when the change cuts the way to it, the output says so.
 
 **Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read.
 
@@ -727,12 +728,12 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 
 | Request | Role | |
 |---|---|---|
-| `GET /status`, `/leases`, `/keys` | read | JSON. The status has version, slot, hash of the running image, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state, services, who is connected and who applied the config |
+| `GET /status`, `/leases`, `/keys` | read | JSON. The status has the role of whoever asks, version, slot, hash of the running image, another image that waits for a restart, state of the disk, uptime, last reset, links, WAN address, tunnels, DNS state, services, who is connected and who applied the config |
 | `GET /metrics` | read | Numbers about the router as text for Prometheus (section 9.6) |
 | `GET /logs`, `/config` | read | Text. The config as it was written, with its generation in a header; it has no secrets |
 | `PUT /config?seconds=N`, `&without_me=1` | admin | Starts a trial (section 7). Without the second field, a config is refused in which the client's key is no administrator any more (section 9.2). The body is what `omniactl config pack --generation N FILE` prints |
 | `POST /config/confirm?hash=H`, `&force=1` | admin | Over a new connection. curl makes one each time |
-| `POST /config/revert` | admin | |
+| `POST /config/revert`, `?hash=H` | admin | Ends the trial. With the hash, only if that config is on trial |
 | `GET /lists` | any | The blocklists in use, and how far new ones are (section 8.5), as JSON |
 | `GET /lists/why?of=NAME` | read | The categories of a name or an address, and which are blocked |
 | `PUT /lists` | lists, admin | `curl -T FILE`. The answer comes when all has arrived; `GET /lists` says what became of it |
@@ -745,6 +746,7 @@ HTTP/1.1 over TLS 1.3 on TCP port 4747, in the admin service. Both sides prove a
 | `PUT /login/NAME`, `DELETE /login/NAME`, `POST /login/discard-damaged` | admin | Logins for servers (section 9.6). The body is what the header `Authorization` will say |
 | `PUT` or `DELETE` of one of these with `?check=1` | admin | The same answer, but nothing changes |
 | `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). The header block is checked before the rest is taken. The answer comes when the image has been read back |
+| `DELETE /image` | admin | The image that waits for a restart will not be started |
 | `POST /image/confirm`, `/reboot` | admin | |
 
 A refusal has a fitting status code and `{"error": "..."}`. A client that asks with `Expect: 100-continue`, as curl does for large bodies, is refused before it sends them.
@@ -1002,7 +1004,7 @@ An image is a header (platform, version, length, hash) with an Ed25519 signature
 
 *Healthy*, for the purpose of attempt counts, means that all services have run for 30 seconds without a failure, and that the kernel could use the stored config, if there is one. It does not require WAN or LAN, so an ISP outage never causes a rollback. Repeated power cuts within seconds of start-up do count as failures; the loader cannot tell them from crashes. For that reason, running out of attempts never leads to rescue by itself: a router at a remote site must come back after unstable power.
 
-**Updating.** `flash` does nothing if the running system has the version and the SHA-256 of this image and is confirmed. Otherwise it writes the unused slot, verifies it by reading it back, marks it trial and reboots. `omniactl` reconnects, compares health with the state before the update and confirms. Without a confirm in 10 minutes, the kernel resets and the old slot returns. The running slot, and any slot while the system is on trial, cannot be overwritten. The admin service hands each part to the kernel and waits until there is room, until the check is over, and until a confirm is on the card; other admin sessions wait meanwhile. On router b, `omniactl flash` took 12 s for a system of 0.9 MB, including the restart. A kernel that hangs is reset by the watchdog, which was demonstrated on this hardware.
+**Updating.** `flash` does nothing if the running system has the version and the SHA-256 of this image and is confirmed. If another image waits for a restart then, as after an update that was interrupted, that one is discarded: its slot becomes empty. If the image that waits is the wanted one, it is not sent again. Otherwise `flash` writes the unused slot, verifies it by reading it back, marks it trial and reboots. `omniactl` reconnects, sees that the wanted image runs, compares health with the state before the update and confirms. Without a confirm in 10 minutes, the kernel resets and the old slot returns. The running slot, and any slot while the system is on trial, cannot be overwritten. The admin service hands each part to the kernel and waits until there is room, until the check is over, and until a confirm is on the card; other admin sessions wait meanwhile. On router b, `omniactl flash` took 12 s for a system of 0.9 MB, including the restart. A kernel that hangs is reset by the watchdog, which was demonstrated on this hardware.
 
 **Reason of the last restart.** The kernel keeps a note in a page of RAM that nothing else uses, and renews it every second. After a reset it tells whether the restart was planned or a failure, with the text, or came without a word, as from the watchdog. Without a note, the power was off.
 

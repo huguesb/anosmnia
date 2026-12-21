@@ -33,7 +33,7 @@ const LEASE_MAX: usize = 176;
 pub trait Router {
     /// Who may do what in the running config.
     fn access(&mut self) -> Access;
-    /// `Status::config` and `system_on_trial` are filled in by the server.
+    /// `Status::config`, `role` and `system_on_trial` are filled in by the server.
     fn status(&mut self) -> Status;
     fn health(&mut self) -> Health;
     /// Adds a line to the log.
@@ -90,6 +90,8 @@ pub trait Router {
     fn flash_data(&mut self, data: &[u8]) -> Result<(), Refusal>;
     fn flash_finish(&mut self) -> Result<(), Refusal>;
     fn flash_confirm(&mut self) -> Result<(), Refusal>;
+    /// The next start does not try the image that waits for it. Returns whether one did.
+    fn flash_discard(&mut self) -> Result<bool, Refusal>;
 
     fn lists(&mut self) -> Lists;
     /// The categories of a name or an address, and those of them that are blocked now. The
@@ -246,6 +248,7 @@ impl Work {
         match request {
             Request::Status => {
                 let mut status = router.status();
+                status.role = Some(context.who.role);
                 status.system_on_trial = self.system_deadline_ms.is_some();
                 status.config.generation = router.generation();
                 status.config.applied_by = self.applied_by.clone();
@@ -297,14 +300,24 @@ impl Work {
                 self.applied_by = self.trial.take().map(|t| t.by);
                 router.remember(&[]);
             }
-            Request::Revert => {
-                self.trial.as_ref().ok_or(Refusal::NoTrial)?;
+            Request::Revert(hash) => {
+                let trial = self.trial.as_ref().ok_or(Refusal::NoTrial)?;
+                if hash.is_some_and(|hash| !trial.is_of(&hash)) {
+                    return Err(Refusal::OtherConfig);
+                }
                 self.restore(router);
             }
             Request::ConfirmSystem => {
                 self.system_deadline_ms.ok_or(Refusal::NoTrial)?;
                 router.flash_confirm()?;
                 self.system_deadline_ms = None;
+            }
+            Request::DiscardImage => {
+                if matches!(self.upload, Some((_, Upload::Image { .. }))) {
+                    return Err(Refusal::Busy);
+                }
+                let changed = router.flash_discard()?;
+                return Ok(Answer::json(200, &Changed { changed }));
             }
             Request::Reboot => {}
             Request::RemoveSecret(kind, name, check) => {

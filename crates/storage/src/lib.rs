@@ -621,6 +621,15 @@ impl<'m, D: StepDev> Storage<'m, D> {
         }
     }
 
+    /// The image that the next start tries, if there is one.
+    pub fn waiting(&self) -> Option<Header> {
+        let started = self.started?;
+        let new = image::SlotState::Trial { started: false };
+        let [a, b] = self.headers;
+        let other = if started.slot == Slot::A { b } else { a };
+        other.filter(|_| self.boot.get(started.slot.other()) == new)
+    }
+
     /// Whether the running system still has to be confirmed.
     pub fn on_trial(&self) -> bool {
         self.started.is_some_and(|s| s.trial)
@@ -721,6 +730,22 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if matches!(self.stage, Stage::Empty(_) | Stage::Write(..)) {
             self.stage = Stage::None;
         }
+    }
+
+    /// Sees to it that the image that waits is not started. Its slot is empty then, as the
+    /// image has replaced what was there. Returns whether that is stored.
+    pub fn discard_update(&mut self) -> Result<bool, Refusal> {
+        self.check_writable()?;
+        if self.waiting().is_none() {
+            // Without a change nobody would store it.
+            return Ok(!self.boot_changed || self.boot_is_stored());
+        }
+        let started = self.started.ok_or(Refusal::UnknownSlot)?;
+        let boot = self.boot.begin_update(started.slot);
+        self.set_boot(boot.map_err(|_| Refusal::OnTrial)?);
+        *self.other_header(started) = None;
+        self.stage = Stage::None;
+        Ok(false)
     }
 
     pub fn update(&self) -> Update {

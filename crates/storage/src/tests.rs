@@ -629,6 +629,43 @@ fn an_update_is_tried_and_confirmed() {
 }
 
 #[test]
+fn an_image_that_waits_can_be_discarded() {
+    let disk = installed();
+    let (mut storage, now) = (open(&disk, Some(A)), &mut 0);
+    let new = sample(2, 5000);
+    let waiting = |storage: &Storage<Disk>| storage.waiting().map(|h| h.version);
+    assert_eq!(waiting(&storage), None);
+    assert_eq!(storage.discard_update(), Ok(true));
+    for restart in [false, true] {
+        assert_eq!(update(&mut storage, &disk, now, &new), Ok(Update::Ready));
+        if restart {
+            // Of the kernel alone, so that the loader has not tried it.
+            storage = open(&disk, Some(A));
+        }
+        assert_eq!(waiting(&storage), Some(version(2)));
+        assert_eq!(storage.discard_update(), Ok(false));
+        assert_eq!(waiting(&storage), None);
+        run(&mut storage, &disk, now);
+        assert_eq!(storage.discard_update(), Ok(true));
+        let other = storage.status().boot.get(Slot::B);
+        assert_eq!(other, image::SlotState::Empty);
+    }
+    assert_eq!(load(&disk), A);
+
+    // One that runs on trial does not wait, and what is confirmed stays.
+    let mut storage = open(&disk, Some(A));
+    assert_eq!(update(&mut storage, &disk, now, &new), Ok(Update::Ready));
+    let started = load(&disk);
+    let mut storage = open(&disk, Some(started));
+    assert_eq!(waiting(&storage), None);
+    assert_eq!(storage.discard_update(), Ok(true));
+    storage.confirm().unwrap();
+    run(&mut storage, &disk, now);
+    assert_eq!(storage.discard_update(), Ok(true));
+    assert_eq!(load(&disk).slot, Slot::B);
+}
+
+#[test]
 fn bad_updates_leave_the_other_slot_empty() {
     let disk = installed();
     load(&disk);

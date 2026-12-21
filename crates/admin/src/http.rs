@@ -160,11 +160,14 @@ pub enum Request {
         hash: Hash,
         force: bool,
     },
-    Revert,
+    /// Gives up what is on trial, or only this config if somebody else's may be.
+    Revert(Option<Hash>),
     /// Installs the image in the body.
     Install {
         allow_older: bool,
     },
+    /// Does not start the image that waits for a restart.
+    DiscardImage,
     ConfirmSystem,
     Reboot,
     /// Stores the secret in the body: a key in base64, as `wg` prints it, or the value of
@@ -226,8 +229,9 @@ impl Request {
             Self::Unblock(_) => "unblock a host",
             Self::Apply { .. } => "try a config",
             Self::Confirm { .. } => "keep the config",
-            Self::Revert => "take the config back",
+            Self::Revert(_) => "take the config back",
             Self::Install { .. } => "install an image",
+            Self::DiscardImage => "not start the image that waits",
             Self::ConfirmSystem => "keep this system",
             Self::Reboot => "restart",
             Self::AddSecret(SecretKind::Preshared, _, _) => "store a preshared key",
@@ -285,10 +289,17 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
                 .0,
             force: fields.flag("force")?,
         },
-        (Post, "/config/revert") => Request::Revert,
+        (Post, "/config/revert") => Request::Revert(
+            fields
+                .take("hash")
+                .map(|h| h.parse::<HashText>().map_err(|_| Refusal::NoHash))
+                .transpose()?
+                .map(|h| h.0),
+        ),
         (Put, "/image") => Request::Install {
             allow_older: fields.flag("older")?,
         },
+        (Delete, "/image") => Request::DiscardImage,
         (Post, "/image/confirm") => Request::ConfirmSystem,
         (Post, "/reboot") => Request::Reboot,
         (Put, path) if path.starts_with(HOSTS) => Request::Block {

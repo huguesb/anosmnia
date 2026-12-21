@@ -191,6 +191,7 @@ fn roles_are_enforced_and_strangers_refused() {
         "PUT /config",
         &confirm(1),
         "POST /config/revert",
+        "DELETE /image",
         "PUT /image?older=1",
         "POST /image/confirm",
         "POST /reboot",
@@ -689,6 +690,38 @@ fn without_a_confirm_the_old_config_returns() {
     assert_eq!(b.ask(&mut new, "POST /config/revert", b"").0, 200);
     assert_eq!(b.apply(&mut new, "?seconds=9999"), 600);
     assert_eq!(b.router.restored, 2);
+}
+
+#[test]
+fn only_the_named_trial_is_taken_back() {
+    let mut b = Bench::new();
+    let mut c = b.connect(ADMIN).unwrap();
+    let revert = |n| format!("POST /config/revert?hash={}", document(n).1);
+    let nothing = (409, "nothing is on trial".to_string());
+    assert_eq!(b.fails(&mut c, &revert(2), b""), nothing);
+    b.apply(&mut c, "");
+    let (code, why) = b.fails(&mut c, &revert(3), b"");
+    assert!(code == 409 && why.contains("different config"), "{why}");
+    assert_eq!((b.router.runs(), b.router.restored), (2, 0));
+    assert_eq!(b.ask(&mut c, &revert(2), b"").0, 200);
+    assert_eq!((b.router.runs(), b.router.restored), (1, 1));
+    assert_eq!(b.fails(&mut c, &revert(2), b""), nothing);
+}
+
+#[test]
+fn the_image_that_waits_is_discarded_but_not_during_another_update() {
+    let mut b = Bench::new();
+    let mut c = b.connect(ADMIN).unwrap();
+    assert_eq!(b.status(&mut c).role, Some(config::Role::Admin));
+    let mut reader = b.connect(READER).unwrap();
+    assert_eq!(b.status(&mut reader).role, Some(config::Role::Read));
+    let (code, text) = b.ask(&mut c, "DELETE /image", b"");
+    assert!(code == 200 && text.contains("\"changed\": true"), "{text}");
+    let mut other = b.connect(ADMIN).unwrap();
+    let begun = format!("PUT /image HTTP/1.1\r\n{HOST}Content-Length: 5000\r\n\r\n");
+    b.say(&mut other, &[begun.as_bytes(), &[7; 512]].concat());
+    assert!(b.fails(&mut c, "DELETE /image", b"").1.contains("busy"));
+    assert_eq!(b.router.flash, ["discard", "begin false"]);
 }
 
 #[test]
@@ -1419,6 +1452,8 @@ fn heads_are_read_strictly() {
         ("/reboot?x", Refusal::Malformed),
         ("/status", Refusal::WrongMethod),
         ("/config/confirm?hash=12", Refusal::NoHash),
+        ("/config/revert?hash=12", Refusal::NoHash),
+        ("/config/revert?force=1", Refusal::Malformed),
     ] {
         assert_eq!(routes(target), Err(refusal), "{target}");
     }

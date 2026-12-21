@@ -45,6 +45,10 @@ impl Trial {
         postcard::to_slice(self, out).map_or(&[], |used| used)
     }
 
+    pub fn is_of(&self, hash: &Hash) -> bool {
+        self.hash == *hash
+    }
+
     pub fn deadline_ms(&self) -> u64 {
         self.deadline_ms
     }
@@ -67,7 +71,7 @@ impl Trial {
         let lost = self.baseline.lost(health);
         if self.expired(now_ms) {
             Err(Refusal::NoTrial)
-        } else if *hash != self.hash {
+        } else if !self.is_of(hash) {
             Err(Refusal::OtherConfig)
         } else if connection <= self.connection {
             Err(Refusal::OldConnection)

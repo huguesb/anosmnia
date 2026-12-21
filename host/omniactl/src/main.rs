@@ -413,8 +413,15 @@ enum ConfigCommand {
         #[arg(long)]
         json: bool,
     },
-    /// Give up a config that is on trial.
-    Revert,
+    /// Give up a config that is on trial. With FILE only that one, and nothing happens if
+    /// the router has gone back already; without, whatever is on trial, also if somebody
+    /// else tries it.
+    Revert {
+        file: Option<PathBuf>,
+        /// For programs.
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// What storing a secret says to programs.
@@ -625,9 +632,10 @@ fn run(cli: Cli) -> Result<()> {
             let done = change::confirm_step(&target.target()?, &config, proof.proof(), json)?;
             print_json(json, &done)?;
         }
-        Command::Config(ConfigCommand::Revert) => {
-            target.connect()?.post("/config/revert")?;
-            println!("the stored config runs again");
+        Command::Config(ConfigCommand::Revert { file, json }) => {
+            let config = file.map(|file| change::read_config(&file)).transpose();
+            let done = change::revert(&target.target()?, config.or_usage()?.as_ref(), json)?;
+            print_json(json, &done)?;
         }
 
         Command::Lists(command) => lists::run(&command, || target.connect())?,

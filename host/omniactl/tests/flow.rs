@@ -2,8 +2,12 @@
 
 mod simulator;
 
+use std::io::{Read, Write};
+use std::net::{Shutdown::Both, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::SeqCst};
 use std::time::Duration;
 
 use base64ct::{Base64, Encoding};
@@ -102,6 +106,14 @@ impl Bench {
         let output = run(arguments, &self.environment);
         let text = String::from_utf8(output.stdout).unwrap();
         (output.status.code().unwrap(), text.trim().into())
+    }
+
+    /// The same, and what people would read.
+    fn all(&self, arguments: &[&str]) -> (i32, String, String) {
+        let output = run(arguments, &self.environment);
+        let text = |bytes| String::from_utf8(bytes).unwrap().trim().to_string();
+        let code = output.status.code().unwrap();
+        (code, text(output.stdout), text(output.stderr))
     }
 
     fn code(&self, arguments: &[&str]) -> i32 {
@@ -328,6 +340,124 @@ fn a_trial_begins_and_is_confirmed_in_steps() {
     assert_eq!(b.json(&confirm), confirmed(false));
     let unchanged = "{\"changed\":false,\"generation\":2}";
     assert_eq!(b.json(&begin), (0, unchanged.into()));
+}
+
+/// Passes on so many bytes of each connection in each direction, and then cuts it.
+struct Wire {
+    address: String,
+    /// To the router, and from it.
+    limits: Arc<[AtomicUsize; 2]>,
+    /// The most that one connection has had.
+    seen: Arc<[AtomicUsize; 2]>,
+    /// Whether another connection gets through after one was cut.
+    heals: Arc<AtomicBool>,
+    cut: Arc<AtomicBool>,
+}
+
+impl Wire {
+    fn new(router: SocketAddr) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let wire = Self {
+            address: listener.local_addr().unwrap().to_string(),
+            limits: Arc::new([usize::MAX; 2].map(AtomicUsize::new)),
+            seen: Arc::default(),
+            heals: Arc::new(true.into()),
+            cut: Arc::default(),
+        };
+        let (limits, seen) = (wire.limits.clone(), wire.seen.clone());
+        let (heals, cut) = (wire.heals.clone(), wire.cut.clone());
+        std::thread::spawn(move || {
+            for client in listener.incoming().map(Result::unwrap) {
+                if cut.load(SeqCst) && !heals.load(SeqCst) {
+                    continue;
+                }
+                let router = TcpStream::connect(router).unwrap();
+                let ends = [(&client, &router), (&router, &client)];
+                for (n, (from, to)) in ends.into_iter().enumerate() {
+                    let (mut from, mut to) = (from.try_clone().unwrap(), to.try_clone().unwrap());
+                    let (limits, seen, cut) = (limits.clone(), seen.clone(), cut.clone());
+                    std::thread::spawn(move || {
+                        let (mut bytes, mut total) = ([0; 4096], 0);
+                        while let Ok(count @ 1..) = from.read(&mut bytes) {
+                            let left = limits[n].load(SeqCst) - total;
+                            let sent = to.write_all(&bytes[..count.min(left)]);
+                            total += count.min(left);
+                            seen[n].fetch_max(total, SeqCst);
+                            cut.fetch_or(count > left, SeqCst);
+                            if count > left || sent.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = (from.shutdown(Both), to.shutdown(Both));
+                    });
+                }
+            }
+        });
+        wire
+    }
+}
+
+#[test]
+fn a_trial_is_only_reported_if_the_config_has_arrived() {
+    let b = Bench::new();
+    let new = b.config("lease_secs = 43200", "lease_secs = 3600");
+    let wire = Wire::new(b.router.address);
+    let begin = |more: &[&str]| {
+        let before = ["--router", &wire.address, "config", "try", "--json", &new];
+        let (code, out, text) = b.all(&[&before, more].concat());
+        (code, out, text)
+    };
+    assert_eq!(begin(&["--check"]).0, 0);
+    // What the questions before the upload need.
+    let asked = [0, 1].map(|n| wire.seen[n].load(SeqCst));
+    for more in [0, 1, 40, 200, 1000, 2000] {
+        wire.limits[0].store(asked[0] + more, SeqCst);
+        let (code, out, text) = begin(&[]);
+        assert_eq!((code, &*out), (3, ""), "after {more} bytes: {text}");
+        b.status_has("generation 1\n");
+        assert!(!b.good(&["status"]).contains("ON TRIAL"));
+    }
+    // Now everything arrives, but not the answer. The next connection has it.
+    wire.limits[0].store(usize::MAX, SeqCst);
+    wire.limits[1].store(asked[1] + 60, SeqCst);
+    let (code, out, text) = begin(&[]);
+    let on_trial = "{\"changed\":true,\"generation\":2,\"seconds\":120}";
+    assert_eq!((code, &*out), (0, on_trial), "{text}");
+    b.good(&["config", "revert", &new]);
+    // The router cannot be reached any more, as when the change has cut the way to it.
+    wire.heals.store(false, SeqCst);
+    wire.cut.store(false, SeqCst);
+    let (code, out, text) = begin(&[]);
+    let sent = "{\"changed\":true,\"generation\":2,\"seconds\":120,\"answered\":false}";
+    assert_eq!((code, &*out), (0, sent), "{text}");
+    assert!(text.contains("has not answered since"), "{text}");
+    b.good(&["config", "confirm", &new]);
+}
+
+#[test]
+fn only_the_given_config_is_taken_back() {
+    let b = Bench::new();
+    let new = b.config("lease_secs = 43200", "lease_secs = 3600");
+    let revert = ["config", "revert", "--json", &new];
+    let done = |changed, generation| {
+        let text = format!("{{\"changed\":{changed},\"generation\":{generation}}}");
+        (0, text)
+    };
+    assert_eq!(b.json(&revert), done(false, 1));
+    b.good(&["config", "try", &new]);
+    assert_eq!(b.json(&revert), done(true, 1));
+    assert!(!b.good(&["status"]).contains("ON TRIAL"));
+    // Somebody else's stays, unless one says no name.
+    b.good(&["config", "try", &new]);
+    let mine = std::fs::read_to_string(&new).unwrap();
+    std::fs::write(&new, mine.replace("3600", "7200")).unwrap();
+    assert_eq!(b.code(&revert), 4);
+    b.status_has("ON TRIAL");
+    b.good(&["config", "revert"]);
+    assert_eq!(b.code(&["config", "revert"]), 4);
+    // One that is stored cannot be taken back.
+    b.good(&["config", "apply", &new]);
+    b.fails(&revert, "it is stored, as generation 2");
 }
 
 /// The hub tunnel of the simulated router is up whenever the config has one, and there is
@@ -714,6 +844,42 @@ fn strangers_get_nothing_and_readers_cannot_write() {
 }
 
 /// The desktop gets a key beside the laptop's, and then the laptop's is removed.
+/// "--check" says no where the router would.
+#[test]
+fn a_check_foresees_that_a_reader_is_refused() {
+    let b = Bench::new();
+    let path = |name: &str| b.dir.path().join(name).to_str().unwrap().to_string();
+    let (key, first) = (path("reader"), "[[admin.key]]\n");
+    let ssh = ssh_key("ed25519", &key);
+    let reader =
+        |role| format!("{first}name = \"reader\"\nssh = \"{ssh}\"\nrole = \"{role}\"\n\n{first}");
+    b.good(&["config", "apply", &b.config(first, &reader("read"))]);
+    let more = b.config(first, &reader("admin"));
+    let image = b.image("next", "2.0.0");
+    for what in [
+        &["config", "apply", &more][..],
+        &["config", "try", &more],
+        &["flash", &image],
+    ] {
+        for look in [&["--check"][..], &[]] {
+            let command = [&["--key", &key], what, look].concat();
+            b.fails(&command, "does not have the role");
+            assert_eq!(b.code(&command), 4);
+        }
+    }
+    b.good(&["config", "apply", "--check", &more]);
+
+    // The router's own key as that of the hub, which it can tell for the one in use.
+    let hub = path("hub.toml");
+    let text = std::fs::read_to_string(path("1.toml")).unwrap();
+    let start = text.find("[tunnel.hub]").unwrap();
+    let old = text[start..].split("key = \"").nth(1).unwrap();
+    let old = old.split('"').next().unwrap();
+    let own = config::Key([7; 32]).to_string();
+    std::fs::write(&hub, text.replacen(old, &own, 1)).unwrap();
+    b.fails(&["config", "apply", "--check", &hub], "is also the key");
+}
+
 #[test]
 fn an_administrator_does_not_remove_himself_by_mistake() {
     let b = Bench::new();
@@ -787,6 +953,43 @@ fn a_good_image_is_installed_and_confirmed() {
     assert_eq!(b.json(&[&flash[..], &["--check"]].concat()), answer(true));
     assert_eq!(b.router.started().len(), starts);
     b.status_has("1.0.5 in slot A\n");
+}
+
+/// "flash" was interrupted before the restart, or somebody has used curl.
+#[test]
+fn an_image_that_waits_for_a_restart_is_seen_and_handled() {
+    let b = Bench::new();
+    let copy = |name: &str, version: &str| {
+        let path = b.dir.path().join(format!("{name}.img"));
+        std::fs::copy(b.image(name, version), &path).unwrap();
+        path.to_str().unwrap().to_string()
+    };
+    let (old, new) = (copy("good", "1.0.0"), copy("next", "2.0.0"));
+    let flash = |more: &[&str]| b.json(&[&["flash", "--json"], more].concat());
+    let done = |changed, version| {
+        let text = format!("{{\"changed\":{changed},\"version\":\"{version}\"}}");
+        (0, text)
+    };
+    assert_eq!(flash(&[&old]), done(false, "1.0.0"));
+
+    // Whoever wants the running one does not get the other at the next restart.
+    b.router.prepare(&std::fs::read(&new).unwrap());
+    b.status_has("2.0.0 in slot B IS TRIED AT THE NEXT RESTART");
+    assert_eq!(flash(&["--check", &old]), done(true, "1.0.0"));
+    b.status_has("AT THE NEXT RESTART");
+    assert_eq!(flash(&[&old]), done(true, "1.0.0"));
+    assert_eq!(flash(&["--check", &old]), done(false, "1.0.0"));
+    assert_eq!(flash(&[&old]), done(false, "1.0.0"));
+    b.router.power_cut();
+    b.status_has("1.0.0 in slot A\n");
+
+    // Whoever wants the other gets it, without sending it again.
+    b.router.prepare(&std::fs::read(&new).unwrap());
+    assert_eq!(flash(&["--check", &new]), done(true, "2.0.0"));
+    let text = b.good(&["flash", &new]);
+    assert!(text.contains("written and checked already"), "{text}");
+    b.status_has("2.0.0 in slot B\n");
+    b.fails(&["flash", "--check", &old], "older than the running system");
 }
 
 #[test]

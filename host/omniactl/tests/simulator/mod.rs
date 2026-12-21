@@ -147,6 +147,19 @@ impl Simulator {
         self.restart(|shared| shared.skip += time);
     }
 
+    /// What "flash" leaves if it is interrupted before the restart.
+    pub fn prepare(&self, image: &[u8]) {
+        let mut shared = self.shared.lock().unwrap();
+        let trust = shared.trust;
+        let (header, payload) = image.split_first_chunk().unwrap();
+        let state = shared.state().unwrap().begin_update(Slot::A).unwrap();
+        let slot = region(Slot::B);
+        let mut update = Update::begin(&mut shared.disk, slot, header, &trust, None).unwrap();
+        update.write(&mut shared.disk, payload).unwrap();
+        update.finish().unwrap();
+        shared.save(&state.finish_update(Slot::A));
+    }
+
     pub fn power_cut(&self) {
         self.restart(|shared| shared.power_cut = true);
     }
@@ -269,7 +282,21 @@ fn refusal(error: image::Error<()>) -> Refusal {
 
 impl Router for Kernel {
     fn status(&mut self) -> Status {
+        let waiting = {
+            let slot = self.slot.other();
+            let mut shared = self.shared();
+            let trust = shared.trust;
+            let new = image::SlotState::Trial { started: false };
+            let waits = shared.state().is_some_and(|s| s.get(slot) == new);
+            let header = waits.then(|| image::verify(&mut shared.disk, region(slot), &trust));
+            header.map(|h| h.unwrap()).map(|h| Waiting {
+                version: h.version,
+                image: HashText(*h.hash()),
+            })
+        };
         Status {
+            role: None,
+            waiting,
             version: self.version,
             slot: Some(self.slot),
             disk: admin::Disk::Good,
@@ -477,6 +504,12 @@ impl Router for Kernel {
         let mut shared = self.shared();
         let state = shared.state().unwrap().confirm(slot);
         shared.save(&state).then_some(()).ok_or(Refusal::Storage)
+    }
+    fn flash_discard(&mut self) -> Result<bool, Refusal> {
+        let slot = self.slot;
+        let mut shared = self.shared();
+        let state = shared.state().unwrap().begin_update(slot).unwrap();
+        shared.save(&state).then_some(true).ok_or(Refusal::Storage)
     }
     fn lists(&mut self) -> Lists {
         let shared = self.shared();
