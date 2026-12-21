@@ -23,6 +23,20 @@ port() {
   esac
 }
 
+# While one of these adapters is open, requests to change its settings time out here (error
+# -110 from ftdi_sio, seen with Linux 7.3.8 and 7.3.9; older ones were never tried). picocom's
+# request does too, so after a reboot or a replug the port stays at 9600 baud and the console
+# shows garbage. What works is the speed that Linux has stored when it opens the port, as it
+# sets that before it starts to read. So store ours first, and close the port again.
+# The hub that both are behind may be the cause as well as the kernel: its log has no fault of
+# the hub or the USB controller at those times. An adapter plugged in without it would tell.
+store_speed() {
+  # Never while another program has the port open.
+  if fuser -s "$1" 2>/dev/null || [ "$(stty -F "$1" speed)" = "$BAUD" ]; then return; fi
+  echo "storing the speed of $1, which may take half a minute"
+  stty -F "$1" "$BAUD"
+}
+
 case "${1:-}" in
   start)
     mkdir -p "$LOGDIR"
@@ -53,6 +67,7 @@ case "${1:-}" in
     # Reopen after a cable replug instead of dying.
     while :; do
       if [ -r "$p" ] && [ -w "$p" ]; then
+        store_speed "$p" || echo "[$2] the speed of $p is not stored"
         picocom --baud "$BAUD" --databits 8 --parity n --stopbits 1 --flow n \
           --logfile "$LOGDIR/$2.log" "$p" || true
       else
