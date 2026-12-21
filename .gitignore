@@ -1,2 +1,29 @@
+# Build output
 /target
 /fuzz/target
+__pycache__/
+*.py[co]
+*.profraw
+*.profdata
+
+# Images, captures and logs; they belong in target/ or outside the repository
+*.img
+*.elf
+*.pcap
+*.pcapng
+*.log
+
+# Memory dumps of crashed programs
+*.core
+core.[0-9]*
+
+# Editors and temporary files
+*~
+*.sw[op]
+*.tmp
+*.orig
+*.rej
+
+# Local to this machine
+/.claude/worktrees/
+/.claude/settings.local.json
