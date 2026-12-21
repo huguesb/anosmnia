@@ -17,7 +17,9 @@ use a router: the lock is held until this tool, or COMMAND, ends.
   --via serial|tftp  how to load (default: serial, about 4.5 kB/s). TFTP uses the
                    WAN port and borrows the lab's network interface for it
   --tftp-dir DIR   a TFTP server (tools/lab/lab hw run --tftp DIR) is already
-                   running: put the image in DIR and load it from there
+                   running: put the image in DIR and load it from there. It is in a
+                   folder of its own there that nobody else can enter, as it may have
+                   secrets, and is removed at the end
   --lock-wait SEC  wait for a busy router instead of failing at once
   --reset-only     reboot into the installed system instead of booting an image
   --unit-file FILE  go on only if U-Boot's serial# is the one in FILE; for images
@@ -37,11 +39,15 @@ resets it after at most 60 seconds, which this tool waits for.
 """
 
 import argparse
+import contextlib
 import fcntl
 import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
+import threading
 import time
 import zlib
 
@@ -227,16 +233,49 @@ def load_serial(con, image):
     return True
 
 
+def private_folder(directory, router):
+    """For what may have secrets, such as a disk from mkdisk. Nobody else gets into the folder.
+    The file itself must look readable to all, or dnsmasq as root does not send it."""
+    path = os.path.join(directory, f"hwboot-{router}")
+    shutil.rmtree(path, ignore_errors=True)  # left by a run that was killed with -9
+    os.makedirs(directory, exist_ok=True)
+    os.mkdir(path, 0o700)
+    return path
+
+
+@contextlib.contextmanager
+def ended_by_signals():
+    """An end from outside is an exception here, so that nothing is left behind."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def end(number, _):
+        sys.exit(128 + number)
+
+    before = {s: signal.signal(s, end) for s in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+
+
 def load_tftp(con, image, served):
     """Fetch the image from 10.77.0.1. Only U-Boot's running environment changes."""
-    name = f"hwboot-{con.router}.bin"
+    with ended_by_signals():
+        return fetch(con, image, served)
+
+
+def fetch(con, image, served):
     directory = served or TFTP_DIR
-    os.makedirs(directory, exist_ok=True)
-    path = os.path.join(directory, name)
-    with open(path, "wb") as f:
-        f.write(image)
-    server = None
+    folder, server = None, None
     try:
+        folder = private_folder(directory, con.router)
+        name = f"{os.path.basename(folder)}/image"
+        with open(os.path.join(directory, name), "wb") as f:
+            os.fchmod(f.fileno(), 0o644)
+            f.write(image)
         if not served:
             lab = os.path.join(os.path.dirname(os.path.realpath(__file__)), "lab", "lab")
             server = subprocess.Popen(
@@ -251,10 +290,11 @@ def load_tftp(con, image, served):
         reply = command(con, f"tftpboot {LOAD_ADDR:#x} {name}", 60)
         return b"Bytes transferred" in reply
     finally:
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
         if server:
             server.stdin.close()
             server.wait()
-        os.unlink(path)
 
 
 def load(con, image, via, served):

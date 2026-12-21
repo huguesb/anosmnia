@@ -169,6 +169,18 @@ fn build(options: &Options) -> Result<()> {
         eprintln!("warning: the config names the {missing}, which is not on this disk");
     }
 
+    let layout = Layout::new(OURS).ok_or("the partition is too small")?;
+    let slot = |slot, path: &Path| -> Result<(Region, Vec<u8>)> {
+        let (image, region) = (read(path)?, layout.slot(slot));
+        if image.len() as u64 > offset(region.blocks) {
+            return Err(format!("{}: larger than a slot", path.display()).into());
+        }
+        Ok((region, image))
+    };
+    let slot_b = options.slot_b.as_deref().map(|path| slot(Slot::B, path));
+    let slots = (slot(Slot::A, &options.slot_a)?, slot_b.transpose()?);
+
+    // All that can be wrong with what we were given is known now.
     let mut file = File::options();
     file.read(true).write(true);
     let file = if secrets.are_none() {
@@ -188,24 +200,16 @@ fn build(options: &Options) -> Result<()> {
     disk.write(0, &partition_table())?;
     disk.write(BOOT.first, &files)?;
 
-    let layout = Layout::new(OURS).ok_or("the partition is too small")?;
     let full = SlotState::Confirmed { tries: TRIES };
     let mut state = BootState {
         active: Slot::A,
         a: full,
         b: SlotState::Empty,
     };
-    let mut fill = |slot, path: &Path| -> Result<()> {
-        let image = read(path)?;
-        let region = layout.slot(slot);
-        if image.len() as u64 > offset(region.blocks) {
-            return Err(format!("{}: larger than a slot", path.display()).into());
-        }
-        Ok(disk.write(region.first, &image)?)
-    };
-    fill(Slot::A, &options.slot_a)?;
-    if let Some(path) = &options.slot_b {
-        fill(Slot::B, path)?;
+    let (slot_a, slot_b) = slots;
+    disk.write(slot_a.0.first, &slot_a.1)?;
+    if let Some((region, image)) = slot_b {
+        disk.write(region.first, &image)?;
         state.b = full;
     }
     Record::open(&mut disk, layout.boot_state, BootState::SIZE)
@@ -354,6 +358,15 @@ mod tests {
         for name in ["psk", "tunnel", "password"] {
             mode(name, 0o600);
         }
+        // Whatever is missing, the disk from before stays.
+        for problem in ["missing", "large"] {
+            std::fs::write(path("large"), vec![1; offset(layout::BLOCKS) as usize / 8]).unwrap();
+            options.slot_b = Some(path(problem));
+            let error = build(&options).unwrap_err().to_string();
+            assert!(error.contains(problem), "{error}");
+            assert_eq!(std::fs::read(path("disk")).unwrap(), b"old");
+        }
+        options.slot_b = None;
         build(&options).unwrap();
         assert_eq!(path("disk").metadata().unwrap().mode() & 0o777, 0o600);
 
