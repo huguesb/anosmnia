@@ -175,7 +175,7 @@ Expect 5 to 15 minutes without internet.
 3. [ ] Start the new router. Disconnect the computer that you use from the LAN for a moment, so that it asks for an address anew. It gets an address, and `omniactl status` shows a WAN address, without "NOT A PUBLIC ADDRESS".
    - No WAN address: switch the fiber box off and on, and wait 5 minutes. Some providers accept only the device that they saw first, for a while.
 4. [ ] Open a web page. If this works, the site is usable, and the rest is less urgent. Devices that did not notice the change still send to the old router's Ethernet address. The new router tells them its own several times in the first half minute, and most listen. The others need up to a minute, or their cable or Wi-Fi off and on.
-5. [ ] Wait a minute. `omniactl status` shows the hub and the site "up", and DNS "through the hub". The first handshake waits until the router knows the time of day, because the old one has used the key until now. Nothing has to be done on the hub or at the other site.
+5. [ ] Wait a minute. `omniactl status` shows the hub and the site "up", and DNS "through the hub". The first handshake waits until the router knows the time of day, because the old one has used the key until now. On the bench it knew the time 12 s after its start, and both tunnels were up a second later. Nothing has to be done on the hub or at the other site.
 
 ### After it
 
@@ -184,7 +184,7 @@ Expect 5 to 15 minutes without internet.
 - [ ] Devices that still seem dead: disconnect and connect them.
 - [ ] From outside: the forwards work, and nothing else answers.
 - [ ] A large file from and to the internet, and to the other site. Compare the speed with before.
-- [ ] Restart the router once by pulling its plug, while you are there. Everything must return without help.
+- [ ] Restart the router once by pulling its plug, while you are there. Everything must return without help. Do this last: for some 20 minutes afterwards, the tunnels refuse the old router (section 6, step 4).
 - [ ] Leave the old router there, switched off and labelled, with section 6 on paper. Someone at the site knows where it is.
 - [ ] After an hour and after a day: `omniactl status`. No service has restarted, the disk is good, the last reset is the one you made.
 
@@ -206,7 +206,7 @@ Takes a few minutes. Someone without experience can do steps 2 and 3, after whic
 1. [ ] If the new router still answers, save `omniactl status` and `omniactl logs` first, and `wg show` on the hub. The log is only in memory: it is lost when the power goes. Do not let this hold you up if the site has no internet.
 2. [ ] Switch the new router off. Then move the WAN cable and the LAN cables to the old one, and start it. Never connect both routers at the same time: they have the same address and the same key.
 3. [ ] Wait 3 minutes, and switch the fiber box off and on if there is no internet. Disconnect and connect every device that has none: OpenWrt does not tell the LAN that another router is there now. It takes about half a minute to start, after which a Linux computer on the bench found it by itself, but others may go on sending to the new router for longer.
-4. [ ] **If the tunnels stay down:** the hub and the other site refuse handshakes that look older than the last one of the new router. Its handshakes are ahead of the time for up to ten minutes after it was started, and longer if it was started several times in a row (architecture, section 8.3). So wait that long, or make them forget it, on the hub and on the other site's OpenWrt:
+4. [ ] **If the tunnels stay down:** the hub and the other site refuse handshakes that look older than the last one of the new router. That does not happen if it was started only once since the move: on the bench the tunnels then came up with the internet. But each further start puts its handshakes up to ten minutes further ahead of the time (architecture, section 8.3). After three starts within three minutes, the old router was refused for 18 minutes, and then accepted without anybody's help. So wait that long, or make them forget the new router, on the hub and on the other site's OpenWrt, which brought the tunnels up within 6 s:
 
    ```
    wg set INTERFACE peer KEY remove
