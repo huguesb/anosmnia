@@ -169,10 +169,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
             Some(name) => match preshared_key(name) {
                 Ok(key) => Some(key),
                 Err(e) => {
-                    let why = match e {
-                        abi::Error::Empty => "is not stored on this router",
-                        _ => "CANNOT BE READ",
-                    };
+                    let why = missing(e);
                     let who = PEERS[usize::from(peer)];
                     abi::log!("the tunnel to {who} STAYS DOWN: its preshared key {name} {why}");
                     return Some(Waiting {
@@ -230,19 +227,29 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
     Some(tunnel)
 }
 
-/// The router's private key. If the config names one that is not stored, this waits until an
-/// administrator does that.
+/// The router's private key. If the config names one that is not stored or cannot be read,
+/// this waits until an administrator has stored it.
 fn own_key(out: &mut [u8; 32], name: Option<&KeyName>) -> bool {
-    if let Some(name) = name
-        && abi::key(out) == Err(abi::Error::Empty)
-    {
-        abi::log!("all tunnels STAY DOWN: the tunnel key {name} is not stored on this router");
-        while abi::key(out) == Err(abi::Error::Empty) {
+    let Some(name) = name else {
+        return common::key(out);
+    };
+    if let Err(e) = abi::key(out) {
+        let why = missing(e);
+        abi::log!("all tunnels STAY DOWN: the tunnel key {name} {why}");
+        while abi::key(out).is_err() {
             abi::sleep_ms(CHECK_MS);
         }
         abi::log!("the tunnel key {name} is there now");
     }
-    common::key(out)
+    true
+}
+
+/// Why a key that the config names cannot be used.
+fn missing(e: abi::Error) -> &'static str {
+    match e {
+        abi::Error::Empty => "is not stored on this router",
+        _ => "CANNOT BE READ",
+    }
 }
 
 fn preshared_key(name: &str) -> Result<Secret, abi::Error> {
