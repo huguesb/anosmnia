@@ -87,7 +87,9 @@ class Router:
         from_tunnel = f"{net(peer)}, {hub['net']}" if self.at else net(peer)
         rules = RULES.replace("{ PEER_NET,", f"{{ {from_tunnel},").replace("ip saddr PEER_NET", f"ip saddr {{ {from_tunnel} }}")
         rules = rules.replace("PEER_WG", peer["tunnel"])
-        rules = rules.replace("PASSIVE", PASSIVE.replace("PORT", "ROUTER_PORT") if self.site == "b" else "")
+        # OpenWrt knows no such rule: whoever has something to send begins.
+        passive = self.site == "b" and not self.at
+        rules = rules.replace("PASSIVE", PASSIVE.replace("PORT", "ROUTER_PORT") if passive else "")
         rules = rules.replace("ROUTER_PORT", str(ROUTER_PORT))
         run("nft", "-f", "-", input=rules)
         self.upstreams = f"{self.lab}/upstream-{self.site}"
