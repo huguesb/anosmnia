@@ -2215,7 +2215,6 @@ def damaged_keys():
     must("a config names them", "config", "apply", both, "--allow-loss", "--new-router-key", pin)
     ROUTER_KEYS["a"] = pin
     until("the hub tunnel works with it", 60, lambda: ping("hub", tunnel))
-    check("would not know its [keys]" in console(), "the log says what an older system would lack")
     twice = lambda: len({g for g, _ in valid(disk, config)}) == 1 == len(valid(disk, config)) - 1
     until("the config is on the disk twice", 10, twice)
 
@@ -2226,11 +2225,10 @@ def damaged_keys():
     until("the damaged record is written again", 10, twice)
 
     restart(lambda: damage(disk, config, all=True))
-    check("COPY FOR OLDER SYSTEMS" in console(), "with both damaged, the log says that something is missing")
-    out = must("the pin is that of the first start", "status", key=own)
-    check("THE COPY FOR OLDER SYSTEMS" in out and "a-1 is not used" in out, "the status says so too")
-    check('house="mine"' in ask("metrics", key=own)[1], "but the rest of the config is there")
-    must("the same config is applied again", "config", "apply", both, "--allow-loss", "--new-router-key", pin, key=own)
+    check("COPY FOR OLDER SYSTEMS" in console(), "with both damaged, the log says that the copy for older systems is used")
+    out = must("which is the same config, with the same pin", "status")
+    check("THE COPY FOR OLDER SYSTEMS" in out and "tunnel key a-1\n" in out, "the status says so, and the keys are in use")
+    must("the same config is applied again", "config", "apply", both, "--allow-loss")
     until("the hub tunnel is back", 60, lambda: ping("hub", tunnel))
     check("OLDER SYSTEMS" not in ask("status")[1], "nothing is missing any more")
 

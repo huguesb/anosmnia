@@ -125,9 +125,10 @@ pub fn running(client: &mut Client) -> Result<Running> {
     })
 }
 
-/// Whether the router has stored this config and runs it. Comments do not count.
+/// Whether the router has stored this config and runs it. Comments do not count. Only the
+/// copy for older systems is not enough: the disk is only repaired by a new generation.
 fn is_in_place(client: &mut Client, status: &Status, config: &Config) -> Result<bool> {
-    if status.config.trial.is_some() {
+    if status.config.trial.is_some() || status.config.older_form {
         return Ok(false);
     }
     match running(client) {
