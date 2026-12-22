@@ -1,8 +1,11 @@
 """The case "power" of tools/test-storage: the router loses its power again and again
-while it stores configs and installs updates. Someone pulls the plug, or tools/plug.py
-switches it."""
+while it writes to its eMMC: while it stores configs, and while it receives large updates.
+Someone pulls the plug, or tools/plug.py switches it. With --simulate, resets from the
+console take the place of cuts, at any moment of small updates: that is the logic of
+updates, which does not need a real loss of power."""
 import collections
 import os
+import statistics
 import random
 import re
 import subprocess
@@ -14,10 +17,11 @@ import plug
 
 NS = "omlab-hw"  # as in tools/lab/hw.py
 DEV = "enp197s0f0u2u2"
-ROUTER, OWN = "10.87.0.1", "10.87.0.2/24"
 RESET = b"U-Boot SPL"
 UP = b"packets are handled by core"
 PLANNED = b"restarting: requested by admin"
+RECEIVING = re.compile(rb"\[ *([\d.]+)\] update: Receiving\(0, ")
+CHECKING = re.compile(rb"\[ *([\d.]+)\] update: Checking")
 # Large enough that most of an update is spent on writing it.
 LARGE = 8 << 20
 CHECK_EVERY = 5  # cuts, for the areas next to ours
@@ -27,6 +31,10 @@ KINDS = {
     "large updates": "it writes a large update",
     "small updates": "it updates, restarts and confirms",
 }
+WRITES = ["configs", "large updates"]  # with real cuts
+LOGIC = ["small updates"]  # with resets
+# Seconds from the command to cut until the router is dark, at first: then as measured.
+LATENCY = {"plug": 0.5, "reset": 0.05, "person": 2.0}
 
 
 class Gone(Exception):
@@ -39,28 +47,35 @@ class Gone(Exception):
 
 
 class Lan:
-    """The lab's network interface, on the router's LAN and WAN at once."""
+    """The lab's network interface, on the router's LAN and WAN at once. The test of the
+    other router may use it at the same time (lab hw share), with its own LAN."""
 
-    def __init__(self):
+    def __init__(self, lan):
+        self.router, self.own = f"{lan}.1", f"{lan}.2/24"
         self.session = None
         self.last_reply = 0
+        self.running = []  # what we have started there
 
-    def open(self, root):
+    def open(self, root, tftp=None):
+        """For the whole test. `tftp` is a folder to serve, if this one is the first."""
         if self.session:
             return
         # In a session of its own, so that Ctrl-C does not reach it.
         self.session = subprocess.Popen(
-            [f"{root}/tools/lab/lab", "hw", "run", "--wait", "3600", "--timeout", "3600", "--",
-             "sh", "-c", "echo ready; read _"],
+            [f"{root}/tools/lab/lab", "hw", "share", *(["--tftp", tftp] if tftp else []), "--wait", "3600",
+             "--timeout", str(12 * 3600), "--", "sh", "-c", "echo ready; read _"],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, start_new_session=True)
         note = threading.Timer(3, lambda: print("    waiting for the network adapter, which another test uses", flush=True))
         note.start()
         ready = b"ready" in self.session.stdout.readline()
         note.cancel()
         if not ready:
-            raise RuntimeError("tools/lab/lab hw run did not give us the network adapter")
-        subprocess.run(["sudo", "ip", "-n", NS, "addr", "add", OWN, "dev", DEV], check=True)
-        pings = self.start("ping", "-n", "-i", "0.2", ROUTER)
+            self.session.wait()
+            self.session = None
+            raise RuntimeError("tools/lab/lab hw share did not give us the network adapter")
+        # "replace": a test that was killed may have left it.
+        subprocess.run(["sudo", "ip", "-n", NS, "addr", "replace", self.own, "dev", DEV], check=True)
+        pings = self.start("ping", "-n", "-i", "0.2", self.router)
         threading.Thread(target=self.listen, args=(pings,), daemon=True).start()
 
     def listen(self, pings):
@@ -69,26 +84,55 @@ class Lan:
                 self.last_reply = time.monotonic()
 
     def start(self, *command):
-        return subprocess.Popen(["sudo", "ip", "netns", "exec", NS, *command], text=True, start_new_session=True,
-                                stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.running = [p for p in self.running if p.poll() is None]
+        started = subprocess.Popen(["sudo", "ip", "netns", "exec", NS, *command], text=True, start_new_session=True,
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        self.running.append(started)
+        return started
+
+    @staticmethod
+    def stop(started):
+        """sudo passes the signal on to what it runs."""
+        if started.poll() is None:
+            started.terminate()
+            try:
+                started.wait(5)
+            except subprocess.TimeoutExpired:
+                started.kill()
+                started.wait()
+
+    def stop_all(self):
+        for started in self.running:
+            self.stop(started)
+        self.running = []
 
     def close(self):
-        """Give it back. That ends everything we have started there."""
+        """End what we have started there, and give it back."""
         if self.session:
+            self.stop_all()
+            subprocess.run(["sudo", "ip", "-n", NS, "addr", "del", self.own, "dev", DEV], stderr=subprocess.DEVNULL)
             self.session.stdin.close()
             self.session.wait()
             self.session = None
 
 
 class PowerCuts:
-    def __init__(self, router, images, bench, simulate, switch=None):
-        """`bench` is tools/test-storage, `switch` a plug.Plug."""
+    def __init__(self, router, images, bench, simulate, switch=None, lan=None):
+        """`bench` is tools/test-storage, `switch` a plug.Plug, `lan` an open Lan."""
         self.r, self.con, self.images, self.bench, self.check = router, router.con, images, bench, bench.check
         self.simulate = simulate
         self.plug = switch
         self.last_output = 0
         self.starts = 0  # seen while we last waited for it
-        self.lan = Lan()
+        self.lan = lan
+        self.kinds = LOGIC if simulate else WRITES
+        self.latency = []  # seconds from a command to cut until the router was dark
+        self.asked_at = 0
+        self.window = None  # seconds from the begin of a large update until it is checked
+        self.receiving = None  # when a large update was seen to begin
+        self.due = False  # a look at the areas next to ours
+        self.began = time.monotonic()
+        self.cut_times = []  # seconds from one cut to the next
         self.root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         self.log = open(f"{images.dir}/power.log", "wb")
         with open(f"{images.dir}/config.toml") as f:
@@ -171,7 +215,7 @@ class PowerCuts:
 
     def ask(self, *args, stage=lambda *_: "nothing in particular", limit=400):
         """Run omniactl. Returns whether it succeeded, and its output."""
-        tool = self.lan.start("timeout", str(limit), self.images.omniactl, "--router", ROUTER,
+        tool = self.lan.start("timeout", str(limit), self.images.omniactl, "--router", self.lan.router,
                               "--router-key", self.key, "--key", f"{self.images.dir}/laptop", *args)
         lines = []
         reader = threading.Thread(target=lambda: lines.extend(tool.stdout), daemon=True)
@@ -182,7 +226,7 @@ class PowerCuts:
             try:
                 self.watch()
             except Gone:
-                self.lan.close()
+                self.lan.stop(tool)
                 reader.join(5)
                 raise Gone(stage("".join(lines), self.before_cut(), time.monotonic() - began), "".join(lines)) from None
             if tool.poll() is not None and not reader.is_alive():
@@ -214,7 +258,10 @@ class PowerCuts:
                 raise Gone
         if self.asked and self.plug and self.plug.is_off(max(self.lan.last_reply, self.last_output)):
             raise Gone
+        if self.kind == "large updates" and not self.asked:
+            self.time_large_update(now, seen)
         if self.cut_at and not self.asked and now >= self.cut_at:
+            self.asked_at = now
             if self.plug:
                 self.plug.switch_off()
             elif not self.simulate:
@@ -224,6 +271,28 @@ class PowerCuts:
             else:
                 return  # what is typed now would stop U-Boot
             self.asked = True
+
+    def lag(self):
+        """Seconds from a command to cut until the router is dark."""
+        how = "plug" if self.plug else "reset" if self.simulate else "person"
+        return statistics.median(self.latency[-15:]) if self.latency else LATENCY[how]
+
+    def time_large_update(self, now, seen):
+        """A cut must come while it is written: after it has begun, and before it is
+        checked. The first one is not cut, to see how long that is."""
+        if self.receiving is None and (found := RECEIVING.search(seen)):
+            self.receiving = now, float(found[1])
+            if self.window:
+                # Not in the last second, as the delay of a plug varies.
+                self.cut_at = now + random.uniform(0.2, max(0.3, self.window - 1)) - self.lag()
+        if self.receiving and (found := CHECKING.search(seen)):
+            if not self.window:
+                self.window = float(found[1]) - self.receiving[1]
+                print(f"    a large update is written in {self.window:.1f} s", flush=True)
+            elif self.cut_at:
+                # Too late, so let it be: a cut now would not hit a write.
+                self.cut_at = None
+                self.remark("a cut came too late for a large update, which was installed")
 
     def rest(self, seconds):
         end = time.monotonic() + seconds
@@ -275,6 +344,7 @@ class PowerCuts:
         self.config, self.new_config = self.new_config, None
 
     def update(self, size=0):
+        self.receiving = None
         major, minor, patch = self.version.split(".")
         self.new_version = f"{major}.{minor}.{int(patch) + 1}"
         path = f"{self.images.dir}/power.img"
@@ -457,9 +527,13 @@ class PowerCuts:
         self.count += 1
         self.hits[re.sub(r", after.*\)", ")", stage)] += 1
         print(f"    cut {self.count}: {stage}", flush=True)
+        if self.asked:
+            seen = max(self.lan.last_reply, self.last_output)
+            if seen > self.asked_at:
+                self.latency.append(seen - self.asked_at)
         if not gone.back:
             self.gone = True
-            self.lan.close()
+            self.lan.stop_all()
             if self.plug:
                 self.switch_on_again()
             # The first output after the cut may have arrived already.
@@ -482,11 +556,18 @@ class PowerCuts:
         self.lan.open(self.root)
         text = self.examine(cut=True)
         print(f"    good: {text}", flush=True)
-        # A restart to U-Boot takes as long as the rest of a cut. A torn copy of the config
-        # must be seen before the next config repairs it; other areas can wait a little.
-        # The restart also ends a trial, which must not stay for the next update.
-        if self.kind == "configs" or ", on trial" in text or self.count % CHECK_EVERY == 0:
+        now = time.monotonic()
+        self.cut_times.append(now - self.last_cut if self.count > 1 else now - self.began)
+        self.last_cut = now
+        # A restart to U-Boot takes as long as the rest of a cut, so it comes after every
+        # CHECK_EVERY cuts: right after one of a config, as a torn copy must be seen before
+        # the next config repairs it. The restart also ends a trial, which must not stay
+        # for the next update.
+        self.due |= self.count % CHECK_EVERY == 0
+        if ", on trial" in text or self.due and (self.kind == "configs" or "configs" not in self.kinds):
+            self.due = False
             self.check_neighbours()
+            self.results["the areas next to ours and the copies of the config were looked at"] += 1
 
     def run(self, cuts):
         env = {name: self.r(f"printenv {name}") for name in ("bootdelay", "bootcmd", "boot_targets")}
@@ -500,21 +581,22 @@ class PowerCuts:
         self.lan.open(self.root)
         self.examine(first=self.starts == 1)
         print("The router starts by itself, without a key pressed. " + ("Resets replace the cuts." if self.simulate else
-              f"{cuts} cuts to go, about a minute each. " + "Pull the plug only when asked. " * (not self.plug)
+              f"{cuts} cuts to go, about half a minute each. " + "Pull the plug only when asked. " * (not self.plug)
               + "Ctrl-C ends the test."), flush=True)
+        self.began = time.monotonic()
         if self.plug:
             self.plug.catch_endings()
         try:
             while self.count < cuts:
-                kind = list(KINDS)[self.count % len(KINDS)]
+                kind = self.kinds[self.count % len(self.kinds)]
                 try:
                     self.lan.open(self.root)
                     print(f"{self.count + 1} of {cuts}: {KINDS[kind]}", flush=True)
-                    # Any moment of the operation, whoever pulls the plug.
-                    longest = {"configs": 4, "large updates": 20, "small updates": 10}[kind]
-                    if not self.plug and not self.simulate:  # a person needs a few seconds more
-                        longest += 5
-                    self.cut_at, self.asked = time.monotonic() + random.uniform(1, longest), False
+                    # Any moment of a config or of the logic of an update. A large update
+                    # is cut while it is written: see time_large_update.
+                    longest = {"configs": 2.5, "large updates": None, "small updates": 12}[kind]
+                    self.cut_at = longest and time.monotonic() + random.uniform(0.3, longest) - self.lag()
+                    self.asked, self.receiving = False, None
                     self.storing, self.kind = kind == "configs", kind
                     if self.storing:
                         self.con.line("repeat")  # to use the time between two configs
@@ -538,7 +620,7 @@ class PowerCuts:
             self.cut_at = None
             print("\ninterrupted", flush=True)
             if self.count and not self.gone and not (self.plug and self.plug.may_be_off):
-                self.lan.close()  # which ends what was running
+                self.lan.stop_all()  # what was running
                 try:
                     self.finish()
                 except (KeyboardInterrupt, Gone):
@@ -568,6 +650,9 @@ class PowerCuts:
 
     def summary(self):
         print(f"\n{self.count} {'resets' if self.simulate else 'cuts'}")
+        if self.cut_times:
+            print(f"  {statistics.mean(self.cut_times):.1f} s for each, in {(time.monotonic() - self.began) / 60:.0f} minutes; "
+                  f"from the command to cut until it was dark: {self.lag():.2f} s at the median")
         for title, counter in (("while", self.hits), ("afterwards it ran", self.results)):
             for name, n in counter.most_common():
                 if n:

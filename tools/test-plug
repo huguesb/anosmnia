@@ -4,8 +4,11 @@ and a plug that is a file. Takes a few seconds.
 
   tools/test-plug [CUTS]     default 40
 """
+import collections
 import contextlib
 import hashlib
+import importlib.machinery
+import importlib.util
 import io
 import os
 import re
@@ -22,6 +25,7 @@ sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 import plug
 import powercuts
 
+WINDOW = 0.5  # seconds in which a large update is written
 FAST = {"OFF_FOR": (0.02, 0.04), "QUIET": 0.02, "LATE": 0.3, "STARTS_WITHIN": 0.3, "LIMIT": 0.5, "PAUSE": 0.01}
 
 
@@ -40,6 +44,8 @@ class Router:
     def __init__(self, state):
         self.state, self.was_on, self.next, self.seen = state, True, 0, b""
         self.starts, self.off_since, self.off_for = 0, None, []
+        self.since, self.pending = time.monotonic(), b""  # its clock, and what it is about to print
+        self.doing, self.cut_while = None, []  # what it writes, and what it wrote at each cut
         self.last_reply = 0
         self.crash = False
         self.fades_for = 0  # seconds without power in which its serial line still changes
@@ -50,11 +56,15 @@ class Router:
             on = f.read().strip() == "on"
         if on and (not self.was_on or self.crash):
             self.starts, self.crash = self.starts + 1, False
-            new = b"U-Boot SPL\npackets are handled by core 1\n"
+            new, self.since = b"U-Boot SPL\npackets are handled by core 1\n", now
             if self.off_since:
                 self.off_for.append(now - self.off_since)
+        if on and self.pending:
+            new, self.pending = new + self.pending, b""
         if not on and self.was_on:
             self.off_since = now
+            self.cut_while.append(self.doing)
+            self.doing, self.pending = None, b""
         self.was_on = on
         if not on and now < self.off_since + self.fades_for:
             new = b"\0"
@@ -62,6 +72,9 @@ class Router:
             self.last_reply, self.next = now, now + 0.005
         self.seen += new
         return new
+
+    def say(self, text):
+        self.pending += f"[{time.monotonic() - self.since:12.6f}] {text}\n".encode()
 
     def line(self, _):
         pass
@@ -72,12 +85,17 @@ class Router:
 
 
 class Lan:
-    def __init__(self, router):
-        self.router = router
+    router = "10.0.0.1"
 
-    last_reply = property(lambda self: self.router.last_reply)
+    def __init__(self, box):
+        self.box = box
 
-    def open(self, _):
+    last_reply = property(lambda self: self.box.last_reply)
+
+    def open(self, *_):
+        pass
+
+    def stop_all(self):
         pass
 
     def close(self):
@@ -165,6 +183,8 @@ class Test(powercuts.PowerCuts):
             with open(f"{folder}/{name}", "w") as f:
                 f.write("A" * 43 + "=")
         self.router, self.options, self.examined = Router(f"{folder}/state"), options, 0
+        self.looked = []  # the cuts after which the areas next to ours were looked at
+        self.installed = 0  # large updates that were not cut
         super().__init__(Prompt(self.router), types.SimpleNamespace(dir=folder),
                          types.SimpleNamespace(check=check, Failed=Failed), False, plug.Plug(off, on))
         self.lan, self.up_since, self.down_since = Lan(self.router), 0, None
@@ -174,7 +194,8 @@ class Test(powercuts.PowerCuts):
         return {}
 
     def check_neighbours(self, all_of_it=False):
-        pass
+        if not all_of_it:
+            self.looked.append((self.count, self.kind))
 
     def wait_until_up(self):
         self.up_since, self.con.seen = time.monotonic(), b""
@@ -205,11 +226,23 @@ class Test(powercuts.PowerCuts):
         while True:
             if self.options.get("crash"):
                 self.router.crash, self.options["crash"] = True, False
+            self.router.doing = "a config"
             self.watch()
             time.sleep(0.001)
 
     def update(self, size=0):
-        self.store_config()
+        """It is written for WINDOW s, then checked, and then the router has it."""
+        self.receiving, r = None, self.router
+        self.con.mark()  # as ask() does
+        r.say("update: Receiving(0, 8388608) after 1 ms")
+        for doing, seconds in (("an update", WINDOW), ("a check", WINDOW / 3)):
+            r.doing, end = doing, time.monotonic() + seconds
+            while time.monotonic() < end:
+                self.watch()
+                time.sleep(0.001)
+            r.say("update: Checking after 2 ms")
+        r.doing = None
+        self.installed += 1
 
 
 def run(cuts, off=None, on=None, state="on", during=None, **options):
@@ -238,6 +271,144 @@ def run(cuts, off=None, on=None, state="on", during=None, **options):
         return test, str(ended or ""), text.getvalue()
 
 
+def written(test, how):
+    """Every cut came while it wrote a config or an update, and all kinds came."""
+    kinds = collections.Counter(test.router.cut_while)
+    assert set(kinds) == {"a config", "an update"} and kinds["a config"] >= kinds["an update"] - 1, kinds
+    assert test.installed >= 1, "the first large update must not be cut, to see how long it takes"
+    if how:
+        print(f"  {how}: {kinds['a config']} cuts while a config was stored, {kinds['an update']} while an update was written")
+
+
+def shared_adapter():
+    """tools/lab/hw.py: two runs share the lab's interface, and nobody else gets it then.
+    A namespace that is only a flag, and locks in a folder of our own."""
+    sys.path.insert(0, f"{os.path.dirname(os.path.realpath(__file__))}/lab")
+    import hw
+    with tempfile.TemporaryDirectory() as folder:
+        state = {"moved": False, "setups": 0, "restores": 0, "serving": False}
+
+        def setup(ns):
+            state.update(moved=True, setups=state["setups"] + 1, serving=True)
+            return []
+
+        def restore():
+            state.update(moved=False, restores=state["restores"] + 1, serving=False)
+
+        class Popen(subprocess.Popen):
+            def __init__(self, command, **more):
+                assert command[:4] == ["ip", "netns", "exec", hw.NS], command
+                assert state["moved"] and state["serving"], "it runs before the interface is there"
+                super().__init__(command[4:], **more)
+
+        hw.LOCK, hw.SETUP, hw.SHARED, hw.SHARED_LEASES = (f"{folder}/{n}" for n in ("lock", "setup", "shared", "leases"))
+        hw.moved, hw.restore, hw.prepare, hw.serve = lambda: state["moved"], restore, setup, lambda *_: None
+        hw.run = lambda *args, **_: ""
+        hw.subprocess = types.SimpleNamespace(Popen=Popen, TimeoutExpired=subprocess.TimeoutExpired)
+
+        def sharer(name, results, wait=5):
+            """Runs until the file NAME exists."""
+            gate = f"{folder}/{name}"
+            command = ["sh", "-c", f"until [ -e {gate} ]; do sleep 0.01; done"]
+            try:
+                results[name] = hw.share(command, folder, wait, 30, [])
+            except RuntimeError as e:
+                results[name] = str(e)
+
+        def begin(name, results, **more):
+            thread = threading.Thread(target=sharer, args=(name, results), kwargs=more)
+            thread.start()
+            return thread
+
+        def until(test):
+            end = time.monotonic() + 5
+            while not test():
+                assert time.monotonic() < end, state
+                time.sleep(0.01)
+
+        def end(name, thread):
+            open(f"{folder}/{name}", "w").close()
+            thread.join()
+
+        results = {}
+        one = begin("one", results)
+        mine = lambda name: f"{folder}/{name} " in (hw.owner() or "")
+        until(lambda: state["setups"] == 1 and mine("one"))
+        two = begin("two", results)
+        until(lambda: mine("two"))
+        assert state["setups"] == 1, "the second must not set it up again"
+        print("  the second run uses what the first has set up")
+        try:
+            hw.take_lock(0, "somebody else\n")
+            raise AssertionError("an exclusive run got it while it was shared")
+        except RuntimeError as e:
+            assert "in use by" in str(e) and "shared" in str(e), e
+        print("  nobody else gets it meanwhile, and is told who has it")
+        end("one", one)
+        assert state["moved"] and state["restores"] == 0, f"the first one has put it back, though the second uses it: {state} {results}"
+        assert not mine("one") and mine("two"), hw.owner()
+        end("two", two)
+        assert not state["moved"] and state["restores"] == 1 and hw.owner() is None, state
+        assert results == {"one": 0, "two": 0}, results
+        print("  the last one puts it back")
+
+        exclusive = hw.take_lock(0, "exclusive\n")
+        results = {}
+        three = begin("three", results, wait=10)
+        time.sleep(0.3)
+        assert state["setups"] == 1, "it was shared while somebody had it alone"
+        exclusive.close()
+        until(lambda: state["setups"] == 2)
+        end("three", three)
+        print("  a run that shares it waits for one that has it alone")
+
+        state["moved"] = True  # left by a run that was killed
+        results = {}
+        four = begin("four", results)
+        until(lambda: state["setups"] == 3)
+        assert state["restores"] == 3, "what a killed run left was not cleaned up first"
+        end("four", four)
+        print("  what a killed run has left is cleaned up first")
+
+        class Interrupted(Popen):
+            def wait(self, timeout=None):
+                raise KeyboardInterrupt
+        hw.subprocess.Popen = Interrupted
+        try:
+            hw.share(["true"], folder, 0, 30, [])
+            raise AssertionError("no Ctrl-C")
+        except KeyboardInterrupt:
+            pass
+        assert not state["moved"] and hw.owner() is None, state
+        print("  after Ctrl-C it is put back as well")
+
+
+def router_configs():
+    """Both test routers on one switch: no address, DHCP offer or name in common."""
+    root = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
+    loader = importlib.machinery.SourceFileLoader("test_storage", f"{root}/tools/test-storage")
+    spec = importlib.util.spec_from_loader("test_storage", loader)
+    storage = importlib.util.module_from_spec(spec)
+    loader.exec_module(storage)
+    with open(f"{root}/crates/config/ingress.toml") as f:
+        text = f.read()
+    seen = {}
+    for name, lan in storage.LANS.items():
+        config = storage.test_config(text, lan)
+        pool = [re.search(rf'^{w} = "(.*)"', config, re.M)[1] for w in ("first", "last")]
+        fixed = re.findall(r'^address = "(.*)"', config.split("[[dhcp.fixed]]")[1], re.M)[0]
+        assert pool == [fixed, fixed], f"router {name}: its DHCP server could offer {pool} to the other ports"
+        assert re.search(rf'^address = "{lan}.1/24"', config, re.M) and "10.1.0." not in config, name
+        for what in ({lan}, {storage.UBOOT[name]}):
+            assert not what & set(seen), f"router {name}: {what} is used twice"
+            seen |= dict.fromkeys(what)
+    lab = sys.modules.get("hw") or __import__("hw")
+    for address in storage.UBOOT.values():
+        assert address.startswith("10.77.0.") and not 100 <= int(address.split(".")[3]) <= 199, address
+    assert len({*storage.LANS.values()}) == len(storage.LANS) == 2
+    print("  a LAN for each, which offers nothing to the other ports, and an address for each U-Boot")
+
+
 def main():
     began, cuts = time.monotonic(), int((sys.argv[1:] or [40])[0])
     for name, value in FAST.items():
@@ -249,6 +420,20 @@ def main():
     assert (test.count, test.router.starts, test.examined, ended) == (cuts, cuts, cuts, ""), (test.count, test.router.starts, ended)
     assert test.last_state == "on" and FAST["OFF_FOR"][0] <= min(test.router.off_for) + 0.01, min(test.router.off_for)
     print(f"  {cuts} cuts in {time.monotonic() - began:.1f} s")
+    written(test, "")
+
+    print("only while it writes:")
+    # Its delay would put the cut after the end of the write, if nobody waited less for it.
+    test, ended, _ = run(cuts, off="sleep 0.3; {off}")
+    assert not ended, ended
+    written(test, "with a plug that takes its time")
+    assert 0.25 < test.lag() < 0.45, test.lag()
+    print(f"  the delay of the plug is measured: {test.lag():.2f} s")
+    looks = [n for n, _ in test.looked]
+    assert all(kind == "configs" for _, kind in test.looked), test.looked
+    assert all(b - a <= powercuts.CHECK_EVERY + 1 for a, b in zip([0] + looks, looks + [cuts])), looks
+    assert len(looks) <= cuts // powercuts.CHECK_EVERY + 1, looks
+    print(f"  {len(looks)} looks at the areas next to ours, each right after a cut while a config was stored")
     test, ended, _ = run(5, off="(sleep 0.1; {off}) &")
     assert test.count == 5 and not ended, ended
     print("  a plug that switches after the command has ended")
@@ -293,6 +478,11 @@ def main():
     test, ended, text = run(5, on="exit 1")
     assert "THE PLUG MAY STILL BE OFF" in text and "Switch it on with: exit 1" in text, text
     print("  it cannot be switched on again, and says so")
+
+    print("the lab's interface, shared by two runs:")
+    shared_adapter()
+    print("two routers on one switch:")
+    router_configs()
 
     print("the copies of the config:")
     copies_of_the_config()

@@ -36,6 +36,10 @@
   lab hw run --simulate ... -- CMD...
                                  the same without routers: in a copy of that segment
                                  with TAP devices "wan" and "lan" for QEMU
+  lab hw share [--tftp DIR] [...] -- CMD...
+                                 the same, but others may share it at once, as long as
+                                 they choose addresses that do not collide; the first
+                                 one's --tftp counts, and the last one puts it back
   lab hw lock [...] -- CMD...    exclusive use without moving it or serving anything
   lab hw restore                 recover after a run that was killed
 
@@ -200,7 +204,7 @@ def main():
         case "hw" if rest == ["restore"]:
             hw.take_lock(0, "restore\n")
             hw.restore()
-        case "hw" if rest and rest[0] in ("run", "lock"):
+        case "hw" if rest and rest[0] in ("run", "lock", "share"):
             h = argparse.ArgumentParser(prog=f"lab hw {rest[0]}")
             h.add_argument("--tftp")
             h.add_argument("--wait", type=float, default=0)
@@ -211,6 +215,8 @@ def main():
             o = h.parse_args(rest[1:])
             if o.simulate:
                 return hw.simulate(args.name, o.cmd, o.timeout, as_user(o.root), me()[0])
+            if rest[0] == "share":
+                return hw.share(o.cmd, o.tftp, o.wait, o.timeout, as_user(o.root))
             return hw.session(o.cmd, o.tftp, rest[0] == "lock", o.wait, o.timeout, as_user(o.root))
         case _:
             print(__doc__, file=sys.stderr)

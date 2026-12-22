@@ -185,6 +185,38 @@ fn fixed_leases() {
     );
 }
 
+/// tools/test-storage puts the ports of two routers on one switch. Their servers must
+/// not offer anything to the other ports: the pool has only a fixed address.
+#[test]
+fn a_pool_of_a_fixed_address_offers_nothing_to_others() {
+    static FIXED: [Fixed; 1] = [Fixed {
+        hwaddr: [2, 0, 0, 0, 0, 200],
+        address: Ipv4Addr::new(192, 168, 7, 40),
+        name: "nas",
+    }];
+    static ONLY_FIXED: Config = Config {
+        address: Ipv4Addr::new(192, 168, 7, 1),
+        prefix_len: 24,
+        pool_first: Ipv4Addr::new(192, 168, 7, 40),
+        pool_last: Ipv4Addr::new(192, 168, 7, 40),
+        lease_secs: 3600,
+        domain: "home.example",
+        fixed: &FIXED,
+        reserved_names: &[],
+    };
+    let mut b = Bench {
+        server: Server::new(&ONLY_FIXED).unwrap(),
+        now: 0,
+        out: [0; MAX_MESSAGE],
+    };
+    for n in 1..=3 {
+        assert!(b.receive(Msg::new(1, DISCOVER, n.into(), mac(n))).is_none());
+        b.now += 5 * S;
+    }
+    let action = b.receive(Msg::new(1, DISCOVER, 9, mac(200)));
+    assert_eq!(b.sent(action).1.yiaddr, ip("192.168.7.40"));
+}
+
 #[test]
 fn refuses_wrong_addresses() {
     let mut b = Bench::new();

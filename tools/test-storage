@@ -23,20 +23,29 @@ They do not write to SPI flash.
   k-big       the kernel installs an image that fills a slot, while pings show
               whether that delays packets; borrows the lab's interface
   power       someone pulls the plug when asked, --cuts times, while the kernel
-              stores configs and installs updates; run it alone. A switchable plug
-              can do that: give two commands, --off and --on, which must fail if the
-              plug does not answer. It is switched on again at the end, also after
-              Ctrl-C or an error. With --simulate, sudden resets take the place of
-              the cuts. Leaves the router running
+              writes to the eMMC: it stores configs and receives large updates. A
+              switchable plug can do that: give two commands, --off and --on, which
+              must fail if the plug does not answer. It is switched on again at the
+              end, also after Ctrl-C or an error. With --simulate, sudden resets from
+              the console take the place of the cuts, at any moment of small updates:
+              while they are checked, started, on trial and confirmed. Both routers
+              can run it at once, as they have addresses of their own. Leaves the
+              router running
   resets      resets at random times, most of them during writes, for N minutes
               (default 3; at most a few hundred ms after the system starts)
 
 The signing keys are made on first use and kept in ~/.local/state/omnia/test-keys.
 Files are loaded over TFTP once, at the start, which borrows the lab's interface.
+Builds and files are in target/test-storage/ROUTER.
+
+The routers' ports and the lab's interface are on one switch. So each router has a
+LAN of its own (LANS), whose DHCP server offers nothing to anybody else, and its own
+address for U-Boot. Only the lab's DHCP server gives the WANs their addresses.
 """
 import argparse
 import collections
 import contextlib
+import fcntl
 import importlib.machinery
 import importlib.util
 import os
@@ -75,6 +84,18 @@ LIBRARY = UPDATE + 2048  # copies of all images, to fill slots from
 RAM = 0x10000000
 MARK = b"TRIAL-ACTION-IS:"
 BIG = (32 << 20) - 512
+LANS = {"a": "10.87.0", "b": "10.88.0"}  # a LAN for each router: it is .1 there, the lab .2
+UBOOT = {"a": "10.77.0.11", "b": "10.77.0.12"}  # beside the lab's DHCP range
+
+
+def test_config(text, lan):
+    """The usual config, with a LAN of its own. Its pool has only the address that is
+    fixed for somebody who does not exist, so it offers nothing to the other ports."""
+    for old, new in (('first = "10.1.0.100"', 'first = "10.1.0.40"'), ('last = "10.1.0.199"', 'last = "10.1.0.40"'),
+                     ('mac = "02:00:00:00:01:40"\naddress = "10.1.0.40"', 'mac = "02:00:00:00:01:40"\naddress = "10.1.0.40"')):
+        check(text.count(old) == 1, f"crates/config/ingress.toml has no {old!r}")
+        text = text.replace(old, new)
+    return text.replace("10.1.0.", f"{lan}.")
 
 
 class Failed(Exception):
@@ -93,9 +114,15 @@ def run(*command, **env):
 
 
 class Images:
-    def __init__(self):
-        self.dir = f"{ROOT}/target/test-storage"
+    def __init__(self, router):
+        self.dir = f"{ROOT}/target/test-storage/{router}"
         os.makedirs(self.dir, exist_ok=True)
+        # The test of the other router may build at the same time.
+        with open(f"{ROOT}/target/test-storage/build.lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            self.build(router)
+
+    def build(self, router):
         run("cargo", "build", "--manifest-path", f"{ROOT}/Cargo.toml", "-p", "omniactl", "-p", "mkdisk")
         # A test can take an hour. A build in the meantime must not change its tool.
         self.omniactl = f"{self.dir}/omniactl"
@@ -113,13 +140,12 @@ class Images:
         run(f"{ROOT}/tools/build-loader", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}")
         run(f"{ROOT}/tools/build", "omnia")
         self.kernel = self.read(f"{ROOT}/target/kernel-omnia.bin")
-        # A LAN that no other router on the test network has.
         with open(f"{ROOT}/crates/config/ingress.toml") as f:
-            config = f.read().replace("10.1.0.", "10.87.0.")
+            config = test_config(f.read(), LANS[router])
         config = identity.administrator(config, identity.ssh(f"{self.dir}/laptop"))
         with open(f"{self.dir}/config.toml", "w") as f:
             f.write(config)
-        folder = f"{ROOT}/target/with-config"  # apart from the builds of tools/check
+        folder = f"{self.dir}/with-config"  # apart from the builds of tools/check
         for name in ("tunnel", "admin"):
             with open(f"{self.dir}/{name}.key", "w") as f:
                 f.write(run("wg", "genkey"))
@@ -127,7 +153,7 @@ class Images:
             CONFIG=f"{self.dir}/config.toml", TUNNEL_KEY=f"{self.dir}/tunnel.key", ADMIN_KEY=f"{self.dir}/admin.key",
             BUILD_DIR=folder)
         self.writer = self.read(f"{folder}/kernel-omnia-write.bin")
-        folder = f"{ROOT}/target/without-keys"
+        folder = f"{self.dir}/without-keys"
         run(f"{ROOT}/tools/build", "omnia", DISK_WRITE="1", IMAGE_KEYS=f"{public['one']},{public['two']}",
             CONFIG="", TUNNEL_KEY="", ADMIN_KEY="", BUILD_DIR=folder)
         self.plain = self.read(f"{folder}/kernel-omnia-write.bin")
@@ -170,6 +196,7 @@ class Router:
     WRITABLE = (AREA, END), SPARE
 
     def __init__(self, name, unit_file):
+        self.name = name
         self.lock = hwboot.take_lock(name, 60)
         self.con = hwboot.Console(name)
         self.library = {}
@@ -200,20 +227,23 @@ class Router:
         self.mmc("read", ram, block, count)
         check(self.crc(ram, len(data)) == zlib.crc32(data), f"block {block} reads back differently")
 
-    def load(self, files, loader):
-        """Get all files over the network, keep them on the eMMC and install the loader."""
+    def load(self, files, loader, shared=False):
+        """Get all files over the network, keep them on the eMMC and install the loader.
+        With `shared`, a run of "lab hw share" with TFTP is there already."""
         served = hwboot.TFTP_DIR
         os.makedirs(served, exist_ok=True)
-        paths = [f"{served}/storage-{name}" for name in (*files, "loader")]
+        paths = [f"{served}/storage-{self.name}-{name}" for name in (*files, "loader")]
+        lab = None
         try:
             for path, data in zip(paths, (*files.values(), loader)):
                 with open(path, "wb") as f:
                     f.write(data)
-            lab = subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--tftp", served, "--wait", "300",
-                                    "--timeout", "90", "--", "sh", "-c", "echo serving; read _"],
-                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE)
-            check(b"serving" in lab.stdout.readline(), "no TFTP server")
-            self("setenv ipaddr 10.77.0.11; setenv serverip 10.77.0.1; setenv ethact ethernet@34000")
+            if not shared:
+                lab = subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--tftp", served, "--wait", "300",
+                                        "--timeout", "90", "--", "sh", "-c", "echo serving; read _"],
+                                       stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+                check(b"serving" in lab.stdout.readline(), "no TFTP server")
+            self(f"setenv ipaddr {UBOOT[self.name]}; setenv serverip 10.77.0.1; setenv ethact ethernet@34000")
             places, at = [], RAM
             for path, data in zip(paths, (*files.values(), loader)):
                 for _ in range(3):
@@ -224,9 +254,10 @@ class Router:
                     raise Failed(f"could not load {path}")
                 places.append(at)
                 at += (len(data) + 0xFFFFF) & ~0xFFFFF
-            lab.stdin.close()
-            lab.wait()
         finally:
+            if lab:
+                lab.stdin.close()
+                lab.wait()
             for path in paths:
                 if os.path.exists(path):
                     os.unlink(path)
@@ -460,10 +491,10 @@ def k_keys(r, _):
     return f"made {when} s after the start, and never replaced"
 
 
-def on_the_lan(what):
+def on_the_lan(what, router):
     """Run a part of this program in the namespace that has the lab's interface."""
     return subprocess.Popen([f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "180", "--",
-                             sys.executable, "-B", os.path.abspath(__file__), what],
+                             sys.executable, "-B", os.path.abspath(__file__), what, router],
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 
 
@@ -471,7 +502,7 @@ def k_admin(r, _):
     r.prepare("k-one")
     r.start("packets are handled by")
     r.con.mark()
-    admin = on_the_lan("--admin")
+    admin = on_the_lan("--admin", r.name)
     text = admin.communicate()[0].strip()
     log = r.wait("version 2.0.0 in slot B\\s")
     check(admin.returncode == 0, f"{text}\n{log[-3000:]}")
@@ -480,15 +511,15 @@ def k_admin(r, _):
     return "\n    ".join(text.splitlines())
 
 
-def admin():
+def admin(router):
     """Runs in the namespace that has the lab's interface."""
-    out = f"{ROOT}/target/test-storage"
+    out, lan = f"{ROOT}/target/test-storage/{router}", LANS[router]
     with open(f"{out}/admin.key") as f:
         key = identity.pin(f.read())
 
     def tool(*args):
         began = time.monotonic()
-        done = subprocess.run([f"{out}/omniactl", "--router", "10.87.0.1", "--router-key", key, "--key",
+        done = subprocess.run([f"{out}/omniactl", "--router", f"{lan}.1", "--router-key", key, "--key",
                                f"{out}/laptop", *args], capture_output=True, text=True)
         return done.returncode == 0, done.stdout + done.stderr, time.monotonic() - began
 
@@ -499,12 +530,12 @@ def admin():
         for w in wanted:
             check(re.search(w, reply[1]), f"no {w!r} in the status:\n{reply[1]}")
 
-    with address():
+    with address(router):
         status(r"1\.0\.0 in slot A\n", "disk +good", "generation 1")
         with open(f"{out}/config.toml") as f:
             text = f.read()
         with open(f"{out}/changed.toml", "w") as f:
-            f.write(text.replace("[tunnel]", '[[dns.record]]\nname = "stored"\naddress = "10.87.0.78"\n\n[tunnel]', 1))
+            f.write(text.replace("[tunnel]", '[[dns.record]]\nname = "stored"\naddress = "{lan}.78"\n\n[tunnel]', 1))
         # The WAN has to be there, or its return would not be checked.
         status()
         ok, text, took = tool("config", "apply", f"{out}/changed.toml")
@@ -517,15 +548,15 @@ def admin():
         check(tool("reboot")[0], "no restart")
         time.sleep(3)
         status(r"2\.0\.0 in slot B\n", "generation 2", "disk +good")
-        name = subprocess.run(["dig", "@10.87.0.1", "+short", "+time=2", "stored.a.home.arpa"], capture_output=True, text=True)
-        check(name.stdout.strip() == "10.87.0.78", "the config is not the changed one")
+        name = subprocess.run(["dig", f"@{lan}.1", "+short", "+time=2", "stored.a.home.arpa"], capture_output=True, text=True)
+        check(name.stdout.strip() == f"{lan}.78", "the config is not the changed one")
         print("both are kept after a restart")
 
 
 @contextlib.contextmanager
-def address():
+def address(router):
     """An address on the router's LAN."""
-    own = ["10.87.0.2/24", "dev", "enp197s0f0u2u2"]
+    own = [f"{LANS[router]}.2/24", "dev", "enp197s0f0u2u2"]
     subprocess.run(["sudo", "ip", "addr", "add", *own], check=True)
     try:
         yield
@@ -536,7 +567,7 @@ def address():
 def k_big(r, _):
     r.prepare("k-one")
     log = r.start("all is well", 60, "healthy=2")
-    lab = on_the_lan("--pings")
+    lab = on_the_lan("--pings", r.name)
     check("idle" in (idle := lab.stdout.readline()), f"no answer to pings: {idle}")
     log = r.type(f"update {r.library['big'][0]}", "update: (Ready|Failed)", 120)
     busy = lab.communicate("\n")[0]
@@ -546,13 +577,13 @@ def k_big(r, _):
     return f"{re.search(r'update: Ready.*', log)[0]}\n    {idle.strip()}\n    {busy.strip()}"
 
 
-def pings():
+def pings(router):
     """Runs in the namespace that has the lab's interface."""
-    with address():
-        subprocess.run(["ping", "-c1", "-w20", "10.87.0.1"], check=True, stdout=subprocess.DEVNULL)
+    with address(router):
+        subprocess.run(["ping", "-c1", "-w20", f"{LANS[router]}.1"], check=True, stdout=subprocess.DEVNULL)
 
         def measure(name, end):
-            ping = subprocess.Popen(["sudo", "ping", "-n", "-i", "0.001", "10.87.0.1"], stdout=subprocess.PIPE, text=True)
+            ping = subprocess.Popen(["sudo", "ping", "-n", "-i", "0.001", f"{LANS[router]}.1"], stdout=subprocess.PIPE, text=True)
             times = []
             def read():
                 times.extend(float(m[1]) for line in ping.stdout if (m := re.search(r"time=([\d.]+)", line)))
@@ -647,7 +678,7 @@ def main():
         parser.error("tools/test-lists was killed and has to put back what it saved: use its --restore first")
     names = args.cases or list(CASES)
     began = time.monotonic()
-    images = Images()
+    images = Images(args.router)
     files = {
         "state": images.state,
         "good": images.test_system("1.0.0"),
@@ -674,11 +705,20 @@ def main():
     print(f"building took {time.monotonic() - began:.1f} s", flush=True)
     router = Router(args.router, args.unit_file)
     start = time.monotonic()
-    router.load(files, images.loader)
-    print(f"loading took {time.monotonic() - start:.1f} s", flush=True)
-    if power:
-        switch = plug.Plug(args.off, args.on) if args.off else None
-        return powercuts.PowerCuts(router, images, sys.modules[__name__], args.simulate, switch).run(args.cuts)
+    if not power:
+        router.load(files, images.loader)
+        print(f"loading took {time.monotonic() - start:.1f} s", flush=True)
+    else:
+        # The interface is shared from here on, with TFTP for both.
+        lan = powercuts.Lan(LANS[args.router])
+        try:
+            lan.open(ROOT, hwboot.TFTP_DIR)
+            router.load(files, images.loader, shared=True)
+            print(f"loading took {time.monotonic() - start:.1f} s", flush=True)
+            switch = plug.Plug(args.off, args.on) if args.off else None
+            return powercuts.PowerCuts(router, images, sys.modules[__name__], args.simulate, switch, lan).run(args.cuts)
+        finally:
+            lan.close()
     for name in names:
         start = time.monotonic()
         try:
@@ -694,10 +734,10 @@ def main():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--pings"]:
-        sys.exit(pings())
-    if sys.argv[1:] == ["--admin"]:
-        sys.exit(admin())
+    if sys.argv[1:2] == ["--pings"]:
+        sys.exit(pings(sys.argv[2]))
+    if sys.argv[1:2] == ["--admin"]:
+        sys.exit(admin(sys.argv[2]))
     limit.memory()
     try:
         main()
