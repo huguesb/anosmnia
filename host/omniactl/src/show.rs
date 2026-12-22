@@ -37,7 +37,7 @@ pub fn status(s: &Status) -> String {
     line("config", format!("generation {}", s.config.generation));
     if s.config.older_form {
         let text = "THE COPY FOR OLDER SYSTEMS, as the config itself cannot be read. What they do \
-                    not know is NOT IN USE, such as [keys]. Apply the config again";
+                    not know is NOT IN USE. Apply the config again";
         line("", text.into());
     }
     if let Some(name) = &s.config.applied_by {

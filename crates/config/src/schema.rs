@@ -104,6 +104,9 @@ pub const ADMIN_PORTS: core::ops::RangeInclusive<u16> = 1..=14_999;
 /// An address with a port, or an address alone for port 53.
 fn read_dns<'de, D: Deserializer<'de>>(from: D) -> Result<SocketAddrV4, D::Error> {
     use serde::de::Error;
+    if !from.is_human_readable() {
+        return SocketAddrV4::deserialize(from);
+    }
     let text = String::<21>::deserialize(from)?;
     match text.parse::<SocketAddrV4>() {
         Ok(address) => Ok(address),
@@ -114,6 +117,8 @@ fn read_dns<'de, D: Deserializer<'de>>(from: D) -> Result<SocketAddrV4, D::Error
     }
 }
 
+/// The whole config. The binary form (`wire`) is these fields in this order, and each
+/// section's in theirs: a field is only ever added at the very end, in a new schema.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -124,6 +129,12 @@ pub struct Config {
     pub dhcp: Dhcp,
     pub dns: Dns,
     #[serde(default)]
+    pub blocklists: Option<Blocklists>,
+    #[serde(default)]
+    pub time: Option<Time>,
+    #[serde(default)]
+    pub time_server: Option<TimeServing>,
+    #[serde(default)]
     pub tunnel: Option<Tunnel>,
     #[serde(default)]
     pub nas: Option<NasFlow>,
@@ -133,24 +144,31 @@ pub struct Config {
     pub nat: Nat,
     #[serde(default)]
     pub shaping: Option<Shaping>,
-    pub admin: Admin,
     #[serde(default)]
     pub private: Private,
-    // New in schema 2. It has to stay behind everything that schema 1 has.
+    pub admin: Admin,
+    #[serde(default)]
+    pub keys: Option<OwnKeys>,
     #[serde(default)]
     pub telemetry: Option<Telemetry>,
     #[serde(default)]
-    pub time: Option<Time>,
-    #[serde(default)]
-    pub blocklists: Option<Blocklists>,
-    #[serde(default)]
     pub telemetry_tls: Option<TelemetryTls>,
-    // New in schema 3.
+    /// Only in the test build that pretends to have the next schema.
+    #[cfg(next_schema)]
     #[serde(default)]
-    pub keys: Option<OwnKeys>,
-    // New in schema 4.
+    pub next: Option<Next>,
+}
+
+/// What the next schema adds, in the test build that pretends to have one
+/// (`NEXT_SCHEMA=1`). It shows the way back to a system that does not know it.
+#[cfg(next_schema)]
+#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Next {
+    /// Answer neither DNS questions nor administrators that come through the hub, as
+    /// with both `from_hub = false`. The copy for the schema before has no tunnels.
     #[serde(default)]
-    pub time_server: Option<TimeServing>,
+    pub quiet_hub: bool,
 }
 
 impl Config {
@@ -238,9 +256,6 @@ pub struct Blocklists {
     /// Networks on the WAN that are never blocked.
     #[serde(default)]
     pub allow_addresses: Vec<Net, 32>,
-    /// The older place of `dns.redirect`. It still works.
-    #[serde(default)]
-    pub redirect_dns: bool,
     /// After so many days without new lists, the status says that they are outdated. They
     /// stay in use.
     #[serde(default = "outdated_days")]
@@ -532,7 +547,6 @@ impl Default for Wan {
 pub struct Lan {
     /// The router's own address, with the prefix of the LAN.
     pub address: Net,
-    /// New in schema 4, as are all fields below that have a default but older ones.
     #[serde(default = "lan_mtu")]
     pub mtu: u16,
 }
@@ -607,7 +621,27 @@ impl Config {
 
     /// Whether the router answers DNS questions from the LAN to servers on the WAN.
     pub fn redirects_dns(&self) -> bool {
-        self.dns.redirect || self.blocklists.as_ref().is_some_and(|b| b.redirect_dns)
+        self.dns.redirect
+    }
+
+    /// Whether the router answers DNS questions that come through the hub.
+    pub fn dns_from_hub(&self) -> bool {
+        self.dns.from_hub && !self.quiet_hub()
+    }
+
+    /// Whether administrators may come through the hub.
+    pub fn admin_from_hub(&self) -> bool {
+        self.admin.from_hub && !self.quiet_hub()
+    }
+
+    #[cfg(next_schema)]
+    fn quiet_hub(&self) -> bool {
+        self.next.as_ref().is_some_and(|n| n.quiet_hub)
+    }
+
+    #[cfg(not(next_schema))]
+    fn quiet_hub(&self) -> bool {
+        false
     }
 }
 
@@ -817,7 +851,6 @@ impl Default for Blocklists {
             categories: Vec::new(),
             allow_names: Vec::new(),
             allow_addresses: Vec::new(),
-            redirect_dns: false,
             outdated_days: outdated_days(),
             max_off_days: max_off_days(),
         }
@@ -902,7 +935,7 @@ pub struct Admin {
     /// How long a new config runs before it is taken back, unless confirmed.
     #[serde(default = "confirm_secs")]
     pub confirm_secs: u16,
-    /// The TCP port of the admin service. New in schema 4.
+    /// The TCP port of the admin service.
     #[serde(default = "admin_port")]
     pub port: u16,
 }
@@ -923,7 +956,7 @@ pub struct AdminKey {
 pub enum Role {
     Read,
     Admin,
-    /// Brings new blocklists, and sees nothing else. New in schema 2.
+    /// Brings new blocklists, and sees nothing else.
     Lists,
 }
 

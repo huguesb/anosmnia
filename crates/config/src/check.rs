@@ -207,11 +207,8 @@ impl Config {
         // The authority of one's own counts as one, and each key as its own.
         let count = |t| time.iter().filter(|s| s.trust == t).count();
         let most = time.iter().any(|s| count(s.trust) > time.len() / 2);
-        let old_redirect = self.blocklists.as_ref().is_some_and(|b| b.redirect_dns);
-        let moved = "blocklists.redirect_dns is now dns.redirect; the old place still works";
         let all = [
             (wan.is_none(), missing),
-            (old_redirect, moved),
             (lost, hub),
             (site_lost, site_hidden),
             (hub_key, no_hub_key),

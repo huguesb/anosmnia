@@ -344,7 +344,6 @@ They work like preshared keys: up to four of each kind, stored under names, neve
 - **The key of the hub or of the other site** cannot be this router's as well. The router refuses a config in which that is so. In the first config on a new disk, which nobody has checked, only the tunnel to that one stays down, and the log says why.
 - **Another tunnel key ends all sessions.** Otherwise the old ones would go on for minutes, and a wrong key would seem to work.
 - **For programs:** nothing is asked, the secret comes from a file or standard input, storing the same again under the same name writes nothing, and `--json` says whether anything changed and what the public key is.
-- **An older system** does not know this section. If one starts from the other slot, it uses the key that the router made itself. Its tunnels stay down then, and its admin key is another one: the pin from the first start, which is worth keeping. It has the rest of the config (section 7). So after the first config with `[keys]`, bring both slots to a system that knows it.
 
 How to rotate keys and replace a router is in [install.md](install.md), "Keys from outside". `brought_keys` in `tools/test-router` tries a rotation through the hub with the right key and one that the hub does not know, and a new router that takes over everything from an old one. `damaged_keys` damages the config and the keys, and names a key that belongs to the other site. `key_memory` looks for a removed key in the router's memory and on its disk.
 
@@ -465,7 +464,7 @@ This gives strangers nothing: only the hub, inside its tunnel, can name an addre
 - *If it is wrong.* A record that is damaged, has another version, belongs to another key, or names an address that no host can have, counts as none. If the tunnel service fails three times in a row, the kernel no longer gives it the record, in case that is the reason.
 - *If somebody else has the address by now.* He gets the first message of a handshake every few seconds. It tells him our address and that we speak WireGuard; who we are is encrypted for the other site's key. He cannot answer it, so there is no session, and no data leaves. Packets of the NAS boxes, which bypass the site tunnel, are not sent there or taken from there either (section 6.1.1). Private addresses remain blocked on the WAN.
 
-**A fixed endpoint, and no hub.** `tunnel.site.endpoint = "host:port"` says where the other site is, by an IPv4 address or by a name, which the DNS service looks up at public resolvers as it does the hub's. The router tries it first after a start, and again every 30 seconds while the other site is silent and the hub's lookup has nothing to say: when the hub is down, or the config has no `lookup`. While the lookup answers, its answer wins: the hub has heard the other site at its current address, while the config may be old. `[tunnel.hub]` may be left out; then `endpoint` is needed, and the two sites are alone with each other, with DNS at public resolvers and nothing from the zone `hub`. A config with either is in schema 4. The copy for an older system has a hub that it can never reach (a key of low order, which WireGuard refuses, the name `hub.invalid` and the unused addresses 240.0.0.0/24), and no endpoint, so such a system finds the other site only where it last was.
+**A fixed endpoint, and no hub.** `tunnel.site.endpoint = "host:port"` says where the other site is, by an IPv4 address or by a name, which the DNS service looks up at public resolvers as it does the hub's. The router tries it first after a start, and again every 30 seconds while the other site is silent and the hub's lookup has nothing to say: when the hub is down, or the config has no `lookup`. While the lookup answers, its answer wins: the hub has heard the other site at its current address, while the config may be old. `[tunnel.hub]` may be left out; then `endpoint` is needed, and the two sites are alone with each other, with DNS at public resolvers and nothing from the zone `hub`.
 
 ### 6.4 Hub responder
 
@@ -483,9 +482,9 @@ Because routers report their own address, `hubd` does not read WireGuard's state
 
 ## 7. Configuration
 
-**Format.** The admin edits TOML. `omniactl` validates it and sends a typed binary form (`postcard`) together with the original text. The router repeats all validation and stores both, so `config get` returns the file as written, comments included. There is no text parser on the router. If text and binary ever disagree, the binary is what runs. `omniactl` compares them when it reads the config, and warns.
+**Format.** The admin edits TOML. `omniactl` validates it and sends a typed binary form (`postcard`, the fields of `Config` in their order, with no names) together with the original text. The router repeats all validation and stores both, so `config get` returns the file as written, comments included. There is no text parser on the router. If text and binary ever disagree, the binary is what runs. `omniactl` compares them when it reads the config, and warns.
 
-**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. Firmware reads its own schema version and the older ones.
+**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. There is one schema so far, 1. A new field only ever goes at the very end of `Config`, as one `Option`, and makes a new schema; firmware reads its own schema and the older ones, where the newer fields are absent. `omniactl` refuses a document of a schema that it does not know, and says so.
 
 **Apply, then confirm or revert:**
 
@@ -521,23 +520,15 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 
 **Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read.
 
-**Going back to an older system.** The loader may start the other slot long after an update was confirmed, when the new system fails three times or its image is damaged. The system there may know only the previous schema. So the kernel stores every config twice: as it is, and in the previous schema, in an area of its own. The rules:
+**Going back to an older system.** The loader may start the other slot long after an update was confirmed, when the new system fails three times or its image is damaged. Once there is a second schema, the system there may know only the one before. So the kernel stores every config twice: as it is, and in the previous schema, in an area of its own. The rules:
 
-- Both have the same generation and the same text. What is new in the schema is left out of the older form, so the older system has the current keys, rules and tunnels, not those from before the update. A config counts as stored when both are on the card.
-- The older form is written first. If the power fails in between, it has a higher generation, but nobody was told that this config is stored. So the kernel uses the other one, and makes both the same again at the start.
-- Soon after a config is stored, it is written over the older record of its area too, so it is there twice. Without that, one damaged record could bring back the names of keys (section 6.1.3) that the hub does not know any more. The next start makes up for a second record that is missing or damaged.
-- Only if both records are damaged, an older form with a higher generation is used: that config was confirmed, or may have been. Then, and when a system cannot read the config, both stay as they are until an administrator applies a new one. The older form lacks `[keys]`, so the router uses its own keys: the tunnels are down, and the pin is the one from the first start. The log and `omniactl status` say so. Applying the same config again from the LAN repairs it.
+- Both have the same generation and the same text. A config is written in the oldest schema that has room for all of it, so the copy is the same document unless the config uses a newer field.
+- The copy leaves out what the older system does not know. If that would allow more than the config says, it has something stricter instead (`Document::write_previous`), with a test for each such field. The kernel logs what the older system would lack.
+- The copy is written first. If the power fails in between, it has a higher generation, but nobody was told that this config is stored. So the kernel uses the other one, and makes both the same again at the start.
+- Soon after a config is stored, it is written over the older record of its area too, so it is there twice. The next start makes up for a second record that is missing or damaged.
+- Only if both records are damaged, a copy with a higher generation is used: that config was confirmed, or may have been. Then, and when a system cannot read the config, both stay as they are until an administrator applies a new one.
 - An older system that starts right after such a power cut may use a config whose confirmation was not answered. The administrator had asked for it, and it had passed its trial.
-- If leaving something out would allow more than the config says, the older form must have something stricter instead (`Document::write_previous`). A test has to show this for every field that is left out.
-- A config is written in the oldest schema that has room for all of it. So a config without `[keys]` is in schema 2, exactly as systems before `[keys]` write it, and its copy is in schema 1. One with `[keys]` is in schema 3, and its copy in schema 2.
-- **What an older system lacks:** `[keys]` if it knows only schema 2. It has all the rest, but uses the keys that the router made itself, so its tunnels are down and its pin is the one from the first start. The log says so whenever such a config is stored. A system that knows only schema 1 also lacks telemetry, the list of time servers, blocklists and keys with the role `lists`, and finds no config at all if there is `[keys]`: only one step back is possible.
-- A system that knows only schema 3 lacks `time_server`, and so does not serve the time to the LAN. Schema 4 also added keys inside the sections, which are written at the end in the binary form. In a copy for an older system:
-  - With `admin.from_hub = false` or `dns.from_hub = false` there are no tunnels, and no flow of the NAS: such a system answers administrators and DNS questions that come through the hub. The kernel logs this whenever such a config is stored.
-  - Where the config asks no public resolver while the hub is down (`dns.public = []` or `dns.public_fallback = false`), the hub's address `tunnel.hub.fallback` takes their place, which answers no DNS on the internet. The config must have a public one then.
-  - `dns.redirect` without `[blocklists]` becomes such a section without categories.
-  - A tunnel without a hub gets a hub that it cannot reach (section 6.3), and `tunnel.site.endpoint` is left out. A time server with `trust` other than a public authority becomes one with a name that nobody has (`unknown-N.invalid`), so that the older system never trusts fewer servers than the config asks for.
-  - The rest makes the router work differently, but allows nothing more: the older system asks the hub (`dns.upstream`), masquerades towards the WAN (`nat.wan_masquerade`), shapes as for Ethernet with a queue of 50 ms, has an MTU of 1500 in the LAN, names itself as the DNS server, asks port 53 of the hub, and says after 14 days that lists are old. Only `blocklists.max_off_days` below 7 is not kept: an administrator may turn categories off for a week there. That gives nobody more than before, since only the role `admin` may do it, and that role can as well apply a config without `[blocklists]`. A stricter copy would block less (without the section) or lock the administrators out of the system that they need after a failed update. An older system also listens on 4747 whatever `admin.port` says, still only on the LAN and the tunnels that the copy has.
-- The tests use a build that pretends to have schema 5.
+- The tests use a build (`NEXT_SCHEMA=1`) that pretends to have schema 2, with one more field, `next.quiet_hub`, which closes DNS and administration to the hub. Its copy for schema 1 has no tunnels. `tools/test-router older_system` goes back to a system with schema 1 that way, and crate `config` tests both builds.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The disk can also have the secrets that the config names, and is secret itself then ([install.md](install.md), "On the disk from the start"). The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 
@@ -705,8 +696,6 @@ Addresses in the LAN can be forged. With many of them somebody can use up `total
 
 **Numbers.** `omnia_ntp_questions_total` by result (answered, unsynchronized, limited, ignored) and `omnia_ntp_synchronized`. The status lists the service with the others. The log says when it begins to answer with the time.
 
-**Older systems.** `time_server` is new in schema 4. The copy for a system that knows only schema 3 leaves it out, so such a system neither answers nor names itself.
-
 ### 8.5 Blocklists
 
 Names and addresses that others collect, such as those of advertisers or malware, are refused by the router. Another computer makes one file, and the router uses it.
@@ -775,7 +764,7 @@ outdated_days = 14                  # after so many days the status says that th
 max_off_days = 7                    # longest "lists off", at most 90
 ```
 
-`dns.redirect = true` (formerly `blocklists.redirect_dns`, which still works, with a warning) sends every question to another DNS server on the internet to ours.
+`dns.redirect = true` sends every question to another DNS server on the internet to ours.
 
 - **Names.** The answer is 198.18.0.1 for an A question, valid for 30 seconds, and otherwise that there is nothing of that kind. `dnsd` asks the kernel before it looks into its cache, so a list counts at once, and a device that asks again and again costs no more than with any other name. Only what would go to the internet is looked up: our own names, the other site's and the hub's cannot be blocked. The hub's public name and the time servers are never blocked either, for nobody.
 - **198.18.0.1** never leaves the router on any interface, nor does anything else in 198.18.0.0/15, also without lists. A connection there is refused at once, so programs do not wait. No config may use that network, and a lease from the ISP in it is refused.
@@ -1013,8 +1002,6 @@ login = "metrics-1"
 - **Tested** by `tools/test-router telemetry_https` with a VictoriaMetrics 1.158.0 behind an nginx 1.30.9 with TLS and a password, which `tools/get-telemetry-server` fetches without installing them: every name of `GET /metrics` arrives. Certificates of another authority, for another name or expired, TLS 1.2, a wrong key and a wrong password are refused, and none of them gets a login; servers that send nonsense, too slowly or without end do no harm. The case `telemetry` does the rest with a small server of our own. VictoriaMetrics answers 204 even to lines that it cannot read, so "sent" means that the server took the sample, not that it understood it.
 
 **LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Hosts with a name in the config come first, then the others in the order of the router's table, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
-
-**Config schema.** These sections and `time` (section 8.4) are the first new fields since schema 1, so they make schema 2. Without them a router sends nothing and asks nobody for the time, which is stricter, so the older form for the system in the other slot (section 7) just leaves it out. That system finds a config that it can use, with everything else in it.
 
 ## 10. Storage, boot and rollback
 

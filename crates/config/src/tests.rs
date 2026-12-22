@@ -141,186 +141,9 @@ fn tunnels_should_have_preshared_keys_of_their_own() {
     assert!(parse(&EXAMPLE.replace("hub-1", "Hub_1")).check().is_err());
 }
 
-/// The older system runs what `write_previous` leaves.
+/// Defaults that depend on other keys, and the forms of `tunnel.hub.dns`.
 #[test]
-fn an_older_system_gets_a_config_that_is_as_strict() {
-    let mut config = example();
-    (config.keys, config.time_server) = (None, None);
-    let bytes = document(&config);
-    let new = Document::parse(&bytes).unwrap();
-    let mut out = vec![0; MAX_DOCUMENT];
-    let len = new.write_previous(&mut out).unwrap();
-    let old = Document::parse(&out[..len]).unwrap();
-    assert_eq!((old.generation, old.text), (new.generation, new.text));
-    // A new schema needs its own test like this, with each field that is not in the one
-    // before: what the older system allows without it must be allowed with it too.
-    assert_eq!(SCHEMA, 4, "add these cases for the new schema");
-    // Without these sections, nothing is sent and nobody is asked for the time.
-    let (telemetry, time) = (new.config.telemetry.clone(), new.config.time.clone());
-    assert!(telemetry.is_some() && old.config.telemetry.is_none());
-    assert!(time.is_some() && old.config.time.is_none());
-    // Nothing is blocked, as in every older system.
-    let blocklists = new.config.blocklists.clone();
-    assert!(blocklists.is_some() && old.config.blocklists.is_none());
-    // Whoever has the unknown role may do nothing.
-    let mut admin = new.config.admin.clone();
-    admin.key.retain(|k| k.role != Role::Lists);
-    assert_eq!(admin.key.len() + 1, new.config.admin.key.len());
-    assert_eq!(old.config.admin, admin);
-    // Without it, the numbers would go over plain HTTP. But they do not go at all.
-    let telemetry_tls = new.config.telemetry_tls.clone();
-    assert!(telemetry_tls.is_some() && old.config.telemetry_tls.is_none());
-    // Nor does it answer questions to other DNS servers, which came with the blocklists.
-    assert!(new.config.redirects_dns() && !old.config.redirects_dns());
-    let old = Config {
-        telemetry_tls,
-        telemetry,
-        time,
-        blocklists,
-        admin: new.config.admin.clone(),
-        dns: new.config.dns.clone(),
-        ..old.config
-    };
-    assert_eq!(old, new.config);
-}
-
-/// The copy for a system with schema 3 has no section `time_server`, so that one neither
-/// answers questions for the time nor names itself in DHCP. It has all the rest.
-#[test]
-fn an_older_system_does_not_serve_the_time() {
-    let config = example();
-    let bytes = document(&config);
-    let new = Document::parse(&bytes).unwrap();
-    let mut out = vec![0; MAX_DOCUMENT];
-    let len = new.write_previous(&mut out).unwrap();
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4);
-    assert_eq!(u16::from_le_bytes([out[4], out[5]]), 3);
-    let old = Document::parse(&out[..len]).unwrap();
-    assert_eq!(
-        new.config.time_servers().collect::<Vec<_>>(),
-        [config.lan.address.address()]
-    );
-    assert_eq!(old.config.time_servers().count(), 0);
-    let time_server = config.time_server.clone();
-    assert!(time_server.is_some() && old.config.time_server.is_none());
-    assert_eq!(
-        Config {
-            time_server,
-            ..old.config
-        },
-        config
-    );
-}
-
-/// The example without `time_server`, changed, and the copy of it for a system with schema 3.
-fn older(changes: &[(&str, &str)]) -> (Config, Config) {
-    let mut text = EXAMPLE.replace("[time_server]\nenabled = true", "");
-    for (from, to) in changes {
-        assert!(text.contains(from), "{from}");
-        text = text.replacen(from, to, 1);
-    }
-    let new: Config = toml::from_str(&text).unwrap();
-    new.check().unwrap();
-    let bytes = document(&new);
-    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4, "{changes:?}");
-    assert_eq!(Document::parse(&bytes).unwrap().config, new);
-    let mut out = vec![0; MAX_DOCUMENT];
-    let len = Document::parse(&bytes)
-        .unwrap()
-        .write_previous(&mut out)
-        .unwrap();
-    assert_eq!(u16::from_le_bytes([out[4], out[5]]), 3);
-    (new, Document::parse(&out[..len]).unwrap().config)
-}
-
-/// What schema 4 added to the sections, one at a time. An older system does what it
-/// always did, unless that would allow more than the config does.
-#[test]
-fn an_older_system_is_as_strict_about_each_new_key() {
-    let plain: Config =
-        toml::from_str(&EXAMPLE.replace("[time_server]\nenabled = true", "")).unwrap();
-    // It answers DNS questions and administrators that come through the hub, and cannot be
-    // told otherwise. Without the tunnels they cannot come; nor can the NAS's flow, which
-    // needs the site's networks.
-    for change in [
-        (
-            "[[admin.key]]",
-            "[admin]\nfrom_hub = false\n\n[[admin.key]]",
-        ),
-        ("hub_only = [", "from_hub = false\nhub_only = ["),
-    ] {
-        let (new, old) = older(&[change]);
-        assert!(new.tunnel.is_some() && new.nas.is_some());
-        assert!(old.tunnel.is_none() && old.nas.is_none());
-        assert_eq!(
-            Config {
-                tunnel: new.tunnel.clone(),
-                nas: new.nas.clone(),
-                ..old
-            },
-            plain
-        );
-    }
-    // Where this config asks no public resolver while the hub is down, the older one gets the
-    // hub's address in their place, which answers nothing there.
-    let fallback = (
-        "host = \"hub.example.net\"",
-        "host = \"hub.example.net\"\nfallback = \"203.0.113.9\"",
-    );
-    let hub = [core::net::Ipv4Addr::new(203, 0, 113, 9)];
-    let (new, old) = older(&[
-        fallback,
-        ("hub_only = [", "public_fallback = false\nhub_only = ["),
-    ]);
-    assert_eq!((new.dns.public.len(), &old.dns.public[..]), (3, &hub[..]));
-    let (new, old) = older(&[fallback, ("[\"1.1.1.1\", \"8.8.8.8\", \"9.9.9.9\"]", "[]")]);
-    assert_eq!((new.dns.public.len(), &old.dns.public[..]), (0, &hub[..]));
-    // It knows redirection only as part of the blocklists. Without categories, nothing is
-    // blocked.
-    let lists = "[blocklists]\ncategories = [\"ads\", \"malware\"]\nallow_names = [\"shop.example\"]\nallow_addresses = [\"203.0.113.0/28\"]\n";
-    let (new, old) = older(&[(lists, "")]);
-    assert!(new.blocklists.is_none() && new.redirects_dns());
-    let b = old.blocklists.as_ref().unwrap();
-    assert!(b.categories.is_empty() && old.redirects_dns());
-    // These only make it work differently, and the older system does what it always did:
-    // ask the hub, give what leaves through the WAN its address, shape as for Ethernet,
-    // name itself as the DNS server, use port 53 at the hub, and say that lists are old
-    // after 14 days. Each is at least as strict. Only a shorter time without blocklists
-    // than a week is not: the older system allows a week, to administrators.
-    for change in [
-        ("hub_only = [", "upstream = \"public\"\nhub_only = ["),
-        (
-            "[[admin.key]]",
-            "[nat]\nwan_masquerade = false\n\n[[admin.key]]",
-        ),
-        ("[[admin.key]]", "[admin]\nport = 8443\n\n[[admin.key]]"),
-        (
-            "default = \"normal\"",
-            "default = \"normal\"\noverhead = 46\nqueue_ms = 20",
-        ),
-        (
-            "address = \"10.1.0.1/24\"",
-            "address = \"10.1.0.1/24\"\nmtu = 1400",
-        ),
-        (
-            "lease_secs = 43200",
-            "lease_secs = 43200\ndns = [\"10.1.0.10\"]",
-        ),
-        ("dns = \"10.99.0.1\"", "dns = \"10.99.0.1:5353\""),
-        (
-            "allow_names = [",
-            "outdated_days = 3\nmax_off_days = 2\nallow_names = [",
-        ),
-    ] {
-        let (new, old) = older(&[change]);
-        assert_ne!(new, plain, "{change:?}");
-        assert_eq!(old, plain, "{change:?}");
-    }
-}
-
-/// Defaults and older forms of the keys of schema 4.
-#[test]
-fn new_keys_have_defaults_and_old_forms() {
+fn keys_have_defaults() {
     let c = example();
     assert_eq!(
         (c.upstream(), c.dns.public_fallback, c.dns.from_hub),
@@ -340,18 +163,106 @@ fn new_keys_have_defaults_and_old_forms() {
         toml::from_str(&EXAMPLE.replace("\"10.99.0.1\"", "\"10.99.0.1:5353\"")).unwrap();
     assert_eq!(port.tunnel.unwrap().hub.unwrap().dns.port(), 5353);
     assert!(toml::from_str::<Config>(&EXAMPLE.replace("\"10.99.0.1\"", "\"hub:53\"")).is_err());
-    // The older place of dns.redirect still works, with a warning.
-    let text = EXAMPLE
-        .replace("redirect = true\n", "")
-        .replace("[blocklists]\n", "[blocklists]\nredirect_dns = true\n");
-    let old: Config = toml::from_str(&text).unwrap();
-    assert!(old.redirects_dns() && old.check().is_ok());
-    assert!(
-        old.warnings()
-            .any(|w| w.starts_with("blocklists.redirect_dns is now dns.redirect"))
-    );
-    let read = Document::parse(&document(&old)).unwrap().config;
-    assert!(read.dns.redirect && read.redirects_dns());
+    // The older place of dns.redirect is gone.
+    let text = EXAMPLE.replace("[blocklists]\n", "[blocklists]\nredirect_dns = true\n");
+    assert!(toml::from_str::<Config>(&text).is_err());
+}
+
+/// A config is written in the oldest schema that has room for it, and so is the copy for an
+/// older system, which is then the same.
+#[cfg(not(next_schema))]
+#[test]
+fn there_is_one_schema() {
+    let bytes = document(&example());
+    assert_eq!((SCHEMA, u16::from_le_bytes([bytes[4], bytes[5]])), (1, 1));
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = Document::parse(&bytes)
+        .unwrap()
+        .write_previous(&mut out)
+        .unwrap();
+    assert!(out[..len] == bytes[..]);
+    assert_eq!(example().lost_in_previous().count(), 0);
+}
+
+/// The binary part is the fields of the config in their order, with postcard.
+#[test]
+fn the_binary_form_is_the_fields_in_their_order() {
+    let config = example();
+    let bytes = document(&config);
+    let size = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    let body = &bytes[HEADER..HEADER + size];
+    // Less the absent fields that a newer schema adds, as in the test build with the next one.
+    let all = postcard::to_allocvec(&config).unwrap();
+    let schema = u16::from_le_bytes([bytes[4], bytes[5]]);
+    assert_eq!(body, &all[..all.len() - usize::from(SCHEMA - schema)]);
+    let (first, _) = postcard::take_from_bytes::<Label>(body).unwrap();
+    assert_eq!(first, config.hostname);
+}
+
+/// The test build with `NEXT_SCHEMA=1` has a schema 2 with one more field. It shows how a
+/// new schema has to be written: the copy for a system with schema 1 does without the field,
+/// and is at least as strict as the config.
+#[cfg(next_schema)]
+mod next_schema {
+    use super::*;
+
+    fn copy(config: &Config) -> (Vec<u8>, Vec<u8>) {
+        let bytes = document(config);
+        let mut out = vec![0; MAX_DOCUMENT];
+        let len = Document::parse(&bytes)
+            .unwrap()
+            .write_previous(&mut out)
+            .unwrap();
+        out.truncate(len);
+        (bytes, out)
+    }
+
+    #[test]
+    fn a_config_is_in_the_oldest_schema_with_room_for_it() {
+        let schema = |b: &[u8]| u16::from_le_bytes([b[4], b[5]]);
+        let (plain, copy_of_plain) = copy(&example());
+        assert_eq!((SCHEMA, schema(&plain)), (2, 1));
+        assert!(copy_of_plain == plain);
+        assert_eq!(Document::parse(&plain).unwrap().config.next, None);
+
+        let mut quiet = example();
+        quiet.next = Some(Next { quiet_hub: true });
+        let (new, old) = copy(&quiet);
+        assert_eq!((schema(&new), schema(&old)), (2, 1));
+        assert_eq!(Document::parse(&new).unwrap().config, quiet);
+        // The copy is what this build writes in schema 1 for the stricter config, which is
+        // what a system with schema 1 writes.
+        let stricter = Config {
+            tunnel: None,
+            nas: None,
+            next: None,
+            ..quiet.clone()
+        };
+        let old_doc = Document::parse(&old).unwrap();
+        assert_eq!((old_doc.generation, old_doc.text), (7, EXAMPLE));
+        assert_eq!(old_doc.config, stricter);
+        assert!(old == document(&stricter));
+        assert!(quiet.lost_in_previous().count() == 1);
+        // Without the field, nothing is lost.
+        quiet.next = Some(Next::default());
+        let (new, old) = copy(&quiet);
+        assert_eq!((schema(&new), schema(&old)), (2, 1));
+        assert_eq!(
+            Document::parse(&old).unwrap().config.tunnel,
+            example().tunnel
+        );
+    }
+
+    /// Whoever comes through the hub gets no answer.
+    #[test]
+    fn the_new_field_is_strict() {
+        let mut c = example();
+        assert!(c.dns_from_hub() && c.admin_from_hub());
+        c.next = Some(Next { quiet_hub: true });
+        assert!(!c.dns_from_hub() && !c.admin_from_hub());
+        let text = format!("{EXAMPLE}\n[next]\nquiet_hub = true\n");
+        assert_eq!(toml::from_str::<Config>(&text).unwrap(), c);
+    }
 }
 
 /// What the section says, and what it may not say.
@@ -421,97 +332,6 @@ fn the_time_server() {
     assert_eq!(c.check().unwrap_err().field, "time_server.enabled");
     c.time_server.as_mut().unwrap().enabled = false;
     assert_eq!(c.check(), Ok(()));
-}
-
-/// Only a config that needs schema 3 has it. The copy for older systems lacks nothing but the
-/// keys: such a system uses those that it made itself. The hub does not know that one, so the
-/// tunnels stay down.
-#[test]
-fn only_the_names_of_keys_need_schema_3() {
-    let schema = |bytes: &[u8]| u16::from_le_bytes([bytes[4], bytes[5]]);
-    let mut out = vec![0; MAX_DOCUMENT];
-    let mut config = example();
-    config.time_server = None;
-    let new = document(&config);
-    let len = Document::parse(&new).unwrap().write_previous(&mut out);
-    let old = Document::parse(&out[..len.unwrap()]).unwrap();
-    config.keys = None;
-    assert_eq!((schema(&new), schema(&out)), (3, 2));
-    assert_eq!((old.generation, old.text), (7, EXAMPLE));
-    assert_eq!(old.config, config);
-    assert_eq!(schema(&document(&config)), 2);
-}
-
-/// A document that main had made from the example before there were names of keys (commit
-/// b4f1128). It must be able to read what we write for it, so that has to be the same.
-#[test]
-fn schema_2_is_read_and_written_as_it_was() {
-    const SCHEMA_2: &[u8] = include_bytes!("tests/schema2.bin");
-    let old = Document::parse(SCHEMA_2).unwrap();
-    let keys = example().keys;
-    assert!(keys.is_some() && old.config.keys.is_none());
-    let mut out = vec![0; MAX_DOCUMENT];
-    let len = Document::write(old.generation, &old.config, old.text, &mut out).unwrap();
-    assert!(out[..len] == *SCHEMA_2);
-
-    let mut new = old.config.clone();
-    new.keys = keys;
-    assert_eq!(
-        new,
-        Config {
-            time_server: None,
-            ..example()
-        }
-    );
-    let len = Document::write(old.generation, &new, old.text, &mut out).unwrap();
-    let mut copy = vec![0; MAX_DOCUMENT];
-    let new = Document::parse(&out[..len]).unwrap();
-    let len = new.write_previous(&mut copy).unwrap();
-    assert!(copy[..len] == *SCHEMA_2);
-}
-
-/// A document that the last system with schema 1 has made from the example. That one
-/// must be able to read what we write for it, so that has to be the same.
-#[test]
-fn schema_1_is_read_and_written_as_it_was() {
-    const SCHEMA_1: &[u8] = include_bytes!("tests/schema1.bin");
-    let old = Document::parse(SCHEMA_1).unwrap();
-    assert_eq!((&old.config.telemetry, &old.config.time), (&None, &None));
-    assert_eq!(old.config.blocklists, None);
-    assert_eq!(old.config.telemetry_tls, None);
-    assert_eq!(old.config.own_keys(), [None; 2]);
-    let mut new = old.config.clone();
-    let (telemetry, time) = (example().telemetry, example().time);
-    for (telemetry, time) in [(None, None), (telemetry, None), (None, time)] {
-        (new.telemetry, new.time) = (telemetry, time);
-        let (mut current, mut previous) = (vec![0; MAX_DOCUMENT], vec![0; MAX_DOCUMENT]);
-        let len = Document::write(old.generation, &new, old.text, &mut current).unwrap();
-        let current = Document::parse(&current[..len]).unwrap();
-        assert_eq!(current.config, new);
-        let len = current.write_previous(&mut previous).unwrap();
-        assert!(previous[..len] == *SCHEMA_1);
-    }
-}
-
-/// Test routers have configs of the first systems with schema 2, which end one byte earlier
-/// for each of these sections that they do not have.
-#[test]
-fn the_first_form_of_schema_2_is_read() {
-    let mut config = example();
-    (config.blocklists, config.telemetry_tls, config.keys) = (None, None, None); // schema 2
-    (config.time_server, config.dns.redirect) = (None, false);
-    let mut out = vec![0; MAX_DOCUMENT];
-    let mut len = Document::write(7, &config, "text", &mut out).unwrap();
-    for _ in ["telemetry_tls", "blocklists"] {
-        let size = u32::from_le_bytes(out[12..16].try_into().unwrap()) as usize;
-        assert_eq!(out.remove(HEADER + size - 1), 0);
-        out[12..16].copy_from_slice(&(size as u32 - 1).to_le_bytes());
-        len -= 1;
-        let end = len - HASH;
-        let hash = Sha256::digest(&out[..end]);
-        out[end..end + HASH].copy_from_slice(&hash);
-        assert_eq!(Document::parse(&out[..len]).unwrap().config, config);
-    }
 }
 
 #[test]
@@ -1327,22 +1147,6 @@ fn the_hub_and_the_time_servers_are_never_blocked() {
     assert!(config.never_blocked(&time).eq(["ntp.example"]));
 }
 
-fn schema_of(bytes: &[u8]) -> u16 {
-    u16::from_le_bytes([bytes[4], bytes[5]])
-}
-
-/// The copy that an older system gets, read as it would read it.
-fn previous(config: &Config) -> Config {
-    let new = document(config);
-    let mut out = vec![0; MAX_DOCUMENT];
-    let len = Document::parse(&new)
-        .unwrap()
-        .write_previous(&mut out)
-        .unwrap();
-    assert_eq!((schema_of(&new), schema_of(&out)), (4, 3));
-    Document::parse(&out[..len]).unwrap().config
-}
-
 const HUB: &str = "[tunnel.hub]
 key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"
 preshared_key = \"hub-1\"
@@ -1377,24 +1181,6 @@ fn a_tunnel_needs_no_hub() {
     // Names that only the hub may answer then get no answer, which is allowed.
     assert!(!c.dns.hub_only.is_empty());
 
-    // An older system gets a hub that it can never reach, which takes addresses that nobody
-    // uses, and asks nobody for the other site.
-    let old = previous(&c);
-    let tunnel = old.tunnel.as_ref().unwrap();
-    let hub = tunnel.hub.as_ref().unwrap();
-    assert_eq!((hub.key, &*hub.host), (wire::NOBODY, "hub.invalid"));
-    assert_eq!(hub.networks.as_slice(), ["240.0.0.0/24".parse().unwrap()]);
-    assert_eq!(hub.lookup, Some("240.0.0.1:9".parse().unwrap()));
-    assert_eq!(tunnel.site.as_ref().unwrap().endpoint, None);
-    // A network that the config uses is skipped.
-    c.tunnel.as_mut().unwrap().address = "240.0.0.5".parse().unwrap();
-    if let Err(e) = c.check() {
-        panic!("{e}");
-    }
-    let old = previous(&c);
-    let hub = old.tunnel.unwrap().hub.unwrap();
-    assert_eq!(hub.networks.as_slice(), ["240.0.1.0/24".parse().unwrap()]);
-
     // A tunnel to nobody is a mistake.
     let mut c: Config = toml::from_str(&without).unwrap();
     c.tunnel.as_mut().unwrap().site = None;
@@ -1426,23 +1212,6 @@ fn the_other_site_can_have_a_fixed_endpoint() {
             good
         );
         assert_eq!(Document::parse(&document(&c)).unwrap().config, c);
-        // An older system finds it where it has last been, or through the hub.
-        let mut old = previous(&c);
-        assert_eq!(
-            old.tunnel.as_ref().unwrap().site.as_ref().unwrap().endpoint,
-            None
-        );
-        old.time_server = c.time_server.clone();
-        old.tunnel.as_mut().unwrap().site.as_mut().unwrap().endpoint = c
-            .tunnel
-            .as_ref()
-            .unwrap()
-            .site
-            .as_ref()
-            .unwrap()
-            .endpoint
-            .clone();
-        assert_eq!(old, c);
     }
     // A private address must be one that the WAN may reach.
     let private = read("10.250.0.1:51900").unwrap();
@@ -1515,28 +1284,6 @@ fn time_servers_are_trusted_for_a_reason() {
     assert_eq!(time.ca.as_ref().unwrap().der(), der);
     assert_eq!(Document::parse(&document(&c)).unwrap().config, c);
     assert!(!c.warnings().any(|w| w.contains("time.server")));
-
-    // An older system cannot check them: in their place are names that nobody has.
-    let old = previous(&c);
-    let hosts: Vec<_> = old
-        .time
-        .as_ref()
-        .unwrap()
-        .server
-        .iter()
-        .map(|s| s.host.to_string())
-        .collect();
-    assert_eq!(
-        hosts,
-        [
-            "time.cloudflare.com",
-            "nts.netnod.se",
-            "unknown-2.invalid",
-            "unknown-3.invalid",
-            "c.example"
-        ]
-    );
-    assert_eq!(old.time.unwrap().ca, None);
 
     // One authority of one's own, or one key, for more than half is a warning.
     let three = |trust: &str| {

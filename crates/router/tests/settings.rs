@@ -216,15 +216,15 @@ fn the_isp_cannot_take_over_our_networks() {
 
 #[test]
 fn blocklists_have_exceptions() {
-    let s = translate(&with(
+    let mut c = with(
         r#"
         [blocklists]
         categories = ["ads", "malware"]
         allow_addresses = ["203.0.113.0/28"]
-        redirect_dns = true
         "#,
-    ))
-    .unwrap();
+    );
+    c.dns.redirect = true;
+    let s = translate(&c).unwrap();
     s.policy.validate().unwrap();
     assert_eq!(s.categories[..], ["ads", "malware"]);
     let except = s.policy.listed_except[0];

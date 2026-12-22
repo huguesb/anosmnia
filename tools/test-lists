@@ -50,7 +50,7 @@ t, st = tool("test-tunnel"), tool("test-storage")
 m, hwboot = t.m, st.hwboot
 test, OUT, BLOCK, RAM = m.test, m.OUT, st.BLOCK, st.RAM
 check, until = test.check, test.until
-CONFIG = '\n[blocklists]\ncategories = ["ads", "malware"]\nredirect_dns = true\n'
+CONFIG = '\n[blocklists]\ncategories = ["ads", "malware"]\n'
 # As in crates/layout.
 AREA, SMALL, BLOCKS = st.AREA, 45056, 2097152
 COPIES = st.END, st.END + 65536

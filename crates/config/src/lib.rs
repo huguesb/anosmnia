@@ -28,35 +28,22 @@ pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
 pub use schema::*;
 pub use value::{Certificate, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey, public_key};
 
-/// The newest schema that this code knows. It reads the older ones too, and writes a config in
-/// the oldest one that has room for all of it, so that older systems can read it if possible.
-/// For those that cannot, it writes the one before.
+/// The schema of the binary form. Every system reads its own and the older ones.
 ///
-/// | Schema | New |
-/// |---|---|
-/// | 1 | |
-/// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, the role `lists` |
-/// | 3 | `keys` |
-/// | 4 | `time_server`; in the sections `admin.from_hub`, `dns.from_hub`, `dns.upstream`, `dns.public_fallback`, `dns.redirect`, `nat.wan_masquerade`, `shaping.overhead`, `shaping.queue_ms`, `lan.mtu`, `dhcp.dns`, a port in `tunnel.hub.dns`, `blocklists.outdated_days`, `blocklists.max_off_days`; then a tunnel without `hub`, `tunnel.site.endpoint`, `time.server.trust` |
+/// A config is written in the oldest schema that has room for all of it. The kernel also
+/// stores a copy in the schema before ([`Document::write_previous`]), for the older system in
+/// the other slot. A new schema may only add fields at the end of [`Config`] (`wire`), and
+/// must make that copy at least as strict as the config, with a test for each new field.
 ///
-/// Nothing is written in schema 1 except as a copy for older systems.
-pub const SCHEMA: u16 = if NEXT { 5 } else { 4 };
-/// Builds for a test pretend that there is a newer schema, and use it for every config. It has
-/// the same contents.
-const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
+/// The test build with `NEXT_SCHEMA=1` has schema 2, which adds [`Config::next`].
+pub const SCHEMA: u16 = if cfg!(next_schema) { 2 } else { 1 };
 /// Upper limit for a whole document. The binary part alone cannot exceed
 /// 38 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
 
 /// The schema that a config needs.
 fn needed(config: &Config) -> u16 {
-    match (&config.keys, &config.time_server) {
-        _ if NEXT => SCHEMA,
-        (_, Some(_)) => 4,
-        _ if wire::needs_more(config) => 4,
-        (Some(_), None) => 3,
-        (None, None) => 2,
-    }
+    wire::needed(config)
 }
 
 pub type Hash = [u8; 32];
@@ -85,7 +72,10 @@ impl core::fmt::Display for Error {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Malformed => f.write_str("not a valid config document"),
-            Self::UnknownSchema(n) => write!(f, "config schema {n} is not supported"),
+            Self::UnknownSchema(n) => write!(
+                f,
+                "config schema {n} is not supported: this software knows schemas 1 to {SCHEMA}"
+            ),
             Self::TooLarge => f.write_str("the config is too large"),
             Self::Invalid(invalid) => invalid.fmt(f),
         }
@@ -184,11 +174,11 @@ impl<'a> Document<'a> {
     }
 
     /// Writes the same for a system that knows only the schema before, which does
-    /// without what is new. If that would allow more than this config does, put
-    /// something stricter in its place. Every field that is left out needs a test
-    /// that shows this.
+    /// without what is new. If that would allow more than this config does, it gets
+    /// something stricter in its place. A config that needs no newer schema than the
+    /// oldest is written as it is.
     pub fn write_previous(&self, out: &mut [u8]) -> Result<usize, Error> {
-        let previous = needed(&self.config).saturating_sub(1);
+        let previous = needed(&self.config).saturating_sub(1).max(1);
         Self::write_as(previous, self.generation, &self.config, self.text, out)
     }
 

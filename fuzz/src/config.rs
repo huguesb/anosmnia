@@ -11,7 +11,7 @@ use crate::input::{Input, random};
 const EXAMPLE: &str = include_str!("../../crates/config/example.toml");
 
 /// The example, the owner's policy, and the example without a hub, with an endpoint for the
-/// other site and a time server known by its key: each of schema 2 and 4, and what is new in 4.
+/// other site and a time server known by its key.
 static TEXTS: LazyLock<[String; 3]> = LazyLock::new(|| {
     let (before, rest) = EXAMPLE.split_once("[tunnel.hub]").unwrap();
     let (_, after) = rest.split_once("[tunnel.site]").unwrap();

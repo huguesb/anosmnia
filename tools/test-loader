@@ -400,8 +400,8 @@ def k_config(t):
         patch(disk, OLDER_CONFIG + half, b"x")
     # Whether the image has one depends on who built it.
     check(re.match("config(: none| from the image)", router("none")), "not the one from the image")
-    # Some that are intact, but no use to this version: of a later schema, and what
-    # test routers have from before the first release, with less in it.
+    # Some that are intact, but no use to this version: of a later schema, and one with
+    # less in it.
     text = int.from_bytes(new[16:20], "little") + 32
     unsigned = new[:12] + struct.pack("<I", int.from_bytes(new[12:16], "little") - 2) + new[16:-text - 2] + new[-text:-32]
     useless = {"future": b"from the future", "schema": resign(new[:4] + b"\x09" + new[5:-32]), "early": resign(unsigned)}
@@ -422,12 +422,8 @@ def k_config(t):
     check(re.match("config(: none| from the image)", router("clear")), "something is left")
     patch(disk, CONFIG, record(1, old))
     check(router("again") == "config stored: router older", "not the new one")
-    # As after an update from a system with schema 2: each service reads that form too, which
-    # needs more of its stack.
-    patch(disk, CONFIG, record(2, open(f"{ROOT}/crates/config/src/tests/schema2.bin", "rb").read()))
-    check(router("schema2", "all is well").startswith("config stored: "), "not one of schema 2")
     patch(disk, CONFIG, bytes(BLOCK))
-    return "latest, the one for older systems, older, none, schema 2"
+    return "latest, the one for older systems, older, none"
 
 
 def k_broken(t):

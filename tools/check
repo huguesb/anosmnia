@@ -301,6 +301,11 @@ def main():
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
         [orders("owner_and_one_worker")],
+        # The way back from a newer schema, as crate config shows it.
+        [("config with the next schema", ["cargo", "clippy", "-p", "config", "--all-targets", *STRICT],
+          {"NEXT_SCHEMA": "1", "CARGO_TARGET_DIR": f"{ROOT}/target/next-schema-test"}, ["crates/config", *common]),
+         ("config tests with the next schema", ["cargo", "test", "-p", "config"],
+          {"NEXT_SCHEMA": "1", "CARGO_TARGET_DIR": f"{ROOT}/target/next-schema-test"}, ["crates/config", *common])],
         [("NEON in an emulator", ["crates/aead/test-arm"], {"CARGO_TARGET_DIR": f"{ROOT}/target/neon"},
           ["crates/aead", *common])],
         # They mostly wait.

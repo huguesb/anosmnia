@@ -7,8 +7,8 @@
 //! if the older form has a higher generation, either the power failed in between and
 //! nobody was told that the config is stored, or every record of it in the other form
 //! is damaged. Only then the older form is the one to use. It lacks what older systems do
-//! not know, such as the names of the router's keys. To make this unlikely, the other form
-//! is there twice, soon after it is stored.
+//! not know, if the config uses anything newer. To make this unlikely, the other form is
+//! there twice, soon after it is stored.
 
 use crate::net::Host;
 use crate::storage::{Keeper, Key};
@@ -112,7 +112,7 @@ impl Store {
                 store.older_form = area == Area::OlderConfig;
                 if store.older_form {
                     log!(
-                        "config: THIS IS THE COPY FOR OLDER SYSTEMS. What they do not know is not in use, such as [keys]. Apply the config again"
+                        "config: THIS IS THE COPY FOR OLDER SYSTEMS. What they do not know is not in use. Apply the config again"
                     );
                 }
                 return store;

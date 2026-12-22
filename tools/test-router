@@ -1115,9 +1115,10 @@ TELEMETRY = f'[telemetry]\nserver = "10.1.0.10:8428"\n{LABELS}\n\n'
 
 def older_system():
     """After an update, a config is stored that the system in the other slot cannot
-    read. When the loader goes back to that one, it must have the same config."""
+    read. When the loader goes back to that one, it must have the same config, or a stricter
+    one where it cannot have the same."""
     lan, info, keys = "10.1.0.1", json.loads(lab("info")), f"{ROOT}/target/test-keys"
-    # The newer system and its omniactl: the same, but with another config schema.
+    # The newer system and its omniactl: the same, but with schema 2 and its [next].
     folder = f"{ROOT}/target/next-schema"
     env = os.environ | {"NEXT_SCHEMA": "1", "BUILD_DIR": folder, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key",
                         "ADMIN_KEY": f"{OUT}/a.identity"}
@@ -1148,8 +1149,9 @@ def older_system():
         if version != "2.0.0" or address != "10.1.0.71":
             check('house="mine"' in admin("a-pc", lan, "metrics")[1], "and the telemetry section")
 
-    def config(name, address, tool):
-        record = f'[[dns.record]]\nname = "stored"\naddress = "{address}"\n\n{TELEMETRY}[tunnel]'
+    def config(name, address, tool, quiet=False):
+        quiet = "[next]\nquiet_hub = true\n\n" if quiet else ""
+        record = f'[[dns.record]]\nname = "stored"\naddress = "{address}"\n\n{TELEMETRY}{quiet}[tunnel]'
         ok, out = admin("a-pc", lan, "config", "apply", changed(name, ("[tunnel]", record)), tool=tool)
         check(ok, f"a config with the address {address} is stored{'' if ok else ': ' + out}")
 
@@ -1161,14 +1163,18 @@ def older_system():
     ok, out = admin("a-pc", lan, "flash", f"{OUT}/2.0.0.img", wait=120)
     check(ok, f"the newer system is confirmed{'' if ok else ': ' + out}")
     runs("2.0.0", "10.1.0.71")
+    hub_asks = lambda: (on("hub", "dig", "@10.99.0.2", "+short", "+time=1", "+tries=1", "stored.a.home.arpa") or "").strip()
+    until("the hub gets answers", 10, lambda: hub_asks() == "10.1.0.71")
     # More than once, so that both copies in the record are in the new schema.
     for n in (72, 73, 74):
-        config("newer", f"10.1.0.{n}", tool)
+        config("newer", f"10.1.0.{n}", tool, quiet=True)
+    check(hub_asks() == "" and "would not know next.quiet_hub" in open(f"{OUT}/a.log").read(),
+          "the hub gets no answer, and the log says what an older system lacks")
     cut_power("a")
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\5", b"\5"], f"both copies are in the new schema: {found}")
+    check(found == [b"\2", b"\2"], f"both copies are in the new schema: {found}")
     sh("cp", "--sparse=always", f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
@@ -1178,6 +1184,7 @@ def older_system():
     restart()
     runs("1.0.0", "10.1.0.74")
     check("stored for older systems" in open(f"{OUT}/a.log").read(), "from the copy in its schema")
+    check(not ping("hub", "10.99.0.2") and hub_asks() == "", "which has no tunnels, so the hub gets no answer there either")
     config("again", "10.1.0.75", OMNIACTL)
     cut_power("a")
     restart()
@@ -1193,6 +1200,7 @@ def older_system():
         cut_power("a")
     restart()
     runs("1.0.0", "10.1.0.74")
+    config("last", "10.1.0.76", OMNIACTL)
     tunnels_up()
 
 
@@ -3547,9 +3555,10 @@ def blocklists():
     big = make_lists(f"{OUT}/big", [*many_names(), "www.example.net"], [f"{WEB}/32", *many_addresses()])
     small = make_lists(f"{OUT}/small", ["www.example.net"], [f"{WEB}/32"])
     check("lists      none" in admin("a-pc", lan, "status")[1], "there are no lists at first")
-    more = ('[blocklists]\ncategories = ["ads", "malware"]\nredirect_dns = true\n\n'
+    more = ('[blocklists]\ncategories = ["ads", "malware"]\n\n'
             f'[[admin.key]]\nname = "nightly"\nssh = {json.dumps(key.strip())}\nrole = "lists"\n\n[tunnel]')
-    ok, out = admin("a-pc", lan, "config", "apply", changed("blocklists", ("[tunnel]", more)))
+    redirect = ("[dns]\n", "[dns]\nredirect = true\n")
+    ok, out = admin("a-pc", lan, "config", "apply", changed("blocklists", ("[tunnel]", more), redirect))
     check(ok, f"a config that wants them{'' if ok else ': ' + out}")
     until("without lists, nothing is blocked", 5, lambda: asked() == WEB)
     check(tcp("a-pc", WEB, 80) == "open", "no address either")
@@ -3596,7 +3605,7 @@ def blocklists():
     check(ok and asked() == WEB and tcp("a-pc", WEB, 80) == "open", "all of them are off for a while")
     until("they are blocked again by themselves", 8, lambda: asked() == "198.18.0.1" and tcp("a-pc", WEB, 80) == "refused")
 
-    allow = more.replace("redirect_dns = true", 'allow_names = ["www.example.net"]\nallow_addresses = ["192.0.2.80/32"]')
+    allow = more.replace('categories = ["ads", "malware"]\n', 'categories = ["ads", "malware"]\nallow_names = ["www.example.net"]\nallow_addresses = ["192.0.2.80/32"]\n')
     ok, out = admin("a-pc", lan, "config", "apply", changed("allowed", ("[tunnel]", allow)))
     check(ok, f"a config with exceptions{'' if ok else ': ' + out}")
     until("the name works", 5, lambda: asked() == WEB)

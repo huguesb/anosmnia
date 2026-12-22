@@ -90,7 +90,7 @@ fn main(mut env: Env) -> ! {
     };
     let mut server = Server::new(&config, env.heap, abi::now_ms());
     let site = config.peer.as_ref().map(|p| p.server);
-    let mut net = Net::new(hub.map(|h| h.dns), site, c.dns.from_hub);
+    let mut net = Net::new(hub.map(|h| h.dns), site, c.dns_from_hub());
     let _ = abi::send(NAMES_WANTED, &[1]);
     let mut was_up = None;
     loop {

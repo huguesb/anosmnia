@@ -98,7 +98,7 @@ impl Gate {
         let document = Document::parse(&self.document[..len]).ok()?;
         self.access = Access::new(&document.config);
         self.from_site = document.config.admin.from_site;
-        self.from_hub = document.config.admin.from_hub;
+        self.from_hub = document.config.admin_from_hub();
         let lists = document.config.blocklists.clone().unwrap_or_default();
         self.outdated_secs = u64::from(lists.outdated_days) * 86_400;
         self.max_off_secs = u32::from(lists.max_off_days) * 86_400;
