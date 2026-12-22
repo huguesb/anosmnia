@@ -3078,10 +3078,12 @@ def telemetry_https():
         check(all(v[:2] == ["TLSv1.3", "204"] and v[3] == "router" for v in visits()), f"nginx has seen {len(visits())} requests from the user router with TLS 1.3")
         check(int(visits()[-1][2]) >= 4, f"over one connection: {visits()[-1][2]}")
         heap = number("omnia_service_heap_used_bytes", 'service="telemetry"')
+        # The first sample may have been lost already, if it came before the time of day.
+        lost_before = lost()
         nginx(more="keepalive_timeout 0;")
         fresh = cost()
         check(visits()[-1][2] == "1", f"a sample takes {kept:.1f} ms of CPU time over a kept connection, and {fresh:.1f} ms over a new one; {heap:.0f} bytes of heap")
-        check(lost() == 0, "no sample was lost, although the server has restarted")
+        check(lost() == lost_before, f"no sample was lost, although the server has restarted ({lost_before:.0f} before that)")
         nginx("good-p256")
         begin = sent()
         until("a certificate with a P-256 key is good too", 15, lambda: sent() > begin)
