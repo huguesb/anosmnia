@@ -31,7 +31,8 @@ const TRANSFERS: [(u8, u8, usize); 4] = [
 /// The bytes come from the noise of an analogue converter. The MCU removes bias
 /// and checks the numbers of ones and changes, so they need no more than hashing.
 /// It collects them for about five seconds, from the last time that somebody took
-/// them. The boot loader usually does so just before it starts us.
+/// them. U-Boot would do so just before it starts us, for a kaslr-seed, unless the
+/// boot script gives it one (`loader/boot.cmd`).
 pub struct Generator {
     i2c: I2c,
     /// Index of the transfer under way.

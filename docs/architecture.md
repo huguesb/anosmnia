@@ -110,7 +110,7 @@ Without a valid config the router does nothing for the network: it forwards no p
 - So one image fits every router. Only builds for tests, and for a router that must not store anything, may contain keys; `RELEASE=1` refuses that.
 - Secrets live in a separate store on eMMC, in plain text. Encrypting them would need a key held on the same board, which gives little against the only attacker it concerns.
 - Key types erase themselves on drop (`zeroize`) and compare in constant time (`subtle`).
-- Randomness comes from the board microcontroller's hardware generator, which both routers expose and Linux reads over I2C ([driver](https://github.com/torvalds/linux/blob/v6.12/drivers/platform/cznic/turris-omnia-mcu-trng.c)). It seeds a ChaCha generator, once after each start. Key generation and handshakes wait until the generator is seeded.
+- Randomness comes from the board microcontroller's hardware generator, which both routers expose and Linux reads over I2C ([driver](https://github.com/torvalds/linux/blob/v6.12/drivers/platform/cznic/turris-omnia-mcu-trng.c)). It seeds a ChaCha generator, once after each start. Key generation and handshakes wait until the generator is seeded. The generator hands out 64 bytes at once, and then needs about five seconds for the next ones. U-Boot would take 8 bytes of them for a `kaslr-seed` in the device tree just before it starts the loader (`fdt_kaslrseed`, as `CONFIG_DM_RNG` is set), which would hold up every start by about five seconds. It leaves a `kaslr-seed` that is there already alone, so the boot script puts one, which is not random and not used, into a copy of the device tree. Routers whose `boot.scr` is older wait.
 
 ## 3. Execution and concurrency
 
