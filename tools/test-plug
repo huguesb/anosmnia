@@ -296,6 +296,15 @@ def written(test, how):
         print(f"  {how}: {kinds['a config']} cuts while a config was stored, {kinds['an update']} while an update was written")
 
 
+def configs_looked_at():
+    """With --simulate no config is stored, so there are no copies to look at."""
+    for simulate, expected in ((False, True), (True, False)):
+        cuts = powercuts.PowerCuts.__new__(powercuts.PowerCuts)
+        cuts.kinds = powercuts.LOGIC if simulate else powercuts.WRITES
+        assert cuts.stores_configs() == expected, f"with simulate={simulate}, copies of the config are looked for"
+    print("  the copies of the config are looked at only when configs are stored")
+
+
 def pings_go_on():
     """The pings of powercuts.Lan tell when the router is back after a cut, so ending
     what a cut interrupted must not end them."""
@@ -535,6 +544,7 @@ def main():
     print("  Ctrl-C right after a request to restart: the last look waits until it answers")
 
     print("the lab's interface, shared by two runs:")
+    configs_looked_at()
     pings_go_on()
     shared_adapter()
     print("two routers on one switch:")

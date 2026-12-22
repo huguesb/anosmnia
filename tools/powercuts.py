@@ -480,6 +480,11 @@ class PowerCuts:
             print("    one copy of the config for older systems was only partly written, the other one is good", flush=True)
             self.results["a torn copy of the config for older systems, beside a good one"] += 1
 
+    def stores_configs(self):
+        """Only then are there two copies of the config to look at: the router
+        writes the config it was started with only when a new one comes."""
+        return "configs" in self.kinds
+
     def check_neighbours(self, all_of_it=False):
         """Restart to U-Boot's prompt, look, and start again. A version that nobody
         has confirmed must be gone then."""
@@ -489,7 +494,8 @@ class PowerCuts:
         try:
             self.bench.hwboot.stop_autoboot(self.con)
             found = self.neighbours(all_of_it)
-            self.check_config()
+            if self.stores_configs():
+                self.check_config()
         except self.bench.hwboot.Failure:
             raise Gone from None
         for name, value in found.items():
