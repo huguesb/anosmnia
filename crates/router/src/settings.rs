@@ -39,6 +39,21 @@ pub enum Error {
     PortInUse,
 }
 
+impl core::fmt::Display for Error {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str(match self {
+            Self::TooLarge => "the router has no room for this many rules, addresses or ports",
+            Self::UnknownName => "a rule names an address or port set that does not exist",
+            Self::EstablishedRefused => {
+                "established connections are always accepted, so no rule may refuse them"
+            }
+            Self::PortInUse => {
+                "nas: the lower of its two ports is used by a tunnel or a UDP forward"
+            }
+        })
+    }
+}
+
 /// The tunnels to the hub and, if there is one, to the other site.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Tunnel {

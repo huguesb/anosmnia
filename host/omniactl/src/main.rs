@@ -355,7 +355,8 @@ enum LoginCommand {
 
 #[derive(Subcommand)]
 enum ConfigCommand {
-    /// Check a config file without contacting a router.
+    /// Check a config file without contacting a router: as the router checks it, and
+    /// whether its packet path has room for the rules.
     Check { file: PathBuf },
     /// Print the running config as it was written.
     Get,

@@ -21,6 +21,9 @@ pub fn read_config(path: &std::path::Path) -> Result<(Config, String)> {
     let text = crate::files::read_text(path, "a config", MAX_DOCUMENT)?;
     let config: Config = toml::from_str(&text).map_err(|e| at(&e))?;
     config.check().map_err(|e| at(&e))?;
+    // What the router does with it at once, before it takes the config.
+    let mut settings = Box::new(router::Settings::NONE);
+    settings.translate(&config).map_err(|e| at(&e))?;
     // The router has no room for this in its own check, and would blame the server.
     if let Some(config::Trust::Ca(ca)) = config.telemetry_tls.as_ref().map(|t| &t.trust)
         && !webtls::is_certificate(ca.der())

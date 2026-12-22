@@ -751,6 +751,19 @@ fn mistakes_are_found_before_anything_is_sent() {
     b.fails(&["config", "apply", &bad], "dns.public number 3");
     let bad = b.config("lease_secs", "lease_sec");
     b.fails(&["config", "check", &bad], "unknown field");
+    // Only the router's packet path finds this one.
+    let bad = b.config(
+        "source = \"guests\"\nverdict = \"reject\"",
+        "source = \"guests\"\nstate = \"established\"\nverdict = \"reject\"",
+    );
+    b.fails(
+        &["config", "check", &bad],
+        "established connections are always accepted",
+    );
+    b.fails(
+        &["config", "apply", &bad],
+        "established connections are always accepted",
+    );
 
     let good = b.good(&["config", "check", &b.config("43200", "3600")]);
     assert!(!good.contains("warning"), "{good}");
