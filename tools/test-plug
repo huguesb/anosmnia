@@ -313,6 +313,22 @@ def pings_go_on():
     finally:
         lan.stop(lan.pings)
     print("  the pings go on after a cut")
+    # Like sudo: it passes SIGINT and SIGTERM on, but dies alone of SIGKILL. And like
+    # the ping that was left behind: it does not end on SIGTERM.
+    lan.INSIDE = [sys.executable, "-c", "import signal, subprocess, sys\n"
+                  "c = subprocess.Popen(sys.argv[1:])\n"
+                  "for s in signal.SIGINT, signal.SIGTERM: signal.signal(s, lambda s, _: c.send_signal(s))\n"
+                  "sys.exit(c.wait())"]
+    marker = f"sleep {os.getpid() % 1000 + 1000}.5"
+    stubborn = lan.start("sh", "-c", f'trap "" TERM; {marker}')
+    time.sleep(0.2)
+    lan.stop_all()
+    time.sleep(0.2)
+    left = subprocess.run(["pgrep", "-f", f"^{marker}"], capture_output=True, text=True).stdout.split()
+    for pid in left:
+        os.kill(int(pid), signal.SIGKILL)
+    assert stubborn.poll() is not None and not left, "what a test started outlives it"
+    print("  what a test started ends with it, also if it ignores SIGTERM")
 
 
 def shared_adapter():

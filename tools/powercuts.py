@@ -8,6 +8,7 @@ import os
 import statistics
 import random
 import re
+import signal
 import subprocess
 import threading
 import time
@@ -100,14 +101,16 @@ class Lan:
 
     @staticmethod
     def stop(started):
-        """sudo passes the signal on to what it runs."""
-        if started.poll() is None:
-            started.terminate()
+        """sudo passes the signal on to what it runs, but cannot pass on SIGKILL, so
+        that comes last. SIGINT first: ping in a namespace has outlived SIGTERM."""
+        for how in (lambda: started.send_signal(signal.SIGINT), started.terminate, started.kill):
+            if started.poll() is not None:
+                return
+            how()
             try:
-                started.wait(5)
+                started.wait(3)
             except subprocess.TimeoutExpired:
-                started.kill()
-                started.wait()
+                pass
 
     def stop_all(self):
         """All but the pings."""
