@@ -54,7 +54,8 @@ class Lan:
         self.router, self.own = f"{lan}.1", f"{lan}.2/24"
         self.session = None
         self.last_reply = 0
-        self.running = []  # what we have started there
+        self.running = []  # what we have started there, but for the pings
+        self.pings = None
 
     def open(self, root, tftp=None):
         """For the whole test. `tftp` is a folder to serve, if this one is the first."""
@@ -75,17 +76,24 @@ class Lan:
             raise RuntimeError("tools/lab/lab hw share did not give us the network adapter")
         # "replace": a test that was killed may have left it.
         subprocess.run(["sudo", "ip", "-n", NS, "addr", "replace", self.own, "dev", DEV], check=True)
-        pings = self.start("ping", "-n", "-i", "0.2", self.router)
-        threading.Thread(target=self.listen, args=(pings,), daemon=True).start()
+        self.watch_pings("ping", "-n", "-i", "0.2", self.router)
+
+    def watch_pings(self, *command):
+        """For the whole test: they tell when the router stops and comes back."""
+        self.pings = self.start(*command)
+        self.running.remove(self.pings)
+        threading.Thread(target=self.listen, args=(self.pings,), daemon=True).start()
 
     def listen(self, pings):
         for line in pings.stdout:
             if "time=" in line:
                 self.last_reply = time.monotonic()
 
+    INSIDE = ["sudo", "ip", "netns", "exec", NS]
+
     def start(self, *command):
         self.running = [p for p in self.running if p.poll() is None]
-        started = subprocess.Popen(["sudo", "ip", "netns", "exec", NS, *command], text=True, start_new_session=True,
+        started = subprocess.Popen([*self.INSIDE, *command], text=True, start_new_session=True,
                                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
         self.running.append(started)
         return started
@@ -102,6 +110,7 @@ class Lan:
                 started.wait()
 
     def stop_all(self):
+        """All but the pings."""
         for started in self.running:
             self.stop(started)
         self.running = []
@@ -110,6 +119,9 @@ class Lan:
         """End what we have started there, and give it back."""
         if self.session:
             self.stop_all()
+            if self.pings:
+                self.stop(self.pings)
+                self.pings = None
             subprocess.run(["sudo", "ip", "-n", NS, "addr", "del", self.own, "dev", DEV], stderr=subprocess.DEVNULL)
             self.session.stdin.close()
             self.session.wait()

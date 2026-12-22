@@ -296,6 +296,25 @@ def written(test, how):
         print(f"  {how}: {kinds['a config']} cuts while a config was stored, {kinds['an update']} while an update was written")
 
 
+def pings_go_on():
+    """The pings of powercuts.Lan tell when the router is back after a cut, so ending
+    what a cut interrupted must not end them."""
+    lan = powercuts.Lan("10.0.0")
+    lan.INSIDE = []
+    lan.watch_pings("sh", "-c", "while echo time=1; do sleep 0.05; done")
+    try:
+        lan.start("sleep", "30")
+        time.sleep(0.2)
+        lan.stop_all()
+        time.sleep(0.1)
+        before = lan.last_reply
+        time.sleep(0.3)
+        assert lan.pings.poll() is None and lan.last_reply > before, "the pings ended with what a cut interrupted"
+    finally:
+        lan.stop(lan.pings)
+    print("  the pings go on after a cut")
+
+
 def shared_adapter():
     """tools/lab/hw.py: two runs share the lab's interface, and nobody else gets it then.
     A namespace that is only a flag, and locks in a folder of our own."""
@@ -500,6 +519,7 @@ def main():
     print("  Ctrl-C right after a request to restart: the last look waits until it answers")
 
     print("the lab's interface, shared by two runs:")
+    pings_go_on()
     shared_adapter()
     print("two routers on one switch:")
     router_configs()
