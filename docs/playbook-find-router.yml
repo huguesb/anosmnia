@@ -24,7 +24,7 @@
   failed_when: false
 - name: Look at the hub
   ansible.builtin.command:
-    cmd: "{{ hub }} wg show wg0 allowed-ips"
+    cmd: "{{ hub }} wg show {{ wg_hub }} allowed-ips"
   when: first.rc != 0
   register: hub_seen
   until: hub_seen.rc == 0
@@ -41,7 +41,7 @@
     hub_now: "{{ hub_seen.stdout | default('') | regex_search(owner, '\\1', multiline=true) | default([''], true) | first }}"
 - name: Try the old key
   ansible.builtin.command:
-    cmd: "{{ hub }} wg set wg0 peer {{ hub_first or new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+    cmd: "{{ hub }} wg set {{ wg_hub }} peer {{ hub_first or new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
   when: trying and old_key != '' and hub_first != old_key
   failed_when: false
 # The router begins a handshake every few seconds. An attempt without an answer takes three.
@@ -57,7 +57,7 @@
   failed_when: false
 - name: Try the new key
   ansible.builtin.command:
-    cmd: "{{ hub }} wg set wg0 {{ ('peer ' + old_key + ' remove') if old_key else '' }} peer {{ new_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+    cmd: "{{ hub }} wg set {{ wg_hub }} {{ ('peer ' + old_key + ' remove') if old_key else '' }} peer {{ new_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
   when: trying and second.rc | default(1) != 0
   failed_when: false
 - name: Ask the router with the new key
@@ -72,7 +72,7 @@
   failed_when: false
 - name: Leave the hub with the old key
   ansible.builtin.command:
-    cmd: "{{ hub }} wg set wg0 peer {{ new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+    cmd: "{{ hub }} wg set {{ wg_hub }} peer {{ new_key }} remove peer {{ old_key }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
   when: trying and old_key != '' and second.rc | default(1) != 0 and third.rc != 0
   register: left
   until: left.rc == 0
@@ -86,7 +86,7 @@
     answers: "{{ [first, second, third] | selectattr('rc', 'defined') | selectattr('rc', 'equalto', 0) | list }}"
 - name: Look at the hub at last
   ansible.builtin.command:
-    cmd: "{{ hub }} wg show wg0 allowed-ips"
+    cmd: "{{ hub }} wg show {{ wg_hub }} allowed-ips"
   when: not router
   register: hub_seen
   changed_when: false
@@ -101,7 +101,7 @@
       The hub has {{ 'the old one' if hub_now == old_key else 'the new one' if hub_now == new_key else hub_now or 'an unknown one' }}.
       Once the router can be reached, run this again.
       {% if other %}If you know that it uses {{ 'the old' if other == old_key else 'the new' }}
-      key, run this as root on the hub first: wg set wg0
+      key, run this as root on the hub first: wg set {{ wg_hub }}
       {{ 'peer ' ~ leaves ~ ' remove' if leaves else '' }} peer {{ other }}
       preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}{% endif %}
   when: not router or (settled and router.config.trial is not none)

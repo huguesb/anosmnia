@@ -1740,8 +1740,13 @@ def playbook():
         "secrets": folder, "build": folder, "hub_secrets": folder, "image": image, "look": "",
         "loader": f"{ROOT}/target/loader-virt.bin", "tunnel_ip": tunnel, "lan": "10.1.0.0/24", "router_key": "a-router-1",
         "tunnel_key": "a-tunnel-1", "hub_psk": "hub-1", "site_psk": "site-1", "metrics_login": "metrics-1",
-        "hub": "", "ansible_check_mode": False, "trial": 300, "note": f"{folder}/tunnel-key.change",
+        "hub": "", "ansible_check_mode": False, "trial": 300, "note": f"{folder}/tunnel-key.change", "wg_hub": "wg0",
     }
+
+    def jinja(expression, known):
+        """The little of Jinja that the commands use, in Python."""
+        python = re.sub(r"(\w+) is defined", r"('\1' in known)", expression.replace(" ~ ", " + "))
+        return str(eval(python, {"known": known}, known))
     lines = []
     for part in ("playbook", "playbook-find-router"):
         with open(f"{ROOT}/docs/{part}.yml") as f:
@@ -1768,7 +1773,7 @@ def playbook():
         nonlocal said
         done_tasks.add(name)
         # What the playbook has in there means the same in Python.
-        command = re.sub(r"{{ (.+?) }}", lambda m: str(eval(m[1], {}, values | more)), commands[name])
+        command = re.sub(r"{{ (.+?) }}", lambda m: jinja(m[1], values | more), commands[name])
         assert "{{" not in command, command
         path = f"{ROOT}/target/release:{os.environ['PATH']}"
         where = {"PATH": path, "OMNIA_ROUTER": address, "OMNIA_ROUTER_KEY": pin, "OMNIA_KEY": f"{OUT}/laptop"}

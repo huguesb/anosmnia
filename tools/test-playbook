@@ -160,8 +160,9 @@ def wg(args):
         os.execv("/usr/bin/wg", ["wg", *args])
     with State() as s:
         hub = s.all["hub"]
+        assert args[1] == s.all["interface"], args
         if args[0] == "show":
-            assert args[1:] == ["wg0", "allowed-ips"], args
+            assert args[2:] == ["allowed-ips"], args
             routes = {True: "10.99.0.2/32 10.1.0.0/24", False: "(none)"}
             return 0, "".join(f"{key}\t{routes[routed]}\n" for key, routed in {**hub, "other": False}.items()) + "b\t10.99.0.20/32 10.99.0.3/32\n"
         # All of a command is read before anything of it is done.
@@ -241,7 +242,7 @@ class Bench:
         with open(f"{folder}/state.json", "w") as f:
             stored = {"name": "a-1", "key": self.first}
             json.dump({"stored": stored, "trial": None, "keys": {"a-1": self.first}, "hub": {self.first: True},
-                       "faults": faults or {}, "count": {}, "through_hub": through_hub, "hold": False}, f)
+                       "faults": faults or {}, "count": {}, "through_hub": through_hub, "hold": False, "interface": "wg0"}, f)
         self.environment = {
             **os.environ, "STANDIN": folder, "HOME": f"{folder}/home", "PATH": f"{folder}/bin:{os.environ['PATH']}",
             "ANSIBLE_LOCAL_TEMP": f"{folder}/home/tmp", "ANSIBLE_NOCOLOR": "1", "PYTHONWARNINGS": "ignore",
@@ -340,6 +341,14 @@ class Bench:
         self.check(self.state["count"].get("try") == before.get("try"), "no other trial")
 
 
+def stored(b):
+    """The secrets that the ordinary play and a disk have given the router."""
+    with open(f"{b.folder}/log") as f:
+        log = f.read()
+    return {name for name in ("psk add --json hub-1", "psk add --json s-1", "login add --json m-1", "--psk hub-1=", "--psk s-1=", "--login m-1=")
+            if name in log}
+
+
 def usual(b):
     """The next key, the one after that, and what does not change in between."""
     b.check(b.run(key="a-1") == 0 and "failed=0" in b.said, "the ordinary play")
@@ -350,8 +359,25 @@ def usual(b):
     b.repaired()
     b.check(b.rotate("--check") == 0 and "changed=0" in b.said, "--check has nothing to do")
     b.check(b.run("--tags", "disk") == 0, "a disk")
+    b.check(len(stored(b)) == 6, f"all secrets are stored and on the disk: {stored(b)}")
     b.first, b.new = b.key(), "a-3"
     b.succeeds()
+
+
+def fewer(b):
+    """Without a tunnel to the other site and a login for telemetry, and with another
+    interface on the hub."""
+    b.inventory("site_psk=s-1", "")
+    b.inventory("metrics_login=m-1", "hub_interface=wg-hub")
+    b.change(interface="wg-hub")
+    b.check(b.run(key="a-1") == 0 and "failed=0" in b.said, "the ordinary play")
+    b.check(b.run("--tags", "disk") == 0, "a disk")
+    b.check(stored(b) == {"psk add --json hub-1", "--psk hub-1="}, f"only the secrets that it has: {stored(b)}")
+    b.inventory("hub_interface=wg-hub", "hub_interface='wg0 peer x remove;touch $STANDIN/injected'")
+    b.stops("hub_interface may have")
+    b.check(not os.path.exists(f"{b.folder}/injected"), "no command from there")
+    b.inventory("hub_interface='wg0 peer x remove;touch $STANDIN/injected'", "hub_interface=wg-hub")
+    b.repaired()
 
 
 def no_key(b):
@@ -563,6 +589,7 @@ GONE = {"confirm 1+": "down", "revert 1": "down"}
 KEPT = {"confirm 1": "lost", "confirm 2+": "down", "revert 1": "down"}
 CASES = {
     "usual": usual,
+    "fewer": fewer,
     "no key": no_key,
     "not mine": not_mine,
     "left over": left_over,

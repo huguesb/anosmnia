@@ -26,6 +26,9 @@
 #               the names of its secrets, which are also those of the files. The template of
 #               the config uses the same variables. For a new secret, take a new name. For
 #               tunnel_key there is a play of its own, and router_key changes by hand.
+#               Without a tunnel to the other site, leave out site_psk; without telemetry
+#               over HTTPS with a login, metrics_login.
+#   hub_interface  the WireGuard interface of the hub, if it is not wg0
 
 - name: Files on this computer
   hosts: routers
@@ -78,8 +81,8 @@
           --router-key {{ router_key }}={{ secrets }}/{{ router_key }}
           --tunnel-key {{ tunnel_key }}={{ secrets }}/{{ tunnel_key }}
           --psk {{ hub_psk }}={{ secrets }}/{{ hub_psk }}
-          --psk {{ site_psk }}={{ secrets }}/{{ site_psk }}
-          --login {{ metrics_login }}=router:{{ secrets }}/{{ metrics_login }}
+          {{ ('--psk ' ~ site_psk ~ '=' ~ secrets ~ '/' ~ site_psk) if site_psk is defined else '' }}
+          {{ ('--login ' ~ metrics_login ~ '=router:' ~ secrets ~ '/' ~ metrics_login) if metrics_login is defined else '' }}
 
 - name: Keep the routers as they should be
   hosts: routers
@@ -110,12 +113,14 @@
     - name: Store the preshared key for the other site
       ansible.builtin.command:
         cmd: omniactl psk add --json {{ look }} {{ site_psk }} {{ secrets }}/{{ site_psk }}
+      when: site_psk is defined
       register: result
       changed_when: result.rc == 0 and (result.stdout | from_json).changed
       check_mode: false
     - name: Store the login
       ansible.builtin.command:
         cmd: omniactl login add --json {{ look }} {{ metrics_login }} --user router {{ secrets }}/{{ metrics_login }}
+      when: metrics_login is defined
       register: result
       changed_when: result.rc == 0 and (result.stdout | from_json).changed
       check_mode: false
@@ -153,6 +158,7 @@
   # way to the router is through the hub, that may take both keys: playbook-find-router.yml.
   vars:
     trial: 300
+    wg_hub: "{{ hub_interface | default('wg0') }}"
     # A little longer than a trial, from before its begin.
     wait_trial: 345
     wait_answer: 30
@@ -178,10 +184,12 @@
           - lan is match('^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}(,[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2})*\Z')
           - hub_secrets is match('^[A-Za-z0-9_./~-]+\Z')
           - hub_psk is match('^[A-Za-z0-9_.-]+\Z')
+          - wg_hub is match('^[A-Za-z0-9_.-]{1,15}\Z')
         fail_msg: >-
           Nothing was changed. In the inventory, tunnel_ip must be like 10.99.0.2, lan like
-          10.1.0.0/24, or several with commas and no spaces, and hub_secrets and hub_psk may have
-          letters, digits and _ . - only, hub_secrets also / and ~.
+          10.1.0.0/24, or several with commas and no spaces, and hub_secrets, hub_psk and
+          hub_interface may have letters, digits and _ . - only, hub_secrets also / and ~, and
+          hub_interface at most 15 of them.
         quiet: true
     - name: Check that the config names the next key
       ansible.builtin.fail:
@@ -252,7 +260,7 @@
       when: (before.stdout | from_json).config.trial is not none
     - name: Ask the hub
       ansible.builtin.command:
-        cmd: "{{ hub }} wg show wg0 allowed-ips"
+        cmd: "{{ hub }} wg show {{ wg_hub }} allowed-ips"
       register: hub_before
       changed_when: false
       check_mode: false
@@ -293,7 +301,7 @@
         # The file with the preshared key is one on the hub.
         - name: Give the hub the new key
           ansible.builtin.command:
-            cmd: "{{ hub }} wg set wg0 {{ ('peer ' + (hub_had or old) + ' remove') if hub_had or old else '' }} peer {{ new }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+            cmd: "{{ hub }} wg set {{ wg_hub }} {{ ('peer ' + (hub_had or old) + ' remove') if hub_had or old else '' }} peer {{ new }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
         # The other site does not know the key yet, hence --allow-loss. The hub does, so this
         # waits for a handshake with it. 3 and 6 mean "not yet", as long as the trial runs.
         - name: Confirm the trial
@@ -330,14 +338,14 @@
         search: "{{ old != new and kept.rc | default(1) != 0 }}"
     - name: Ask the hub again
       ansible.builtin.command:
-        cmd: "{{ hub }} wg show wg0 allowed-ips"
+        cmd: "{{ hub }} wg show {{ wg_hub }} allowed-ips"
       when: not ansible_check_mode
       register: hub_after
       changed_when: false
       failed_when: false
     - name: Give the hub the key that the router uses
       ansible.builtin.command:
-        cmd: "{{ hub }} wg set wg0 {{ ('peer ' + leaves + ' remove') if leaves else '' }} peer {{ uses }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
+        cmd: "{{ hub }} wg set {{ wg_hub }} {{ ('peer ' + leaves + ' remove') if leaves else '' }} peer {{ uses }} preshared-key {{ hub_secrets }}/{{ hub_psk }} allowed-ips {{ tunnel_ip }}/32,{{ lan }}"
       when: not ansible_check_mode and uses != '' and hub_has != uses
       register: corrected
       failed_when: false
