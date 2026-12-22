@@ -45,6 +45,7 @@ impl fmt::Display for Refused {
 impl std::error::Error for Refused {}
 
 /// Where a router is and how to prove who both sides are.
+#[derive(Clone)]
 pub struct Target {
     pub address: String,
     pub router_key: Pin,

@@ -272,8 +272,6 @@ pub enum ConfigChange {
 
 /// What the kernel must know about the admin service, whose crate it does not use.
 pub mod admin {
-    /// The TCP port it listens on.
-    pub const PORT: u16 = 4747;
     /// Heap for its connections. The worst case is measured in a test of crate `admin`,
     /// and is well below this, since memory that is free may be in pieces.
     pub const HEAP: usize = 1280 << 10;

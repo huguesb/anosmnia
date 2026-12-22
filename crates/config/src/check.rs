@@ -776,7 +776,12 @@ impl Config {
             "the key is listed twice",
         )?;
         let time_ok = (10..=600).contains(&admin.confirm_secs);
-        need(time_ok, "admin.confirm_secs", "must be from 10 to 600")
+        need(time_ok, "admin.confirm_secs", "must be from 10 to 600")?;
+        need(
+            ADMIN_PORTS.contains(&admin.port) && admin.port != DNS_PORT,
+            "admin.port",
+            "must be from 1 to 14999, and not 53",
+        )
     }
 }
 

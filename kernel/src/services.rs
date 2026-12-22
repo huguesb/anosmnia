@@ -114,12 +114,23 @@ pub enum Endpoint {
     Telemetry,
     /// Where the time service asks from. It only gets to servers for the time.
     Time,
+    /// The TCP port that the configuration gives to the admin service.
+    Admin,
 }
+
+// `admin.port` must not be where the router's own services connect from.
+const _: () = {
+    let end = *config::ADMIN_PORTS.end();
+    assert!(end < *abi::telemetry::PORTS.start());
+    assert!(end < *abi::time::PORTS.start());
+    assert!(end < *dns::UPSTREAM_PORTS.start());
+};
 
 /// What the configuration says about endpoints.
 #[derive(Clone, Copy)]
 pub struct Configured {
     tunnel_port: u16,
+    admin_port: u16,
     telemetry: SocketAddrV4,
 }
 
@@ -130,6 +141,7 @@ impl Configured {
             tunnel_port: settings
                 .and_then(|s| s.tunnel.as_ref())
                 .map_or(0, |t| t.port),
+            admin_port: settings.map_or(config::ADMIN_PORT, |s| s.admin_port),
             // Nobody has this one.
             telemetry: telemetry.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
         }
@@ -159,6 +171,7 @@ impl Endpoint {
             Endpoint::Udp(p) => proto == wire::proto::UDP && port == p,
             Endpoint::Tcp(p) => proto == wire::proto::TCP && port == p,
             Endpoint::Tunnel => proto == wire::proto::UDP && port == configured.tunnel_port,
+            Endpoint::Admin => proto == wire::proto::TCP && port == configured.admin_port,
         }
     }
 }

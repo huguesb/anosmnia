@@ -128,6 +128,7 @@ struct More {
     hub_dns_port: u16,
     outdated_days: u16,
     max_off_days: u16,
+    admin_port: u16,
 }
 
 impl More {
@@ -149,6 +150,7 @@ impl More {
             hub_dns_port: c.tunnel.as_ref().map_or(DNS_PORT, |t| t.hub.dns.port()),
             outdated_days: blocklists.map_or(14, |b| b.outdated_days),
             max_off_days: blocklists.map_or(7, |b| b.max_off_days),
+            admin_port: c.admin.port,
         }
     }
 
@@ -166,6 +168,7 @@ impl More {
         hub_dns_port: DNS_PORT,
         outdated_days: 14,
         max_off_days: 7,
+        admin_port: ADMIN_PORT,
     };
 }
 
@@ -381,6 +384,7 @@ pub(crate) fn read(schema: u16, body: &[u8]) -> Option<Config> {
             from_site: w.admin.from_site,
             from_hub: more.admin_from_hub,
             confirm_secs: w.admin.confirm_secs,
+            port: more.admin_port,
         },
         private: w.private,
         telemetry: w.telemetry,

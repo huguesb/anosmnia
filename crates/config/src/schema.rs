@@ -29,6 +29,10 @@ fn confirm_secs() -> u16 {
     120
 }
 
+fn admin_port() -> u16 {
+    ADMIN_PORT
+}
+
 fn telemetry_path() -> String<128> {
     // It fits.
     String::try_from("/write").unwrap_or_default()
@@ -90,6 +94,11 @@ fn max_off_days() -> u16 {
 
 /// The port of the hub's DNS server if the config names none.
 pub const DNS_PORT: u16 = 53;
+/// The TCP port of the admin service, unless `admin.port` says another.
+pub const ADMIN_PORT: u16 = 4747;
+/// Where `admin.port` may be: below the ports that the router's own services
+/// connect from (the kernel checks that at build time), and not 53.
+pub const ADMIN_PORTS: core::ops::RangeInclusive<u16> = 1..=14_999;
 
 /// An address with a port, or an address alone for port 53.
 fn read_dns<'de, D: Deserializer<'de>>(from: D) -> Result<SocketAddrV4, D::Error> {
@@ -794,6 +803,9 @@ pub struct Admin {
     /// How long a new config runs before it is taken back, unless confirmed.
     #[serde(default = "confirm_secs")]
     pub confirm_secs: u16,
+    /// The TCP port of the admin service. New in schema 4.
+    #[serde(default = "admin_port")]
+    pub port: u16,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

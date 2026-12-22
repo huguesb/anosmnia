@@ -40,7 +40,9 @@ struct Cli {
 
 #[derive(Args)]
 struct TargetArgs {
-    /// Address of the router, with a port if it is not the usual one.
+    /// Address of the router, with a port if it is not 4747 or the one the config names.
+    /// "config apply" follows a change of admin.port, and so do "config confirm" and
+    /// "config revert FILE" if no port is given here.
     #[arg(long, global = true, env = "OMNIA_ROUTER")]
     router: Option<String>,
     /// The router's key, as on its console: sha256//...
@@ -63,6 +65,16 @@ impl TargetArgs {
         })
     }
 
+    /// Where a router is while this config is on trial: at its admin port, unless the
+    /// address says another.
+    fn during(&self, config: &config::Config) -> Result<Target> {
+        let router = self.router.as_deref().unwrap_or_default();
+        Ok(Target {
+            address: on_port(router, config.admin.port),
+            ..self.target()?
+        })
+    }
+
     fn ssh_key(&self) -> Result<&Path> {
         self.key.as_deref().ok_or("missing --key").or_usage()
     }
@@ -78,10 +90,15 @@ fn identity(path: &Path) -> Result<tls::PrivateKey> {
 }
 
 fn with_port(address: &str) -> String {
+    on_port(address, admin::PORT)
+}
+
+/// The address, with this port unless it says one.
+fn on_port(address: &str, port: u16) -> String {
     if address.contains(':') {
         address.into()
     } else {
-        format!("{address}:{}", admin::PORT)
+        format!("{address}:{port}")
     }
 }
 
@@ -374,7 +391,8 @@ enum ConfigCommand {
         /// How long to try before the router goes back to the old config.
         #[arg(long)]
         seconds: Option<u16>,
-        /// Where the router is after the change, if that changes.
+        /// Where the router is after the change, if that changes. Without a port, at the
+        /// one the new config names.
         #[arg(long)]
         new_address: Option<String>,
         /// Another private SSH key to confirm with, for a config without your own. It must
@@ -593,7 +611,8 @@ fn run(cli: Cli) -> Result<()> {
             let target = target.target()?;
             // Whoever comes later finds the router there.
             let then = Target {
-                address: new_address.map_or(target.address.clone(), |a| with_port(&a)),
+                address: new_address
+                    .map_or(target.address.clone(), |a| on_port(&a, config.0.admin.port)),
                 key: match &confirm_with {
                     Some(file) => identity(file)?,
                     None => target.key.clone(),
@@ -630,12 +649,20 @@ fn run(cli: Cli) -> Result<()> {
         }
         Command::Config(ConfigCommand::Confirm { file, proof, json }) => {
             let config = change::read_config(&file).or_usage()?;
-            let done = change::confirm_step(&target.target()?, &config, proof.proof(), json)?;
+            let during = target.during(&config.0)?;
+            let done = change::confirm_step(&during, &config, proof.proof(), json)?;
             print_json(json, &done)?;
         }
         Command::Config(ConfigCommand::Revert { file, json }) => {
-            let config = file.map(|file| change::read_config(&file)).transpose();
-            let done = change::revert(&target.target()?, config.or_usage()?.as_ref(), json)?;
+            let config = file
+                .map(|file| change::read_config(&file))
+                .transpose()
+                .or_usage()?;
+            let to = match &config {
+                Some((c, _)) => target.during(c)?,
+                None => target.target()?,
+            };
+            let done = change::revert(&to, config.as_ref(), json)?;
             print_json(json, &done)?;
         }
 

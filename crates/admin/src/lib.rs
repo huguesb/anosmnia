@@ -52,8 +52,10 @@ mod server;
 mod trial;
 mod work;
 
-pub use abi::admin::{HEAP, PORT, SAVED};
+pub use abi::admin::{HEAP, SAVED};
 pub use access::{Access, HOST};
+/// The TCP port that the admin service has unless the config says another.
+pub use config::ADMIN_PORT as PORT;
 pub use connections::{Connections, Restart};
 pub use lan::{BlockRefusal, Blocked, Host, LeaseKind, Sides, Stored, Traffic};
 pub use limits::DIRECTIONS;

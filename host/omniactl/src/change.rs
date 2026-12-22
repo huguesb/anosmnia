@@ -219,18 +219,21 @@ enum Begun {
     },
 }
 
-/// Puts a config on trial unless it is in place. Returns the generation before.
+/// Puts a config on trial unless it is in place. Returns the generation before, and the
+/// admin port of the config that ran.
 fn begin(
     target: &Target,
     (config, text): &(Config, String),
     options: &Options,
-) -> Result<(u32, Begun)> {
+) -> Result<(u32, Begun, u16)> {
     let mut client = Client::connect(target)?;
     let status = client.status()?;
     let base = status.config.generation;
     if is_in_place(&mut client, &status, config)? {
-        return Ok((base, Begun::InPlace));
+        return Ok((base, Begun::InPlace, config.admin.port));
     }
+    let running = running(&mut client).ok().and_then(|r| r.config);
+    let port = running.map_or(config::ADMIN_PORT, |c| c.admin.port);
     let document = pack(base + 1, config, text)?;
     if let Some(trial) = &status.config.trial
         && document.ends_with(&trial.hash.0)
@@ -241,11 +244,11 @@ fn begin(
             new: false,
             answered: true,
         };
-        return Ok((base, begun));
+        return Ok((base, begun, port));
     }
     if options.check {
         foresee(target, &status, config, options.without_me)?;
-        return Ok((base, Begun::WouldBegin));
+        return Ok((base, Begun::WouldBegin, port));
     }
     let applied = client.apply(&document, options.seconds, options.without_me);
     let (seconds, answered) = match applied {
@@ -267,7 +270,23 @@ fn begin(
             new,
             answered,
         },
+        port,
     ))
+}
+
+#[test]
+fn addresses_follow_the_admin_port() {
+    assert_eq!(follow("10.1.0.1:4747", 4747, 443), "10.1.0.1:443");
+    assert_eq!(follow("[fd00::1]:4747", 4747, 443), "[fd00::1]:443");
+    assert_eq!(follow("localhost:9000", 4747, 443), "localhost:9000");
+}
+
+/// The address with the port of the new config, if it had the port of the old one.
+pub fn follow(address: &str, old: u16, new: u16) -> String {
+    match address.rsplit_once(':') {
+        Some((host, port)) if port.parse() == Ok(old) => format!("{host}:{new}"),
+        _ => address.into(),
+    }
 }
 
 /// Puts a config on trial and ends. `confirm_step` is for later.
@@ -276,7 +295,12 @@ pub fn try_config(
     config: &(Config, String),
     options: &Options,
 ) -> Result<Outcome> {
-    let (base, begun) = begin(target, config, options)?;
+    let (base, begun, port) = begin(target, config, options)?;
+    // During the trial, the router listens where the new config says.
+    let during = &Target {
+        address: follow(&target.address, port, config.0.admin.port),
+        ..target.clone()
+    };
     let say = |text: String| say(options.json, &text);
     let next = base + 1;
     let mut known = true;
@@ -296,7 +320,7 @@ pub fn try_config(
         } => {
             let seconds = limit.as_secs();
             let state = if new { "runs" } else { "is already" };
-            known = answered || is_on_trial(target, config, base)?;
+            known = answered || is_on_trial(during, config, base)?;
             say(if known {
                 format!(
                     "generation {next} {state} on trial for {seconds} s: keep it with \"config confirm\""
@@ -338,7 +362,8 @@ fn is_on_trial(target: &Target, (config, text): &(Config, String), base: u32) ->
 }
 
 /// Applies a config, then confirms it over new connections, as someone would who comes
-/// later. That one finds the router at `then`.
+/// later. That one finds the router at `then`, at the new admin port if `then` has the old
+/// one.
 pub fn apply(
     target: &Target,
     then: &Target,
@@ -346,7 +371,11 @@ pub fn apply(
     options: &Options,
     proof: Proof,
 ) -> Result<Outcome> {
-    let (base, begun) = begin(target, config, options)?;
+    let (base, begun, port) = begin(target, config, options)?;
+    let then = &Target {
+        address: follow(&then.address, port, config.0.admin.port),
+        ..then.clone()
+    };
     let started = Stopwatch::start();
     let say = |text: String| say(options.json, &text);
     let next = base + 1;

@@ -590,6 +590,23 @@ def from_hub():
     until("the hub hears the names again", 10, lambda: name() == pc("a") and admin("hub", hub, "status")[0])
 
 
+def admin_port():
+    """The admin service moves to another port: omniactl follows it while the config is on
+    trial, and the WAN still gets nothing."""
+    lan, hub = "10.1.0.1", "10.99.0.2"
+    moved = changed("moved", ("[[admin.key]]", "[admin]\nport = 8443\n\n[[admin.key]]"))
+    ok, out = admin("a-pc", lan, "config", "apply", moved)
+    check(ok and "confirmed" in out, f"a config with admin.port = 8443 is confirmed at the new port{'' if ok else ': ' + out}")
+    check(tcp("a-pc", lan, 4747) != "open" and tcp("a-pc", lan, 8443) == "open", "the old port is closed, the new one open")
+    check(admin("hub", f"{hub}:8443", "status")[0], "an administrator through the hub finds it there")
+    check(tcp("isp", wan("a"), 8443) == "silent", "the WAN does not")
+    ok, out = admin("a-pc", f"{lan}:8443", "config", "try", f"{OUT}/a.toml")
+    check(ok and "on trial" in out, f"going back is tried at the new port{'' if ok else ': ' + out}")
+    ok, out = admin("a-pc", lan, "config", "confirm", f"{OUT}/a.toml")
+    check(ok and "confirmed" in out, f"and confirmed at the port of that config{'' if ok else ': ' + out}")
+    check(tcp("a-pc", lan, 4747) == "open" and tcp("a-pc", lan, 8443) != "open", "4747 is open again")
+
+
 def curl(node, router, *args, name="curl", site="a", pin=None):
     """Runs curl as omniactl's instructions say. Returns its exit code, the status code of
     HTTP and what came. The keys are in the folder `name`."""
@@ -3483,7 +3500,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, time_server, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, time_server, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -3492,7 +3509,7 @@ GROUPS = (
     ("services_fail", "one_address", "both_addresses", "new_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("tunnel_load", "shaping"),
-    ("hub_moves", "forged_dns", "administration", "from_hub"),
+    ("hub_moves", "forged_dns", "administration", "from_hub", "admin_port"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "cables", "reboot", "updates"),
     ("first_start",),
     ("attack", "trial_and_lease"),
