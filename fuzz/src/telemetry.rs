@@ -91,7 +91,10 @@ impl Session {
 
     fn say(&mut self, text: &[u8]) {
         match &mut self.tls {
-            Some(tls) => tls.writer().write_all(text).unwrap(),
+            // After an alert from the router the connection is closed, and that is fine.
+            Some(tls) => {
+                let _ = tls.writer().write_all(text);
+            }
             None => self.waiting.extend(text),
         }
     }
