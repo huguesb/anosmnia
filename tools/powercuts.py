@@ -20,6 +20,7 @@ UP = b"packets are handled by core"
 PLANNED = b"restarting: requested by admin"
 # Large enough that most of an update is spent on writing it.
 LARGE = 8 << 20
+CHECK_EVERY = 5  # cuts, for the areas next to ours
 AGAIN = "the last config is stored again and again"
 KINDS = {
     "configs": "it stores one config after the other",
@@ -104,6 +105,9 @@ class PowerCuts:
         self.gone = False  # until it has started again
         self.writes = 0  # of the config; a new one is written twice
         self.cut_at = None  # when to ask for the next cut
+        self.kind = None  # of the work that is cut
+        self.why = ""  # what made the test think the router was gone
+        self.answered, self.first_answer = False, 0  # seconds from a start to the first ping answer
         self.asked = False
         self.hits, self.results, self.remarks = collections.Counter(), collections.Counter(), []
 
@@ -156,6 +160,7 @@ class PowerCuts:
         if resets > 1:
             self.remark(f"it started {resets} times before it ran")
         self.up_since, self.down_since, self.starts = time.monotonic(), None, resets
+        self.answered = False
         self.con.seen = b""  # this restart has been noticed
 
     def remark(self, text):
@@ -196,7 +201,12 @@ class PowerCuts:
         if self.is_up():
             if self.down_since:
                 self.up_since, self.down_since = now, None
+            if self.lan.last_reply > self.up_since and not self.answered:
+                self.answered = True
+                self.first_answer = max(self.first_answer, self.lan.last_reply - self.up_since)
             if now - max(self.lan.last_reply, self.up_since + 5) > 1.5:
+                self.why = (f"no answer to pings for {now - self.lan.last_reply:.1f} s, "
+                            f"{now - self.up_since:.1f} s after the kernel was up")
                 raise Gone
         else:
             self.down_since = self.down_since or now
@@ -408,7 +418,14 @@ class PowerCuts:
 
     def switch_on_again(self):
         """The router was seen to be gone. Keep it without power for a while."""
-        self.check(self.asked, "the router has stopped or restarted by itself")
+        if not self.asked:
+            seen, end = self.lan.last_reply, time.monotonic() + 20
+            while self.lan.last_reply == seen and time.monotonic() < end:
+                self.poll()
+                time.sleep(0.05)
+            again = (f"it answered again {self.lan.last_reply - seen:.1f} s after its last answer"
+                     if self.lan.last_reply != seen else "it did not answer within 20 s")
+            self.check(False, f"the router has stopped or restarted by itself ({self.why or 'it restarted'}; {again})")
         self.con.seen = self.con.seen[len(self.before_cut()):]
         last_sign = max(self.lan.last_reply, self.last_output)
         self.plug.wait()
@@ -465,7 +482,11 @@ class PowerCuts:
         self.lan.open(self.root)
         text = self.examine(cut=True)
         print(f"    good: {text}", flush=True)
-        self.check_neighbours()
+        # A restart to U-Boot takes as long as the rest of a cut. A torn copy of the config
+        # must be seen before the next config repairs it; other areas can wait a little.
+        # The restart also ends a trial, which must not stay for the next update.
+        if self.kind == "configs" or ", on trial" in text or self.count % CHECK_EVERY == 0:
+            self.check_neighbours()
 
     def run(self, cuts):
         env = {name: self.r(f"printenv {name}") for name in ("bootdelay", "bootcmd", "boot_targets")}
@@ -491,10 +512,10 @@ class PowerCuts:
                     print(f"{self.count + 1} of {cuts}: {KINDS[kind]}", flush=True)
                     # Any moment of the operation, whoever pulls the plug.
                     longest = {"configs": 4, "large updates": 20, "small updates": 10}[kind]
-                    if self.plug:  # a person needs a few seconds more
+                    if not self.plug and not self.simulate:  # a person needs a few seconds more
                         longest += 5
                     self.cut_at, self.asked = time.monotonic() + random.uniform(1, longest), False
-                    self.storing = kind == "configs"
+                    self.storing, self.kind = kind == "configs", kind
                     if self.storing:
                         self.con.line("repeat")  # to use the time between two configs
                     while True:
@@ -552,6 +573,7 @@ class PowerCuts:
                 if n:
                     print(f"  {n:3}  {title}: {name}")
         print(f"  the config was written {self.writes} times, each new one twice")
+        print(f"  the first answer to a ping came at most {self.first_answer:.1f} s after the kernel was up")
         for text in self.remarks:
             print(f"  note, {text}")
         print(f"  the console's output is in {self.log.name}", flush=True)

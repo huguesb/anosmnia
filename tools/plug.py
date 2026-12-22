@@ -8,7 +8,7 @@ import threading
 import time
 
 LIMIT = 30  # seconds for a command
-OFF_FOR = 3, 15  # seconds without power
+OFF_FOR = 1, 5  # seconds without power; the router is dark within a second
 QUIET = 1  # seconds without a sign of life that mean no power
 LATE = 5  # seconds after the command when it must be quiet at last
 STARTS_WITHIN = 20
