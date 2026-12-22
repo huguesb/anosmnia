@@ -241,6 +241,7 @@ fn a_pool_of_a_fixed_address_offers_nothing_to_others() {
         domain: "home.example",
         fixed: &FIXED,
         reserved_names: &[],
+        time_servers: &[],
     };
     let mut b = Bench {
         server: Server::new(&ONLY_FIXED).unwrap(),
