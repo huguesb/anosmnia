@@ -11,10 +11,12 @@ use serde::{Deserialize, Serialize};
 use crate::message::Refusal;
 use crate::work::Router;
 
-/// Lists from longer ago should be replaced. They stay in use.
+/// Lists from longer ago should be replaced, unless the config says otherwise
+/// (`blocklists.outdated_days`). They stay in use.
 pub const OUTDATED_SECS: u64 = 14 * 86_400;
-/// Longest time in which a category is not blocked. The config can do that for good.
-pub const LONGEST_OFF: u32 = 7 * 86_400;
+/// Longest time in which a category is not blocked, as `blocklists.max_off_days` allows
+/// it at most. The config can do that for good.
+pub const LONGEST_OFF: u32 = 90 * 86_400;
 
 pub type CategoryName = String<LIST_CATEGORY_NAME>;
 
@@ -135,7 +137,9 @@ impl ListsRefusal {
             Self::Damaged => "the lists are damaged",
             Self::Unavailable => "the router has no disk that it can use",
             Self::Unknown => "there is no such category in the lists",
-            Self::BadTime => "seconds must be from 1 to 604800, which is a week",
+            Self::BadTime => {
+                "seconds must be from 1 to as many days as blocklists.max_off_days says"
+            }
             Self::BadName => "neither a name nor an IPv4 address",
         }
     }
@@ -209,7 +213,7 @@ impl Subject {
 
 impl Lists {
     /// `now` is in seconds since 1970, if the router knows it.
-    pub fn new(lists: &abi::Lists, now: Option<u64>) -> Self {
+    pub fn new(lists: &abi::Lists, now: Option<u64>, outdated_secs: u64) -> Self {
         let made = Some(lists.made).filter(|made| *made > 0);
         let age_secs = made.and_then(|made| Some(now?.saturating_sub(made)));
         let refused = |why| Arrival::Refused(why);
@@ -231,7 +235,7 @@ impl Lists {
             },
             made,
             age_secs,
-            outdated: age_secs.is_some_and(|age| age > OUTDATED_SECS),
+            outdated: age_secs.is_some_and(|age| age > outdated_secs),
             from_future: made.zip(now).is_some_and(|(made, now)| is_ahead(made, now)),
             names: lists.names,
             ranges: lists.ranges,

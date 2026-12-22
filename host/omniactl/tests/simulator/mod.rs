@@ -552,6 +552,10 @@ impl Router for Kernel {
         let on = (0..4).filter(|n| shared.off[*n] == 0);
         (all, all & on.fold(0, |set, n| set | 1 << n))
     }
+    fn longest_off(&mut self) -> u32 {
+        7 * 86_400
+    }
+
     fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal> {
         for (n, off) in (0..).zip(&mut self.shared().off) {
             if category.is_none_or(|wanted| wanted == n) {

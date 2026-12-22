@@ -17,8 +17,11 @@ const IDLE_MS: u64 = 10_000;
 
 pub struct Net {
     tcp: Stack<CONNECTIONS, FRAME, FRAME>,
-    hub: Option<Ipv4Addr>,
+    /// The hub's resolver, which may listen on another port.
+    hub: Option<SocketAddrV4>,
     site: Option<Ipv4Addr>,
+    /// Whether questions that come through the hub tunnel are answered.
+    from_hub: bool,
     /// See `telemetry::DNS`.
     counts: [u32; COUNTS],
     changed: bool,
@@ -40,12 +43,12 @@ impl tcp::Io for Segments {
 }
 
 impl Net {
-    /// The servers are only needed to count who is asked.
-    pub fn new(hub: Option<Ipv4Addr>, site: Option<Ipv4Addr>) -> Self {
+    pub fn new(hub: Option<SocketAddrV4>, site: Option<Ipv4Addr>, from_hub: bool) -> Self {
         Self {
             tcp: Stack::new(),
             hub,
             site,
+            from_hub,
             counts: [0; COUNTS],
             changed: false,
         }
@@ -80,6 +83,11 @@ impl Net {
         }
     }
 
+    /// Whether questions from there are answered.
+    pub fn answers(&self, from: Interface) -> bool {
+        from != Interface::Hub || self.from_hub
+    }
+
     fn connections(&self) -> impl Iterator<Item = Id> {
         (0..CONNECTIONS).filter_map(|place| self.tcp.at(place))
     }
@@ -95,7 +103,9 @@ impl Net {
         };
         let to_us = Ipv4::parse(packet)
             .is_some_and(|ip| ip.payload().get(2..4) == Some(&DNS_PORT.to_be_bytes()));
-        let accept = Interface::from_number(header[0]).filter(|_| to_us);
+        let accept = Interface::from_number(header[0])
+            .filter(|_| to_us)
+            .filter(|&from| self.answers(from));
         let tag = accept.map(|from| from as u8);
         self.tcp.receive(now, packet, tag, &mut Segments);
     }
@@ -196,12 +206,13 @@ impl dns::Io for Net {
                 local_port,
                 tcp,
             } => {
+                let hub = self.hub.filter(|h| *h.ip() == server);
                 self.count(match Some(server) {
-                    s if s == self.hub => 5,
+                    _ if hub.is_some() => 5,
                     s if s == self.site => 6,
                     _ => 7,
                 });
-                let to = SocketAddrV4::new(server, DNS_PORT);
+                let to = hub.unwrap_or(SocketAddrV4::new(server, DNS_PORT));
                 if !tcp {
                     common::send(UPSTREAM, common::any(local_port), to, message);
                     return;

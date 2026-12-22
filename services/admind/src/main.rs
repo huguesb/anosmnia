@@ -26,6 +26,7 @@ static ALLOCATOR: Erasing<LockedHeap> = Erasing(LockedHeap::empty());
 /// others: the LAN, the hub and the other site.
 const SEGMENTS_IN: [Port; DIRECTIONS] = [Port(0), Port(1), Port(2)];
 const SEGMENTS_OUT: [Port; DIRECTIONS] = [Port(3), Port(4), Port(5)];
+const HUB: usize = 1;
 const SITE: usize = 2;
 /// From the DHCP service, which sends all of them when asked.
 const LEASES: Port = Port(6);
@@ -122,7 +123,11 @@ impl Admin {
             }
         }
         for (direction, port) in SEGMENTS_IN.into_iter().enumerate() {
-            let allowed = direction != SITE || self.gate.from_site;
+            let allowed = match direction {
+                HUB => self.gate.from_hub,
+                SITE => self.gate.from_site,
+                _ => true,
+            };
             let accept = allowed.then_some(direction as u8);
             for _ in 0..BATCH {
                 let Ok(message) = abi::recv(port, &mut buffer) else {

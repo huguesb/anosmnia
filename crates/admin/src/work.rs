@@ -15,7 +15,7 @@ use zeroize::Zeroize;
 use crate::access::Access;
 use crate::http::{Answer, Request};
 use crate::lan;
-use crate::lists::{self, Lists, Sender, Subject};
+use crate::lists::{self, Lists, ListsRefusal, Sender, Subject};
 use crate::message::{
     Applied, Changed, Connected, HashText, Health, Lease, Refusal, SecretChange, SecretKind,
     SecretNames, SecretRefusal, Status,
@@ -99,6 +99,8 @@ pub trait Router {
     fn listed(&mut self, subject: &Subject) -> (u8, u8);
     /// Does not block one category, or none, for so many seconds.
     fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal>;
+    /// The longest time for which that may be, from `blocklists.max_off_days`.
+    fn longest_off(&mut self) -> u32;
     /// New lists follow in parts. They are used some time after the last one.
     fn lists_begin(&mut self, header: &Block, sender: Sender) -> Result<(), Refusal>;
     fn lists_data(&mut self, data: &[u8]) -> Result<(), Refusal>;
@@ -334,6 +336,9 @@ impl Work {
                 return Ok(Answer::json(200, &lists::why(subject, router)));
             }
             Request::SwitchLists { category, seconds } => {
+                if *seconds > router.longest_off() {
+                    return Err(Refusal::Lists(ListsRefusal::BadTime));
+                }
                 let lists = lists::switch(category.as_ref(), *seconds, router)?;
                 return Ok(Answer::json(200, &lists));
             }

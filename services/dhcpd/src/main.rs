@@ -60,6 +60,8 @@ fn main(mut env: Env) -> ! {
         fixed: &fixed,
         reserved_names: &reserved,
         time_servers: &time_servers,
+        dns_servers: &c.dhcp.dns,
+        mtu: c.lan.mtu,
     };
     let Some(mut server) = Leases::new(&config) else {
         common::idle("the pool does not fit the LAN");

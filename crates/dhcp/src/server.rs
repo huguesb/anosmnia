@@ -71,6 +71,10 @@ pub struct Config<'a> {
     pub reserved_names: &'a [&'a str],
     /// NTP servers to name (option 42), such as the router. May be empty.
     pub time_servers: &'a [Ipv4Addr],
+    /// DNS servers to name (option 6). Without them, the router.
+    pub dns_servers: &'a [Ipv4Addr],
+    /// The largest packet in the LAN, told to clients (option 26) if it is not 1500.
+    pub mtu: u16,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -538,22 +542,20 @@ impl<'a, const N: usize> Server<'a, N> {
             }
             b.address(msg::SUBNET_MASK, mask(config.prefix_len).into());
             b.address(msg::ROUTER, config.address);
-            b.address(msg::DNS_SERVER, config.address);
+            if config.dns_servers.is_empty() {
+                b.address(msg::DNS_SERVER, config.address);
+            } else {
+                addresses(&mut b, msg::DNS_SERVER, config.dns_servers);
+            }
+            if config.mtu != 1500 {
+                b.option(msg::INTERFACE_MTU, &config.mtu.to_be_bytes());
+            }
             if !config.domain.is_empty() {
                 b.option(msg::DOMAIN_NAME, config.domain.as_bytes());
             }
             // Like the others, whether the client asks for it or not. Option 4 is for
             // another protocol (RFC 868), which the router does not answer.
-            let mut servers = [0; 4 * MAX_TIME_SERVERS];
-            let pairs = servers.as_chunks_mut::<4>().0.iter_mut();
-            let used = pairs
-                .zip(config.time_servers)
-                .map(|(to, a)| *to = a.octets())
-                .count();
-            let servers = servers.get(..used.saturating_mul(4));
-            if let Some(servers) = servers.filter(|s| !s.is_empty()) {
-                b.option(msg::NTP_SERVERS, servers);
-            }
+            addresses(&mut b, msg::NTP_SERVERS, config.time_servers);
         }
         let (dst, hwaddr) = if kind == Kind::Nak {
             (Ipv4Addr::BROADCAST, HW_BROADCAST)
@@ -633,6 +635,17 @@ impl Entry {
             until_ms: now_ms.saturating_add(CONFLICT_TIME),
             ..Self::FREE
         };
+    }
+}
+
+/// Up to four addresses in one option, none if there are none.
+fn addresses(b: &mut Builder<'_>, code: u8, all: &[Ipv4Addr]) {
+    let mut bytes = [0; 4 * MAX_TIME_SERVERS];
+    let pairs = bytes.as_chunks_mut::<4>().0.iter_mut();
+    let used = pairs.zip(all).map(|(to, a)| *to = a.octets()).count();
+    let bytes = bytes.get(..used.saturating_mul(4));
+    if let Some(bytes) = bytes.filter(|s| !s.is_empty()) {
+        b.option(code, bytes);
     }
 }
 

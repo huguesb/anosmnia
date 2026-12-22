@@ -55,6 +55,8 @@ pub fn config() -> &'static Config<'static> {
         }),
         hub: Some(HUB),
         public: &PUBLIC_RESOLVERS,
+        upstream_public: false,
+        public_fallback: true,
         hub_name: "hub.example.net",
         hub_only: &["vpn.example.net"],
         private_names: &["inside.example"],

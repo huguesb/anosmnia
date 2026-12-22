@@ -132,6 +132,8 @@ impl Config {
         need(is_label(&self.hostname), "hostname", LABEL)?;
         let mtu_ok = (1280..=1500).contains(&self.wan.mtu);
         need(mtu_ok, "wan.mtu", "must be from 1280 to 1500")?;
+        let mtu_ok = (1280..=1500).contains(&self.lan.mtu);
+        need(mtu_ok, "lan.mtu", "must be from 1280 to 1500")?;
         self.check_lan()?;
         self.check_names()?;
         if let Some(tunnel) = &self.tunnel {
@@ -197,8 +199,11 @@ impl Config {
         let time = self.time.as_ref().map_or(&[][..], |t| &t.server);
         let count = |a| time.iter().filter(|s| s.authority == a).count();
         let most = Authority::ALL.iter().any(|a| count(*a) > time.len() / 2);
+        let old_redirect = self.blocklists.as_ref().is_some_and(|b| b.redirect_dns);
+        let moved = "blocklists.redirect_dns is now dns.redirect; the old place still works";
         let all = [
             (wan.is_none(), missing),
+            (old_redirect, moved),
             (lost, hub),
             (hub_key, no_hub_key),
             (site_key, no_site_key),
@@ -269,20 +274,7 @@ impl Config {
         for (i, suffix) in dns.hub_only.iter().enumerate() {
             need_at(is_domain(suffix), "dns.hub_only", i, DOMAIN)?;
         }
-        need(
-            !dns.public.is_empty(),
-            "dns.public",
-            "needs at least one resolver",
-        )?;
-        for (i, server) in dns.public.iter().enumerate() {
-            need_at(
-                is_public(*server),
-                "dns.public",
-                i,
-                "must be a public address",
-            )?;
-            need_at(!is_dead_end(*server), "dns.public", i, DEAD)?;
-        }
+        self.check_upstream()?;
 
         for (i, lease) in self.dhcp.fixed.iter().enumerate() {
             need_at(is_label(&lease.name), "dhcp.fixed", i, LABEL)?;
@@ -348,9 +340,14 @@ impl Config {
         check_networks(&hub.networks, "tunnel.hub.networks")?;
         let in_hub = |a| hub.networks.iter().any(|n| n.contains(a));
         need(
-            in_hub(hub.dns),
+            in_hub(*hub.dns.ip()),
             "tunnel.hub.dns",
             "not in tunnel.hub.networks",
+        )?;
+        need(
+            hub.dns.port() != 0,
+            "tunnel.hub.dns",
+            "the port must not be 0",
         )?;
         let lookup_ok = hub.lookup.is_none_or(|l| in_hub(*l.ip()) && l.port() != 0);
         need(lookup_ok, "tunnel.hub.lookup", "not in tunnel.hub.networks")?;
@@ -400,6 +397,65 @@ impl Config {
             need_at(!taken, field, i, "the hub also claims these addresses")?;
         }
         Ok(())
+    }
+
+    /// Who is asked for names of the internet, and the DNS servers that DHCP names.
+    fn check_upstream(&self) -> Check {
+        let dns = &self.dns;
+        let hub = self.tunnel.as_ref().map(|t| &t.hub);
+        let fallback = hub.and_then(|h| h.fallback);
+        match self.upstream() {
+            Upstream::Public => need(
+                !dns.public.is_empty(),
+                "dns.public",
+                "needs at least one resolver, as dns.upstream is \"public\"",
+            )?,
+            Upstream::Hub => need(
+                hub.is_some(),
+                "dns.upstream",
+                "there is no tunnel to the hub",
+            )?,
+        }
+        // Without public resolvers, the address of the hub must be known. An older system
+        // asks those that it has while the hub is down; if this one does not, they are
+        // replaced with the hub's address there (crate::wire).
+        let without = dns.public.is_empty() || !dns.public_fallback;
+        need(
+            !without || fallback.is_some_and(is_public),
+            "tunnel.hub.fallback",
+            "needs a public address if dns.public is empty or dns.public_fallback is false",
+        )?;
+        for (i, &server) in dns.public.iter().enumerate() {
+            need_at(
+                is_public(server),
+                "dns.public",
+                i,
+                "must be a public address",
+            )?;
+            need_at(!is_dead_end(server), "dns.public", i, DEAD)?;
+        }
+        for (i, &server) in self.dhcp.dns.iter().enumerate() {
+            let usable = !(server.is_unspecified()
+                || server.is_loopback()
+                || server.is_multicast()
+                || server.is_broadcast()
+                || is_dead_end(server));
+            need_at(usable, "dhcp.dns", i, "not the address of a server")?;
+            let tunnel = self.tunnel.as_ref();
+            let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+            let site = tunnel.and_then(|t| t.site.as_ref());
+            let site = site.map_or(&[][..], |s| &s.networks);
+            let reachable = is_public(server)
+                || self.lan.address.contains(server)
+                || hub.iter().chain(site).any(|n| n.contains(server));
+            need_at(
+                reachable,
+                "dhcp.dns",
+                i,
+                "a private address outside the LAN and the tunnels",
+            )?;
+        }
+        unique(self.dhcp.dns.iter(), "dhcp.dns", "is there twice")
     }
 
     fn check_nas(&self) -> Check {
@@ -528,7 +584,10 @@ impl Config {
             let need = |ok, problem| need_at(ok, "nat.masquerade", i, problem);
             need(is_label(&m.name), LABEL)?;
             need(self.has_set(&m.source), NO_SET)?;
-            need(m.to != Zone::Wan, "always happens towards the WAN")?;
+            need(
+                m.to != Zone::Wan || !self.nat.wan_masquerade,
+                "always happens towards the WAN, unless nat.wan_masquerade = false",
+            )?;
             let router = m.from == Zone::Router || m.to == Zone::Router;
             need(!router, "does not apply to the router itself")?;
         }
@@ -764,10 +823,13 @@ fn check_blocklists(blocklists: &Blocklists) -> Check {
     for (i, name) in blocklists.allow_names.iter().enumerate() {
         need_at(is_domain(name), "blocklists.allow_names", i, DOMAIN)?;
     }
-    match blocklists.allow_addresses.is_empty() {
-        true => Ok(()),
-        false => check_networks(&blocklists.allow_addresses, "blocklists.allow_addresses"),
+    if !blocklists.allow_addresses.is_empty() {
+        check_networks(&blocklists.allow_addresses, "blocklists.allow_addresses")?;
     }
+    let days = (1..=365).contains(&blocklists.outdated_days);
+    need(days, "blocklists.outdated_days", "must be from 1 to 365")?;
+    let days = (1..=90).contains(&blocklists.max_off_days);
+    need(days, "blocklists.max_off_days", "must be from 1 to 90")
 }
 
 fn check_shaping(shaping: &Shaping) -> Check {
@@ -793,5 +855,9 @@ fn check_shaping(shaping: &Shaping) -> Check {
         fits,
         "shaping.class",
         "the guarantees add up to more than rate_kbit",
-    )
+    )?;
+    let overhead_ok = shaping.overhead <= 128;
+    need(overhead_ok, "shaping.overhead", "must be from 0 to 128")?;
+    let queue_ok = (5..=1000).contains(&shaping.queue_ms);
+    need(queue_ok, "shaping.queue_ms", "must be from 5 to 1000")
 }

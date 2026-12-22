@@ -53,6 +53,8 @@ fn main() -> io::Result<()> {
         fixed: &fixed,
         reserved_names: &["router"],
         time_servers: &[],
+        dns_servers: &[],
+        mtu: 1500,
     };
 
     let link = Link::open(interface, SERVER_PORT, CLIENT_PORT)?;

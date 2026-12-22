@@ -228,6 +228,8 @@ mod tests {
             }),
             hub: "10.99.0.1".parse().ok(),
             public: &[],
+            upstream_public: false,
+            public_fallback: true,
             hub_name: "hub.example.net",
             hub_only: &["vpn.example.net", "x.a.example.net"],
             private_names: &[],

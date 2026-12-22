@@ -68,6 +68,42 @@ fn yes() -> bool {
     true
 }
 
+fn lan_mtu() -> u16 {
+    1500
+}
+
+fn overhead() -> u16 {
+    38
+}
+
+fn queue_ms() -> u16 {
+    50
+}
+
+fn outdated_days() -> u16 {
+    14
+}
+
+fn max_off_days() -> u16 {
+    7
+}
+
+/// The port of the hub's DNS server if the config names none.
+pub const DNS_PORT: u16 = 53;
+
+/// An address with a port, or an address alone for port 53.
+fn read_dns<'de, D: Deserializer<'de>>(from: D) -> Result<SocketAddrV4, D::Error> {
+    use serde::de::Error;
+    let text = String::<21>::deserialize(from)?;
+    match text.parse::<SocketAddrV4>() {
+        Ok(address) => Ok(address),
+        Err(_) => text
+            .parse::<Ipv4Addr>()
+            .map(|a| SocketAddrV4::new(a, DNS_PORT))
+            .map_err(|_| D::Error::custom("not an IPv4 address, with or without a port")),
+    }
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -177,7 +213,7 @@ pub enum Trust {
 
 /// How the lists that `omniactl lists push` brings are used (docs/architecture.md,
 /// section 8.5). Without this, they are not.
-#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Blocklists {
     /// The categories in the lists that are blocked.
@@ -188,9 +224,16 @@ pub struct Blocklists {
     /// Networks on the WAN that are never blocked.
     #[serde(default)]
     pub allow_addresses: Vec<Net, 32>,
-    /// Answers plain DNS questions from the LAN to servers on the WAN here.
+    /// The older place of `dns.redirect`. It still works.
     #[serde(default)]
     pub redirect_dns: bool,
+    /// After so many days without new lists, the status says that they are outdated. They
+    /// stay in use.
+    #[serde(default = "outdated_days")]
+    pub outdated_days: u16,
+    /// The longest time for which "omniactl unblock" may turn a category off.
+    #[serde(default = "max_off_days")]
+    pub max_off_days: u16,
 }
 
 /// Where the router gets the time of day (docs/architecture.md, section 8.4). Without
@@ -404,6 +447,9 @@ impl Default for Wan {
 pub struct Lan {
     /// The router's own address, with the prefix of the LAN.
     pub address: Net,
+    /// New in schema 4, as are all fields below that have a default but older ones.
+    #[serde(default = "lan_mtu")]
+    pub mtu: u16,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -414,6 +460,9 @@ pub struct Dhcp {
     pub lease_secs: u32,
     #[serde(default)]
     pub fixed: Vec<FixedLease, 64>,
+    /// The DNS servers that DHCP clients are told of. Without them, the router.
+    #[serde(default)]
+    pub dns: Vec<Ipv4Addr, 4>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
@@ -436,6 +485,45 @@ pub struct Dns {
     pub hub_only: Vec<Domain, 8>,
     #[serde(default)]
     pub record: Vec<Record, 64>,
+    /// Answers the hub's resolver, which may ask for our names for clients behind the hub.
+    #[serde(default = "yes")]
+    pub from_hub: bool,
+    /// Who gets the questions for names of the internet. Without this, the hub if there is a
+    /// tunnel.
+    #[serde(default)]
+    pub upstream: Option<Upstream>,
+    /// Asks the public resolvers while the hub is down. They find the hub either way.
+    #[serde(default = "yes")]
+    pub public_fallback: bool,
+    /// Answers plain DNS questions from the LAN to servers on the WAN here.
+    #[serde(default)]
+    pub redirect: bool,
+}
+
+/// Where questions for names of the internet go.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Upstream {
+    /// The hub's resolver, inside its tunnel.
+    Hub,
+    /// The resolvers in `dns.public`.
+    Public,
+}
+
+impl Config {
+    /// Where questions for names of the internet go.
+    pub fn upstream(&self) -> Upstream {
+        match (self.dns.upstream, &self.tunnel) {
+            (Some(u), _) => u,
+            (None, Some(_)) => Upstream::Hub,
+            (None, None) => Upstream::Public,
+        }
+    }
+
+    /// Whether the router answers DNS questions from the LAN to servers on the WAN.
+    pub fn redirects_dns(&self) -> bool {
+        self.dns.redirect || self.blocklists.as_ref().is_some_and(|b| b.redirect_dns)
+    }
 }
 
 /// An extra name under the local suffix.
@@ -485,7 +573,9 @@ pub struct Hub {
     #[serde(default)]
     pub fallback: Option<Ipv4Addr>,
     pub networks: Vec<Net, 8>,
-    pub dns: Ipv4Addr,
+    /// Its resolver, inside the tunnel: an address, with a port if it is not 53.
+    #[serde(deserialize_with = "read_dns")]
+    pub dns: SocketAddrV4,
     /// Where hubd listens. Needed to find the other site.
     #[serde(default)]
     pub lookup: Option<SocketAddrV4>,
@@ -599,14 +689,41 @@ pub struct Rule {
     pub class: Option<Name>,
 }
 
-/// Traffic leaving through the WAN always gets the WAN address.
-#[derive(Clone, PartialEq, Debug, Default, Serialize, Deserialize)]
+/// Address translation.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Nat {
     #[serde(default)]
     pub forward: Vec<Forward, 32>,
     #[serde(default)]
     pub masquerade: Vec<Masquerade, 8>,
+    /// Gives what leaves through the WAN the WAN address. Off only for a LAN with public
+    /// addresses that the provider routes to us.
+    #[serde(default = "yes")]
+    pub wan_masquerade: bool,
+}
+
+impl Default for Blocklists {
+    fn default() -> Self {
+        Self {
+            categories: Vec::new(),
+            allow_names: Vec::new(),
+            allow_addresses: Vec::new(),
+            redirect_dns: false,
+            outdated_days: outdated_days(),
+            max_off_days: max_off_days(),
+        }
+    }
+}
+
+impl Default for Nat {
+    fn default() -> Self {
+        Self {
+            forward: Vec::new(),
+            masquerade: Vec::new(),
+            wan_masquerade: true,
+        }
+    }
 }
 
 /// Gives connections from one zone to another the router's own address there,
@@ -646,6 +763,13 @@ pub struct Shaping {
     pub class: Vec<Class, 4>,
     /// The class of traffic that no rule assigns.
     pub default: Name,
+    /// What a packet takes on the line beyond its own length: 38 for Ethernet (header,
+    /// checksum, preamble and gap), more with PPPoE or a VLAN.
+    #[serde(default = "overhead")]
+    pub overhead: u16,
+    /// How long the queue may get, as time at the full rate.
+    #[serde(default = "queue_ms")]
+    pub queue_ms: u16,
 }
 
 /// Classes are served in the order they are listed, each up to its guarantee
@@ -664,6 +788,9 @@ pub struct Admin {
     /// Also listen on the site tunnel. The WAN is never an option.
     #[serde(default)]
     pub from_site: bool,
+    /// Listen on the hub tunnel, for administrators who come through the hub.
+    #[serde(default = "yes")]
+    pub from_hub: bool,
     /// How long a new config runs before it is taken back, unless confirmed.
     #[serde(default = "confirm_secs")]
     pub confirm_secs: u16,

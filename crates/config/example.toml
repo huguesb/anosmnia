@@ -3,11 +3,13 @@ hostname = "router"
 
 [lan]
 address = "10.1.0.1/24"
+# mtu = 1500                 # a smaller one is told to DHCP clients
 
 [dhcp]
 first = "10.1.0.100"
 last = "10.1.0.199"
 lease_secs = 43200
+# dns = ["10.1.0.10"]        # DNS servers for DHCP clients; without them, the router
 
 [[dhcp.fixed]]
 name = "nas"
@@ -18,6 +20,14 @@ address = "10.1.0.10"
 suffix = "a.home.arpa"
 public = ["1.1.1.1", "8.8.8.8", "9.9.9.9"]
 hub_only = ["vpn.example"]
+# Devices with a DNS server of their own ask the router all the same.
+redirect = true
+# Questions for names of the internet go to the hub's resolver ("hub", the default with a
+# tunnel) or to the public ones ("public"). The public ones find the hub in either case.
+# upstream = "hub"
+# public_fallback = true     # ask the public ones while the hub is down
+# from_hub = true            # answer the hub's resolver, which asks for our names for
+#                            # clients behind the hub
 
 [[dns.record]]
 name = "printer"
@@ -33,6 +43,7 @@ preshared_key = "hub-1"
 host = "hub.example.net"
 port = 51820
 networks = ["10.99.0.0/24"]
+# Its resolver, inside the tunnel; "10.99.0.1:5353" for another port.
 dns = "10.99.0.1"
 lookup = "10.99.0.1:5454"
 
@@ -49,6 +60,9 @@ dns = "10.2.0.1"
 [nas]
 local = "10.1.0.10:51821"
 remote = "10.2.0.10:51821"
+
+# What leaves through the WAN gets the WAN address, unless "wan_masquerade = false" in
+# [nat], for a LAN with public addresses.
 
 [[firewall.set]]
 name = "guests"
@@ -92,6 +106,8 @@ to_port = 443
 [shaping]
 rate_kbit = 900000
 default = "normal"
+# overhead = 38              # bytes on the line beyond each packet: 38 for Ethernet
+# queue_ms = 50              # the longest queue, as time at the full rate
 
 [[shaping.class]]
 name = "normal"
@@ -100,6 +116,11 @@ guaranteed_kbit = 500000
 [[shaping.class]]
 name = "bulk"
 guaranteed_kbit = 100000
+
+# Administrators come from the LAN and through the hub, and with "from_site = true" also
+# from the other site. "from_hub = false" closes the hub tunnel.
+# [admin]
+# from_hub = true
 
 [[admin.key]]
 name = "laptop"
@@ -160,8 +181,8 @@ enabled = true
 categories = ["ads", "malware"]
 allow_names = ["shop.example"]
 allow_addresses = ["203.0.113.0/28"]
-# Devices with a DNS server of their own ask the router all the same.
-redirect_dns = true
+# outdated_days = 14         # after so many days without new lists, the status says so
+# max_off_days = 7           # the longest "omniactl lists off", at most 90
 
 # Nothing else with a private address can be reached on the WAN, so that traffic
 # for the other site never leaves there. This one is the provider's modem.

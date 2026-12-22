@@ -570,6 +570,26 @@ def administration():
         f.write(good_text)
 
 
+def from_hub():
+    """The hub's resolver asks router a for the names of its DHCP clients, for those who come
+    through the hub, and administrators come that way too. The config can turn off either."""
+    lan, hub = "10.1.0.1", "10.99.0.2"
+    name = lambda: (on("hub", "dig", f"@{hub}", "+short", "+time=1", "+tries=1", "pc.a.home.arpa") or "").strip()
+    until("the hub hears the name of a DHCP client of router a", 10, lambda: name() == pc("a"))
+    check(admin("hub", hub, "status")[0], "an administrator reaches the router through the hub")
+    closed = changed("closed", ("[dns]\n", "[dns]\nfrom_hub = false\n"),
+                     ("[[admin.key]]", "[admin]\nfrom_hub = false\n\n[[admin.key]]"))
+    ok, out = admin("a-pc", lan, "config", "apply", closed)
+    check(ok, f"a config that turns both off is confirmed from the LAN{'' if ok else ': ' + out}")
+    check(name() == "" and dns("hub", hub) is False, "the hub's resolver gets no answer then")
+    check(not admin("hub", hub, "status", wait=10)[0] and tcp("hub", hub, 4747) != "open", "nor does an administrator there")
+    check(admin("a-pc", lan, "status")[0] and dns("a-pc", lan), "the LAN does")
+    check(ping("hub", hub) and ping("a-pc", pc("b")), "and the tunnels stay up")
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+    check(ok, f"the old config is back{'' if ok else ': ' + out}")
+    until("the hub hears the names again", 10, lambda: name() == pc("a") and admin("hub", hub, "status")[0])
+
+
 def curl(node, router, *args, name="curl", site="a", pin=None):
     """Runs curl as omniactl's instructions say. Returns its exit code, the status code of
     HTTP and what came. The keys are in the folder `name`."""
@@ -3463,7 +3483,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, time_server, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, time_server, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -3472,7 +3492,7 @@ GROUPS = (
     ("services_fail", "one_address", "both_addresses", "new_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("tunnel_load", "shaping"),
-    ("hub_moves", "forged_dns", "administration"),
+    ("hub_moves", "forged_dns", "administration", "from_hub"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "cables", "reboot", "updates"),
     ("first_start",),
     ("attack", "trial_and_lease"),

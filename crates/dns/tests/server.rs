@@ -532,6 +532,52 @@ fn hub_outage_and_recovery() {
     }
 }
 
+/// A bench with the hub up, and another config.
+fn with(change: impl FnOnce(&mut Config<'static>)) -> Bench {
+    let mut config = *config();
+    change(&mut config);
+    let mut b = Bench::silent();
+    b.server = Server::new(
+        Box::leak(Box::new(config)),
+        Box::leak(Box::new([0; 65536])),
+        0,
+    );
+    b.poll();
+    b.answer_probe();
+    b
+}
+
+/// With dns.upstream = "public", names of the internet go to the public resolvers even
+/// while the hub is up, and their answers are kept. Names for the hub alone still go there.
+#[test]
+fn public_resolvers_can_get_all_names() {
+    let mut b = with(|c| c.upstream_public = true);
+    assert!(b.server.hub_is_up());
+    b.query(lan(2, 1), &Msg::query(1, "www.example.com", A));
+    let up = b.only_upstream();
+    assert!(PUBLIC_RESOLVERS.contains(&up.server), "{up:?}");
+    b.answer(&up, &up.msg.answer(OK, &[a("www.example.com", 3600)]));
+    assert_eq!(b.only_reply().rcode(), OK);
+    assert_eq!(b.ask("www.example.com", A).rcode(), OK);
+    b.query(lan(2, 1), &Msg::query(2, "db.vpn.example.net", A));
+    assert_eq!(b.only_upstream().server, HUB);
+}
+
+/// With dns.public_fallback = false, names of the internet fail while the hub is down,
+/// and nothing goes to a public resolver but the question for the hub's name.
+#[test]
+fn without_the_fallback_nothing_goes_to_public_resolvers() {
+    let mut b = with(|c| c.public_fallback = false);
+    b.take_hub_down();
+    b.query(lan(2, 1), &Msg::query(1, "www.example.com", A));
+    assert!(b.upstream().is_empty());
+    assert_eq!(b.only_reply().rcode(), SERVFAIL);
+    b.server.resolve_hub(b.now, &mut b.io);
+    let up = b.upstream();
+    assert!(!up.is_empty() && up.iter().all(|u| PUBLIC_RESOLVERS.contains(&u.server)));
+    assert!(up.iter().all(|u| u.msg.name == "hub.example.net"));
+}
+
 #[test]
 fn without_a_hub_nothing_is_sent_to_one() {
     let config = Config {

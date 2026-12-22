@@ -1279,6 +1279,8 @@ fn shaping_holds_back_the_wan_only() {
             .into_iter()
             .collect(),
         default: "bulk".try_into().unwrap(),
+        overhead: 38,
+        queue_ms: 50,
     });
     let mut a = site_with(1, &c);
     let big = udp(&format!("{HOST}:1"), &format!("{INTERNET}:2"), &[0; 1000]);
@@ -1310,6 +1312,8 @@ fn slow_line(c: &mut Config) {
         .into_iter()
         .collect(),
         default: "all".try_into().unwrap(),
+        overhead: 38,
+        queue_ms: 50,
     });
 }
 

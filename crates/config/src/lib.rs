@@ -20,9 +20,8 @@
 mod check;
 mod schema;
 mod value;
+mod wire;
 
-use postcard::de_flavors::Flavor;
-use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
 pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
@@ -38,7 +37,7 @@ pub use value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey, public_key
 /// | 1 | |
 /// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, the role `lists` |
 /// | 3 | `keys` |
-/// | 4 | `time_server` |
+/// | 4 | `time_server`; in the sections `admin.from_hub`, `dns.from_hub`, `dns.upstream`, `dns.public_fallback`, `dns.redirect`, `nat.wan_masquerade`, `shaping.overhead`, `shaping.queue_ms`, `lan.mtu`, `dhcp.dns`, a port in `tunnel.hub.dns`, `blocklists.outdated_days`, `blocklists.max_off_days` |
 ///
 /// Nothing is written in schema 1 except as a copy for older systems.
 pub const SCHEMA: u16 = if NEXT { 5 } else { 4 };
@@ -54,6 +53,7 @@ fn needed(config: &Config) -> u16 {
     match (&config.keys, &config.time_server) {
         _ if NEXT => SCHEMA,
         (_, Some(_)) => 4,
+        _ if wire::needs_more(config) => 4,
         (Some(_), None) => 3,
         (None, None) => 2,
     }
@@ -161,17 +161,7 @@ impl<'a> Document<'a> {
         if text.len() != size([t0, t1, t2, t3])? || !whole {
             return Err(Error::Malformed);
         }
-        // What is new is at the end, and a zero for each says that it is absent. The first
-        // systems with schema 2 did not have its last two.
-        let absent = match schema {
-            1 => &[0; 6][..],
-            2 => &[0; 4],
-            3 => &[0; 1],
-            _ => &[],
-        };
-        let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
-        let config = Config::deserialize(&mut reader).map_err(|_| Error::Malformed)?;
-        reader.finalize().map_err(|_| Error::Malformed)?;
+        let config = wire::read(schema, body).ok_or(Error::Malformed)?;
         config.check()?;
         Ok(Self {
             generation: u32::from_le_bytes([g0, g1, g2, g3]),
@@ -214,13 +204,7 @@ impl<'a> Document<'a> {
         let (header, rest) = out
             .split_first_chunk_mut::<HEADER>()
             .ok_or(Error::TooLarge)?;
-        let body = match schema {
-            ..2 => write_schema_1(config, rest),
-            2 => write_without_last(config, rest, 2),
-            3 => write_without_last(config, rest, 1),
-            _ => postcard::to_slice(config, rest).map(|b| b.len()),
-        };
-        let body = body.map_err(|_| Error::TooLarge)?;
+        let body = wire::write(schema, config, rest).map_err(|_| Error::TooLarge)?;
         let used = body.checked_add(text.len()).ok_or(Error::TooLarge)?;
         rest.get_mut(body..used)
             .ok_or(Error::TooLarge)?
@@ -242,100 +226,6 @@ impl<'a> Document<'a> {
         let hash = rest.first_chunk_mut::<HASH>().ok_or(Error::TooLarge)?;
         hash.copy_from_slice(&Sha256::digest(signed));
         start.checked_add(HASH).ok_or(Error::TooLarge)
-    }
-}
-
-/// Leaves out what schema 1 does not know. The form has nothing but the fields, in their
-/// order.
-fn write_schema_1(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
-    let Config {
-        hostname,
-        wan,
-        lan,
-        dhcp,
-        dns,
-        tunnel,
-        nas,
-        firewall,
-        nat,
-        shaping,
-        admin,
-        private,
-        telemetry: _,
-        time: _,
-        blocklists: _,
-        telemetry_tls: _,
-        keys: _,
-        time_server: _,
-    } = config;
-    let Admin {
-        key,
-        from_site,
-        confirm_secs,
-    } = admin;
-    let key = key.iter().filter(|k| k.role != Role::Lists);
-    let key: heapless::Vec<&AdminKey, 8> = key.collect();
-    let admin = (key, from_site, confirm_secs);
-    let first = (hostname, wan, lan, dhcp, dns, tunnel);
-    let all = (first, nas, firewall, nat, shaping, admin, private);
-    postcard::to_slice(&all, out).map(|b| b.len())
-}
-
-/// The same for schemas 2 and 3, where only the last fields are missing.
-fn write_without_last(config: &Config, out: &mut [u8], fields: usize) -> postcard::Result<usize> {
-    let all = postcard::to_slice(config, out)?.len();
-    let mut room = [0; 96];
-    let keys = postcard::to_slice(&config.keys, &mut room)?.len();
-    let time_server = postcard::to_slice(&config.time_server, &mut room)?.len();
-    let left_out = match fields {
-        2 => keys.saturating_add(time_server),
-        _ => time_server,
-    };
-    all.checked_sub(left_out)
-        .ok_or(postcard::Error::SerializeBufferFull)
-}
-
-/// Reads one piece of memory after the other. No text may be in both.
-struct Chain<'a> {
-    body: &'a [u8],
-    absent: &'a [u8],
-}
-
-impl<'a> Flavor<'a> for Chain<'a> {
-    type Remainder = ();
-    type Source = &'a [u8];
-
-    fn pop(&mut self) -> postcard::Result<u8> {
-        let from = match self.body.is_empty() {
-            true => &mut self.absent,
-            false => &mut self.body,
-        };
-        let (first, rest) = from
-            .split_first()
-            .ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
-        *from = rest;
-        Ok(*first)
-    }
-
-    fn size_hint(&self) -> Option<usize> {
-        Some(self.body.len())
-    }
-
-    fn try_take_n(&mut self, count: usize) -> postcard::Result<&'a [u8]> {
-        let (taken, rest) = self
-            .body
-            .split_at_checked(count)
-            .ok_or(postcard::Error::DeserializeUnexpectedEnd)?;
-        self.body = rest;
-        Ok(taken)
-    }
-
-    /// Everything that was sent must have been used.
-    fn finalize(self) -> postcard::Result<()> {
-        match self.body.is_empty() {
-            true => Ok(()),
-            false => Err(postcard::Error::DeserializeBadEncoding),
-        }
     }
 }
 

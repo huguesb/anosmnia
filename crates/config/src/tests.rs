@@ -170,12 +170,15 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     // Without it, the numbers would go over plain HTTP. But they do not go at all.
     let telemetry_tls = new.config.telemetry_tls.clone();
     assert!(telemetry_tls.is_some() && old.config.telemetry_tls.is_none());
+    // Nor does it answer questions to other DNS servers, which came with the blocklists.
+    assert!(new.config.redirects_dns() && !old.config.redirects_dns());
     let old = Config {
         telemetry_tls,
         telemetry,
         time,
         blocklists,
         admin: new.config.admin.clone(),
+        dns: new.config.dns.clone(),
         ..old.config
     };
     assert_eq!(old, new.config);
@@ -207,6 +210,147 @@ fn an_older_system_does_not_serve_the_time() {
         },
         config
     );
+}
+
+/// The example without `time_server`, changed, and the copy of it for a system with schema 3.
+fn older(changes: &[(&str, &str)]) -> (Config, Config) {
+    let mut text = EXAMPLE.replace("[time_server]\nenabled = true", "");
+    for (from, to) in changes {
+        assert!(text.contains(from), "{from}");
+        text = text.replacen(from, to, 1);
+    }
+    let new: Config = toml::from_str(&text).unwrap();
+    new.check().unwrap();
+    let bytes = document(&new);
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4, "{changes:?}");
+    assert_eq!(Document::parse(&bytes).unwrap().config, new);
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = Document::parse(&bytes)
+        .unwrap()
+        .write_previous(&mut out)
+        .unwrap();
+    assert_eq!(u16::from_le_bytes([out[4], out[5]]), 3);
+    (new, Document::parse(&out[..len]).unwrap().config)
+}
+
+/// What schema 4 added to the sections, one at a time. An older system does what it
+/// always did, unless that would allow more than the config does.
+#[test]
+fn an_older_system_is_as_strict_about_each_new_key() {
+    let plain: Config =
+        toml::from_str(&EXAMPLE.replace("[time_server]\nenabled = true", "")).unwrap();
+    // It answers DNS questions and administrators that come through the hub, and cannot be
+    // told otherwise. Without the tunnels they cannot come; nor can the NAS's flow, which
+    // needs the site's networks.
+    for change in [
+        (
+            "[[admin.key]]",
+            "[admin]\nfrom_hub = false\n\n[[admin.key]]",
+        ),
+        ("hub_only = [", "from_hub = false\nhub_only = ["),
+    ] {
+        let (new, old) = older(&[change]);
+        assert!(new.tunnel.is_some() && new.nas.is_some());
+        assert!(old.tunnel.is_none() && old.nas.is_none());
+        assert_eq!(
+            Config {
+                tunnel: new.tunnel.clone(),
+                nas: new.nas.clone(),
+                ..old
+            },
+            plain
+        );
+    }
+    // Where this config asks no public resolver while the hub is down, the older one gets the
+    // hub's address in their place, which answers nothing there.
+    let fallback = (
+        "host = \"hub.example.net\"",
+        "host = \"hub.example.net\"\nfallback = \"203.0.113.9\"",
+    );
+    let hub = [core::net::Ipv4Addr::new(203, 0, 113, 9)];
+    let (new, old) = older(&[
+        fallback,
+        ("hub_only = [", "public_fallback = false\nhub_only = ["),
+    ]);
+    assert_eq!((new.dns.public.len(), &old.dns.public[..]), (3, &hub[..]));
+    let (new, old) = older(&[fallback, ("[\"1.1.1.1\", \"8.8.8.8\", \"9.9.9.9\"]", "[]")]);
+    assert_eq!((new.dns.public.len(), &old.dns.public[..]), (0, &hub[..]));
+    // It knows redirection only as part of the blocklists. Without categories, nothing is
+    // blocked.
+    let lists = "[blocklists]\ncategories = [\"ads\", \"malware\"]\nallow_names = [\"shop.example\"]\nallow_addresses = [\"203.0.113.0/28\"]\n";
+    let (new, old) = older(&[(lists, "")]);
+    assert!(new.blocklists.is_none() && new.redirects_dns());
+    let b = old.blocklists.as_ref().unwrap();
+    assert!(b.categories.is_empty() && old.redirects_dns());
+    // These only make it work differently, and the older system does what it always did:
+    // ask the hub, give what leaves through the WAN its address, shape as for Ethernet,
+    // name itself as the DNS server, use port 53 at the hub, and say that lists are old
+    // after 14 days. Each is at least as strict. Only a shorter time without blocklists
+    // than a week is not: the older system allows a week, to administrators.
+    for change in [
+        ("hub_only = [", "upstream = \"public\"\nhub_only = ["),
+        (
+            "[[admin.key]]",
+            "[nat]\nwan_masquerade = false\n\n[[admin.key]]",
+        ),
+        (
+            "default = \"normal\"",
+            "default = \"normal\"\noverhead = 46\nqueue_ms = 20",
+        ),
+        (
+            "address = \"10.1.0.1/24\"",
+            "address = \"10.1.0.1/24\"\nmtu = 1400",
+        ),
+        (
+            "lease_secs = 43200",
+            "lease_secs = 43200\ndns = [\"10.1.0.10\"]",
+        ),
+        ("dns = \"10.99.0.1\"", "dns = \"10.99.0.1:5353\""),
+        (
+            "allow_names = [",
+            "outdated_days = 3\nmax_off_days = 2\nallow_names = [",
+        ),
+    ] {
+        let (new, old) = older(&[change]);
+        assert_ne!(new, plain, "{change:?}");
+        assert_eq!(old, plain, "{change:?}");
+    }
+}
+
+/// Defaults and older forms of the keys of schema 4.
+#[test]
+fn new_keys_have_defaults_and_old_forms() {
+    let c = example();
+    assert_eq!(
+        (c.upstream(), c.dns.public_fallback, c.dns.from_hub),
+        (Upstream::Hub, true, true)
+    );
+    assert_eq!(
+        c.tunnel.as_ref().unwrap().hub.dns,
+        "10.99.0.1:53".parse().unwrap()
+    );
+    let alone = Config {
+        tunnel: None,
+        nas: None,
+        ..example()
+    };
+    assert_eq!(alone.upstream(), Upstream::Public);
+    let port: Config =
+        toml::from_str(&EXAMPLE.replace("\"10.99.0.1\"", "\"10.99.0.1:5353\"")).unwrap();
+    assert_eq!(port.tunnel.unwrap().hub.dns.port(), 5353);
+    assert!(toml::from_str::<Config>(&EXAMPLE.replace("\"10.99.0.1\"", "\"hub:53\"")).is_err());
+    // The older place of dns.redirect still works, with a warning.
+    let text = EXAMPLE
+        .replace("redirect = true\n", "")
+        .replace("[blocklists]\n", "[blocklists]\nredirect_dns = true\n");
+    let old: Config = toml::from_str(&text).unwrap();
+    assert!(old.redirects_dns() && old.check().is_ok());
+    assert!(
+        old.warnings()
+            .any(|w| w.starts_with("blocklists.redirect_dns is now dns.redirect"))
+    );
+    let read = Document::parse(&document(&old)).unwrap().config;
+    assert!(read.dns.redirect && read.redirects_dns());
 }
 
 /// What the section says, and what it may not say.
@@ -354,7 +498,7 @@ fn schema_1_is_read_and_written_as_it_was() {
 fn the_first_form_of_schema_2_is_read() {
     let mut config = example();
     (config.blocklists, config.telemetry_tls, config.keys) = (None, None, None); // schema 2
-    config.time_server = None;
+    (config.time_server, config.dns.redirect) = (None, false);
     let mut out = vec![0; MAX_DOCUMENT];
     let mut len = Document::write(7, &config, "text", &mut out).unwrap();
     for _ in ["telemetry_tls", "blocklists"] {
@@ -566,10 +710,10 @@ fn the_path_for_the_old_format_becomes_the_new_one() {
     let mut c = example();
     let old = "/api/v1/import/prometheus";
     c.telemetry.as_mut().unwrap().path = old.try_into().unwrap();
-    let bytes = postcard::to_allocvec(&c).unwrap();
-    assert!(bytes.windows(old.len()).any(|w| w == old.as_bytes()));
-    let read: Config = postcard::from_bytes(&bytes).unwrap();
-    assert_eq!(read, example());
+    let mut bytes = vec![0; MAX_DOCUMENT];
+    let len = crate::wire::write(SCHEMA, &c, &mut bytes).unwrap();
+    assert!(bytes[..len].windows(old.len()).any(|w| w == old.as_bytes()));
+    assert_eq!(crate::wire::read(SCHEMA, &bytes[..len]).unwrap(), example());
     let line = format!("interval_secs = 15\npath = \"{old}\"");
     let text = EXAMPLE.replacen("interval_secs = 15", &line, 1);
     assert_eq!(toml::from_str::<Config>(&text).unwrap(), example());
@@ -712,7 +856,82 @@ fn each_rule_is_enforced() {
         (
             "[\"1.1.1.1\", \"8.8.8.8\", \"9.9.9.9\"]",
             "[]",
-            "dns.public: needs",
+            "tunnel.hub.fallback: needs a public address",
+        ),
+        (
+            "public = [",
+            "upstream = \"public\"\npublic = [",
+            "no problem",
+        ),
+        (
+            "[\"1.1.1.1\", \"8.8.8.8\", \"9.9.9.9\"]",
+            "[]\nupstream = \"public\"",
+            "dns.public: needs at least one",
+        ),
+        (
+            "dns = \"10.99.0.1\"",
+            "dns = \"10.99.0.1:0\"",
+            "tunnel.hub.dns: the port",
+        ),
+        (
+            "dns = \"10.99.0.1\"",
+            "dns = \"10.98.0.1:5353\"",
+            "tunnel.hub.dns: not in",
+        ),
+        (
+            "address = \"10.1.0.1/24\"",
+            "address = \"10.1.0.1/24\"\nmtu = 1600",
+            "lan.mtu",
+        ),
+        (
+            "lease_secs = 43200",
+            "lease_secs = 43200\ndns = [\"10.1.0.1\", \"10.1.0.1\"]",
+            "dhcp.dns number 2: is there",
+        ),
+        (
+            "lease_secs = 43200",
+            "lease_secs = 43200\ndns = [\"192.168.7.1\"]",
+            "dhcp.dns number 1: a private",
+        ),
+        (
+            "lease_secs = 43200",
+            "lease_secs = 43200\ndns = [\"0.0.0.0\"]",
+            "dhcp.dns number 1: not the",
+        ),
+        (
+            "lease_secs = 43200",
+            "lease_secs = 43200\ndns = [\"10.2.0.1\", \"9.9.9.9\", \"10.1.0.10\"]",
+            "no problem",
+        ),
+        (
+            "default = \"normal\"",
+            "default = \"normal\"\noverhead = 129",
+            "shaping.overhead",
+        ),
+        (
+            "default = \"normal\"",
+            "default = \"normal\"\nqueue_ms = 4",
+            "shaping.queue_ms",
+        ),
+        (
+            "allow_names = [",
+            "outdated_days = 0\nallow_names = [",
+            "blocklists.outdated_days",
+        ),
+        (
+            "allow_names = [",
+            "max_off_days = 91\nallow_names = [",
+            "blocklists.max_off_days",
+        ),
+        (
+            "redirect = true",
+            "redirect = true\npublic_fallback = false",
+            "tunnel.hub.fallback: needs",
+        ),
+        (
+            "host = \"hub.example.net\"",
+            "host = \"hub.example.net\"\nfallback = \"203.0.113.9\"",
+            "no problem",
         ),
         ("8.8.8.8", "192.168.1.1", "dns.public number 2"),
         ("vpn.example", "a.home.arpa", "dns.suffix: the same"),
@@ -826,6 +1045,11 @@ fn each_rule_is_enforced() {
             "[shaping]",
             &masquerade("wan", ""),
             "nat.masquerade number 1: always",
+        ),
+        (
+            "[shaping]",
+            &format!("[nat]\nwan_masquerade = false\n{}", masquerade("wan", "")),
+            "no problem",
         ),
         (
             "[shaping]",

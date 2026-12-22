@@ -313,7 +313,12 @@ impl Store {
                 let document = Document::parse(&documents[which][..self.lengths[which]]);
                 // Only what is new in our schema is left out.
                 if let Ok(d) = &document {
-                    if d.config.time_server.is_some() {
+                    let c = &d.config;
+                    if c.tunnel.is_some() && (!c.admin.from_hub || !c.dns.from_hub) {
+                        log!(
+                            "config: an older system would answer administrators and DNS through the hub, so it gets no tunnels"
+                        );
+                    } else if d.config.time_server.is_some() {
                         log!(
                             "config: an older system would not know [time_server], and would not serve the time"
                         );

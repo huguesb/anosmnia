@@ -396,6 +396,10 @@ impl Router for Fake {
     fn listed(&mut self, _: &Subject) -> (u8, u8) {
         (3, 1)
     }
+    fn longest_off(&mut self) -> u32 {
+        7 * 86_400
+    }
+
     fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal> {
         for (n, c) in (0..).zip(&mut self.lists.categories) {
             if category.is_none_or(|wanted| wanted == n) {

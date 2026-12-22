@@ -20,11 +20,6 @@ const NETWORKS: usize = 9;
 const DHCP_SERVER: u16 = 67;
 const DHCP_CLIENT: u16 = 68;
 const DNS: u16 = 53;
-/// What a packet takes on Ethernet beyond its own length: header, checksum,
-/// preamble and gap.
-const ETHERNET_OVERHEAD: u16 = 38;
-/// How long a queue on the WAN may get, as time at the full rate.
-const QUEUE_MS: u32 = 50;
 
 /// Why a valid configuration cannot be carried out.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -70,6 +65,7 @@ pub struct Tunnel {
 pub struct Settings {
     pub policy: Policy,
     pub wan_mtu: u16,
+    pub lan_mtu: u16,
     /// Our LAN address and its prefix length.
     pub lan: (Ipv4Addr, u8),
     pub tunnel: Option<Tunnel>,
@@ -88,6 +84,7 @@ impl Settings {
     pub const NONE: Self = Self {
         policy: Policy::new(),
         wan_mtu: 1500,
+        lan_mtu: 1500,
         lan: (Ipv4Addr::UNSPECIFIED, 32),
         tunnel: None,
         shape: None,
@@ -113,6 +110,7 @@ impl Settings {
     pub fn translate(&mut self, config: &Config) -> Result<(), Error> {
         *self = Self::NONE;
         self.wan_mtu = config.wan.mtu;
+        self.lan_mtu = config.lan.mtu;
         self.lan = (config.lan.address.address(), config.lan.address.prefix());
         self.tunnel = config.tunnel.as_ref().map(tunnel).transpose()?;
         self.shape = config.shaping.as_ref().map(shape);
@@ -222,6 +220,9 @@ impl Settings {
             });
         }
         self.policy.reserved_ports = reserved;
+        if !config.nat.wan_masquerade {
+            return Ok(());
+        }
         let masquerade = Masquerade {
             from: Zones::ANY,
             to: Zones::of(&[Zone::WAN]),
@@ -296,7 +297,7 @@ impl Settings {
     }
 
     fn forwards(&mut self, config: &Config) -> Result<(), Error> {
-        if config.blocklists.as_ref().is_some_and(|b| b.redirect_dns) {
+        if config.redirects_dns() {
             self.redirect_dns()?;
         }
         if config.nat.forward.is_empty() {
@@ -343,7 +344,7 @@ impl Settings {
         let tunnel_mtu = self.tunnel.as_ref().map_or(1420, |t| t.mtu);
         [
             (WAN, Zone::WAN, self.wan_mtu),
-            (LAN, Zone::LAN, 1500),
+            (LAN, Zone::LAN, self.lan_mtu),
             (crate::HUB, Zone::HUB, tunnel_mtu),
             (SITE, Zone::SITE, tunnel_mtu),
         ]
@@ -403,10 +404,10 @@ fn shape(s: &config::Shaping) -> Shape {
         *w = u8::try_from(share.clamp(1, 32)).unwrap_or(1);
     }
     let rate = s.rate_kbit.saturating_mul(125);
-    let queue = (rate / 1000).saturating_mul(QUEUE_MS);
+    let queue = (rate / 1000).saturating_mul(s.queue_ms.into());
     Shape {
         rate: Some(rate),
-        overhead: ETHERNET_OVERHEAD,
+        overhead: s.overhead,
         limit: queue.clamp(16 << 10, 768 << 10),
         weights,
     }

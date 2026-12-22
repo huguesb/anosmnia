@@ -73,8 +73,10 @@ fn main(mut env: Env) -> ! {
         network: network(&c.lan.address),
         hosts: &hosts,
         peer: tunnel.and_then(peer),
-        hub: tunnel.map(|t| t.hub.dns),
+        hub: tunnel.map(|t| *t.hub.dns.ip()),
         public: &c.dns.public,
+        upstream_public: c.upstream() == config::Upstream::Public,
+        public_fallback: c.dns.public_fallback,
         hub_name: tunnel.map_or("", |t| &t.hub.host),
         hub_only: &hub_only,
         private_names: &private,
@@ -82,7 +84,7 @@ fn main(mut env: Env) -> ! {
     };
     let mut server = Server::new(&config, env.heap, abi::now_ms());
     let site = config.peer.as_ref().map(|p| p.server);
-    let mut net = Net::new(config.hub, site);
+    let mut net = Net::new(tunnel.map(|t| t.hub.dns), site, c.dns.from_hub);
     let _ = abi::send(NAMES_WANTED, &[1]);
     let mut was_up = None;
     loop {
@@ -142,7 +144,9 @@ fn receive(server: &mut Server, net: &mut Net) {
         let Ok(message) = abi::recv(QUERIES, &mut buffer) else {
             break;
         };
-        if let Some(d) = Datagram::parse(message) {
+        if let Some(d) = Datagram::parse(message)
+            && net.answers(d.interface)
+        {
             let client = Client {
                 address: *d.from.ip(),
                 port: d.from.port(),

@@ -38,6 +38,8 @@ fn config() -> &'static Config<'static> {
         fixed: &FIXED,
         reserved_names: &["router"],
         time_servers: &[Ipv4Addr::new(192, 168, 7, 1), Ipv4Addr::new(192, 168, 7, 5)],
+        dns_servers: &[],
+        mtu: 1500,
     };
     &CONFIG
 }
@@ -180,6 +182,31 @@ fn time_servers() {
     }
 }
 
+/// Option 6 names the router, or the servers of the config; option 26 says a smaller MTU.
+#[test]
+fn dns_servers_and_mtu() {
+    let mut b = Bench::new();
+    let address = b.join(1, "");
+    let ack = b.request(1, address, "");
+    assert_eq!(ack.option(6), Some(&[192, 168, 7, 1][..]));
+    assert_eq!(ack.option(26), None);
+    let at = |n: u8| Ipv4Addr::new(192, 168, 7, n);
+    let config = Box::leak(Box::new(Config {
+        dns_servers: Box::leak(vec![at(5), Ipv4Addr::new(9, 9, 9, 9)].into_boxed_slice()),
+        mtu: 1400,
+        ..*config()
+    }));
+    let mut b = Bench {
+        server: Server::new(config).unwrap(),
+        now: 0,
+        out: [0; MAX_MESSAGE],
+    };
+    let address = b.join(1, "");
+    let ack = b.request(1, address, "");
+    assert_eq!(ack.option(6), Some(&[192, 168, 7, 5, 9, 9, 9, 9][..]));
+    assert_eq!(ack.option(26), Some(&1400u16.to_be_bytes()[..]));
+}
+
 #[test]
 fn reply_addressing() {
     let mut b = Bench::new();
@@ -242,6 +269,8 @@ fn a_pool_of_a_fixed_address_offers_nothing_to_others() {
         fixed: &FIXED,
         reserved_names: &[],
         time_servers: &[],
+        dns_servers: &[],
+        mtu: 1500,
     };
     let mut b = Bench {
         server: Server::new(&ONLY_FIXED).unwrap(),

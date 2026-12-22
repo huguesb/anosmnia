@@ -52,6 +52,10 @@ pub struct Config<'a> {
     pub hub: Option<Ipv4Addr>,
     /// Public resolvers, asked only while the hub is down, and for its name.
     pub public: &'a [Ipv4Addr],
+    /// They get all questions for names of the internet, also while the hub is up.
+    pub upstream_public: bool,
+    /// They get them while the hub is down. Otherwise those questions fail then.
+    pub public_fallback: bool,
     /// Public name of the hub.
     pub hub_name: &'a str,
     /// Suffixes that must never go to a public resolver.
@@ -478,7 +482,9 @@ impl<'a> Server<'a> {
             }
             return;
         }
-        // After the hub has recovered, public answers are not wanted any more.
+        // After the hub has recovered, public answers are not wanted any more, unless
+        // the public resolvers get all questions.
+        let public = public && !self.config.upstream_public;
         if answer.lifetime > 0
             && !(public && self.health.is_up())
             && let Some(message) = response.buf.get(..answer.len)
@@ -595,7 +601,16 @@ impl<'a> Server<'a> {
     fn server_for(&self, purpose: Purpose) -> Option<Ipv4Addr> {
         let hub = self.config.hub;
         match purpose {
-            Purpose::Clients(Route::Default) if self.health.is_up() => hub,
+            Purpose::Clients(Route::Default)
+                if self.health.is_up() && !self.config.upstream_public =>
+            {
+                hub
+            }
+            Purpose::Clients(Route::Default)
+                if !self.config.upstream_public && !self.config.public_fallback =>
+            {
+                None
+            }
             Purpose::Clients(Route::Default) => {
                 let known = self.config.public;
                 let i = self.public.checked_rem(known.len().min(MAX_PUBLIC))?;

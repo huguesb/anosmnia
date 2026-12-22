@@ -147,6 +147,54 @@ fn shaping_classes_have_priorities_and_shares() {
     assert_eq!((first.class, first.action), (Some(1), None));
 }
 
+/// What the config may change of what the router does for itself.
+#[test]
+fn settings_of_the_config() {
+    let ingress = include_str!("../../config/ingress.toml");
+    let read = |from: &str, to: &str| {
+        assert!(ingress.contains(from), "{from}");
+        let c: Config = toml::from_str(&ingress.replacen(from, to, 1)).unwrap();
+        c.check().unwrap();
+        translate(&c).unwrap()
+    };
+    let lan = "[lan]\n";
+    let plain = read(lan, lan);
+    assert_eq!(plain.interfaces()[1].1.mtu, 1500);
+    assert!(plain.policy.port_forwards.is_empty());
+    let to_wan = |s: &Settings| {
+        s.policy
+            .masquerades
+            .iter()
+            .filter(|m| m.to == Zones::of(&[Zone::WAN]))
+            .count()
+    };
+    assert_eq!(to_wan(&plain), 1);
+    assert_eq!(read(lan, "[lan]\nmtu = 1400\n").interfaces()[1].1.mtu, 1400);
+    let none = read(lan, "[nat]\nwan_masquerade = false\n[lan]\n");
+    assert_eq!(to_wan(&none), 0);
+    let redirect = read("[dns]\n", "[dns]\nredirect = true\n");
+    let f = &redirect.policy.port_forwards;
+    assert_eq!(
+        (f.len(), f[0].ports, f[0].to),
+        (2, (53, 53), redirect.lan.0)
+    );
+}
+
+#[test]
+fn shaping_can_say_the_overhead_and_the_queue() {
+    let shaping = |extra: &str| {
+        let s = translate(&with(&format!(
+            "[shaping]\nrate_kbit = 20000\ndefault = \"bulk\"\n{extra}\n[[shaping.class]]\nname = \"bulk\"\nguaranteed_kbit = 15000\n"
+        )))
+        .unwrap();
+        let shape = s.shape.unwrap();
+        (shape.overhead, shape.limit)
+    };
+    // 2.5 MB/s: 50 ms is 125 kB.
+    assert_eq!(shaping(""), (38, 125_000));
+    assert_eq!(shaping("overhead = 46\nqueue_ms = 100"), (46, 250_000));
+}
+
 #[test]
 fn the_isp_cannot_take_over_our_networks() {
     let s = translate(&ingress()).unwrap();

@@ -30,6 +30,10 @@ pub struct Gate {
     /// Who may do what, from the config that is running.
     access: Access,
     pub from_site: bool,
+    pub from_hub: bool,
+    /// From `blocklists` in the config.
+    outdated_secs: u64,
+    max_off_secs: u32,
     /// The public key that we prove now.
     pin: Option<Pin>,
     /// The preshared keys that the tunnels need, by peer.
@@ -67,6 +71,9 @@ impl Gate {
         let mut gate = Self {
             access: Access::default(),
             from_site: false,
+            from_hub: false,
+            outdated_secs: admin::OUTDATED_SECS,
+            max_off_secs: 7 * 86_400,
             pin: None,
             preshared: [None, None],
             login: None,
@@ -91,6 +98,10 @@ impl Gate {
         let document = Document::parse(&self.document[..len]).ok()?;
         self.access = Access::new(&document.config);
         self.from_site = document.config.admin.from_site;
+        self.from_hub = document.config.admin.from_hub;
+        let lists = document.config.blocklists.clone().unwrap_or_default();
+        self.outdated_secs = u64::from(lists.outdated_days) * 86_400;
+        self.max_off_secs = u32::from(lists.max_off_days) * 86_400;
         let tunnel = document.config.tunnel.as_ref();
         self.preshared = tunnel.map_or([None, None], |t| t.preshared_keys().map(|n| n.cloned()));
         self.login = document.config.login().cloned();
@@ -608,7 +619,7 @@ impl Router for Gate {
 
     fn lists(&mut self) -> Lists {
         let now = abi::clock().map(|c| c.at(abi::now_us()) / 1_000_000);
-        Lists::new(&abi::lists(), now)
+        Lists::new(&abi::lists(), now, self.outdated_secs)
     }
 
     fn listed(&mut self, subject: &Subject) -> (u8, u8) {
@@ -617,6 +628,10 @@ impl Router for Gate {
             Subject::Address(_) => Listed::Address,
         };
         abi::listed(kind, &subject.encode())
+    }
+
+    fn longest_off(&mut self) -> u32 {
+        self.max_off_secs
     }
 
     fn switch_lists(&mut self, category: Option<u8>, seconds: u32) -> Result<(), Refusal> {
