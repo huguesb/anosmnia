@@ -309,6 +309,7 @@ pub struct Recorder {
     pub rng: Rng,
     pub sent: Vec<(Destination, Vec<u8>)>,
     pub hub: Vec<Option<Ipv4Addr>>,
+    pub site: Vec<Option<Ipv4Addr>>,
     /// How often it was asked whether a name is blocked. All below ads.example are.
     pub looked_up: usize,
 }
@@ -319,6 +320,7 @@ impl Recorder {
             rng: Rng(seed),
             sent: vec![],
             hub: vec![],
+            site: vec![],
             looked_up: 0,
         }
     }
@@ -335,6 +337,10 @@ impl Io for Recorder {
 
     fn hub_address(&mut self, address: Option<Ipv4Addr>) {
         self.hub.push(address);
+    }
+
+    fn site_address(&mut self, address: Option<Ipv4Addr>) {
+        self.site.push(address);
     }
 
     fn is_blocked(&mut self, client: &Client, name: &[u8]) -> bool {

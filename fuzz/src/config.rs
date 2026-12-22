@@ -8,10 +8,30 @@ use sha2::{Digest, Sha256};
 
 use crate::input::{Input, random};
 
-const TEXTS: [&str; 2] = [
-    include_str!("../../crates/config/example.toml"),
-    include_str!("../../crates/config/ingress.toml"),
-];
+const EXAMPLE: &str = include_str!("../../crates/config/example.toml");
+
+/// The example, the owner's policy, and the example without a hub, with an endpoint for the
+/// other site and a time server known by its key: each of schema 2 and 4, and what is new in 4.
+static TEXTS: LazyLock<[String; 3]> = LazyLock::new(|| {
+    let (before, rest) = EXAMPLE.split_once("[tunnel.hub]").unwrap();
+    let (_, after) = rest.split_once("[tunnel.site]").unwrap();
+    let key = format!("sha256//{}", ::config::Key([7; 32]));
+    let alone = format!("{before}[tunnel.site]{after}")
+        .replace(
+            "dns = \"10.2.0.1\"\n",
+            "dns = \"10.2.0.1\"\nendpoint = \"b.example.net:51900\"\n",
+        )
+        .replace(
+            "authority = \"digicert\"",
+            &format!("trust = {{ key = \"{key}\" }}"),
+        );
+    assert!(alone.contains("endpoint") && alone.contains("sha256//"));
+    [
+        EXAMPLE.into(),
+        include_str!("../../crates/config/ingress.toml").into(),
+        alone,
+    ]
+});
 
 static DOCUMENTS: LazyLock<Vec<Vec<u8>>> = LazyLock::new(|| {
     let all = TEXTS
@@ -27,17 +47,23 @@ fn write(config: &Config, text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// The kernel takes what passed the check, or says no.
-fn use_it(config: &Config) {
+/// The kernel takes what passed the check, or says no. It can always store the copy for an
+/// older system, which must pass the check there.
+fn use_it(document: &Document) {
+    let config = &document.config;
     config.check().unwrap();
     let mut settings = Settings::NONE;
     let _ = settings.translate(config);
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = document.write_previous(&mut out).unwrap();
+    let old = Document::parse(&out[..len]).unwrap();
+    let _ = settings.translate(&old.config);
 }
 
 pub fn run(data: &[u8]) {
     let mut i = Input(data);
     let which = i.u8();
-    let n = usize::from(which & 1);
+    let n = usize::from(which >> 4) % TEXTS.len();
     if which & 2 == 0 {
         // The stored form, with a hash that is right.
         let mut bytes = DOCUMENTS[n].clone();
@@ -58,7 +84,7 @@ pub fn run(data: &[u8]) {
         let hash = Sha256::digest(&bytes[..end]);
         bytes[end..].copy_from_slice(&hash);
         if let Ok(d) = Document::parse(&bytes) {
-            use_it(&d.config);
+            use_it(&d);
             let again = write(&d.config, d.text).unwrap();
             assert_eq!(Document::parse(&again).unwrap().config, d.config);
         }
@@ -109,6 +135,10 @@ pub fn run(data: &[u8]) {
                     "1280",
                     "9000",
                     "[\"10.1.0.0/24\", \"10.1.0.0/24\"]",
+                    "\"192.0.2.7:51900\"",
+                    "\"b.example.net:1\"",
+                    "\"10.2.0.1:51900\"",
+                    "{ authority = \"isrg\" }",
                 ];
                 if let Some((name, _)) = line.split_once('=') {
                     *line = format!("{name}= {}", i.pick(&values));
@@ -134,11 +164,12 @@ pub fn run(data: &[u8]) {
     let Ok(config) = toml::from_str::<Config>(&text) else {
         return;
     };
-    if config.check().is_ok() {
-        use_it(&config);
-        if let Some(bytes) = write(&config, &text) {
-            assert_eq!(Document::parse(&bytes).unwrap().config, config);
-        }
+    if config.check().is_ok()
+        && let Some(bytes) = write(&config, &text)
+    {
+        let document = Document::parse(&bytes).unwrap();
+        assert_eq!(document.config, config);
+        use_it(&document);
     }
 }
 

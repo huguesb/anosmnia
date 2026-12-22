@@ -11,7 +11,7 @@ use crate::exchange::Keys;
 use crate::packet::{self, Mark};
 use crate::problem::Problem;
 use crate::record;
-use webtls::Authority;
+use webtls::Trust;
 
 /// Seconds from 1900, where NTP begins to count, to 1970.
 pub const TO_1970: u32 = 2_208_988_800;
@@ -23,7 +23,7 @@ const MAX_ERROR_US: u64 = 1_000_000;
 /// What we share with a server.
 pub struct Session {
     name: String,
-    authority: Authority,
+    trust: Trust,
     /// Until they have been checked.
     chain: Vec<CertificateDer<'static>>,
     keys: Keys,
@@ -40,14 +40,14 @@ pub struct Question(Mark);
 impl Session {
     pub(crate) fn new(
         name: String,
-        authority: Authority,
+        trust: Trust,
         chain: Vec<CertificateDer<'static>>,
         keys: Keys,
         answer: record::Answer,
     ) -> Self {
         Self {
             name,
-            authority,
+            trust,
             chain,
             keys,
             cookies: answer.cookies,
@@ -115,7 +115,7 @@ impl Session {
         };
         if !self.chain.is_empty() {
             let time_s = reading.sent_us.wrapping_div(1_000_000);
-            self.authority.check(&self.name, &self.chain, time_s)?;
+            self.trust.check(&self.name, &self.chain, time_s)?;
             self.chain = Vec::new();
         }
         let room = packet::COOKIES.saturating_sub(self.cookies.len());

@@ -175,7 +175,7 @@ fn foresee(target: &Target, status: &Status, config: &Config, without_me: bool) 
     // We know only the key in use.
     if tunnel_key == status.own_keys.tunnel.as_ref()
         && let (Some(own), Some(tunnel)) = (status.keys.tunnel, &config.tunnel)
-        && (tunnel.hub.key == own || tunnel.site.as_ref().is_some_and(|s| s.key == own))
+        && tunnel.is_peer_key(&own)
     {
         return refused(Refusal::PeerKey);
     }

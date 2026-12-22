@@ -182,7 +182,7 @@ impl Secrets {
             .iter()
             .find(|(n, _)| name.is_some_and(|name| **name == **n));
         if let (Some((name, own)), Some(tunnel)) = (own, &config.tunnel)
-            && (tunnel.hub.key == *own || tunnel.site.as_ref().is_some_and(|s| s.key == *own))
+            && tunnel.is_peer_key(own)
         {
             let text = format!("the tunnel key {name} is that of the hub or of the other site");
             return Err(text.into());

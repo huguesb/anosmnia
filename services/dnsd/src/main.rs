@@ -23,7 +23,7 @@ const TCP_QUERIES: Port = Port(1);
 const ANSWERS: Port = Port(2);
 /// Leases from the DHCP service.
 const NAMES: Port = Port(3);
-/// The tunnel service wants to know the hub's address.
+/// The tunnel service wants to know the address of the hub (0) or of the other site (1).
 const HUB_WANTED: Port = Port(4);
 /// The time service wants to know the address of a name, see `abi::time`.
 const TIME_NAMES: Port = Port(5);
@@ -32,7 +32,7 @@ const TCP_REPLIES: Port = Port(7);
 const UPSTREAM: Port = Port(8);
 /// To the DHCP service: send all names.
 const NAMES_WANTED: Port = Port(9);
-/// The hub's address, or nothing if nobody knows it.
+/// Who it is (0 or 1, as asked), then the address, or nothing if nobody knows it.
 const HUB_ADDRESS: Port = Port(10);
 const TIME_ADDRESSES: Port = Port(11);
 const INPUTS: u32 = QUERIES.mask()
@@ -68,23 +68,29 @@ fn main(mut env: Env) -> ! {
     let allowed: Vec<&str, { 16 + 1 + 8 }> = c.never_blocked(&time).collect();
     let private: Vec<&str, 16> = c.private.names.iter().map(|s| &**s).collect();
     let tunnel = c.tunnel.as_ref();
+    let hub = tunnel.and_then(|t| t.hub.as_ref());
+    // A name, not an address.
+    let site = tunnel.and_then(|t| t.site.as_ref()?.endpoint.as_ref());
+    let site_name = site
+        .filter(|e| e.address().is_none())
+        .map(|e| e.host.as_str());
     let config = dns::Config {
         suffix: &c.dns.suffix,
         network: network(&c.lan.address),
         hosts: &hosts,
         peer: tunnel.and_then(peer),
-        hub: tunnel.map(|t| *t.hub.dns.ip()),
+        hub: hub.map(|h| *h.dns.ip()),
         public: &c.dns.public,
         upstream_public: c.upstream() == config::Upstream::Public,
         public_fallback: c.dns.public_fallback,
-        hub_name: tunnel.map_or("", |t| &t.hub.host),
+        hub_name: hub.map_or("", |h| &h.host),
         hub_only: &hub_only,
         private_names: &private,
         allowed: &allowed,
     };
     let mut server = Server::new(&config, env.heap, abi::now_ms());
     let site = config.peer.as_ref().map(|p| p.server);
-    let mut net = Net::new(tunnel.map(|t| t.hub.dns), site, c.dns.from_hub);
+    let mut net = Net::new(hub.map(|h| h.dns), site, c.dns.from_hub);
     let _ = abi::send(NAMES_WANTED, &[1]);
     let mut was_up = None;
     loop {
@@ -98,7 +104,7 @@ fn main(mut env: Env) -> ! {
         }
         net.publish();
         abi::wait(INPUTS, server.deadline().min(net.deadline()));
-        receive(&mut server, &mut net);
+        receive(&mut server, &mut net, site_name);
     }
 }
 
@@ -137,7 +143,7 @@ fn origin(from: Interface) -> Origin {
     }
 }
 
-fn receive(server: &mut Server, net: &mut Net) {
+fn receive(server: &mut Server, net: &mut Net, site_name: Option<&str>) {
     let now = abi::now_ms();
     let mut buffer = [0; abi::PACKET_HEADER + common::MAX_PACKET];
     for _ in 0..BATCH {
@@ -183,8 +189,18 @@ fn receive(server: &mut Server, net: &mut Net) {
             server.set_name(lease.address, lease.owner.map_or("", |o| o.name));
         }
     }
-    if abi::recv(HUB_WANTED, &mut [0]).is_ok() {
-        server.resolve_hub(now, net);
+    let mut wanted = [0];
+    for _ in 0..2 {
+        match (
+            abi::recv(HUB_WANTED, &mut wanted).map(|w| w.first().copied()),
+            site_name,
+        ) {
+            (Ok(Some(1)), Some(name)) => server.resolve_site(now, name, net),
+            // The tunnel service only asks if the config names it.
+            (Ok(Some(1)), None) => {}
+            (Ok(_), _) => server.resolve_hub(now, net),
+            (Err(_), _) => break,
+        }
     }
     for _ in 0..BATCH {
         let Ok(message) = abi::recv(TIME_NAMES, &mut buffer) else {

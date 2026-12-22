@@ -28,9 +28,11 @@ from net import *
 HERE = os.path.dirname(os.path.realpath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 SITES = ("a", "b")
-# The router's default servers. The lab has them with an authority of its own.
+# The router's default servers. The lab has them with an authority of its own. The last one
+# has a second authority, which only a config can name.
 TIME = {name: f"192.0.2.{n}" for n, name in enumerate(
-    ("time.cloudflare.com", "nts.netnod.se", "ptbtime1.ptb.de", "any.time.nl", "nts.meta.com"), 91)}
+    ("time.cloudflare.com", "nts.netnod.se", "ptbtime1.ptb.de", "any.time.nl", "nts.meta.com", "nts.own.example"), 91)}
+OWN_AUTHORITY = ("nts.own.example",)
 SEGMENTS = ("wan-a", "wan-b", "lan-a", "lan-b", "core")
 NODES = ("sw", "isp", "hub", "pub", "inet", "a-rt", "a-pc", "a-nas", "b-rt", "b-pc", "b-nas")
 WAN = {"a": "198.51.100", "b": "203.0.113"}
@@ -249,7 +251,8 @@ class Lab:
         self.state(time=manners)
         new = f"{self.dir}/time.new"
         with open(new, "w") as f:
-            f.writelines(f"{name} {address} {manners[name]}\n" for name, address in TIME.items())
+            f.writelines(f"{name} {address} {manners[name]}{' own' if name in OWN_AUTHORITY else ''}\n"
+                         for name, address in TIME.items())
         os.rename(new, f"{self.dir}/time")
 
     def build_hub(self, sites, hubd):
@@ -399,6 +402,12 @@ class Lab:
         names = load(f"{self.dir}/state.json")["names"]
         names.pop(HUB["name"], None)
         self.state(names=names | ({HUB["name"]: HUB["address"]} if known else {}))
+
+    def public_name(self, name, address):
+        """A public name for an address, or none."""
+        names = load(f"{self.dir}/state.json")["names"]
+        names.pop(name, None)
+        self.state(names=names | ({name: address} if address else {}))
 
     def forge(self, mode):
         self.state(forge=mode)

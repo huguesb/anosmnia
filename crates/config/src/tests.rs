@@ -327,7 +327,7 @@ fn new_keys_have_defaults_and_old_forms() {
         (Upstream::Hub, true, true)
     );
     assert_eq!(
-        c.tunnel.as_ref().unwrap().hub.dns,
+        c.tunnel.as_ref().unwrap().hub.as_ref().unwrap().dns,
         "10.99.0.1:53".parse().unwrap()
     );
     let alone = Config {
@@ -338,7 +338,7 @@ fn new_keys_have_defaults_and_old_forms() {
     assert_eq!(alone.upstream(), Upstream::Public);
     let port: Config =
         toml::from_str(&EXAMPLE.replace("\"10.99.0.1\"", "\"10.99.0.1:5353\"")).unwrap();
-    assert_eq!(port.tunnel.unwrap().hub.dns.port(), 5353);
+    assert_eq!(port.tunnel.unwrap().hub.unwrap().dns.port(), 5353);
     assert!(toml::from_str::<Config>(&EXAMPLE.replace("\"10.99.0.1\"", "\"hub:53\"")).is_err());
     // The older place of dns.redirect still works, with a warning.
     let text = EXAMPLE
@@ -689,7 +689,7 @@ fn servers_for_the_time() {
     assert_eq!(c.check().unwrap_err().field, "time.server");
     // One authority for three of five.
     let mut same = list.clone();
-    same.server[4].authority = Authority::Isrg;
+    same.server[4].trust = TimeTrust::Authority(Authority::Isrg);
     c.time = Some(same);
     assert_eq!(c.check(), Ok(()));
     let warning = c.warnings().next().unwrap();
@@ -967,7 +967,7 @@ fn each_rule_is_enforced() {
         (
             "lookup = \"10.99.0.1:5454\"",
             "",
-            "tunnel.hub.lookup: needed",
+            "tunnel.site.endpoint: needed",
         ),
         (
             "10.99.0.0/24",
@@ -1186,12 +1186,16 @@ fn sizes_stay_within_their_limits() {
     let (name, value) = (long(), long());
     fill(&mut telemetry.labels, MetricLabel { name, value });
 
-    let authority = Authority::Isrg;
     let server = TimeServer {
         host: long(),
-        authority,
+        trust: TimeTrust::Key(ServerKey([255; 32])),
     };
     fill(&mut c.time.as_mut().unwrap().server, server);
+    let site = c.tunnel.as_mut().unwrap().site.as_mut().unwrap();
+    site.endpoint = Some(Endpoint {
+        host: long(),
+        port: u16::MAX,
+    });
 
     let mut der = heapless::Vec::<u8, 1536>::new();
     der.extend_from_slice(&[0x30, 0x82, 5, 252]).unwrap();
@@ -1200,6 +1204,7 @@ fn sizes_stay_within_their_limits() {
     let lines = pem.as_bytes().chunks(64).map(String::from_utf8_lossy);
     let pem = lines.collect::<Vec<_>>().join("\n");
     let pem = format!("-----BEGIN CERTIFICATE-----\n{pem}\n-----END CERTIFICATE-----");
+    c.time.as_mut().unwrap().ca = Some(pem.parse().unwrap());
     c.telemetry_tls = Some(TelemetryTls {
         name: long(),
         trust: Trust::Ca(pem.parse().unwrap()),
@@ -1231,8 +1236,8 @@ fn sizes_stay_within_their_limits() {
     // The tunnel and shaping parts of the example are not at their limit; they
     // can grow by less than 1 KiB.
     println!("largest binary {binary}, in memory {}", size_of::<Config>());
-    assert!(binary + 1024 <= 36 * 1024);
-    assert!(size_of::<Config>() <= 42 * 1024);
+    assert!(binary + 1024 <= 38 * 1024);
+    assert!(size_of::<Config>() <= 44 * 1024);
 }
 
 #[test]
@@ -1301,7 +1306,15 @@ fn ssh_keys_are_read_as_in_their_files() {
 fn the_hub_and_the_time_servers_are_never_blocked() {
     let mut config = example();
     let time = Time::default();
-    let hub = config.tunnel.as_ref().unwrap().hub.host.to_string();
+    let hub = config
+        .tunnel
+        .as_ref()
+        .unwrap()
+        .hub
+        .as_ref()
+        .unwrap()
+        .host
+        .to_string();
     config.time = None;
     let allowed = config.blocklists.as_ref().unwrap().allow_names[0].to_string();
     let names: Vec<_> = config.never_blocked(&time).collect();
@@ -1312,4 +1325,269 @@ fn the_hub_and_the_time_servers_are_never_blocked() {
     own.server[0].host = "ntp.example".try_into().unwrap();
     (config.time, config.blocklists, config.tunnel) = (Some(own), None, None);
     assert!(config.never_blocked(&time).eq(["ntp.example"]));
+}
+
+fn schema_of(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[4], bytes[5]])
+}
+
+/// The copy that an older system gets, read as it would read it.
+fn previous(config: &Config) -> Config {
+    let new = document(config);
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = Document::parse(&new)
+        .unwrap()
+        .write_previous(&mut out)
+        .unwrap();
+    assert_eq!((schema_of(&new), schema_of(&out)), (4, 3));
+    Document::parse(&out[..len]).unwrap().config
+}
+
+const HUB: &str = "[tunnel.hub]
+key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"
+preshared_key = \"hub-1\"
+host = \"hub.example.net\"
+port = 51820
+networks = [\"10.99.0.0/24\"]
+# Its resolver, inside the tunnel; \"10.99.0.1:5353\" for another port.
+dns = \"10.99.0.1\"
+lookup = \"10.99.0.1:5454\"
+";
+
+const SITE_DNS: &str = "dns = \"10.2.0.1\"\n";
+
+/// Two sites can have a tunnel without a hub, if each knows where the other is.
+#[test]
+fn a_tunnel_needs_no_hub() {
+    assert!(EXAMPLE.contains(HUB));
+    let without = EXAMPLE.replace(HUB, "");
+    let mut c: Config = toml::from_str(&without).unwrap();
+    assert_eq!(c.check().unwrap_err().field, "tunnel.site.endpoint");
+    let with = without.replace(
+        SITE_DNS,
+        &format!("{SITE_DNS}endpoint = \"192.0.2.7:51900\"\n"),
+    );
+    c = toml::from_str(&with).unwrap();
+    assert_eq!(c.check(), Ok(()));
+    assert!(
+        !c.warnings().any(|w| w.contains("hub")),
+        "{:?}",
+        c.warnings().collect::<Vec<_>>()
+    );
+    // Names that only the hub may answer then get no answer, which is allowed.
+    assert!(!c.dns.hub_only.is_empty());
+
+    // An older system gets a hub that it can never reach, which takes addresses that nobody
+    // uses, and asks nobody for the other site.
+    let old = previous(&c);
+    let tunnel = old.tunnel.as_ref().unwrap();
+    let hub = tunnel.hub.as_ref().unwrap();
+    assert_eq!((hub.key, &*hub.host), (wire::NOBODY, "hub.invalid"));
+    assert_eq!(hub.networks.as_slice(), ["240.0.0.0/24".parse().unwrap()]);
+    assert_eq!(hub.lookup, Some("240.0.0.1:9".parse().unwrap()));
+    assert_eq!(tunnel.site.as_ref().unwrap().endpoint, None);
+    // A network that the config uses is skipped.
+    c.tunnel.as_mut().unwrap().address = "240.0.0.5".parse().unwrap();
+    if let Err(e) = c.check() {
+        panic!("{e}");
+    }
+    let old = previous(&c);
+    let hub = old.tunnel.unwrap().hub.unwrap();
+    assert_eq!(hub.networks.as_slice(), ["240.0.1.0/24".parse().unwrap()]);
+
+    // A tunnel to nobody is a mistake.
+    let mut c: Config = toml::from_str(&without).unwrap();
+    c.tunnel.as_mut().unwrap().site = None;
+    c.nas = None;
+    assert_eq!(c.check().unwrap_err().field, "tunnel");
+}
+
+/// The other site can have an endpoint of its own, with or without the hub's lookup.
+#[test]
+fn the_other_site_can_have_a_fixed_endpoint() {
+    let read = |endpoint: &str| {
+        let text = EXAMPLE.replace(SITE_DNS, &format!("{SITE_DNS}endpoint = \"{endpoint}\"\n"));
+        toml::from_str::<Config>(&text)
+    };
+    for good in ["192.0.2.7:51900", "b.example.net:1", "10.250.0.1:51900"] {
+        let c = read(good).unwrap();
+        assert_eq!(c.check(), Ok(()), "{good}");
+        assert_eq!(
+            c.tunnel
+                .as_ref()
+                .unwrap()
+                .site
+                .as_ref()
+                .unwrap()
+                .endpoint
+                .as_ref()
+                .unwrap()
+                .to_string(),
+            good
+        );
+        assert_eq!(Document::parse(&document(&c)).unwrap().config, c);
+        // An older system finds it where it has last been, or through the hub.
+        let mut old = previous(&c);
+        assert_eq!(
+            old.tunnel.as_ref().unwrap().site.as_ref().unwrap().endpoint,
+            None
+        );
+        old.time_server = c.time_server.clone();
+        old.tunnel.as_mut().unwrap().site.as_mut().unwrap().endpoint = c
+            .tunnel
+            .as_ref()
+            .unwrap()
+            .site
+            .as_ref()
+            .unwrap()
+            .endpoint
+            .clone();
+        assert_eq!(old, c);
+    }
+    // A private address must be one that the WAN may reach.
+    let private = read("10.250.0.1:51900").unwrap();
+    assert!(
+        private
+            .warnings()
+            .any(|w| w.starts_with("tunnel.site.endpoint"))
+    );
+    assert!(
+        !read("192.0.2.7:51900")
+            .unwrap()
+            .warnings()
+            .any(|w| w.starts_with("tunnel.site.endpoint"))
+    );
+    for bad in ["192.0.2.7", "192.0.2.7:x", ":1", "192.0.2.7:65536"] {
+        assert!(read(bad).is_err(), "{bad}");
+    }
+    for bad in [
+        "192.0.2.7:0",
+        "Hub.example:1",
+        "10.1.0.5:51900",
+        "10.2.0.9:51900",
+        "10.99.0.1:51900",
+        "127.0.0.1:1",
+        "0.0.0.0:1",
+        "198.18.0.1:1",
+        "224.0.0.1:1",
+    ] {
+        let c = read(bad).unwrap();
+        assert_eq!(
+            c.check().unwrap_err().field,
+            "tunnel.site.endpoint",
+            "{bad}"
+        );
+    }
+}
+
+/// A time server can be trusted for the same reasons as the telemetry server.
+#[test]
+fn time_servers_are_trusted_for_a_reason() {
+    let list = "    { host = \"nts.meta.com\", authority = \"digicert\" },\n";
+    assert!(EXAMPLE.contains(list));
+    let read = |servers: &str| toml::from_str::<Config>(&EXAMPLE.replace(list, servers));
+    let der = [&[0x30, 0x82, 2, 0][..], &[7; 512]].concat();
+    let pem = |der: &[u8]| {
+        let lines = der.chunks(48).map(Base64::encode_string);
+        let lines = lines.collect::<Vec<_>>().join("\n");
+        format!("-----BEGIN CERTIFICATE-----\n{lines}\n-----END CERTIFICATE-----\n")
+    };
+    let pin = format!("sha256//{}", Key([7; 32]));
+    let server =
+        |host: &str, trust: &str| format!("    {{ host = \"{host}\", trust = {trust} }},\n");
+    let ca = format!("{{ ca = \"\"\"\n{}\"\"\" }}", pem(&der));
+    let key = format!("{{ key = \"{pin}\" }}");
+    let text = [
+        server("a.example", &ca),
+        server("b.example", &key),
+        server("c.example", "{ authority = \"google\" }"),
+    ]
+    .concat();
+    let c = read(&text).unwrap();
+    assert_eq!(c.check(), Ok(()));
+    let time = c.time.as_ref().unwrap();
+    let trust: Vec<_> = time.server.iter().map(|s| s.trust).collect();
+    let own = [TimeTrust::Ca, TimeTrust::Key(ServerKey([7; 32]))];
+    assert_eq!(
+        trust[2..],
+        [own[0], own[1], TimeTrust::Authority(Authority::Google)]
+    );
+    assert_eq!(time.ca.as_ref().unwrap().der(), der);
+    assert_eq!(Document::parse(&document(&c)).unwrap().config, c);
+    assert!(!c.warnings().any(|w| w.contains("time.server")));
+
+    // An older system cannot check them: in their place are names that nobody has.
+    let old = previous(&c);
+    let hosts: Vec<_> = old
+        .time
+        .as_ref()
+        .unwrap()
+        .server
+        .iter()
+        .map(|s| s.host.to_string())
+        .collect();
+    assert_eq!(
+        hosts,
+        [
+            "time.cloudflare.com",
+            "nts.netnod.se",
+            "unknown-2.invalid",
+            "unknown-3.invalid",
+            "c.example"
+        ]
+    );
+    assert_eq!(old.time.unwrap().ca, None);
+
+    // One authority of one's own, or one key, for more than half is a warning.
+    let three = |trust: &str| {
+        read(
+            &[
+                server("a.example", trust),
+                server("b.example", trust),
+                server("c.example", trust),
+            ]
+            .concat(),
+        )
+        .unwrap()
+    };
+    for trust in [&ca, &key] {
+        let c = three(trust);
+        assert_eq!(c.check(), Ok(()));
+        assert!(
+            c.warnings().any(|w| w.starts_with("one authority")),
+            "{trust}"
+        );
+    }
+    // Two keys are two.
+    let other = format!("{{ key = \"sha256//{}\" }}", Key([8; 32]));
+    let c = read(
+        &[
+            server("a.example", &key),
+            server("b.example", &other),
+            server("c.example", &key),
+        ]
+        .concat(),
+    )
+    .unwrap();
+    assert!(!c.warnings().any(|w| w.starts_with("one authority")));
+
+    let mut other_der = der.clone();
+    other_der[9] = 8;
+    let other_ca = format!("{{ ca = \"\"\"\n{}\"\"\" }}", pem(&other_der));
+    for bad in [
+        [server("a.example", &ca), server("b.example", &other_ca)].concat(),
+        "    { host = \"a.example\", authority = \"isrg\", trust = { authority = \"isrg\" } },\n"
+            .into(),
+        "    { host = \"a.example\" },\n".into(),
+        "    { host = \"a.example\", trust = { authority = \"nobody\" } },\n".into(),
+    ] {
+        assert!(read(&bad).is_err(), "{bad}");
+    }
+    // The certificate and the servers that use it come together.
+    let mut c = read(&text).unwrap();
+    c.time.as_mut().unwrap().ca = None;
+    assert_eq!(c.check().unwrap_err().field, "time.server");
+    let mut c = example();
+    c.time.as_mut().unwrap().ca = Some(pem(&der).parse().unwrap());
+    assert_eq!(c.check().unwrap_err().field, "time.server");
 }

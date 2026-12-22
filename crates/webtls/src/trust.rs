@@ -24,6 +24,12 @@ pub enum Trust {
     Key([u8; 32]),
 }
 
+impl From<Authority> for Trust {
+    fn from(authority: Authority) -> Self {
+        Self::Authority(authority)
+    }
+}
+
 /// Checks a certificate during the handshake, so nothing is said to anybody who has not
 /// proven himself.
 #[derive(Debug)]
@@ -48,9 +54,22 @@ impl Check {
     }
 
     fn check(&self, chain: &[CertificateDer<'_>]) -> Result<(), Untrusted> {
-        match &self.trust {
-            Trust::Authority(authority) => authority.check(&self.name, chain, self.time_s),
-            Trust::Root(root) => check(&[root], &self.name, chain, self.time_s),
+        self.trust.check(&self.name, chain, self.time_s)
+    }
+}
+
+impl Trust {
+    /// Checks that this vouches for a server at a time, in seconds since 1970. The server's
+    /// own certificate comes first. A key needs no time.
+    pub fn check(
+        &self,
+        name: &str,
+        chain: &[CertificateDer<'_>],
+        time_s: u64,
+    ) -> Result<(), Untrusted> {
+        match self {
+            Trust::Authority(authority) => authority.check(name, chain, time_s),
+            Trust::Root(root) => check(&[root], name, chain, time_s),
             Trust::Key(hash) => {
                 let own = EndEntityCert::try_from(chain.first().ok_or(Untrusted::Bad)?)?;
                 let key = Sha256::digest(own.subject_public_key_info());

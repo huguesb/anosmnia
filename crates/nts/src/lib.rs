@@ -52,7 +52,7 @@ pub use exchange::Exchange;
 pub use problem::Problem;
 pub use servers::{Servers, Source, Status};
 pub use session::{Question, Reading, Session};
-pub use webtls::{Authority, Provider, Random, provider};
+pub use webtls::{Authority, Provider, Random, Trust, provider};
 
 /// Where servers do the first part, over TCP.
 pub const PORT: u16 = 4460;

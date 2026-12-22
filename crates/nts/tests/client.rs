@@ -190,7 +190,7 @@ struct Net {
 impl Net {
     fn new() -> Self {
         let authority = TestAuthority::new(1);
-        let names = NAMES.iter().map(|n| (*n, authority.authority()));
+        let names = NAMES.iter().map(|n| (*n, authority.authority().into()));
         let place = |name: &&str| Place {
             server: Server::new(
                 &authority,

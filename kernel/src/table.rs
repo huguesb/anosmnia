@@ -135,8 +135,9 @@ pub const QUEUES: &[QueueSpec] = &[
     send(32, PACKET, Endpoint::DnsClient, 2_000),
     between(32, LEASE),
     between(1, 1),
-    between(1, 1),
-    between(1, 4),
+    // For the hub and for the other site: who, and the address.
+    between(2, 1),
+    between(2, 5),
     between(32, LEASE),
     between(1, 1),
     receive(32, PACKET, Endpoint::Admin, FROM_LAN),

@@ -30,11 +30,11 @@ const IGNORED: usize = 3;
 const _: () = assert!(SERVED.len() == 4 && SERVED.len() <= COUNTS);
 
 fn main(mut env: Env) -> ! {
-    let Some(document) = common::config(&mut env.heap) else {
+    let Some(serving) = serving(&mut env.heap) else {
         common::idle("no config");
     };
     // Off, questions are still taken, so that they do not fill the queue.
-    let serving = document.config.time_server.clone().filter(|s| s.enabled);
+    let serving = serving.filter(|s| s.enabled);
     if serving.is_none() {
         abi::log!("off: answers nobody");
     }
@@ -80,6 +80,13 @@ fn main(mut env: Env) -> ! {
         }
         abi::count(&counts);
     }
+}
+
+/// The section of the config for this service, if there is a config. Reading it takes much
+/// of the stack, which is free again afterwards.
+#[inline(never)]
+fn serving(memory: &mut &'static mut [u8]) -> Option<Option<TimeServing>> {
+    common::config(memory).map(|d| d.config.time_server)
 }
 
 /// Answers one question if it should, and says what became of it.

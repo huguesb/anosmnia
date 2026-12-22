@@ -737,7 +737,7 @@ fn probes_continue_when_all_slots_are_taken() {
     // Each is passed on, at the cost of an older one.
     assert_eq!(b.upstream().len(), 320);
     let given_up = b.replies();
-    assert_eq!(given_up.len(), 320 - (dns::MAX_PENDING - 5));
+    assert_eq!(given_up.len(), 320 - SHARED);
     assert!(given_up.iter().all(|r| r.1.rcode() == SERVFAIL));
     b.wait(2000);
     assert!(b.upstream().iter().any(is_probe));
@@ -746,8 +746,33 @@ fn probes_continue_when_all_slots_are_taken() {
     // Everything ends, one way or the other.
     b.replies();
     b.wait(20_000);
-    assert_eq!(b.replies().len(), dns::MAX_PENDING - 5);
+    assert_eq!(b.replies().len(), SHARED);
 }
+
+/// The name of the other site is looked up in the same way, apart from the hub's.
+#[test]
+fn site_lookup() {
+    let mut b = Bench::new();
+    b.server.resolve_site(b.now, "b.example.net", &mut b.io);
+    b.server.resolve_hub(b.now, &mut b.io);
+    b.server.resolve_site(b.now, "b.example.net", &mut b.io);
+    let up = b.upstream();
+    assert_eq!(up.len(), 6);
+    let site: Vec<_> = up
+        .iter()
+        .filter(|u| u.msg.name == "b.example.net")
+        .collect();
+    assert_eq!(site.len(), 3);
+    b.answer(site[0], &site[0].msg.answer(OK, &[a("b.example.net", 60)]));
+    assert_eq!(
+        (&b.io.site[..], &b.io.hub[..]),
+        (&[Some(ip("192.0.2.1"))][..], &[][..])
+    );
+}
+
+/// Queries that clients can have at once: one slot is for the probe of the hub, and one at
+/// each of the four public resolvers for the hub's name and for that of the other site.
+const SHARED: usize = dns::MAX_PENDING - 9;
 
 #[test]
 fn hub_lookup() {
@@ -865,7 +890,7 @@ fn a_full_table_takes_from_those_who_have_the_most() {
         let name = format!("n{client}-{i}.example");
         b.query(lan(client, 1), &Msg::query(i, &name, A));
     };
-    let full = dns::MAX_PENDING as u16 - 5;
+    let full = SHARED as u16;
     for i in 0..32 {
         ask(&mut b, 1, i);
     }

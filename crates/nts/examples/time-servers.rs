@@ -1,9 +1,11 @@
 //! The time servers of the lab, with an authority whose key everybody knows.
 //!
 //!   time-servers root FILE     writes the root that clients must trust
+//!   time-servers own-root FILE the same for a second authority, which only a config names
 //!   time-servers serve FILE    runs the servers in FILE. Each line has a name, an address
 //!                              and how the server behaves: "good", "silent", or by how
 //!                              many seconds its time is ahead. That may change meanwhile.
+//!                              With "own" after that, the second authority vouches for it.
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
@@ -83,19 +85,28 @@ impl Place {
 fn main() {
     let arguments: Vec<String> = std::env::args().skip(1).collect();
     let authority = TestAuthority::new(1);
+    let own = TestAuthority::new(2);
     let file = match &arguments[..] {
         [what, file] if what == "root" => {
             return std::fs::write(file, authority.root()).unwrap();
         }
+        [what, file] if what == "own-root" => {
+            return std::fs::write(file, own.root()).unwrap();
+        }
         [what, file] if what == "serve" => file,
-        _ => panic!("usage: time-servers root|serve FILE"),
+        _ => panic!("usage: time-servers root|own-root|serve FILE"),
     };
     let today = now().as_secs();
     let valid = today - DAY..today + 90 * DAY;
     for line in std::fs::read_to_string(file).unwrap().lines() {
         let mut words = line.split(' ');
         let (host, address) = (words.next().unwrap(), words.next().unwrap());
-        let server = Server::new(&authority, host, &valid, random, Manners::default());
+        let vouches = if words.nth(1) == Some("own") {
+            &own
+        } else {
+            &authority
+        };
+        let server = Server::new(vouches, host, &valid, random, Manners::default());
         let place = Place {
             file: file.clone(),
             host: host.into(),

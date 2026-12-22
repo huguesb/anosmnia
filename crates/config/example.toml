@@ -33,6 +33,8 @@ redirect = true
 name = "printer"
 address = "10.1.0.20"
 
+# A tunnel to the hub, to the other site, or to both. Without a hub, the other site needs
+# "endpoint" below.
 [tunnel]
 address = "10.99.0.2"
 port = 51900
@@ -55,6 +57,10 @@ address = "10.99.0.3"
 networks = ["10.2.0.0/24"]
 suffix = "b.home.arpa"
 dns = "10.2.0.1"
+# Where the other site is, as "host:port" with an address or a name, if the hub's lookup is
+# not there to say it. When both are there, the hub's answer wins, because it follows the
+# other site to a new address.
+# endpoint = "b.example.net:51900"
 
 # The NAS boxes' own encrypted tunnel, sent past the site tunnel.
 [nas]
@@ -157,7 +163,9 @@ login = "metrics-1"
 
 # Who says what time it is: servers with NTS, each with the authority that signs its
 # certificate. More than half of them must agree. Without this section it is the list in
-# docs/architecture.md, section 8.4. With "server = []" nobody is asked.
+# docs/architecture.md, section 8.4. With "server = []" nobody is asked. Instead of
+# "authority", a server can have "trust" in one of the forms of telemetry_tls; all servers
+# with "ca" must have the same one.
 [time]
 server = [
     { host = "time.cloudflare.com", authority = "ssl.com" },

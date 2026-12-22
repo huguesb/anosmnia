@@ -42,6 +42,7 @@ One for each site, kept outside the repository. **Owner** provides all of it, mo
 | Hub: public key, public name, port, networks, DNS address, address and port of `hubd` | `[tunnel.hub]` |
 | Hub's public address, if it is fixed, for when its name cannot be found | `tunnel.hub.fallback` |
 | Other site: its name for `hubd`, tunnel address, networks, suffix, DNS address | `[tunnel.site]` |
+| Other site's public address or name and port, if it is fixed; needed without a hub | `tunnel.site.endpoint` |
 | Firewall rules and port forwards | `[[firewall.rule]]`, `[[nat.forward]]` |
 | Public names that point to devices in the LAN | `private.names` |
 | The NAS boxes' own tunnel, both ends. Leave it out until both sites have moved | `[nas]` |

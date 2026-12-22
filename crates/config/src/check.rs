@@ -176,20 +176,27 @@ impl Config {
     /// What is allowed but may surprise the admin.
     pub fn warnings(&self) -> impl Iterator<Item = &'static str> {
         let wan = &self.private.wan;
-        let fallback = self.tunnel.as_ref().and_then(|t| t.hub.fallback);
-        let lost = fallback.filter(|&a| is_private(a)).is_some_and(|a| {
-            let mut known = wan.iter().flatten();
-            !known.any(|n| n.contains(a))
-        });
+        let tunnel = self.tunnel.as_ref();
+        let unreachable = |a: Option<Ipv4Addr>| {
+            a.filter(|&a| is_private(a)).is_some_and(|a| {
+                let mut known = wan.iter().flatten();
+                !known.any(|n| n.contains(a))
+            })
+        };
+        let lost = unreachable(tunnel.and_then(|t| t.hub.as_ref()?.fallback));
+        let site = tunnel.and_then(|t| t.site.as_ref());
+        let endpoint = site.and_then(|s| s.endpoint.as_ref()?.address());
+        let site_lost = unreachable(endpoint);
+        let site_hidden = "tunnel.site.endpoint is a private address that is not in private.wan, \
+             so it cannot be reached";
         let missing = "private.wan is missing: nothing with a private address can be reached on \
              the WAN, such as the provider's modem. List such networks there, or set it to []";
         let hub = "tunnel.hub.fallback is a private address that is not in private.wan, \
              so it cannot be reached";
-        let [hub_key, site_key] = self
-            .tunnel
-            .as_ref()
-            .map_or([false; 2], |t| t.preshared_keys().map(|n| n.is_none()));
-        let site_key = site_key && self.tunnel.as_ref().is_some_and(|t| t.site.is_some());
+        let [hub_key, site_key] =
+            tunnel.map_or([false; 2], |t| t.preshared_keys().map(|n| n.is_none()));
+        let hub_key = hub_key && tunnel.is_some_and(|t| t.hub.is_some());
+        let site_key = site_key && site.is_some();
         let no_hub_key = "tunnel.hub.preshared_key is missing: a future quantum computer could \
              read recorded traffic of this tunnel";
         let no_site_key = "tunnel.site.preshared_key is missing: a future quantum computer could \
@@ -197,14 +204,16 @@ impl Config {
         let one_signs = "one authority signs for more than half of time.server, so it could set \
              the time alone";
         let time = self.time.as_ref().map_or(&[][..], |t| &t.server);
-        let count = |a| time.iter().filter(|s| s.authority == a).count();
-        let most = Authority::ALL.iter().any(|a| count(*a) > time.len() / 2);
+        // The authority of one's own counts as one, and each key as its own.
+        let count = |t| time.iter().filter(|s| s.trust == t).count();
+        let most = time.iter().any(|s| count(s.trust) > time.len() / 2);
         let old_redirect = self.blocklists.as_ref().is_some_and(|b| b.redirect_dns);
         let moved = "blocklists.redirect_dns is now dns.redirect; the old place still works";
         let all = [
             (wan.is_none(), missing),
             (old_redirect, moved),
             (lost, hub),
+            (site_lost, site_hidden),
             (hub_key, no_hub_key),
             (site_key, no_site_key),
             (most, one_signs),
@@ -320,12 +329,11 @@ impl Config {
             "must be at least 1280 and 60 less than the WAN MTU",
         )?;
 
-        let hub = &tunnel.hub;
-        need(hub.key != Key([0; 32]), "tunnel.hub.key", "missing")?;
-        need(is_domain(&hub.host), "tunnel.hub.host", DOMAIN)?;
-        need(hub.port != 0, "tunnel.hub.port", "must not be 0")?;
-        let fallback_ok = !hub.fallback.is_some_and(is_dead_end);
-        need(fallback_ok, "tunnel.hub.fallback", DEAD)?;
+        need(
+            tunnel.hub.is_some() || tunnel.site.is_some(),
+            "tunnel",
+            "needs a hub, another site, or both",
+        )?;
         let fields = ["tunnel.hub.preshared_key", "tunnel.site.preshared_key"];
         for (name, field) in tunnel.preshared_keys().into_iter().zip(fields) {
             // This also refuses most keys that somebody puts here by mistake.
@@ -337,28 +345,17 @@ impl Config {
             "tunnel.site.preshared_key",
             "is the same as the hub's, who could then read it",
         )?;
-        check_networks(&hub.networks, "tunnel.hub.networks")?;
-        let in_hub = |a| hub.networks.iter().any(|n| n.contains(a));
-        need(
-            in_hub(*hub.dns.ip()),
-            "tunnel.hub.dns",
-            "not in tunnel.hub.networks",
-        )?;
-        need(
-            hub.dns.port() != 0,
-            "tunnel.hub.dns",
-            "the port must not be 0",
-        )?;
-        let lookup_ok = hub.lookup.is_none_or(|l| in_hub(*l.ip()) && l.port() != 0);
-        need(lookup_ok, "tunnel.hub.lookup", "not in tunnel.hub.networks")?;
         // A wider network is fine: the most specific route wins.
         let takes = |own: &Net| {
             let inside = |n: &Net| n.prefix() >= own.prefix() && own.contains(n.network());
-            hub.networks.iter().position(inside)
+            tunnel.hub_networks().iter().position(inside)
         };
-        let field = "tunnel.hub.networks";
-        let index = takes(lan);
-        need_at(index.is_none(), field, index, "takes addresses of the LAN")?;
+        if let Some(hub) = &tunnel.hub {
+            check_hub(hub)?;
+            let field = "tunnel.hub.networks";
+            let index = takes(lan);
+            need_at(index.is_none(), field, index, "takes addresses of the LAN")?;
+        }
 
         let Some(site) = &tunnel.site else {
             return Ok(());
@@ -366,15 +363,39 @@ impl Config {
         need(!site.name.is_empty(), "tunnel.site.name", "missing")?;
         need(site.key != Key([0; 32]), "tunnel.site.key", "missing")?;
         need(
-            site.key != hub.key,
+            tunnel.hub.as_ref().is_none_or(|h| site.key != h.key),
             "tunnel.site.key",
             "is the same as the hub's key",
         )?;
+        let lookup = tunnel.hub.as_ref().is_some_and(|h| h.lookup.is_some());
         need(
-            hub.lookup.is_some(),
-            "tunnel.hub.lookup",
-            "needed to find the other site",
+            lookup || site.endpoint.is_some(),
+            "tunnel.site.endpoint",
+            "needed to find the other site, unless the hub has a lookup",
         )?;
+        if let Some(endpoint) = &site.endpoint {
+            let field = "tunnel.site.endpoint";
+            need(endpoint.port != 0, field, "the port must not be 0")?;
+            match endpoint.address() {
+                Some(address) => {
+                    let usable = !(address.is_unspecified()
+                        || address.is_loopback()
+                        || address.is_multicast()
+                        || address.is_broadcast());
+                    need(usable, field, "not an address that another router can have")?;
+                    need(!is_dead_end(address), field, DEAD)?;
+                    need(!lan.contains(address), field, "is in the LAN")?;
+                    let mut inside = tunnel.hub_networks().iter().chain(&site.networks);
+                    let outside = !inside.any(|n| n.contains(address));
+                    need(
+                        outside,
+                        field,
+                        "is behind a tunnel, so the tunnel cannot reach it",
+                    )?;
+                }
+                None => need(is_domain(&endpoint.host), field, DOMAIN)?,
+            }
+        }
         let address_ok = !lan.contains(site.address) && site.address != tunnel.address;
         need(
             address_ok,
@@ -402,7 +423,7 @@ impl Config {
     /// Who is asked for names of the internet, and the DNS servers that DHCP names.
     fn check_upstream(&self) -> Check {
         let dns = &self.dns;
-        let hub = self.tunnel.as_ref().map(|t| &t.hub);
+        let hub = self.tunnel.as_ref().and_then(|t| t.hub.as_ref());
         let fallback = hub.and_then(|h| h.fallback);
         match self.upstream() {
             Upstream::Public => need(
@@ -421,7 +442,7 @@ impl Config {
         // replaced with the hub's address there (crate::wire).
         let without = dns.public.is_empty() || !dns.public_fallback;
         need(
-            !without || fallback.is_some_and(is_public),
+            hub.is_none() || !without || fallback.is_some_and(is_public),
             "tunnel.hub.fallback",
             "needs a public address if dns.public is empty or dns.public_fallback is false",
         )?;
@@ -442,7 +463,7 @@ impl Config {
                 || is_dead_end(server));
             need_at(usable, "dhcp.dns", i, "not the address of a server")?;
             let tunnel = self.tunnel.as_ref();
-            let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+            let hub = tunnel.map_or(&[][..], |t| t.hub_networks());
             let site = tunnel.and_then(|t| t.site.as_ref());
             let site = site.map_or(&[][..], |s| &s.networks);
             let reachable = is_public(server)
@@ -491,7 +512,7 @@ impl Config {
         }
         check_networks(networks, field)?;
         let tunnel = self.tunnel.as_ref();
-        let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+        let hub = tunnel.map_or(&[][..], |t| t.hub_networks());
         let site = tunnel.and_then(|t| t.site.as_ref());
         let site = site.map_or(&[][..], |s| &s.networks);
         for (i, network) in networks.iter().enumerate() {
@@ -668,7 +689,7 @@ impl Config {
             "must not be below per_source",
         )?;
         let tunnel = self.tunnel.as_ref();
-        let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+        let hub = tunnel.map_or(&[][..], |t| t.hub_networks());
         let site = tunnel.and_then(|t| t.site.as_ref());
         let site = site.map_or(&[][..], |s| &s.networks);
         let field = "time_server.advertise_addresses";
@@ -689,7 +710,7 @@ impl Config {
     fn check_telemetry(&self, telemetry: &Telemetry) -> Check {
         let server = *telemetry.server.ip();
         let tunnel = self.tunnel.as_ref();
-        let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+        let hub = tunnel.map_or(&[][..], |t| t.hub_networks());
         let site = tunnel.and_then(|t| t.site.as_ref());
         let site = site.map_or(&[][..], |s| &s.networks);
         let behind_tunnel = hub.iter().chain(site).any(|n| n.contains(server))
@@ -785,6 +806,28 @@ impl Config {
     }
 }
 
+fn check_hub(hub: &Hub) -> Check {
+    need(hub.key != Key([0; 32]), "tunnel.hub.key", "missing")?;
+    need(is_domain(&hub.host), "tunnel.hub.host", DOMAIN)?;
+    need(hub.port != 0, "tunnel.hub.port", "must not be 0")?;
+    let fallback_ok = !hub.fallback.is_some_and(is_dead_end);
+    need(fallback_ok, "tunnel.hub.fallback", DEAD)?;
+    check_networks(&hub.networks, "tunnel.hub.networks")?;
+    let in_hub = |a| hub.networks.iter().any(|n| n.contains(a));
+    need(
+        in_hub(*hub.dns.ip()),
+        "tunnel.hub.dns",
+        "not in tunnel.hub.networks",
+    )?;
+    need(
+        hub.dns.port() != 0,
+        "tunnel.hub.dns",
+        "the port must not be 0",
+    )?;
+    let lookup_ok = hub.lookup.is_none_or(|l| in_hub(*l.ip()) && l.port() != 0);
+    need(lookup_ok, "tunnel.hub.lookup", "not in tunnel.hub.networks")
+}
+
 fn check_networks(networks: &[Net], field: &'static str) -> Check {
     need(!networks.is_empty(), field, "needs at least one network")?;
     for (i, network) in networks.iter().enumerate() {
@@ -814,6 +857,12 @@ fn check_time(time: &Time) -> Check {
     }
     let hosts = time.server.iter().map(|s| &s.host);
     unique(hosts, "time.server", "is there twice")?;
+    let uses_ca = time.server.iter().any(|s| s.trust == TimeTrust::Ca);
+    need(
+        uses_ca == time.ca.is_some(),
+        "time.server",
+        "trust.ca needs its certificate, and a certificate needs a server",
+    )?;
     // With one or two, a single one could set the time or prevent that.
     let enough = time.server.is_empty() || time.server.len() >= 3;
     need(enough, "time.server", "needs three servers, or none")

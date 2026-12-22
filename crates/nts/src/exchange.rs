@@ -10,7 +10,7 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, Error, KeyLog, SignatureScheme};
 use sha2::{Digest, Sha256};
-use webtls::{ALGORITHMS, Authority, Connection, Limits, MAX_OTHERS, Provider};
+use webtls::{ALGORITHMS, Connection, Limits, MAX_OTHERS, Provider, Trust};
 use zeroize::Zeroizing;
 
 use crate::problem::Problem;
@@ -30,7 +30,7 @@ const LIMITS: Limits = Limits {
 pub struct Exchange {
     connection: Connection,
     name: String,
-    authority: Authority,
+    trust: Trust,
     secret: Arc<Secret>,
     asked: bool,
     /// The connection may not be used again.
@@ -42,7 +42,7 @@ impl Exchange {
     pub fn new(
         provider: &Provider,
         name: &str,
-        authority: Authority,
+        trust: Trust,
         out: &mut Vec<u8>,
     ) -> Result<Self, Problem> {
         let host = ServerName::try_from(name).map_err(|_| Problem::NoName)?;
@@ -59,7 +59,7 @@ impl Exchange {
         Ok(Self {
             connection,
             name: name.into(),
-            authority,
+            trust,
             secret,
             asked: false,
             failed: false,
@@ -76,7 +76,7 @@ impl Exchange {
         let Self {
             connection,
             name,
-            authority,
+            trust,
             secret,
             asked,
             ..
@@ -96,7 +96,7 @@ impl Exchange {
                 connection.close(out);
                 Ok(Session::new(
                     name.clone(),
-                    *authority,
+                    trust.clone(),
                     connection.certificates().to_vec(),
                     keys(&secret.get()),
                     answer,

@@ -27,6 +27,7 @@ import socket
 import struct
 import subprocess
 import sys
+import textwrap
 import time
 import types
 import zlib
@@ -2785,6 +2786,160 @@ def time_of_day():
     right()
 
 
+def restart(site):
+    """A power cut, and the router starts again with a new log. It knows only what is on its
+    disk."""
+    cut_power(site)
+    os.unlink(f"{OUT}/{site}.log")
+    ROUTERS[site] = start(site, json.loads(lab("info")))
+
+
+def has_log(site, text):
+    """Whether the log of a router has this, also before QEMU has made the file."""
+    try:
+        return text in open(f"{OUT}/{site}.log", errors="replace").read()
+    except FileNotFoundError:
+        return False
+
+
+def with_endpoint(text, site, endpoint):
+    """The config of a router where the other site has an endpoint."""
+    suffix = f'suffix = "{"b" if site == "a" else "a"}.home.arpa"'
+    assert suffix in text
+    return text.replace(suffix, f'{suffix}\nendpoint = "{endpoint}"', 1)
+
+
+def sites_without_hub():
+    """Both sites have their tunnel and no hub. Router a finds b by the address in its config,
+    b finds a by a name, also after a has another address. DNS goes to the other site and the
+    internet as before."""
+    port = 51900
+    addresses = {s: wan(s) for s in SITES}
+    check(all(addresses.values()), f"the routers are at {addresses}")
+    lab("fault", "name", "a.example.net", addresses["a"])
+    targets = {"a": f"{addresses['b']}:{port}", "b": f"a.example.net:{port}"}
+    files = {}
+    for s in SITES:
+        text = re.sub(r"\[tunnel\.hub\].*?(?=\[tunnel\.site\])", "", open(f"{OUT}/{s}.toml").read(), flags=re.S)
+        files[s] = f"{OUT}/{s}-alone.toml"
+        with open(files[s], "w") as f:
+            f.write(with_endpoint(text, s, targets[s]))
+
+    def both_ways():
+        return ping("a-pc", pc("b")) and ping("b-pc", pc("a"))
+
+    try:
+        for s in SITES:
+            ok, out = admin(f"{s}-pc", f"{SITES[s]['lan']}.1", "config", "apply", files[s], "--allow-loss", site=s)
+            check(ok, f"{s}: a config without the hub{'' if ok else ': ' + out}")
+        until("the site tunnel works without the hub", 60, both_ways)
+        check(not ping("hub", "10.99.0.2") and not ping("hub", "10.99.0.3"), "the hub reaches neither router")
+        names = on("a-pc", "dig", "@10.1.0.1", "+short", "+time=2", "nas.b.home.arpa") or ""
+        check(names.strip() == "10.2.0.10", "router a answers for the other site's names")
+        check(on("a-pc", "curl", "-sf", "-m", 5, f"http://{WEB}/"), "and for the internet's")
+
+        # Router a moves while both are off. Neither has the other's new address on its disk.
+        for s in SITES:
+            cut_power(s)
+            os.unlink(f"{OUT}/{s}.log")
+        moved = "198.51.100.77"
+        lab("fault", "address", "a", moved)
+        lab("fault", "name", "a.example.net", moved)
+        info = json.loads(lab("info"))
+        ROUTERS["b"] = start("b", info)
+        until("router b looks up router a's name", 60, lambda: has_log("b", f"a.example.net is at {moved}"))
+        check(has_log("b", f"trying the other site at {moved}:{port}"), "and goes there")
+        ROUTERS["a"] = start("a", info)
+        until("router a has its new address", 60, lambda: wan("a") == moved)
+        until("after both started again, the site tunnel works", 60, both_ways)
+        check(has_log("a", f"trying the other site at {targets['a']}"), "router a went to the address in its config")
+    finally:
+        lab("fault", "name", "a.example.net", "none")
+        # A router that is off at a failure is started again, with a log of its own.
+        info = json.loads(lab("info"))
+        for s in SITES:
+            if ROUTERS[s].poll() is not None:
+                ROUTERS[s] = start(s, info)
+                until(f"{s} is on again", 60, lambda s=s: has_log(s, "admin: public keys"))
+        for s in SITES:
+            ok, out = admin(f"{s}-pc", f"{SITES[s]['lan']}.1", "config", "apply", f"{OUT}/{s}.toml", "--allow-loss", site=s)
+            check(ok, f"{s}: the old config is back{'' if ok else ': ' + out}")
+    tunnels_up(60)
+
+
+def site_endpoint():
+    """Router a has an endpoint for the other site in its config. While the hub's lookup
+    answers, a wrong one does no harm; while the hub is down, a right one is used."""
+    lan, log = "10.1.0.1", f"{OUT}/a.log"
+    b = wan("b")
+    check(b, f"router b is at {b}")
+    wrong = with_endpoint(open(f"{OUT}/a.toml").read(), "a", "192.0.2.201:51900")
+    with open(f"{OUT}/a-wrong.toml", "w") as f:
+        f.write(wrong)
+    try:
+        ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a-wrong.toml")
+        check(ok, f"a config with a wrong endpoint{'' if ok else ': ' + out}")
+        restart("a")
+        until("the site tunnel works", 60, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
+        check("trying the other site at 192.0.2.201:51900" in open(log).read(), "router a tried the config's endpoint first")
+        ok, status = admin("a-pc", lan, "status")
+        check(re.search(rf"^ *site\b.*{re.escape(b)}:", status, re.M), "and uses the one that the hub knows" if ok else status)
+
+        right = with_endpoint(open(f"{OUT}/a.toml").read(), "a", f"{b}:51900")
+        with open(f"{OUT}/a-right.toml", "w") as f:
+            f.write(right)
+        ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a-right.toml")
+        check(ok, f"a config with the right endpoint{'' if ok else ': ' + out}")
+        lab("fault", "hub", "down")
+        restart("a")
+        until("with the hub down, the site tunnel works", 60, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
+        check(f"trying the other site at {b}:51900" in open(log).read(), "router a went to the config's endpoint")
+    finally:
+        lab("fault", "hub", "up")
+        ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+        check(ok, f"the old config is back{'' if ok else ': ' + out}")
+    tunnels_up(60)
+
+
+def own_time_authority():
+    """A time server whose authority only the config names counts as much as the others. Named
+    with a public authority, it is not believed."""
+    lan, own = "10.1.0.1", "nts.own.example"
+    root = f"{OUT}/own.root"
+    done = sh(f"{ROOT}/target/release/examples/time-servers", "own-root", root)
+    check(done.returncode == 0, f"the lab has a second authority{'' if not done.returncode else ': ' + done.stderr}")
+    lines = textwrap.wrap(base64.b64encode(open(root, "rb").read()).decode(), 64)
+    pem = "-----BEGIN CERTIFICATE-----\n" + "\n".join(lines) + "\n-----END CERTIFICATE-----\n"
+
+    def has(what, limit=90):
+        until(f"status: {what}", limit, lambda: re.search(what, admin("a-pc", lan, "status")[1]))
+
+    def servers(trust):
+        return ("[time]\nserver = [\n"
+                f"    {{ host = \"{own}\", {trust} }},\n"
+                '    { host = "time.cloudflare.com", authority = "ssl.com" },\n'
+                '    { host = "nts.netnod.se", trust = { authority = "isrg" } },\n]\n\n[tunnel]')
+
+    try:
+        ok, out = admin("a-pc", lan, "config", "apply", changed("own-authority", ("[tunnel]", servers(f'trust = {{ ca = """\n{pem}""" }}'))))
+        check(ok, f"a config with an authority of its own{'' if ok else ': ' + out}")
+        has("3 of 3 servers agree")
+        lab("fault", "time", "time.cloudflare.com", "silent")
+        stop_service("a", "time")
+        has("2 of 3 servers agree")
+        check(f"{own} NOT USED" not in admin("a-pc", lan, "status")[1], f"{own} is one of them")
+
+        ok, out = admin("a-pc", lan, "config", "apply", changed("public-authority", ("[tunnel]", servers('authority = "isrg"'))))
+        check(ok, f"a config that names a public authority for it{'' if ok else ': ' + out}")
+        has(f"{re.escape(own)} NOT USED")
+        has("FEWER THAN 2 OF 3 SERVERS AGREE|1 of 3 servers agree")
+    finally:
+        lab("fault", "time", "all", "good")
+        ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+        check(ok, f"the old config is back{'' if ok else ': ' + out}")
+    has("5 of 5 servers agree")
+
+
 # Asks a server for the time, as an NTP client does, and prints what it says. With "many",
 # it asks so many times at once and prints how many answers come.
 NTP_ASK = """
@@ -3505,7 +3660,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, time_server, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -3532,7 +3687,8 @@ GROUPS = (
     ("hosts",),
     ("telemetry",),
     ("telemetry_https",),
-    ("time_of_day",),
+    ("time_of_day", "own_time_authority"),
+    ("sites_without_hub", "site_endpoint"),
     ("time_server",),
     ("blocklists",),
 )

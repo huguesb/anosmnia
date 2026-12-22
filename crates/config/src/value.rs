@@ -218,6 +218,14 @@ impl fmt::Display for Key {
     }
 }
 
+impl Key {
+    /// Reads a key in base64 straight into its place, for secrets: no copy is left behind
+    /// elsewhere. Whether it was one.
+    pub fn read_into(text: &str, out: &mut [u8; 32]) -> bool {
+        Base64::decode(text, out).is_ok_and(|bytes| bytes.len() == 32)
+    }
+}
+
 impl FromStr for Key {
     type Err = &'static str;
 
@@ -407,4 +415,47 @@ text_and_binary!(
     Vec<u8, CERTIFICATE_MAX>,
     |c| c.0.clone(),
     Certificate::new
+);
+
+/// Where a peer can be reached: an IPv4 address or a name, and a port, as "host:port".
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Endpoint {
+    pub host: heapless::String<128>,
+    pub port: u16,
+}
+
+impl Endpoint {
+    /// The address, if the host is one rather than a name.
+    pub fn address(&self) -> Option<Ipv4Addr> {
+        self.host.parse().ok()
+    }
+}
+
+impl fmt::Display for Endpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.host, self.port)
+    }
+}
+
+impl FromStr for Endpoint {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const WRONG: &str = "expected host:port, with an IPv4 address or a name";
+        let (host, port) = text.rsplit_once(':').ok_or(WRONG)?;
+        if host.is_empty() {
+            return Err(WRONG);
+        }
+        Ok(Self {
+            host: host.try_into().map_err(|_| WRONG)?,
+            port: port.parse().map_err(|_| WRONG)?,
+        })
+    }
+}
+
+text_and_binary!(
+    Endpoint,
+    (heapless::String<128>, u16),
+    |e| (e.host.clone(), e.port),
+    |(host, port)| Some(Endpoint { host, port })
 );

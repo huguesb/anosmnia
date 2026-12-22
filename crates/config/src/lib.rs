@@ -26,7 +26,7 @@ use sha2::{Digest, Sha256};
 
 pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
 pub use schema::*;
-pub use value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey, public_key};
+pub use value::{Certificate, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey, public_key};
 
 /// The newest schema that this code knows. It reads the older ones too, and writes a config in
 /// the oldest one that has room for all of it, so that older systems can read it if possible.
@@ -37,7 +37,7 @@ pub use value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey, public_key
 /// | 1 | |
 /// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, the role `lists` |
 /// | 3 | `keys` |
-/// | 4 | `time_server`; in the sections `admin.from_hub`, `dns.from_hub`, `dns.upstream`, `dns.public_fallback`, `dns.redirect`, `nat.wan_masquerade`, `shaping.overhead`, `shaping.queue_ms`, `lan.mtu`, `dhcp.dns`, a port in `tunnel.hub.dns`, `blocklists.outdated_days`, `blocklists.max_off_days` |
+/// | 4 | `time_server`; in the sections `admin.from_hub`, `dns.from_hub`, `dns.upstream`, `dns.public_fallback`, `dns.redirect`, `nat.wan_masquerade`, `shaping.overhead`, `shaping.queue_ms`, `lan.mtu`, `dhcp.dns`, a port in `tunnel.hub.dns`, `blocklists.outdated_days`, `blocklists.max_off_days`; then a tunnel without `hub`, `tunnel.site.endpoint`, `time.server.trust` |
 ///
 /// Nothing is written in schema 1 except as a copy for older systems.
 pub const SCHEMA: u16 = if NEXT { 5 } else { 4 };
@@ -45,7 +45,7 @@ pub const SCHEMA: u16 = if NEXT { 5 } else { 4 };
 /// the same contents.
 const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
 /// Upper limit for a whole document. The binary part alone cannot exceed
-/// 36 KiB, whatever the config contains.
+/// 38 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
 
 /// The schema that a config needs.

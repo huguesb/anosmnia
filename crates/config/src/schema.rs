@@ -3,9 +3,10 @@
 use core::net::{Ipv4Addr, SocketAddrV4};
 
 use heapless::{String, Vec};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey};
+use crate::value::{Certificate, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey};
 
 /// Most addresses that the DHCP server can hand out: those of a /22.
 pub const MAX_POOL: usize = 1024;
@@ -173,7 +174,11 @@ impl Config {
     pub fn never_blocked<'a>(&'a self, time: &'a Time) -> impl Iterator<Item = &'a str> {
         let lists = self.blocklists.iter();
         let allowed = lists.flat_map(|l| l.allow_names.iter().map(|n| &**n));
-        let hub = self.tunnel.iter().map(|t| &*t.hub.host);
+        let hub = self
+            .tunnel
+            .iter()
+            .filter_map(|t| t.hub.as_ref())
+            .map(|h| &*h.host);
         let time = self.time.as_ref().unwrap_or(time);
         allowed
             .chain(hub)
@@ -247,22 +252,92 @@ pub struct Blocklists {
 
 /// Where the router gets the time of day (docs/architecture.md, section 8.4). Without
 /// this, it asks [`Time::default`].
-#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Time {
     /// More than half of them must say the same. With an empty list, nobody is asked, and
     /// the router does not know the time.
     pub server: Vec<TimeServer, 8>,
+    /// The authority of one's own for the servers with [`TimeTrust::Ca`]. The text has it
+    /// with each of them; there is room for one.
+    pub ca: Option<Certificate>,
 }
 
 /// A server with NTS (RFC 8915).
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct TimeServer {
     /// The names of real ones are short, and there is little room.
     pub host: String<63>,
-    /// Who signs its certificate. No other is accepted.
-    pub authority: Authority,
+    /// Who vouches for its certificate. Nobody else is believed.
+    pub trust: TimeTrust,
+}
+
+/// As [`Trust`], with the certificate of [`Trust::Ca`] in [`Time::ca`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum TimeTrust {
+    Authority(Authority),
+    Ca,
+    Key(ServerKey),
+}
+
+/// A server as the admin writes it: `authority = "isrg"`, or `trust` with one of the forms
+/// of [`TelemetryTls::trust`].
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeServerText {
+    host: String<63>,
+    #[serde(default)]
+    authority: Option<Authority>,
+    #[serde(default)]
+    trust: Option<Trust>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TimeText {
+    server: Vec<TimeServerText, 8>,
+}
+
+impl Serialize for Time {
+    fn serialize<S: Serializer>(&self, to: S) -> Result<S::Ok, S::Error> {
+        (&self.server, &self.ca).serialize(to)
+    }
+}
+
+impl<'de> Deserialize<'de> for Time {
+    fn deserialize<D: Deserializer<'de>>(from: D) -> Result<Self, D::Error> {
+        if !from.is_human_readable() {
+            let (server, ca) = Deserialize::deserialize(from)?;
+            return Ok(Self { server, ca });
+        }
+        let text = TimeText::deserialize(from)?;
+        let mut time = Self {
+            server: Vec::new(),
+            ca: None,
+        };
+        for s in text.server {
+            let trust = match (s.authority, s.trust) {
+                (Some(a), None) | (None, Some(Trust::Authority(a))) => TimeTrust::Authority(a),
+                (None, Some(Trust::Key(key))) => TimeTrust::Key(key),
+                (None, Some(Trust::Ca(ca))) => {
+                    if *time.ca.get_or_insert_with(|| ca.clone()) != ca {
+                        let problem = "time.server: there is room for one certificate in trust.ca";
+                        return Err(D::Error::custom(problem));
+                    }
+                    TimeTrust::Ca
+                }
+                _ => {
+                    let problem = "time.server: each server needs authority or trust, not both";
+                    return Err(D::Error::custom(problem));
+                }
+            };
+            // There is room for as many as in the text.
+            let _ = time.server.push(TimeServer {
+                host: s.host,
+                trust,
+            });
+        }
+        Ok(time)
+    }
 }
 
 /// Those whose roots are in the image, by the names of crate `nts`.
@@ -324,10 +399,11 @@ impl Default for Time {
         let server = server.into_iter().map(|(host, authority)| TimeServer {
             // They fit.
             host: String::try_from(host).unwrap_or_default(),
-            authority,
+            trust: TimeTrust::Authority(authority),
         });
         Self {
             server: server.collect(),
+            ca: None,
         }
     }
 }
@@ -524,8 +600,8 @@ impl Config {
     pub fn upstream(&self) -> Upstream {
         match (self.dns.upstream, &self.tunnel) {
             (Some(u), _) => u,
-            (None, Some(_)) => Upstream::Hub,
-            (None, None) => Upstream::Public,
+            (None, Some(t)) if t.hub.is_some() => Upstream::Hub,
+            (None, _) => Upstream::Public,
         }
     }
 
@@ -551,7 +627,9 @@ pub struct Tunnel {
     pub port: u16,
     #[serde(default = "tunnel_mtu")]
     pub mtu: u16,
-    pub hub: Hub,
+    /// Without a hub, there can be a tunnel to the other site alone.
+    #[serde(default)]
+    pub hub: Option<Hub>,
     #[serde(default)]
     pub site: Option<Site>,
 }
@@ -561,9 +639,26 @@ impl Tunnel {
     pub fn preshared_keys(&self) -> [Option<&Name>; 2] {
         let site = self.site.as_ref();
         [
-            self.hub.preshared_key.as_ref(),
+            self.hub.as_ref().and_then(|h| h.preshared_key.as_ref()),
             site.and_then(|s| s.preshared_key.as_ref()),
         ]
+    }
+
+    /// Whether the hub or the other site has this public key.
+    pub fn is_peer_key(&self, key: &Key) -> bool {
+        let hub = self.hub.as_ref().map(|h| &h.key);
+        let site = self.site.as_ref().map(|s| &s.key);
+        [hub, site].contains(&Some(key))
+    }
+
+    /// The networks behind the hub, if there is one.
+    pub fn hub_networks(&self) -> &[Net] {
+        self.hub.as_ref().map_or(&[], |h| &h.networks)
+    }
+
+    /// The networks behind the other site, if there is one.
+    pub fn site_networks(&self) -> &[Net] {
+        self.site.as_ref().map_or(&[], |s| &s.networks)
     }
 }
 
@@ -585,12 +680,12 @@ pub struct Hub {
     /// Its resolver, inside the tunnel: an address, with a port if it is not 53.
     #[serde(deserialize_with = "read_dns")]
     pub dns: SocketAddrV4,
-    /// Where hubd listens. Needed to find the other site.
+    /// Where hubd listens. It tells where the other site is.
     #[serde(default)]
     pub lookup: Option<SocketAddrV4>,
 }
 
-/// The other site. Its endpoint is found through the hub.
+/// The other site. Its endpoint is found through the hub, or fixed.
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Site {
@@ -605,6 +700,10 @@ pub struct Site {
     pub networks: Vec<Net, 8>,
     pub suffix: Domain,
     pub dns: Ipv4Addr,
+    /// Where it can be reached, if not through the hub's lookup. When the hub also knows
+    /// an address, the hub's is used: it follows the other site when its address changes.
+    #[serde(default)]
+    pub endpoint: Option<Endpoint>,
 }
 
 /// Backup traffic that is already encrypted and skips the site tunnel: UDP

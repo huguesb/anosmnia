@@ -266,7 +266,7 @@ impl Store {
         else {
             return false;
         };
-        tunnel.hub.key.0 == own || tunnel.site.as_ref().is_some_and(|s| s.key.0 == own)
+        tunnel.is_peer_key(&config::Key(own))
     }
 
     /// Store the document that is running. It stays on trial until this returns
@@ -313,19 +313,8 @@ impl Store {
                 let document = Document::parse(&documents[which][..self.lengths[which]]);
                 // Only what is new in our schema is left out.
                 if let Ok(d) = &document {
-                    let c = &d.config;
-                    if c.tunnel.is_some() && (!c.admin.from_hub || !c.dns.from_hub) {
-                        log!(
-                            "config: an older system would answer administrators and DNS through the hub, so it gets no tunnels"
-                        );
-                    } else if d.config.time_server.is_some() {
-                        log!(
-                            "config: an older system would not know [time_server], and would not serve the time"
-                        );
-                    } else if d.config.keys.is_some() {
-                        log!(
-                            "config: an older system would not know its [keys]. It would use its own, with the tunnels down"
-                        );
+                    for lost in d.config.lost_in_previous() {
+                        log!("config: an older system would not know {lost}");
                     }
                 }
                 document

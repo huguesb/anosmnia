@@ -23,6 +23,7 @@
   lab fault dhcp a|b ok|silent|refuse
   lab fault hub up|down                 lab fault hub-dns up|down
   lab fault hub-address ADDRESS         the hub moves, and its public name follows
+  lab fault name NAME ADDRESS|none      the world's DNS servers know a name, or not
   lab fault dns off|intercept|blind     forged answers to queries sent to the internet
   lab fault mtu SIZE|off [blackhole]    a smaller path MTU, with or without ICMP errors
   lab fault time NAME good|silent|SECONDS
@@ -102,6 +103,8 @@ def fault(lab, args):
             lab.hub_name(to == "up")
         case ["hub-address", address]:
             lab.hub_address(address)
+        case ["name", name, address]:
+            lab.public_name(name, None if address == "none" else address)
         case ["dns", ("off" | "intercept" | "blind") as mode]:
             lab.forge(mode)
         case ["time", name, how] if name in ("all", *TIME):

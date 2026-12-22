@@ -405,7 +405,12 @@ mod tests {
         // The key of the hub by mistake.
         options.secrets.preshared.pop();
         let text = std::fs::read_to_string("../../crates/config/example.toml").unwrap();
-        let hub = toml::from_str::<Config>(&text).unwrap().tunnel.unwrap().hub;
+        let hub = toml::from_str::<Config>(&text)
+            .unwrap()
+            .tunnel
+            .unwrap()
+            .hub
+            .unwrap();
         let own = keys::tunnel(&path("tunnel")).unwrap().1;
         let text = text.replace(&hub.key.to_string(), &own.to_string());
         std::fs::write(path("config"), text).unwrap();

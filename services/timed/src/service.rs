@@ -5,12 +5,12 @@
 use abi::time::{ANSWERS, Clock, Date, FAILURES, HANDSHAKES, HEAP_USED, PORTS, SERVERS, Server};
 use abi::{COUNTS, Env, PACKET_HEADER, Port};
 use common::Datagram;
-use config::Time;
+use config::{Time, TimeTrust};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use erase::Erasing;
 use heapless::Vec;
 use linked_list_allocator::LockedHeap;
-use nts::{Client, Problem};
+use nts::{Client, Problem, Trust};
 
 /// For the connection and the cookies. If it is ever full, this service starts again.
 #[global_allocator]
@@ -106,10 +106,20 @@ impl<'a> Service<'a> {
     /// stack would stay in use for ever.
     #[inline(never)]
     fn new(time: &'a Time, built_s: u64) -> Self {
+        // The config has it whenever a server needs it.
+        let root = time
+            .ca
+            .as_ref()
+            .map(|c| c.der().to_vec())
+            .unwrap_or_default();
         let servers = time.server.iter().map(|s| {
-            // A test of crate `nts` makes sure that it knows them all.
-            let authority = s.authority.name().parse().expect("authority");
-            (s.host.as_str(), authority)
+            let trust = match s.trust {
+                // A test of crate `nts` makes sure that it knows them all.
+                TimeTrust::Authority(a) => Trust::Authority(a.name().parse().expect("authority")),
+                TimeTrust::Ca => Trust::Root(root.clone()),
+                TimeTrust::Key(key) => Trust::Key(key.0),
+            };
+            (s.host.as_str(), trust)
         });
         let provider = nts::provider(common::random);
         let now = abi::now_us();

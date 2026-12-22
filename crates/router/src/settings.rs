@@ -433,7 +433,7 @@ fn tunnel(t: &config::Tunnel) -> Result<Tunnel, Error> {
         address: t.address,
         port: t.port,
         mtu: t.mtu,
-        hub: networks(None, &t.hub.networks)?,
+        hub: networks(None, t.hub_networks())?,
         site: match &t.site {
             Some(s) => networks(Some(s.address), &s.networks)?,
             None => Vec::new(),

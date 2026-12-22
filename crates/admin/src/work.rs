@@ -500,7 +500,11 @@ impl Work {
                 let mut key = Key([0; 32]);
                 let secret = match kind {
                     SecretKind::Preshared | SecretKind::Tunnel | SecretKind::Router => {
-                        key = text.parse().map_err(|_| bad)?;
+                        // Straight into its place, so that no copy is left behind elsewhere.
+                        if !Key::read_into(text, &mut key.0) {
+                            key.0.zeroize();
+                            return Err(bad);
+                        }
                         &key.0[..]
                     }
                     SecretKind::Login if is_login(text) => text.as_bytes(),

@@ -465,6 +465,8 @@ This gives strangers nothing: only the hub, inside its tunnel, can name an addre
 - *If it is wrong.* A record that is damaged, has another version, belongs to another key, or names an address that no host can have, counts as none. If the tunnel service fails three times in a row, the kernel no longer gives it the record, in case that is the reason.
 - *If somebody else has the address by now.* He gets the first message of a handshake every few seconds. It tells him our address and that we speak WireGuard; who we are is encrypted for the other site's key. He cannot answer it, so there is no session, and no data leaves. Packets of the NAS boxes, which bypass the site tunnel, are not sent there or taken from there either (section 6.1.1). Private addresses remain blocked on the WAN.
 
+**A fixed endpoint, and no hub.** `tunnel.site.endpoint = "host:port"` says where the other site is, by an IPv4 address or by a name, which the DNS service looks up at public resolvers as it does the hub's. The router tries it first after a start, and again every 30 seconds while the other site is silent and the hub's lookup has nothing to say: when the hub is down, or the config has no `lookup`. While the lookup answers, its answer wins: the hub has heard the other site at its current address, while the config may be old. `[tunnel.hub]` may be left out; then `endpoint` is needed, and the two sites are alone with each other, with DNS at public resolvers and nothing from the zone `hub`. A config with either is in schema 4. The copy for an older system has a hub that it can never reach (a key of low order, which WireGuard refuses, the name `hub.invalid` and the unused addresses 240.0.0.0/24), and no endpoint, so such a system finds the other site only where it last was.
+
 ### 6.4 Hub responder
 
 [overview.md](overview.md), section 1, shows the exchange as a diagram.
@@ -533,6 +535,7 @@ A crash of the kernel or a power cut during the trial also returns to the old co
   - With `admin.from_hub = false` or `dns.from_hub = false` there are no tunnels, and no flow of the NAS: such a system answers administrators and DNS questions that come through the hub. The kernel logs this whenever such a config is stored.
   - Where the config asks no public resolver while the hub is down (`dns.public = []` or `dns.public_fallback = false`), the hub's address `tunnel.hub.fallback` takes their place, which answers no DNS on the internet. The config must have a public one then.
   - `dns.redirect` without `[blocklists]` becomes such a section without categories.
+  - A tunnel without a hub gets a hub that it cannot reach (section 6.3), and `tunnel.site.endpoint` is left out. A time server with `trust` other than a public authority becomes one with a name that nobody has (`unknown-N.invalid`), so that the older system never trusts fewer servers than the config asks for.
   - The rest makes the router work differently, but allows nothing more: the older system asks the hub (`dns.upstream`), masquerades towards the WAN (`nat.wan_masquerade`), shapes as for Ethernet with a queue of 50 ms, has an MTU of 1500 in the LAN, names itself as the DNS server, asks port 53 of the hub, and says after 14 days that lists are old. Only `blocklists.max_off_days` below 7 is not kept: an administrator may turn categories off for a week there. That gives nobody more than before, since only the role `admin` may do it, and that role can as well apply a config without `[blocklists]`. A stricter copy would block less (without the section) or lock the administrators out of the system that they need after a failed update. An older system also listens on 4747 whatever `admin.port` says, still only on the LAN and the tunnels that the copy has.
 - The tests use a build that pretends to have schema 5.
 
@@ -615,7 +618,7 @@ server = [
 ]
 ```
 
-At least three servers, at most eight, or none, which turns the service off. If one authority signs for more than half of them, `omniactl` warns. Other authorities than `isrg`, `ssl.com`, `harica`, `digicert`, `google` and `sectigo` need another image.
+At least three servers, at most eight, or none, which turns the service off. Instead of `authority`, a server can have `trust` in one of the forms of `telemetry_tls.trust` (section 9.6): `{ authority = "isrg" }`, `{ ca = "PEM" }` for an authority of one's own, or `{ key = "sha256//..." }` for a server with this public key, which needs no time to be checked. There is room for one certificate: all servers with `ca` must name the same one. If one authority signs for more than half of them, `omniactl` warns; the authority of one's own counts as one, and each key as its own. Other public authorities than `isrg`, `ssl.com`, `harica`, `digicert`, `google` and `sectigo` need another image.
 
 **What it is for.** Dates in logs, status and telemetry, the certificate of the telemetry server, and handshakes with a key that another router had before (section 8.3). Everything else works without it. Hosts that are blocked for some time count running time.
 

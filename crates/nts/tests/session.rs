@@ -2,7 +2,7 @@
 #![cfg(feature = "server")]
 
 use nts::server::{Connection, Manners, Server, TestAuthority, Valid};
-use nts::{Authority, Exchange, Problem, Reading, Session, provider};
+use nts::{Authority, Exchange, Problem, Reading, Session, Trust, provider};
 use rustls::NamedGroup;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
@@ -36,12 +36,12 @@ fn server(manners: Manners) -> (Server, Authority) {
 fn exchange(
     server: &Server,
     name: &str,
-    authority: Authority,
+    trust: impl Into<Trust>,
     piece: usize,
 ) -> Result<(Session, Connection), Problem> {
     let mut there = server.accept();
     let mut sent = vec![];
-    let mut client = Exchange::new(&provider(random), name, authority, &mut sent)?;
+    let mut client = Exchange::new(&provider(random), name, trust.into(), &mut sent)?;
     loop {
         let (_, answer) = there.receive(&std::mem::take(&mut sent));
         assert!(!answer.is_empty(), "it does not go on");
@@ -139,6 +139,30 @@ fn others_cannot_speak_for_a_server() {
         assert_eq!(visit(&server, &mut session, NOW), Err(problem));
         // It does not get better by asking again.
         assert_eq!(visit(&server, &mut session, NOW), Err(problem));
+    }
+}
+
+/// The config can name an authority of one's own, or a key, instead of a public one.
+#[test]
+fn a_root_from_the_config_is_believed() {
+    let own = TestAuthority::new(3);
+    let server = Server::new(&own, HOST, &VALID, random, Manners::default());
+    let other = TestAuthority::new(1);
+    for (trust, problem) in [
+        (Trust::Root(own.root().to_vec()), None),
+        (
+            Trust::Root(other.root().to_vec()),
+            Some(Problem::BadCertificate),
+        ),
+        (
+            Trust::Authority(Authority::Isrg),
+            Some(Problem::OtherAuthority),
+        ),
+        (Trust::Key([7; 32]), Some(Problem::BadCertificate)),
+    ] {
+        let (mut session, _) = exchange(&server, HOST, trust.clone(), 5000).unwrap();
+        let result = visit(&server, &mut session, NOW);
+        assert_eq!(result.err(), problem, "{trust:?}");
     }
 }
 
@@ -316,7 +340,10 @@ fn authorities_have_names_and_roots() {
     let defaults = config::Time::default().server;
     let defaults: Vec<_> = defaults
         .iter()
-        .map(|s| (&*s.host, s.authority.name()))
+        .map(|s| match s.trust {
+            config::TimeTrust::Authority(a) => (&*s.host, a.name()),
+            _ => panic!("not a public authority"),
+        })
         .collect();
     assert_eq!(defaults, REAL.map(|(host, a)| (host, a.name())));
 }

@@ -23,9 +23,9 @@ const BOOTSTRAP_ATTEMPTS: u8 = 3;
 
 /// Queries to other servers at one time, each with its own port.
 pub const MAX_PENDING: usize = 128;
-/// Slots that clients cannot fill: one probe, and one lookup of the hub's name
-/// at each public resolver.
-const RESERVED: usize = 1 + MAX_PUBLIC;
+/// Slots that clients cannot fill: one probe, and one lookup of the hub's name and one of
+/// the other site's at each public resolver.
+const RESERVED: usize = 1 + 2 * MAX_PUBLIC;
 /// Public resolvers that are used; any others are ignored.
 const MAX_PUBLIC: usize = 4;
 /// Clients waiting for answers, and how many of those one address can be.
@@ -113,6 +113,10 @@ pub trait Io {
     fn random(&mut self) -> u32;
     /// The result of [`Server::resolve_hub`]; `None` if no resolver knew it.
     fn hub_address(&mut self, address: Option<Ipv4Addr>);
+    /// The same for [`Server::resolve_site`].
+    fn site_address(&mut self, address: Option<Ipv4Addr>) {
+        let _ = address;
+    }
     /// Whether this client must not reach a name, which is as in a message and in lower
     /// case. Only names that somebody on the internet would be asked for come here.
     fn is_blocked(&mut self, client: &Client, name: &[u8]) -> bool;
@@ -122,7 +126,15 @@ pub trait Io {
 enum Purpose {
     Clients(Route),
     Probe,
-    Bootstrap,
+    /// Of the hub, or of the other site.
+    Bootstrap(Wanted),
+}
+
+/// Whose public address is looked up.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Wanted {
+    Hub,
+    Site,
 }
 
 /// A query to another server.
@@ -215,15 +227,26 @@ impl<'a> Server<'a> {
     /// hub is up or not, because its tunnel cannot start without the address.
     /// The result goes to [`Io::hub_address`].
     pub fn resolve_hub(&mut self, now_ms: u64, io: &mut impl Io) {
-        if self.is_pending(Purpose::Bootstrap) {
+        self.resolve(now_ms, Wanted::Hub, self.config.hub_name, io);
+    }
+
+    /// The same for the other site, if the config names it. The result goes to
+    /// [`Io::site_address`].
+    pub fn resolve_site(&mut self, now_ms: u64, name: &str, io: &mut impl Io) {
+        self.resolve(now_ms, Wanted::Site, name, io);
+    }
+
+    fn resolve(&mut self, now_ms: u64, peer: Wanted, name: &str, io: &mut impl Io) {
+        let purpose = Purpose::Bootstrap(peer);
+        if self.is_pending(purpose) {
             return;
         }
-        let Some(question) = Question::new(self.config.hub_name, qtype::A) else {
-            io.hub_address(None);
+        let Some(question) = Question::new(name, qtype::A) else {
+            self.bootstrap_result(peer, None, io);
             return;
         };
         for &server in self.config.public.iter().take(MAX_PUBLIC) {
-            self.start_internal(now_ms, question, Purpose::Bootstrap, server, io);
+            self.start_internal(now_ms, question, purpose, server, io);
         }
     }
 
@@ -442,9 +465,9 @@ impl<'a> Server<'a> {
                 }
                 return;
             }
-            Purpose::Bootstrap => {
+            Purpose::Bootstrap(peer) => {
                 self.release(i);
-                self.bootstrap_result(answer.address.map(Ipv4Addr::from), io);
+                self.bootstrap_result(peer, answer.address.map(Ipv4Addr::from), io);
                 return;
             }
         };
@@ -539,12 +562,12 @@ impl<'a> Server<'a> {
                 self.release(i);
                 return;
             }
-            Purpose::Bootstrap => {
+            Purpose::Bootstrap(peer) => {
                 if attempts < BOOTSTRAP_ATTEMPTS {
                     self.transmit(i, now_ms, io);
                 } else {
                     self.release(i);
-                    self.bootstrap_result(None, io);
+                    self.bootstrap_result(peer, None, io);
                 }
                 return;
             }
@@ -581,18 +604,21 @@ impl<'a> Server<'a> {
         }
     }
 
-    /// Reports the hub's address, or that nobody knows it once the last
-    /// resolver has failed.
-    fn bootstrap_result(&mut self, address: Option<Ipv4Addr>, io: &mut impl Io) {
+    /// Reports the address, or that nobody knows it once the last resolver has failed.
+    fn bootstrap_result(&mut self, peer: Wanted, address: Option<Ipv4Addr>, io: &mut impl Io) {
+        let purpose = Purpose::Bootstrap(peer);
         if address.is_some() {
             for p in &mut self.pending {
-                if p.as_ref().is_some_and(|p| p.purpose == Purpose::Bootstrap) {
+                if p.as_ref().is_some_and(|p| p.purpose == purpose) {
                     *p = None;
                 }
             }
         }
-        if !self.is_pending(Purpose::Bootstrap) {
-            io.hub_address(address);
+        if !self.is_pending(purpose) {
+            match peer {
+                Wanted::Hub => io.hub_address(address),
+                Wanted::Site => io.site_address(address),
+            }
         }
     }
 
@@ -620,7 +646,7 @@ impl<'a> Server<'a> {
             Purpose::Clients(Route::Peer) => self.config.peer.map(|p| p.server),
             // Local names are never forwarded, and the others have a server
             // assigned from the start.
-            Purpose::Clients(Route::Local) | Purpose::Probe | Purpose::Bootstrap => None,
+            Purpose::Clients(Route::Local) | Purpose::Probe | Purpose::Bootstrap(_) => None,
         }
     }
 

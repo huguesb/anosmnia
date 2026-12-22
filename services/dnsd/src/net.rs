@@ -239,8 +239,18 @@ impl dns::Io for Net {
     }
 
     fn hub_address(&mut self, address: Option<Ipv4Addr>) {
-        let address = address.map(|a| a.octets());
-        let message = address.as_ref().map_or(&[][..], |a| &a[..]);
-        let _ = abi::send(HUB_ADDRESS, message);
+        found(0, address);
     }
+
+    fn site_address(&mut self, address: Option<Ipv4Addr>) {
+        found(1, address);
+    }
+}
+
+/// Tells the tunnel service where the hub (0) or the other site (1) is.
+fn found(who: u8, address: Option<Ipv4Addr>) {
+    let [a, b, c, d] = address.map_or([0; 4], |a| a.octets());
+    let message = [who, a, b, c, d];
+    let len = if address.is_some() { 5 } else { 1 };
+    let _ = abi::send(HUB_ADDRESS, &message[..len]);
 }

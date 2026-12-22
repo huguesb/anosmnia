@@ -16,7 +16,7 @@ use crate::exchange::Exchange;
 use crate::problem::Problem;
 use crate::servers::Servers;
 use crate::session::{Question, Session};
-use webtls::Authority;
+use webtls::Trust;
 
 /// Where servers say what time it is, over UDP. We do not go to other ports, which the
 /// first part could name, so that the kernel can limit us to this one.
@@ -58,7 +58,7 @@ fn is_public(address: Ipv4Addr) -> bool {
 
 struct Host {
     name: String,
-    authority: Authority,
+    trust: Trust,
     session: Option<Session>,
 }
 
@@ -105,16 +105,16 @@ impl Client {
     /// `built_s` is the time of our build in seconds since 1970, before which no server
     /// can be right. Our side of all connections has one of `ports`.
     pub fn new<'a>(
-        servers: impl Iterator<Item = (&'a str, Authority)>,
+        servers: impl Iterator<Item = (&'a str, Trust)>,
         ports: RangeInclusive<u16>,
         built_s: u64,
         now_us: u64,
         provider: Provider,
         random: Random,
     ) -> Self {
-        let host = |(name, authority): (&str, Authority)| Host {
+        let host = |(name, trust): (&str, Trust)| Host {
             name: name.into(),
-            authority,
+            trust,
             session: None,
         };
         let hosts: Vec<Host> = servers.map(host).collect();
@@ -246,7 +246,7 @@ impl Client {
             _ => *self.ports.start(),
         };
         let mut first = Vec::new();
-        let made = Exchange::new(&self.provider, &host.name, host.authority, &mut first);
+        let made = Exchange::new(&self.provider, &host.name, host.trust.clone(), &mut first);
         let to = SocketAddrV4::new(address, PORT);
         let now_ms = now_us / 1000;
         if let Ok(exchange) = made

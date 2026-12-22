@@ -52,7 +52,7 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
 fn exchange(i: &mut Input, damaged: bool) -> Option<(Session, Connection)> {
     let mut there = FIXED.server.accept();
     let mut sent = vec![];
-    let client = Exchange::new(&FIXED.provider, HOST, FIXED.authority, &mut sent);
+    let client = Exchange::new(&FIXED.provider, HOST, FIXED.authority.into(), &mut sent);
     let mut client = client.unwrap();
     for _ in 0..8 {
         if damaged {
@@ -82,7 +82,7 @@ fn exchange(i: &mut Input, damaged: bool) -> Option<(Session, Connection)> {
 /// Bytes instead of a server.
 fn anything(i: &mut Input) {
     let mut sent = vec![];
-    let client = Exchange::new(&FIXED.provider, HOST, FIXED.authority, &mut sent);
+    let client = Exchange::new(&FIXED.provider, HOST, FIXED.authority.into(), &mut sent);
     let mut client = client.unwrap();
     while !i.is_empty() {
         let len = usize::from(i.u16()) % 6000;
@@ -200,7 +200,9 @@ impl Io for Sent {
 /// The client that visits servers, with packets from nobody. It never gets a time.
 fn visits(i: &mut Input) {
     let ports = 16_000..=16_003;
-    let servers = [(HOST, FIXED.authority); 3].into_iter();
+    let servers = [(HOST, FIXED.authority); 3]
+        .map(|(host, a)| (host, a.into()))
+        .into_iter();
     // What it makes stays for ever, so there is one for all.
     let provider = FIXED.provider.clone();
     let mut client = Client::new(servers, ports.clone(), BUILT, 0, provider, random);
