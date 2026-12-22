@@ -469,8 +469,8 @@ class PowerCuts:
         """Restart to U-Boot's prompt, look, and start again. A version that nobody
         has confirmed must be gone then."""
         self.lan.open(self.root)
-        self.ask("reboot")
-        self.check(self.con.expect(RESET, 20), "no restart")
+        ok, out = self.ask("reboot")
+        self.check(self.con.expect(RESET, 20), f"no restart{'' if ok else ': ' + out.strip()[-300:]}")
         try:
             self.bench.hwboot.stop_autoboot(self.con)
             found = self.neighbours(all_of_it)
@@ -571,7 +571,10 @@ class PowerCuts:
 
     def run(self, cuts):
         env = {name: self.r(f"printenv {name}") for name in ("bootdelay", "bootcmd", "boot_targets")}
-        self.check("bootdelay=0" in env["bootdelay"] and "boot_targets=mmc0" in env["boot_targets"]
+        # Router a waits 3 s, which its owner has allowed. Other places to start from
+        # only count if the eMMC has nothing.
+        delay = re.search(r"bootdelay=(\d+)", env["bootdelay"])
+        self.check(delay and int(delay[1]) <= 3 and re.search(r"boot_targets=mmc0\b", env["boot_targets"])
                    and "distro_bootcmd" in env["bootcmd"], f"U-Boot would not start our loader by itself: {env}")
         self.r.prepare("k-one")
         self.before = self.neighbours(all_of_it=True)
@@ -622,6 +625,7 @@ class PowerCuts:
             if self.count and not self.gone and not (self.plug and self.plug.may_be_off):
                 self.lan.stop_all()  # what was running
                 try:
+                    self.settle()
                     self.finish()
                 except (KeyboardInterrupt, Gone):
                     print("that check was not completed", flush=True)
@@ -635,6 +639,18 @@ class PowerCuts:
             finally:
                 self.lan.close()
                 self.summary()
+
+    def settle(self):
+        """After Ctrl-C: a restart may be under way, as the interrupt may have come right
+        after a request for one. A request to restart that comes before the router
+        answers again would get lost."""
+        for _ in range(3):
+            try:
+                self.status()
+                return
+            except Gone:
+                self.wait_until_up()
+        self.check(False, "the router restarts again and again")
 
     def finish(self):
         print("a last check of everything next to our areas, about a minute", flush=True)

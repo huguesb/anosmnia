@@ -46,6 +46,7 @@ class Router:
         self.starts, self.off_since, self.off_for = 0, None, []
         self.since, self.pending = time.monotonic(), b""  # its clock, and what it is about to print
         self.doing, self.cut_while = None, []  # what it writes, and what it wrote at each cut
+        self.answers_from = 0  # when it answers to requests after a start
         self.last_reply = 0
         self.crash = False
         self.fades_for = 0  # seconds without power in which its serial line still changes
@@ -57,6 +58,7 @@ class Router:
         if on and (not self.was_on or self.crash):
             self.starts, self.crash = self.starts + 1, False
             new, self.since = b"U-Boot SPL\npackets are handled by core 1\n", now
+            self.answers_from = now
             if self.off_since:
                 self.off_for.append(now - self.off_since)
         if on and self.pending:
@@ -72,6 +74,11 @@ class Router:
             self.last_reply, self.next = now, now + 0.005
         self.seen += new
         return new
+
+    def restart(self, seconds):
+        """As asked by admin: it answers again after that long."""
+        self.pending += b"U-Boot SPL\npackets are handled by core 1\n"
+        self.answers_from = time.monotonic() + seconds
 
     def say(self, text):
         self.pending += f"[{time.monotonic() - self.since:12.6f}] {text}\n".encode()
@@ -194,8 +201,14 @@ class Test(powercuts.PowerCuts):
         return {}
 
     def check_neighbours(self, all_of_it=False):
-        if not all_of_it:
+        if all_of_it:
+            self.answered_at_end = time.monotonic() >= self.router.answers_from
+        else:
             self.looked.append((self.count, self.kind))
+        if self.options.get("interrupt_in_look") and not all_of_it:
+            # Ctrl-C right after the request to restart.
+            self.router.restart(0.3)
+            raise KeyboardInterrupt
 
     def wait_until_up(self):
         self.up_since, self.con.seen = time.monotonic(), b""
@@ -210,7 +223,10 @@ class Test(powercuts.PowerCuts):
         return super().examine(cut, first)
 
     def status(self):
-        """With the reasons for the starts, in the order given."""
+        """With the reasons for the starts, in the order given. Only once it answers."""
+        while time.monotonic() < self.router.answers_from:
+            self.watch()
+            time.sleep(0.001)
         notes = self.options.get("notes", [])
         return self.version, False, notes.pop(0) if notes else "power on"
 
@@ -478,6 +494,10 @@ def main():
     test, ended, text = run(5, on="exit 1")
     assert "THE PLUG MAY STILL BE OFF" in text and "Switch it on with: exit 1" in text, text
     print("  it cannot be switched on again, and says so")
+
+    test, ended, text = run(cuts, interrupt_in_look=True)
+    assert not ended and "interrupted" in text and test.answered_at_end, (ended, text[-500:])
+    print("  Ctrl-C right after a request to restart: the last look waits until it answers")
 
     print("the lab's interface, shared by two runs:")
     shared_adapter()
