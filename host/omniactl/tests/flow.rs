@@ -417,9 +417,12 @@ fn a_trial_is_only_reported_if_the_config_has_arrived() {
         b.status_has("generation 1\n");
         assert!(!b.good(&["status"]).contains("ON TRIAL"));
     }
-    // Now everything arrives, but not the answer. The next connection has it.
+    // Now everything arrives, but not the answer. The next connection has it. The answers
+    // before the upload may have grown since, as the status tells of more connections.
     wire.limits[0].store(usize::MAX, SeqCst);
-    wire.limits[1].store(asked[1] + 60, SeqCst);
+    wire.seen[1].store(0, SeqCst);
+    assert_eq!(begin(&["--check"]).0, 0);
+    wire.limits[1].store(wire.seen[1].load(SeqCst) + 60, SeqCst);
     let (code, out, text) = begin(&[]);
     let on_trial = "{\"changed\":true,\"generation\":2,\"seconds\":120}";
     assert_eq!((code, &*out), (0, on_trial), "{text}");
