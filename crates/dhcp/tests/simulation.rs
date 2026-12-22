@@ -73,6 +73,7 @@ fn run(seed: u64, loss: u32) -> u32 {
         domain: "",
         fixed: &[],
         reserved_names: &[],
+        time_servers: &[],
     };
     let mut net = Net {
         rng: Rng(seed),

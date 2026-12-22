@@ -14,7 +14,7 @@ pub const HUB: u8 = 0;
 pub const SITE: u8 = 1;
 /// Peers send something every 25 seconds.
 const ALIVE_MS: u64 = 60_000;
-const SERVICES: usize = 8;
+const SERVICES: usize = 10;
 
 /// What the tunnel to this peer is doing. `None` if it is not configured.
 pub fn report(peer: u8) -> Option<PeerReport> {

@@ -1210,6 +1210,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntp"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
+name = "ntpd"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "common",
+ "config",
+ "ntp",
+]
+
+[[package]]
 name = "nts"
 version = "0.1.0"
 dependencies = [

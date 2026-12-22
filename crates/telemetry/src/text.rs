@@ -7,7 +7,7 @@
 
 use core::fmt::{self, Display, Write};
 
-use abi::time::{ANSWERS, Clock, FAILURES, HANDSHAKES, HEAP_USED, SERVERS, Server};
+use abi::time::{ANSWERS, Clock, FAILURES, HANDSHAKES, HEAP_USED, SERVED, SERVERS, Server};
 use abi::{
     COUNTERS, COUNTS, Disk, Lists, ListsKept, Network, SOCKETS, ServiceState, ServiceStatus,
     System, telemetry,
@@ -285,6 +285,7 @@ fn all(t: &mut Text, n: &Numbers) -> fmt::Result {
     lists(t, n)?;
     pushes(t, n)?;
     time(t, n)?;
+    served(t, n)?;
     hosts(t, n)
 }
 
@@ -688,6 +689,26 @@ fn time(t: &mut Text, n: &Numbers) -> fmt::Result {
         "TLS handshakes with servers. Good ones need one each.",
     )?;
     t.value(&[], count(HANDSHAKES))
+}
+
+/// What the router says to others who ask for the time.
+fn served(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let Some(s) = service(n, "ntp") else {
+        return Ok(());
+    };
+    t.gauge(
+        "omnia_ntp_synchronized",
+        "1 if the router answers questions for the time with the time, 0 if it says that it does not know it.",
+    )?;
+    t.value(&[], s.published)?;
+    t.counter(
+        "omnia_ntp_questions_total",
+        "Questions for the time from the LAN or the tunnels, by what became of them.",
+    )?;
+    for (result, count) in SERVED.iter().zip(s.counts) {
+        t.value(&[("result", result)], count)?;
+    }
+    Ok(())
 }
 
 fn hosts(t: &mut Text, n: &Numbers) -> fmt::Result {

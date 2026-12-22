@@ -60,6 +60,7 @@ Owner requirement: trouble in one service must not take down another. A panic, a
 | `admin` | Status, config, updates | Routing unaffected; restarted |
 | `telemetry` | Sends numbers to a server (section 9.6) | Numbers are missing; restarted |
 | `time` | Asks servers for the time of day (section 8.4) | The clock goes on; restarted |
+| `ntp` | Answers devices that ask for the time (section 8.4.1) | They ask again later; restarted |
 
 ```mermaid
 flowchart TB
@@ -528,7 +529,8 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 - If leaving something out would allow more than the config says, the older form must have something stricter instead (`Document::write_previous`). A test has to show this for every field that is left out.
 - A config is written in the oldest schema that has room for all of it. So a config without `[keys]` is in schema 2, exactly as systems before `[keys]` write it, and its copy is in schema 1. One with `[keys]` is in schema 3, and its copy in schema 2.
 - **What an older system lacks:** `[keys]` if it knows only schema 2. It has all the rest, but uses the keys that the router made itself, so its tunnels are down and its pin is the one from the first start. The log says so whenever such a config is stored. A system that knows only schema 1 also lacks telemetry, the list of time servers, blocklists and keys with the role `lists`, and finds no config at all if there is `[keys]`: only one step back is possible.
-- The tests use a build that pretends to have schema 4.
+- A system that knows only schema 3 lacks `time_server`, and so does not serve the time to the LAN.
+- The tests use a build that pretends to have schema 5.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The disk can also have the secrets that the config names, and is secret itself then ([install.md](install.md), "On the disk from the start"). The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 
@@ -638,6 +640,63 @@ He can also take the time from us for as long as he is on the line, as anybody t
 **A slow handshake fails.** Measured on 2026-12-20 with a client that waits before it goes on after the server's first bytes: with one second all five servers accept it. With two or more, Cloudflare, PTB and TimeNL hang up, while Netnod and Meta wait even ten. This is one reason to check certificates only afterwards, as that work is not under this limit.
 
 **Algorithms.** RSA with 2048 to 4096 bits, P-256 and P-384 are in this crate only. The admin interface does not accept them.
+
+### 8.4.1 The time for the LAN
+
+Devices in the LAN can ask the router for the time, with plain NTP ([RFC 5905](https://www.rfc-editor.org/rfc/rfc5905)), and DHCP tells them so. It is off unless the config says otherwise, so a config from before stays as it was.
+
+```toml
+[time_server]
+enabled = true
+# from = ["lan"]             # also "hub" and "site"; never the WAN
+# per_source = 1             # answers a second for one address, on average, 1 to 100
+# burst = 8                  # how many it may have at once, 1 to 64
+# total = 500                # answers a second for all together, 1 to 1000
+# advertise = true           # DHCP option 42
+# advertise_addresses = []   # up to four in the LAN or behind a tunnel; without them, the router
+```
+
+**A service of its own.** The service `ntp` takes the questions and nothing else. It reads the clock that the time service has set in the kernel (section 8.4), and has no keys, no TLS, no disk and no way out but its answers. The time service, which holds the NTS keys and talks to the servers, never sees a packet from the LAN. The kernel gives `ntp` UDP port 123 from the LAN and both tunnels, never from the WAN, whatever the rules say. The service answers only where `from` allows. It has 1 ms of CPU time promised in each 100 ms; an answer takes some microseconds.
+
+**Only proven time.** It answers with the time only once more than half of the time servers have agreed on it (section 8.4). Before that, and with a clock set by hand on the console, it answers that it does not know the time: leap indicator 3 and stratum 16, the origin copied and no timestamps. Clients do not use such an answer (busybox says "peer is unsynced"), but they see that the router is there, and `omniactl` and telemetry show why. Silence would look like a firewall or a dead service. An answer that says this costs as much as any other, and is just as small.
+
+**What the answer says.**
+
+| Field | Value |
+|---|---|
+| Stratum | One more than the highest stratum among the servers that agree. 16 without the time |
+| Reference | The address of the agreeing server with the smallest error |
+| Reference time | When the time service last set the clock |
+| Origin | The client's transmit timestamp, copied |
+| Receive, transmit | Our time when the question was taken, and when the answer was made |
+| Root delay | 0: the way to the servers is already in the dispersion |
+| Root dispersion | All that we know about our error: that of the agreement, 0.1 ms for each second since, what is still being spread (below), and 2.5 ms for the wait in the queue |
+| Precision | -19: we read the clock in microseconds |
+| Leap indicator | 0. We know of no leap seconds (section 8.4) |
+
+Above 16 s of error (MAXDISP of RFC 5905), after some 44 hours without agreeing servers, it says again that it does not know the time. Clients have lower limits of their own: 1.5 s in ntpd and 3 s in chrony.
+
+**How the clock moves.** Between answers of the servers it runs on the crystal, which may be 100 millionths off. Each new agreement, about every quarter hour with five servers, may say another time. The service does not jump with it: up to 128 ms are spread at 0.5 ms a second, as ntpd and chrony do with their own clocks, and only more is taken at once. The difference still to be spread counts in the dispersion. The speed of the crystal is not learnt.
+
+**Where the accuracy ends.** A question waits in its queue until the service runs, which takes up to 5 ms when the router is busy (`abi::MAX_DELAY_MS`), and the receive time is taken then. The client sees half of that as part of the way. The time itself is only as good as the agreement, some 170 ms on average (section 8.4). That is enough for logs, certificates and the devices of a home. For better, a device should ask public servers itself.
+
+**Limits.** Nobody may use the router to flood somebody else, or keep it busy:
+
+- Each source address gets `per_source` answers a second on average, and `burst` at once, which covers clients that ask four or eight times at their start. Usual clients ask every 64 to 1024 seconds. The router remembers 256 addresses; another one takes the place of the one whose allowance is full first.
+- All together get `total` a second, and a tenth of that at once. The kernel allows at most 1,000 packets a second from this port.
+- An answer is 48 bytes, never more than the question. Questions with extensions or a key get an answer without them, which clients with a key or NTS do not take.
+- Only questions of clients (mode 3) of versions 1 to 4 are answered. Control (mode 6) and private (mode 7) messages, so `monlist` too, symmetric and broadcast modes, and anything shorter than 48 bytes are dropped, as are questions to or from a broadcast address.
+- Over the limits there is no answer at all, not even a "kiss of death", which would cost a packet too.
+
+Addresses in the LAN can be forged. With many of them somebody can use up `total` and keep the time from others; he could do worse in the LAN anyway.
+
+**No NTS for the LAN.** That would need a TLS server with a certificate that the devices trust (NTS-KE, RFC 8915), and keys for cookies, in the service that parses packets from the LAN. Few devices in a home can use it, and an attacker in our own LAN can do more harmful things than shift a clock. So not in v1.
+
+**DHCP.** With the server on and `advertise`, the DHCP service names the router as NTP server (option 42), whether the client asks for it in option 55 or not, as it does with the router and DNS server. `advertise_addresses` names others instead, such as a time server in the LAN. With the server off, option 42 is not sent. Option 4 is for another protocol (RFC 868), which the router does not answer, so it is never sent.
+
+**Numbers.** `omnia_ntp_questions_total` by result (answered, unsynchronized, limited, ignored) and `omnia_ntp_synchronized`. The status lists the service with the others. The log says when it begins to answer with the time.
+
+**Older systems.** `time_server` is new in schema 4. The copy for a system that knows only schema 3 leaves it out, so such a system neither answers nor names itself.
 
 ### 8.5 Blocklists
 

@@ -50,7 +50,7 @@ HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
 ROUTER_KEYS = {}
 ROUTERS = {}
-SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "telemetry", "time", "tunnel")
+SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "ntp", "telemetry", "time", "tunnel")
 SITES = {
     "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
     "b": {"lan": "10.2.0", "wan": "203.0.113", "tunnel": "10.99.0.3"},
@@ -1130,7 +1130,7 @@ def older_system():
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\4", b"\4"], f"both copies are in the new schema: {found}")
+    check(found == [b"\5", b"\5"], f"both copies are in the new schema: {found}")
     sh("cp", "--sparse=always", f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
@@ -2743,6 +2743,162 @@ def time_of_day():
     right()
 
 
+# Asks a server for the time, as an NTP client does, and prints what it says. With "many",
+# it asks so many times at once and prints how many answers come.
+NTP_ASK = """
+import json, socket, struct, sys, time
+server, many = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(1.5)
+def ntp(t):
+    return struct.pack("!II", int(t) + 2208988800, int(t % 1 * 2 ** 32))
+def unix(b):
+    seconds, fraction = struct.unpack("!II", b)
+    return seconds - 2208988800 + fraction / 2 ** 32
+if many:
+    for n in range(many):
+        s.sendto(bytes([0x23, 0, 6, 0xec]) + bytes(36) + ntp(time.time()), (server, 123))
+    got = 0
+    try:
+        while True:
+            s.recv(2048)
+            got += 1
+    except OSError:
+        pass
+    print(got)
+    sys.exit()
+t1 = time.time()
+mark = ntp(t1)
+s.sendto(bytes([0x23, 0, 6, 0xec]) + bytes(36) + mark, (server, 123))
+try:
+    a, who = s.recvfrom(2048)
+except OSError:
+    print("null")
+    sys.exit()
+t4 = time.time()
+t2, t3 = unix(a[32:40]), unix(a[40:48])
+print(json.dumps({"from": who[0], "length": len(a), "leap": a[0] >> 6, "version": a[0] >> 3 & 7, "mode": a[0] & 7,
+                  "stratum": a[1], "poll": a[2], "precision": struct.unpack("b", a[3:4])[0],
+                  "delay": struct.unpack("!I", a[4:8])[0] / 65536, "dispersion": struct.unpack("!I", a[8:12])[0] / 65536,
+                  "reference": socket.inet_ntoa(a[12:16]), "origin": a[24:32] == mark,
+                  "offset": ((t2 - t1) + (t3 - t4)) / 2, "set_ago": t2 - unix(a[16:24])}))
+"""
+
+# Asks the DHCP server as a new client would, and prints the time servers that it names.
+DHCP_TIME = """
+import json, socket, sys, time
+sys.path.insert(0, sys.argv[1])
+from net import dhcp_build, dhcp_parse, mac_of, udp_frame
+raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+raw.bind(("eth0", 0))
+raw.settimeout(0.2)
+me = mac_of("eth0")
+packet = dhcp_build(1, 0x7654321, me, [(53, b"\\1"), (55, bytes([1, 3, 6, 42]))])
+raw.send(udp_frame(b"\\xff" * 6, me, "0.0.0.0", "255.255.255.255", 68, 67, packet))
+end = time.monotonic() + 2
+while time.monotonic() < end:
+    try:
+        frame = raw.recv(2048)
+    except OSError:
+        continue
+    offer = dhcp_parse(frame[42:]) if frame[23] == 17 and frame[34:36] == b"\\0\\x43" else None
+    if offer and offer["xid"] == 0x7654321:
+        servers = offer["options"].get(42, b"")
+        print(json.dumps([socket.inet_ntoa(servers[i:i + 4]) for i in range(0, len(servers), 4)]))
+        sys.exit()
+print("null")
+"""
+
+
+def ntp_ask(node, server):
+    """What the server answers, or None."""
+    return json.loads(on(node, sys.executable, "-B", "-c", NTP_ASK, server, 0) or "null")
+
+
+def time_server():
+    """Router a answers questions for the time from its LAN, with what its servers have
+    proven, and says so to DHCP clients. Before that it says that it does not know the time,
+    and others get nothing at all."""
+    lan, log = "10.1.0.1", f"{OUT}/a.log"
+    curl_key("curl", "laptop")
+    servers = {f"192.0.2.{n}" for n in range(91, 96)}
+
+    def metrics():
+        text = curl("a-pc", lan, "/metrics")[2]
+        found = re.findall(r'^(omnia_ntp_\w+)\{instance="a-ingress",?(.*)\} (\S+)$', text, re.M)
+        return {(name, labels): float(value) for name, labels, value in found}
+
+    def advertised():
+        out = on("a-pc", sys.executable, "-B", "-c", DHCP_TIME, f"{ROOT}/tools/lab", root=True)
+        return json.loads(out or "null")
+
+    def client(server):
+        """busybox ntpd, which only asks and sets nothing."""
+        done = sh(*LAB, "exec", "a-pc", "timeout", 5, "busybox", "ntpd", "-n", "-w", "-d", "-p", server)
+        return done.stdout + done.stderr
+
+    check(ntp_ask("a-pc", lan) is None and advertised() == [], "without the section, no answer, and DHCP names nobody")
+    has = changed("serving", ("[tunnel]", "[time_server]\nenabled = true\n\n[tunnel]"))
+    ok, text = admin("a-pc", lan, "config", "apply", has)
+    check(ok, f"a config that serves the time{'' if ok else ': ' + text}")
+    until("the LAN gets the time", 30, lambda: (ntp_ask("a-pc", lan) or {}).get("leap") == 0)
+    a = ntp_ask("a-pc", lan)
+    check(a["length"] == 48 and (a["version"], a["mode"], a["poll"]) == (4, 4, 6) and a["origin"] and a["from"] == lan,
+          "the answer has the size and form of the question")
+    check(a["stratum"] == 2 and a["reference"] in servers and a["precision"] == -19, f"stratum {a['stratum']}, from {a['reference']}")
+    check(abs(a["offset"]) < 0.5, f"it is right within {a['offset'] * 1000:.0f} ms")
+    check(0 < a["dispersion"] < 1 and a["delay"] == 0 and a["set_ago"] >= 0, f"and says that it may be {a['dispersion'] * 1000:.0f} ms off")
+    out = client(lan)
+    offsets = [float(o) for o in re.findall(r"reply from 10\.1\.0\.1: offset:([-+][\d.]+) .*strat:2 ", out)]
+    check(offsets and all(abs(o) < 0.5 for o in offsets), f"busybox ntpd takes it: offsets {offsets}" if offsets else out[-300:])
+    check(advertised() == [lan], "DHCP names the router")
+
+    for node, to in (("hub", "10.99.0.2"), ("b-pc", lan), ("b-pc", "10.99.0.2")):
+        check(ntp_ask(node, to) is None, f"{node} gets no answer from {to}: it is not in the LAN")
+    check(ntp_ask("isp", wan("a")) is None, "nor does the WAN")
+    # More would fill the queue, which the log would say. Some do not even reach the service.
+    many = int(on("a-pc", sys.executable, "-B", "-c", NTP_ASK, lan, 30))
+    check(many <= 10, f"{many} of 30 questions at once get an answer")
+    found = metrics()
+    counted = {k[1][8:-1]: v for k, v in found.items() if k[0] == "omnia_ntp_questions_total"}
+    check(counted["limited"] >= 5 and counted["ignored"] == 3 and found["omnia_ntp_synchronized", ""] == 1,
+          f"telemetry counts {counted}")
+
+    others = changed("others", ("[tunnel]", '[time_server]\nenabled = true\nfrom = ["lan", "hub"]\n'
+                                'advertise_addresses = ["10.1.0.10", "10.99.0.1"]\n\n[tunnel]'))
+    ok, text = admin("a-pc", lan, "config", "apply", others)
+    check(ok, f"a config that answers the hub too{'' if ok else ': ' + text}")
+    until("the hub gets the time", 10, lambda: (ntp_ask("hub", "10.99.0.2") or {}).get("leap") == 0)
+    check(ntp_ask("b-pc", "10.99.0.2") is None, "the other site still does not")
+    check(advertised() == ["10.1.0.10", "10.99.0.1"], "DHCP names the others")
+
+    # After a start without servers, it says that it does not know the time.
+    ok, text = admin("a-pc", lan, "config", "apply", has)
+    check(ok, "the config that serves the LAN again")
+    lab("fault", "time", "all", "silent")
+    try:
+        cut_power("a")
+        os.unlink(log)
+        ROUTERS["a"] = start("a", json.loads(lab("info")))
+        until("after a power cut, the LAN gets an answer", 60, lambda: ntp_ask("a-pc", lan))
+        a = ntp_ask("a-pc", lan)
+        check((a["leap"], a["stratum"], a["origin"]) == (3, 16, True), "which says that the router does not know the time")
+        out = client(lan)
+        check("peer is unsynced" in out and "offset:" not in out, "busybox ntpd does not use it")
+        check(re.search("ntp: does not know the time yet", open(log).read()), "the log says so")
+    finally:
+        lab("fault", "time", "all", "good")
+    stop_service("a", "time")
+    until("with servers it has the time again", 60, lambda: (ntp_ask("a-pc", lan) or {}).get("leap") == 0)
+    check(re.search("ntp: answers with the time", open(log).read()), "the log says that too")
+    found = metrics()
+    check(found["omnia_ntp_questions_total", 'result="unsynchronized"'] >= 2, "telemetry counts the answers without the time")
+    until("the tunnels are back", 60, lambda: ping("hub", "10.99.0.2") and ping("a-pc", pc("b")))
+    ok, text = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+    check(ok, "the old config is back")
+    until("without the section, no answer again", 10, lambda: ntp_ask("a-pc", lan) is None)
+
+
 def telemetry():
     """Router a sends numbers to a server in the LAN, at the hub or at the other site,
     and does its other work as before when that fails."""
@@ -3307,7 +3463,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, wan_closed)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, time_server, wan_closed)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -3335,6 +3491,7 @@ GROUPS = (
     ("telemetry",),
     ("telemetry_https",),
     ("time_of_day",),
+    ("time_server",),
     ("blocklists",),
 )
 

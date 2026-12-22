@@ -157,6 +157,9 @@ impl Config {
         if let Some(blocklists) = &self.blocklists {
             check_blocklists(blocklists)?;
         }
+        if let Some(serving) = &self.time_server {
+            self.check_time_server(serving)?;
+        }
         for (name, field) in self
             .own_keys()
             .into_iter()
@@ -561,6 +564,66 @@ impl Config {
             "telemetry_tls.login",
             LABEL,
         )
+    }
+
+    /// It passes on what the time servers say, and only inside.
+    fn check_time_server(&self, serving: &TimeServing) -> Check {
+        let field = "time_server.from";
+        for (i, zone) in serving.from.iter().enumerate() {
+            let inside = matches!(zone, Zone::Lan | Zone::Hub | Zone::Site);
+            need_at(inside, field, i, "may only be \"lan\", \"hub\" or \"site\"")?;
+        }
+        unique(serving.from.iter(), field, "is there twice")?;
+        let has_time = self.time.as_ref().is_none_or(|t| !t.server.is_empty());
+        need(
+            has_time || !serving.enabled,
+            "time_server.enabled",
+            "the router has no time to pass on: name servers in time.server",
+        )?;
+        let rates = [
+            (
+                serving.per_source,
+                1..=100,
+                "time_server.per_source",
+                "must be from 1 to 100",
+            ),
+            (
+                serving.burst,
+                1..=64,
+                "time_server.burst",
+                "must be from 1 to 64",
+            ),
+            (
+                serving.total,
+                1..=1000,
+                "time_server.total",
+                "must be from 1 to 1000",
+            ),
+        ];
+        for (value, range, field, problem) in rates {
+            need(range.contains(&value), field, problem)?;
+        }
+        need(
+            serving.total >= serving.per_source,
+            "time_server.total",
+            "must not be below per_source",
+        )?;
+        let tunnel = self.tunnel.as_ref();
+        let hub = tunnel.map_or(&[][..], |t| &t.hub.networks);
+        let site = tunnel.and_then(|t| t.site.as_ref());
+        let site = site.map_or(&[][..], |s| &s.networks);
+        let field = "time_server.advertise_addresses";
+        for (i, &address) in serving.advertise_addresses.iter().enumerate() {
+            let inside = self.lan.address.contains_host(address)
+                || hub.iter().chain(site).any(|n| n.contains(address));
+            need_at(
+                inside,
+                field,
+                i,
+                "must be in the LAN or in a network of a tunnel",
+            )?;
+        }
+        unique(serving.advertise_addresses.iter(), field, "is there twice")
     }
 
     /// The numbers must never leave through the WAN.

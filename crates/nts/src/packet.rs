@@ -101,6 +101,9 @@ pub fn proof(body: &[u8]) -> Option<(&[u8], &[u8])> {
 /// after the point, delays the same with 16 bits.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Answer {
+    /// That of the server (RFC 5905): 1 if it has a clock of its own, and one more for each
+    /// step from there.
+    pub stratum: u8,
     pub received: u64,
     pub sent: u64,
     pub delay: u32,
@@ -171,6 +174,7 @@ pub fn answer(bytes: &[u8], mark: &Mark, key: &siv::Key) -> Result<Option<Answer
     }
     let [a, b, c, d, e, f, g, h] = word(4);
     Ok(Some(Answer {
+        stratum,
         received: u64::from_be_bytes(word(32)),
         sent: u64::from_be_bytes(word(40)),
         delay: u32::from_be_bytes([a, b, c, d]),

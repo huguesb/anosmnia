@@ -84,6 +84,7 @@ pub fn fuzz_server(data: &[u8]) -> u32 {
         domain: "x",
         fixed: &fixed,
         reserved_names: &[],
+        time_servers: &[],
     };
     let mut server = Server::<8>::new(&config).unwrap();
     server.restore(0, data);

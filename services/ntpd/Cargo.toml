@@ -1,0 +1,19 @@
+[package]
+name = "ntpd"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+common = { path = "../common" }
+config = { path = "../../crates/config" }
+ntp = { path = "../../crates/ntp" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "ntpd"
+test = false
+bench = false

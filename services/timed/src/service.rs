@@ -191,10 +191,13 @@ impl<'a> Service<'a> {
         if let Some(time) = servers.time()
             && let Ok(started_us) = u64::try_from(time.ahead_us)
         {
+            let source = servers.source();
             let clock = Clock {
                 started_us,
                 error_us: time.error_us,
                 set_us: time.at_us,
+                stratum: source.map_or(0, |s| s.stratum),
+                reference: source.map_or([0; 4], |s| s.address.octets()),
             };
             let _ = abi::set_clock(&clock);
             let enough = agreeing >= needed;

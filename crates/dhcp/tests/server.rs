@@ -37,6 +37,7 @@ fn config() -> &'static Config<'static> {
         domain: "home.example",
         fixed: &FIXED,
         reserved_names: &["router"],
+        time_servers: &[Ipv4Addr::new(192, 168, 7, 1), Ipv4Addr::new(192, 168, 7, 5)],
     };
     &CONFIG
 }
@@ -140,6 +141,43 @@ fn probes_then_offers_then_acknowledges() {
     let leases: Vec<_> = b.server.leases().collect();
     assert_eq!(leases.len(), 1);
     assert_eq!((leases[0].name, leases[0].address), ("laptop", address));
+}
+
+/// Option 42 names the time servers, as the others name the router, whether the client
+/// asks for it or not. Only those that fit are named, and none if there are none.
+#[test]
+fn time_servers() {
+    let mut b = Bench::new();
+    let address = b.join(1, "");
+    let servers = [192, 168, 7, 1, 192, 168, 7, 5];
+    let ack = b.request(1, address, "");
+    assert_eq!(ack.option(42), Some(&servers[..]));
+    let mut inform = Msg::new(1, INFORM, 3, mac(1));
+    inform.ciaddr = address;
+    let action = b.receive(inform);
+    assert_eq!(b.sent(action).1.option(42), Some(&servers[..]));
+    let nak = b.request(2, ip("192.168.7.1"), "");
+    assert_eq!((nak.kind, nak.option(42)), (NAK, None));
+
+    let at = |n: u8| Ipv4Addr::new(192, 168, 7, n);
+    for (named, expected) in [
+        (vec![], None),
+        (vec![at(1), at(2), at(3), at(4), at(5)], Some(16)),
+    ] {
+        let time_servers: &'static [Ipv4Addr] = Box::leak(named.into_boxed_slice());
+        let config = Box::leak(Box::new(Config {
+            time_servers,
+            ..*config()
+        }));
+        let mut b = Bench {
+            server: Server::new(config).unwrap(),
+            now: 0,
+            out: [0; MAX_MESSAGE],
+        };
+        let address = b.join(1, "");
+        let ack = b.request(1, address, "");
+        assert_eq!(ack.option(42).map(<[u8]>::len), expected);
+    }
 }
 
 #[test]

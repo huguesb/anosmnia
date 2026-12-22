@@ -17,6 +17,8 @@ const PROBE_TIME: u64 = SECOND / 2;
 const OFFER_TIME: u64 = 60 * SECOND;
 /// How long an address found in use elsewhere is left alone.
 const CONFLICT_TIME: u64 = 600 * SECOND;
+/// Most NTP servers that are named; more are left out.
+pub const MAX_TIME_SERVERS: usize = 4;
 
 const SAVED_VERSION: u8 = 1;
 /// Upper limit for one lease in the form written by [`Server::save`], which
@@ -67,6 +69,8 @@ pub struct Config<'a> {
     pub fixed: &'a [Fixed<'a>],
     /// Other names clients cannot claim, such as that of the router.
     pub reserved_names: &'a [&'a str],
+    /// NTP servers to name (option 42), such as the router. May be empty.
+    pub time_servers: &'a [Ipv4Addr],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -537,6 +541,18 @@ impl<'a, const N: usize> Server<'a, N> {
             b.address(msg::DNS_SERVER, config.address);
             if !config.domain.is_empty() {
                 b.option(msg::DOMAIN_NAME, config.domain.as_bytes());
+            }
+            // Like the others, whether the client asks for it or not. Option 4 is for
+            // another protocol (RFC 868), which the router does not answer.
+            let mut servers = [0; 4 * MAX_TIME_SERVERS];
+            let pairs = servers.as_chunks_mut::<4>().0.iter_mut();
+            let used = pairs
+                .zip(config.time_servers)
+                .map(|(to, a)| *to = a.octets())
+                .count();
+            let servers = servers.get(..used.saturating_mul(4));
+            if let Some(servers) = servers.filter(|s| !s.is_empty()) {
+                b.option(msg::NTP_SERVERS, servers);
             }
         }
         let (dst, hwaddr) = if kind == Kind::Nak {

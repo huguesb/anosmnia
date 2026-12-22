@@ -52,6 +52,7 @@ fn main() -> io::Result<()> {
         domain: option("--domain").unwrap_or(""),
         fixed: &fixed,
         reserved_names: &["router"],
+        time_servers: &[],
     };
 
     let link = Link::open(interface, SERVER_PORT, CLIENT_PORT)?;

@@ -145,7 +145,7 @@ fn tunnels_should_have_preshared_keys_of_their_own() {
 #[test]
 fn an_older_system_gets_a_config_that_is_as_strict() {
     let mut config = example();
-    config.keys = None;
+    (config.keys, config.time_server) = (None, None);
     let bytes = document(&config);
     let new = Document::parse(&bytes).unwrap();
     let mut out = vec![0; MAX_DOCUMENT];
@@ -154,7 +154,7 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     assert_eq!((old.generation, old.text), (new.generation, new.text));
     // A new schema needs its own test like this, with each field that is not in the one
     // before: what the older system allows without it must be allowed with it too.
-    assert_eq!(SCHEMA, 3, "add these cases for the new schema");
+    assert_eq!(SCHEMA, 4, "add these cases for the new schema");
     // Without these sections, nothing is sent and nobody is asked for the time.
     let (telemetry, time) = (new.config.telemetry.clone(), new.config.time.clone());
     assert!(telemetry.is_some() && old.config.telemetry.is_none());
@@ -181,6 +181,103 @@ fn an_older_system_gets_a_config_that_is_as_strict() {
     assert_eq!(old, new.config);
 }
 
+/// The copy for a system with schema 3 has no section `time_server`, so that one neither
+/// answers questions for the time nor names itself in DHCP. It has all the rest.
+#[test]
+fn an_older_system_does_not_serve_the_time() {
+    let config = example();
+    let bytes = document(&config);
+    let new = Document::parse(&bytes).unwrap();
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = new.write_previous(&mut out).unwrap();
+    assert_eq!(u16::from_le_bytes([bytes[4], bytes[5]]), 4);
+    assert_eq!(u16::from_le_bytes([out[4], out[5]]), 3);
+    let old = Document::parse(&out[..len]).unwrap();
+    assert_eq!(
+        new.config.time_servers().collect::<Vec<_>>(),
+        [config.lan.address.address()]
+    );
+    assert_eq!(old.config.time_servers().count(), 0);
+    let time_server = config.time_server.clone();
+    assert!(time_server.is_some() && old.config.time_server.is_none());
+    assert_eq!(
+        Config {
+            time_server,
+            ..old.config
+        },
+        config
+    );
+}
+
+/// What the section says, and what it may not say.
+#[test]
+fn the_time_server() {
+    let read = |section: &str| {
+        let text = EXAMPLE.replace("[time_server]\nenabled = true", section);
+        toml::from_str::<Config>(&text).map_err(|e| e.to_string())
+    };
+    let c = read("[time_server]\nenabled = true").unwrap();
+    let t = c.time_server.as_ref().unwrap();
+    assert_eq!(
+        (&t.from[..], t.per_source, t.burst, t.total),
+        (&[Zone::Lan][..], 1, 8, 500)
+    );
+    assert!(t.advertise && t.answers(Zone::Lan) && !t.answers(Zone::Site));
+    // Off, nothing is named either; with others named, they are named instead.
+    let off = read("[time_server]\nenabled = false").unwrap();
+    assert_eq!((off.check(), off.time_servers().count()), (Ok(()), 0));
+    assert!(!off.time_server.as_ref().unwrap().answers(Zone::Lan));
+    let quiet = read("[time_server]\nenabled = true\nadvertise = false").unwrap();
+    assert_eq!(quiet.time_servers().count(), 0);
+    let others =
+        read("[time_server]\nenabled = true\nadvertise_addresses = [\"10.1.0.10\", \"10.99.0.1\"]");
+    let others = others.unwrap();
+    let others: Vec<_> = others.time_servers().collect();
+    let at = core::net::Ipv4Addr::new;
+    assert_eq!(others, [at(10, 1, 0, 10), at(10, 99, 0, 1)]);
+    let all = read("[time_server]\nenabled = true\nfrom = [\"lan\", \"hub\", \"site\"]").unwrap();
+    assert!(all.check().is_ok() && all.time_server.as_ref().unwrap().answers(Zone::Hub));
+    assert!(
+        read("[time_server]\nfrom = [\"lan\"]").is_err(),
+        "enabled must be said"
+    );
+    assert!(read("[time_server]\nenabled = true\nport = 124").is_err());
+    for (bad, field) in [
+        ("from = [\"wan\"]", "time_server.from"),
+        ("from = [\"self\"]", "time_server.from"),
+        ("from = [\"lan\", \"lan\"]", "time_server.from"),
+        ("per_source = 0", "time_server.per_source"),
+        ("per_source = 101", "time_server.per_source"),
+        ("burst = 0", "time_server.burst"),
+        ("burst = 65", "time_server.burst"),
+        ("total = 0", "time_server.total"),
+        ("total = 1001", "time_server.total"),
+        ("per_source = 20\ntotal = 10", "time_server.total"),
+        (
+            "advertise_addresses = [\"192.0.2.1\"]",
+            "time_server.advertise_addresses",
+        ),
+        (
+            "advertise_addresses = [\"10.1.0.255\"]",
+            "time_server.advertise_addresses",
+        ),
+        (
+            "advertise_addresses = [\"10.1.0.10\", \"10.1.0.10\"]",
+            "time_server.advertise_addresses",
+        ),
+    ] {
+        let c = read(&format!("[time_server]\nenabled = true\n{bad}")).unwrap();
+        assert_eq!(c.check().unwrap_err().field, field, "{bad}");
+    }
+    // Without time, there is nothing to pass on.
+    let mut c = read("[time_server]\nenabled = true").unwrap();
+    c.time.as_mut().unwrap().server.clear();
+    c.telemetry_tls = None;
+    assert_eq!(c.check().unwrap_err().field, "time_server.enabled");
+    c.time_server.as_mut().unwrap().enabled = false;
+    assert_eq!(c.check(), Ok(()));
+}
+
 /// Only a config that needs schema 3 has it. The copy for older systems lacks nothing but the
 /// keys: such a system uses those that it made itself. The hub does not know that one, so the
 /// tunnels stay down.
@@ -189,6 +286,7 @@ fn only_the_names_of_keys_need_schema_3() {
     let schema = |bytes: &[u8]| u16::from_le_bytes([bytes[4], bytes[5]]);
     let mut out = vec![0; MAX_DOCUMENT];
     let mut config = example();
+    config.time_server = None;
     let new = document(&config);
     let len = Document::parse(&new).unwrap().write_previous(&mut out);
     let old = Document::parse(&out[..len.unwrap()]).unwrap();
@@ -213,7 +311,13 @@ fn schema_2_is_read_and_written_as_it_was() {
 
     let mut new = old.config.clone();
     new.keys = keys;
-    assert_eq!(new, example());
+    assert_eq!(
+        new,
+        Config {
+            time_server: None,
+            ..example()
+        }
+    );
     let len = Document::write(old.generation, &new, old.text, &mut out).unwrap();
     let mut copy = vec![0; MAX_DOCUMENT];
     let new = Document::parse(&out[..len]).unwrap();
@@ -250,6 +354,7 @@ fn schema_1_is_read_and_written_as_it_was() {
 fn the_first_form_of_schema_2_is_read() {
     let mut config = example();
     (config.blocklists, config.telemetry_tls, config.keys) = (None, None, None); // schema 2
+    config.time_server = None;
     let mut out = vec![0; MAX_DOCUMENT];
     let mut len = Document::write(7, &config, "text", &mut out).unwrap();
     for _ in ["telemetry_tls", "blocklists"] {
@@ -336,6 +441,7 @@ fn own_keys_are_named_and_not_shown() {
 #[test]
 fn a_certificate_needs_the_time() {
     let mut c = example();
+    c.time_server = None;
     c.time.as_mut().unwrap().server.clear();
     assert_eq!(c.check().unwrap_err().field, "telemetry_tls.trust");
     c.telemetry_tls.as_mut().unwrap().trust = Trust::Key(ServerKey([1; 32]));
@@ -428,6 +534,7 @@ fn servers_for_the_time() {
     let list = Time::default();
     assert_eq!(list.server.len(), 5);
     let mut c = example();
+    c.time_server = None;
     c.time = Some(list.clone());
     assert_eq!((c.check(), c.warnings().count()), (Ok(()), 0));
     c.time.as_mut().unwrap().server.clear();
@@ -866,6 +973,14 @@ fn sizes_stay_within_their_limits() {
 
     fill(&mut c.private.names, long());
     fill(c.private.wan.insert(heapless::Vec::new()), net);
+
+    let serving = c.time_server.as_mut().unwrap();
+    fill(&mut serving.from, Zone::Router);
+    fill(&mut serving.advertise_addresses, ip);
+    (serving.per_source, serving.burst, serving.total) = (u16::MAX, u16::MAX, u16::MAX);
+    let mut room = [0; 96];
+    assert!(postcard::to_slice(&c.time_server, &mut room).is_ok());
+    assert!(postcard::to_slice(&c.keys, &mut room).is_ok());
 
     let binary = postcard::to_stdvec(&c).unwrap().len();
     // The tunnel and shaping parts of the example are not at their limit; they

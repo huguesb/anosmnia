@@ -1,0 +1,10 @@
+[package]
+name = "ntp"
+version.workspace = true
+edition.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+abi = { path = "../abi" }

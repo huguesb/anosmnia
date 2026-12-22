@@ -48,6 +48,26 @@ fn interval_secs() -> u16 {
     15
 }
 
+fn time_server_from() -> Vec<Zone, 3> {
+    Vec::from_slice(&[Zone::Lan]).unwrap_or_default()
+}
+
+fn per_source() -> u16 {
+    1
+}
+
+fn burst() -> u16 {
+    8
+}
+
+fn total() -> u16 {
+    500
+}
+
+fn yes() -> bool {
+    true
+}
+
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -82,6 +102,9 @@ pub struct Config {
     // New in schema 3.
     #[serde(default)]
     pub keys: Option<OwnKeys>,
+    // New in schema 4.
+    #[serde(default)]
+    pub time_server: Option<TimeServing>,
 }
 
 impl Config {
@@ -254,6 +277,68 @@ impl Default for Time {
         Self {
             server: server.collect(),
         }
+    }
+}
+
+/// Answers questions for the time with plain NTP, and tells DHCP clients so
+/// (docs/architecture.md, section 8.4.1). Without this section it is off.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TimeServing {
+    /// Off, the router answers nobody and tells nobody.
+    pub enabled: bool,
+    /// Where questions may come from: "lan", "hub" and "site". Never the WAN.
+    #[serde(default = "time_server_from")]
+    pub from: Vec<Zone, 3>,
+    /// Answers a second for one address, on average.
+    #[serde(default = "per_source")]
+    pub per_source: u16,
+    /// How many of them one address may have at once, as clients ask several times at
+    /// their start.
+    #[serde(default = "burst")]
+    pub burst: u16,
+    /// Answers a second for everybody together.
+    #[serde(default = "total")]
+    pub total: u16,
+    /// Names time servers to DHCP clients in the LAN (option 42).
+    #[serde(default = "yes")]
+    pub advertise: bool,
+    /// Those servers. Without them, the router itself.
+    #[serde(default)]
+    pub advertise_addresses: Vec<Ipv4Addr, 4>,
+}
+
+impl TimeServing {
+    /// Answers nobody, and tells nobody.
+    pub const OFF: Self = Self {
+        enabled: false,
+        from: Vec::new(),
+        per_source: 1,
+        burst: 1,
+        total: 1,
+        advertise: false,
+        advertise_addresses: Vec::new(),
+    };
+
+    /// Whether it answers questions from this zone.
+    pub fn answers(&self, zone: Zone) -> bool {
+        self.enabled && self.from.contains(&zone)
+    }
+}
+
+impl Config {
+    /// The time servers that the DHCP server names: none unless the router answers too.
+    pub fn time_servers(&self) -> impl Iterator<Item = Ipv4Addr> + '_ {
+        let on = self
+            .time_server
+            .as_ref()
+            .filter(|t| t.enabled && t.advertise);
+        let own = self.lan.address.address();
+        on.into_iter().flat_map(move |t| {
+            let named = t.advertise_addresses.iter().copied();
+            let own = t.advertise_addresses.is_empty().then_some(own);
+            named.chain(own)
+        })
     }
 }
 

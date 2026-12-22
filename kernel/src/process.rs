@@ -721,6 +721,9 @@ impl Kernel {
                     started_us,
                     error_us: 1_000_000,
                     set_us: now,
+                    // Not from servers: the LAN does not get it.
+                    stratum: 0,
+                    reference: [0; 4],
                 });
                 log!("the clock is set");
             }

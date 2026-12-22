@@ -314,6 +314,9 @@ impl Client {
         }
         let session = self.hosts.get_mut(visit.who)?.session.as_mut()?;
         let reading = session.answer(question, packet, self.built_s).transpose()?;
+        if let Ok(r) = &reading {
+            self.servers.heard(visit.who, r.stratum, *from.ip());
+        }
         let result = reading.and_then(|r| r.sample(*at_us, now_us));
         self.end(result, now_us, io)
     }

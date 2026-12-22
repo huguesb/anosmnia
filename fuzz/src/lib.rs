@@ -15,6 +15,7 @@ mod hosts;
 mod input;
 mod lists;
 mod lookup;
+mod ntp;
 mod nts;
 mod packets;
 mod router;
@@ -55,6 +56,7 @@ pub const TARGETS: &[Target] = targets! {
     "dhcp_client" dhcp::client, dhcp::client_seeds;
     "dhcp_server" dhcp::server, dhcp::server_seeds;
     "dns" dns::run, dns::seeds;
+    "ntp" ntp::run, ntp::seeds;
     "tcp" tcp::run, tcp::seeds;
     "telemetry" telemetry::run, telemetry::seeds;
     "lookup" lookup::run, lookup::seeds;

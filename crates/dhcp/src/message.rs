@@ -19,6 +19,7 @@ pub(crate) const ROUTER: u8 = 3;
 pub(crate) const DNS_SERVER: u8 = 6;
 pub(crate) const HOST_NAME: u8 = 12;
 pub(crate) const DOMAIN_NAME: u8 = 15;
+pub(crate) const NTP_SERVERS: u8 = 42;
 pub(crate) const REQUESTED_ADDRESS: u8 = 50;
 pub(crate) const LEASE_TIME: u8 = 51;
 const OVERLOAD: u8 = 52;

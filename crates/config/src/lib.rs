@@ -38,9 +38,10 @@ pub use value::{Certificate, Key, Mac, Net, Ports, ServerKey, SshKey, public_key
 /// | 1 | |
 /// | 2 | `telemetry`, `time`, `blocklists`, `telemetry_tls`, the role `lists` |
 /// | 3 | `keys` |
+/// | 4 | `time_server` |
 ///
 /// Nothing is written in schema 1 except as a copy for older systems.
-pub const SCHEMA: u16 = if NEXT { 4 } else { 3 };
+pub const SCHEMA: u16 = if NEXT { 5 } else { 4 };
 /// Builds for a test pretend that there is a newer schema, and use it for every config. It has
 /// the same contents.
 const NEXT: bool = option_env!("NEXT_SCHEMA").is_some();
@@ -50,10 +51,11 @@ pub const MAX_DOCUMENT: usize = 64 * 1024;
 
 /// The schema that a config needs.
 fn needed(config: &Config) -> u16 {
-    match config.keys {
+    match (&config.keys, &config.time_server) {
         _ if NEXT => SCHEMA,
-        None => 2,
-        Some(_) => 3,
+        (_, Some(_)) => 4,
+        (Some(_), None) => 3,
+        (None, None) => 2,
     }
 }
 
@@ -162,8 +164,9 @@ impl<'a> Document<'a> {
         // What is new is at the end, and a zero for each says that it is absent. The first
         // systems with schema 2 did not have its last two.
         let absent = match schema {
-            1 => &[0; 5][..],
-            2 => &[0; 3],
+            1 => &[0; 6][..],
+            2 => &[0; 4],
+            3 => &[0; 1],
             _ => &[],
         };
         let mut reader = postcard::Deserializer::from_flavor(Chain { body, absent });
@@ -213,7 +216,8 @@ impl<'a> Document<'a> {
             .ok_or(Error::TooLarge)?;
         let body = match schema {
             ..2 => write_schema_1(config, rest),
-            2 => write_schema_2(config, rest),
+            2 => write_without_last(config, rest, 2),
+            3 => write_without_last(config, rest, 1),
             _ => postcard::to_slice(config, rest).map(|b| b.len()),
         };
         let body = body.map_err(|_| Error::TooLarge)?;
@@ -262,6 +266,7 @@ fn write_schema_1(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
         blocklists: _,
         telemetry_tls: _,
         keys: _,
+        time_server: _,
     } = config;
     let Admin {
         key,
@@ -276,11 +281,17 @@ fn write_schema_1(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
     postcard::to_slice(&all, out).map(|b| b.len())
 }
 
-/// The same for schema 2, where only the last field is missing.
-fn write_schema_2(config: &Config, out: &mut [u8]) -> postcard::Result<usize> {
+/// The same for schemas 2 and 3, where only the last fields are missing.
+fn write_without_last(config: &Config, out: &mut [u8], fields: usize) -> postcard::Result<usize> {
     let all = postcard::to_slice(config, out)?.len();
-    let keys = postcard::to_slice(&config.keys, &mut [0; 96])?.len();
-    all.checked_sub(keys)
+    let mut room = [0; 96];
+    let keys = postcard::to_slice(&config.keys, &mut room)?.len();
+    let time_server = postcard::to_slice(&config.time_server, &mut room)?.len();
+    let left_out = match fields {
+        2 => keys.saturating_add(time_server),
+        _ => time_server,
+    };
+    all.checked_sub(left_out)
         .ok_or(postcard::Error::SerializeBufferFull)
 }
 

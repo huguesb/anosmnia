@@ -311,12 +311,17 @@ impl Store {
             Some((from, len)) if from == which => len,
             _ => {
                 let document = Document::parse(&documents[which][..self.lengths[which]]);
-                if let Ok(d) = &document
-                    && d.config.keys.is_some()
-                {
-                    log!(
-                        "config: an older system would not know its [keys]. It would use its own, with the tunnels down"
-                    );
+                // Only what is new in our schema is left out.
+                if let Ok(d) = &document {
+                    if d.config.time_server.is_some() {
+                        log!(
+                            "config: an older system would not know [time_server], and would not serve the time"
+                        );
+                    } else if d.config.keys.is_some() {
+                        log!(
+                            "config: an older system would not know its [keys]. It would use its own, with the tunnels down"
+                        );
+                    }
                 }
                 document
                     .and_then(|d| d.write_previous(out))

@@ -741,6 +741,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "ntp"
+version = "0.1.0"
+dependencies = [
+ "abi",
+]
+
+[[package]]
 name = "nts"
 version = "0.1.0"
 dependencies = [
@@ -803,6 +810,7 @@ dependencies = [
  "layout",
  "libfuzzer-sys",
  "lists",
+ "ntp",
  "nts",
  "omnia-aead",
  "peerlookup",

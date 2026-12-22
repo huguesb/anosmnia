@@ -32,6 +32,7 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
         service("admin", 200_000, [0; COUNTS]),
         service("telemetry", 0, counts),
         service("time", 3, time_counts()),
+        service("ntp", 1, counts),
     ];
     let hosts: Vec<Host> = (0..hosts)
         .map(|i| Host {
@@ -101,6 +102,8 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
                 started_us: 1_797_000_000_000_000,
                 error_us: 2500,
                 set_us: 234_567_000,
+                stratum: 2,
+                reference: [192, 0, 2, 7],
             }),
             needed: 2,
             servers: &["one.example", "two.example", "three.example"],
@@ -355,13 +358,15 @@ fn the_text_has_the_right_form_and_values() {
     assert_eq!(count("omnia_dns_blocked_total"), 1);
     assert_eq!(count("omnia_blocklists_names"), 1);
     assert_eq!(count("omnia_socket_link"), 4);
+    assert_eq!(count("omnia_ntp_questions_total"), 4);
+    assert_eq!(of("omnia_ntp_synchronized{}"), 1.0);
 }
 
 /// If this grows, so does what it costs on the server.
 #[test]
 fn there_are_not_many_series() {
     let few = read(&text(0, 1 << 17)).len();
-    assert!(few <= 125, "{few}");
+    assert!(few <= 135, "{few}");
     assert_eq!(read(&text(64, 1 << 17)).len(), few + 64 * 4);
 }
 

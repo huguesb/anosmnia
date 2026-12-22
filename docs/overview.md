@@ -2,7 +2,7 @@
 
 What the system is and how its parts work together, for someone who sees it for the first time. The reasons and the details are in [architecture.md](architecture.md), the installation in [install.md](install.md), and the move of a site to it in [migration.md](migration.md).
 
-It is an operating system for one router model, the Turris Omnia, written in Rust: a small kernel, seven services, and a loader that starts it. There is no Linux in it, no shell, and no login on the console.
+It is an operating system for one router model, the Turris Omnia, written in Rust: a small kernel, eight services, and a loader that starts it. There is no Linux in it, no shell, and no login on the console.
 
 ## 1. Two sites and a hub
 
@@ -78,6 +78,7 @@ flowchart TB
         admin["admin: status and changes"]
         telemetry["telemetry: numbers"]
         time["time: time of day"]
+        ntp["ntp: time for the LAN"]
         dhcpd -->|"leases"| admin
         dhcpd -->|"names"| dns
         tunnel <-->|"hub's address"| dns
@@ -102,6 +103,7 @@ A service is a program with memory of its own. It can use only the queues and ca
 | `admin` | HTTPS from the LAN and the hub, and from the other site if the config allows it | Read its own key; change config, system, keys and logins; read the log; restart the router | Tunnel keys, preshared keys and logins that are stored already, anything from the WAN |
 | `telemetry` | Answers of the one server in the config | Read numbers about the router, and the login for that server | Keys, other logins, the log, anything from the WAN |
 | `time` | Answers of time servers on the WAN | Set the time of day, which moves the timestamps of handshakes forward | Keys, the disk, anything that it has not asked for |
+| `ntp` | Questions for the time from the LAN, and from the tunnels if the config allows it; off unless the config turns it on | Read the time of day | Keys, the disk, a way to set the time, anything from the WAN |
 
 All of them can read the running config, which has no secrets, the state of the router, and random numbers.
 

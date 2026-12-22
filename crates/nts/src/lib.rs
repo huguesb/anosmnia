@@ -50,7 +50,7 @@ pub use agree::{Agreement, Sample, agree};
 pub use client::{Client, Io, TIME_PORT};
 pub use exchange::Exchange;
 pub use problem::Problem;
-pub use servers::{Servers, Status};
+pub use servers::{Servers, Source, Status};
 pub use session::{Question, Reading, Session};
 pub use webtls::{Authority, Provider, Random, provider};
 

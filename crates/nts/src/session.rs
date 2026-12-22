@@ -106,6 +106,7 @@ impl Session {
             return Ok(None);
         };
         let reading = Reading {
+            stratum: answer.stratum,
             received_us: unix_us(answer.received, built_s),
             sent_us: unix_us(answer.sent, built_s),
             error_us: short_us(answer.delay)
@@ -126,6 +127,8 @@ impl Session {
 /// What a server says, with proof: microseconds since 1970.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Reading {
+    /// That of the server, from 1 to 15.
+    pub stratum: u8,
     pub received_us: u64,
     pub sent_us: u64,
     /// How wrong its own time may be.
@@ -200,6 +203,7 @@ mod tests {
     fn samples() {
         let at = |s: f64| (s * 1e6) as u64;
         let reading = Reading {
+            stratum: 2,
             received_us: at(1000.05),
             sent_us: at(1000.06),
             error_us: 2000,

@@ -34,6 +34,7 @@ image = { path = "../crates/image" }
 layout = { path = "../crates/layout" }
 libfuzzer-sys = { version = "0.4", optional = true }
 lists = { path = "../crates/lists", features = ["build"] }
+ntp = { path = "../crates/ntp" }
 nts = { path = "../crates/nts", features = ["server"] }
 plat-omnia = { path = "../crates/plat-omnia", features = ["emmc-write"] }
 peerlookup = { path = "../crates/peerlookup" }
@@ -124,6 +125,13 @@ doc = false
 [[bin]]
 name = "tcp"
 path = "fuzz_targets/tcp.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "ntp"
+path = "fuzz_targets/ntp.rs"
 required-features = ["fuzz"]
 test = false
 doc = false

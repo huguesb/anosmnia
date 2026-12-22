@@ -143,6 +143,18 @@ server = [
     { host = "nts.meta.com", authority = "digicert" },
 ]
 
+# Answers questions for the time from devices in the LAN, with plain NTP, and only with what
+# the servers above agree on. DHCP clients hear that the router is their time server (option
+# 42). Without this section, or with "enabled = false", neither happens.
+[time_server]
+enabled = true
+# from = ["lan"]             # also "hub" and "site"; never the WAN
+# per_source = 1             # answers a second for one address, on average
+# burst = 8                  # how many it may have at once
+# total = 500                # answers a second for all together, at most 1000
+# advertise = true           # tell DHCP clients
+# advertise_addresses = []   # name these servers instead of the router
+
 # Which categories of the lists from "omniactl lists push" are blocked, and what never is.
 [blocklists]
 categories = ["ads", "malware"]

@@ -1,6 +1,7 @@
 //! When to ask whom, and what the answers say together.
 
 use alloc::vec::Vec;
+use core::net::Ipv4Addr;
 
 use tls::Random;
 
@@ -29,6 +30,18 @@ struct One {
     visited: bool,
     problem: Option<Problem>,
     sample: Option<Sample>,
+    /// Who said it: see [`Servers::heard`].
+    source: Option<Source>,
+    heard: Option<Source>,
+}
+
+/// Where a time comes from, for those to whom we pass it on (RFC 5905).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Source {
+    /// The stratum of the server, or the highest of those that agree.
+    pub stratum: u8,
+    /// Its address, or that of the one among them with the smallest error.
+    pub address: Ipv4Addr,
 }
 
 /// All servers in the config. Whoever uses this visits one after the other, so that
@@ -36,6 +49,7 @@ struct One {
 pub struct Servers {
     all: Vec<One>,
     time: Option<Sample>,
+    source: Option<Source>,
     answers: u32,
     failures: u32,
 }
@@ -77,6 +91,7 @@ impl Servers {
         Self {
             all: (0..count).map(one).collect(),
             time: None,
+            source: None,
             answers: 0,
             failures: 0,
         }
@@ -106,6 +121,7 @@ impl Servers {
         };
         one.problem = result.err();
         one.visited = true;
+        let heard = one.heard.take();
         let count = match result {
             Ok(_) => &mut self.answers,
             Err(_) => &mut self.failures,
@@ -115,6 +131,7 @@ impl Servers {
             Ok(sample) => {
                 (one.failures, one.local) = (0, 0);
                 one.sample = Some(sample);
+                one.source = heard;
                 USUAL_US.saturating_add(chance(random, SPREAD_US))
             }
             Err(problem) => {
@@ -130,7 +147,38 @@ impl Servers {
         one.next_us = now_us.saturating_add(pause);
         if let Some(agreement) = self.agreement(now_us) {
             self.time = Some(agreement.sample(now_us));
+            self.source = self.source_of(&agreement, now_us);
         }
+    }
+
+    /// Says what the answer of a visit came with, before [`Self::done`].
+    pub fn heard(&mut self, who: usize, stratum: u8, address: Ipv4Addr) {
+        if let Some(one) = self.all.get_mut(who) {
+            one.heard = Some(Source { stratum, address });
+        }
+    }
+
+    /// The highest stratum of those who agree, so that nobody counts it for better than it
+    /// is, and the address of the one with the smallest error.
+    fn source_of(&self, agreement: &Agreement, now_us: u64) -> Option<Source> {
+        let fresh = |s: &Sample| now_us.saturating_sub(s.at_us) < FRESH_US;
+        let agreeing = self.all.iter().filter_map(|one| {
+            let sample = one
+                .sample
+                .filter(|s| fresh(s) && agreement.allows(s, now_us))?;
+            Some((sample.error_us, one.source?))
+        });
+        let stratum = agreeing.clone().map(|(_, s)| s.stratum).max()?;
+        let (_, best) = agreeing.min_by_key(|(error, _)| *error)?;
+        Some(Source {
+            stratum,
+            address: best.address,
+        })
+    }
+
+    /// Where [`Self::time`] comes from, if the servers said so.
+    pub fn source(&self) -> Option<Source> {
+        self.source
     }
 
     fn fresh(&self, now_us: u64) -> impl Iterator<Item = Sample> + Clone {
@@ -217,6 +265,31 @@ mod tests {
             visits.push((who, at));
         }
         visits
+    }
+
+    /// Whoever passes the time on says the worst stratum among those that agree, and names
+    /// the best of them. A liar does not count.
+    #[test]
+    fn the_source_is_the_worst_that_agrees() {
+        let mut servers = Servers::new(3, 0, half);
+        let at = |n: u8| Ipv4Addr::new(192, 0, 2, n);
+        let says = [(2, 0, 3000), (3, 0, 1000), (1, 500, 10)];
+        for (who, (stratum, ahead_s, error_us)) in says.into_iter().enumerate() {
+            servers.heard(who, stratum, at(who as u8));
+            let sample = Sample {
+                error_us,
+                ..sample(ahead_s, 7)
+            };
+            servers.done(who, Ok(sample), 7, half);
+        }
+        let source = servers.source().unwrap();
+        assert_eq!((source.stratum, source.address), (3, at(1)));
+        // A failed visit takes nothing that it heard.
+        servers.heard(0, 9, at(9));
+        servers.done(0, Err(Problem::Late), 8, half);
+        servers.heard(1, 1, at(1));
+        servers.done(1, Ok(sample(0, 9)), 9, half);
+        assert_eq!(servers.source().unwrap().stratum, 2);
     }
 
     #[test]

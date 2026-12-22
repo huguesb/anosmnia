@@ -16,7 +16,7 @@ pub const ADDRESS_LEN: usize = 2 + 4;
 pub const SERVERS: usize = 8;
 
 /// Length of an encoded [`Clock`].
-pub const CLOCK_LEN: usize = 24;
+pub const CLOCK_LEN: usize = 32;
 
 /// How the time of day follows from the time since the start of the router.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -27,13 +27,19 @@ pub struct Clock {
     pub error_us: u64,
     /// When that was, in microseconds since the start.
     pub set_us: u64,
+    /// The highest stratum (RFC 5905) of the servers that agreed on it, or 0 if no server
+    /// said it, as when it was set on the console.
+    pub stratum: u8,
+    /// The address of one of them, for others who pass the time on.
+    pub reference: [u8; 4],
 }
 
 impl Clock {
     /// Its values, with the low bytes first.
     pub fn encode(&self) -> [u8; CLOCK_LEN] {
         let mut out = [0; CLOCK_LEN];
-        let values = [self.started_us, self.error_us, self.set_us];
+        let source = u64::from(u32::from_be_bytes(self.reference)) << 32 | u64::from(self.stratum);
+        let values = [self.started_us, self.error_us, self.set_us, source];
         for (to, value) in out.as_chunks_mut().0.iter_mut().zip(values) {
             *to = value.to_le_bytes();
         }
@@ -44,17 +50,20 @@ impl Clock {
     pub fn decode(bytes: &[u8; CLOCK_LEN]) -> Self {
         let mut values = bytes.as_chunks().0.iter().map(|b| u64::from_le_bytes(*b));
         let mut next = || values.next().unwrap_or(0);
+        let (started_us, error_us, set_us, source) = (next(), next(), next(), next());
         Self {
-            started_us: next(),
-            error_us: next(),
-            set_us: next(),
+            started_us,
+            error_us,
+            set_us,
+            stratum: source as u8,
+            reference: ((source >> 32) as u32).to_be_bytes(),
         }
     }
 
     /// Whether others can calculate with it.
     pub fn is_plausible(&self, now_us: u64) -> bool {
         const FAR: u64 = 1 << 58; // after the year 9000
-        self.started_us < FAR && self.error_us < FAR && self.set_us <= now_us
+        self.started_us < FAR && self.error_us < FAR && self.set_us <= now_us && self.stratum < 16
     }
 
     /// How wrong it can be by now, in microseconds: our crystal is off by up to 100
@@ -101,6 +110,11 @@ pub const PROBLEMS: [&str; 16] = [
     "most others say another time",
     "the place that it names was not found",
 ];
+
+/// What the service `ntp` counts, in this order: questions answered with the time, those
+/// answered that we do not know it, those dropped for the limits, and those ignored: not a
+/// question of a client, malformed, or from a place where the config does not answer.
+pub const SERVED: [&str; 4] = ["answered", "unsynchronized", "limited", "ignored"];
 
 /// What the time service counts after the servers: answers, visits without one, TLS
 /// handshakes, and how many bytes of its heap are in use.
@@ -205,6 +219,8 @@ mod tests {
             started_us: 1 << 50,
             error_us: 77,
             set_us: 123_456,
+            stratum: 3,
+            reference: [192, 0, 2, 7],
         };
         assert_eq!(Clock::decode(&clock.encode()), clock);
         assert!(clock.is_plausible(123_456) && !clock.is_plausible(123_455));

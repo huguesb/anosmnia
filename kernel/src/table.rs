@@ -44,6 +44,8 @@ const TIME_IN: usize = 33;
 const TIME_OUT: usize = 34;
 const TIME_NAMES: usize = 35;
 const TIME_ADDRESSES: usize = 36;
+const NTP_IN: usize = 37;
+const NTP_OUT: usize = 38;
 
 /// In seconds since 1970.
 const BUILD_TIME: u32 = match u32::from_str_radix(env!("BUILD_TIME"), 10) {
@@ -150,6 +152,9 @@ pub const QUEUES: &[QueueSpec] = &[
     send(16, PACKET, Endpoint::Time, 100),
     between(4, abi::time::NAME_LEN),
     between(4, abi::time::ADDRESS_LEN),
+    // Never from the WAN. The service answers only where the config says.
+    receive(32, 600, Endpoint::Udp(abi::time::TIME_PORT), FROM_INSIDE),
+    send(32, SMALL, Endpoint::Udp(abi::time::TIME_PORT), 1_000),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -352,6 +357,32 @@ pub const SERVICES: &[Service] = &[
             Port::Send(TIME_OUT),
             Port::Send(TIME_NAMES),
         ],
+    },
+    Service {
+        name: "ntp",
+        image: service_image!("ntpd"),
+        arg: 0,
+        // The config, and the places of the limits.
+        ram: 80 << 10,
+        // Reading the config takes most of it: 128 KiB are too little. The others have
+        // 512 KiB, but then the memory of all services reaches the next 16 MiB, where the
+        // buffers for packets begin (kernel/link.ld).
+        stack: 256 << 10,
+        // An answer takes a few microseconds.
+        cpu_us: 1_000,
+        reboot: false,
+        lease: false,
+        tunnel: false,
+        admin: false,
+        watch: false,
+        clock: false,
+        names: false,
+        login: false,
+        key: None,
+        configured: true,
+        saved: 0,
+        stored: None,
+        ports: &[Port::Recv(NTP_IN), Port::Send(NTP_OUT)],
     },
 ];
 
