@@ -40,7 +40,7 @@ struct Cli {
 
 #[derive(Args)]
 struct TargetArgs {
-    /// Address of the router, with a port if it is not 4747 or the one the config names.
+    /// Address of the router, with a port if it is not 443 or the one the config names.
     /// "config apply" follows a change of admin.port, and so do "config confirm" and
     /// "config revert FILE" if no port is given here.
     #[arg(long, global = true, env = "OMNIA_ROUTER")]

@@ -776,7 +776,7 @@ class Soak:
             raise Fault(f"on the WAN: {(done.stdout + done.stderr).strip()}")
         for s in SITES:
             address = self.nodes[f"{s}-pc"].jobs[f"{s} gets a page"]["value"]
-            for port in (53, 4747):
+            for port in (53, 443):
                 if answer := self.nodes["inet"].ask("tcp", address, port=port):
                     raise Fault(f"{s}: port {port} is {answer} for the internet")
             if self.nodes["inet"].ask("dns", address, ask=f"nas.{s}.home.arpa"):

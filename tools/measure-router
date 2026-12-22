@@ -210,7 +210,7 @@ def administration(name, router):
     for to in (router, "10.1.0.1", "10.99.0.2"):
         if to != router:
             root("ip", "route", "replace", to, "via", router, ns=HOST)
-        done = sh("sudo", "ip", "netns", "exec", HOST, "timeout", 3, "bash", "-c", f"</dev/tcp/{to}/4747")
+        done = sh("sudo", "ip", "netns", "exec", HOST, "timeout", 3, "bash", "-c", f"</dev/tcp/{to}/443")
         test.check(done.returncode == 124, f"no answer to the WAN at {to}")
     record = '[[dns.record]]\nname = "printer"\naddress = "10.1.0.77"\n\n[tunnel]'
     ok, out = tool("config", "apply", test.changed("good", ("[tunnel]", record)))
@@ -219,7 +219,7 @@ def administration(name, router):
     ok, out = tool("config", "get")
     test.check(ok and open(f"{OUT}/a.toml").read() in out, "as it was written")
     last = '[[firewall.rule]]\nname = "router-out"'
-    lock = '[[firewall.rule]]\nname = "no-lan"\nfrom = "lan"\nto = "self"\nprotocol = "tcp"\nports = ["4747"]\nverdict = "drop"\n\n'
+    lock = '[[firewall.rule]]\nname = "no-lan"\nfrom = "lan"\nto = "self"\nprotocol = "tcp"\nports = ["443"]\nverdict = "drop"\n\n'
     bad = test.changed("bad", ("[tunnel]", record.replace(".77", ".78")), (last, lock + last))
     ok, out = tool("config", "apply", bad, "--seconds", 10)
     test.check(not ok and "not confirmed" in out, f"one that locks the administrator out is not:\n{out}")

@@ -35,7 +35,7 @@ def exchange(sock, data):
 
 
 def login(router, context):
-    sock = socket.create_connection((router, 4747), 5)
+    sock = socket.create_connection((router, 443), 5)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
     come, go = ssl.MemoryBIO(), ssl.MemoryBIO()
     tls = context.wrap_bio(come, go)
@@ -60,7 +60,7 @@ def round_trip(router):
     times = []
     for _ in range(8):
         start = time.perf_counter()
-        socket.create_connection((router, 4747), 5).close()
+        socket.create_connection((router, 443), 5).close()
         times.append((time.perf_counter() - start) * 1000)
         time.sleep(0.01)
     return statistics.median(times)

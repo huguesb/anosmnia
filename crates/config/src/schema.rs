@@ -95,7 +95,7 @@ fn max_off_days() -> u16 {
 /// The port of the hub's DNS server if the config names none.
 pub const DNS_PORT: u16 = 53;
 /// The TCP port of the admin service, unless `admin.port` says another.
-pub const ADMIN_PORT: u16 = 4747;
+pub const ADMIN_PORT: u16 = 443;
 /// Where `admin.port` may be: below the ports that the router's own services
 /// connect from (the kernel checks that at build time), and not 53.
 pub const ADMIN_PORTS: core::ops::RangeInclusive<u16> = 1..=14_999;

@@ -243,7 +243,7 @@ def section_3(wan):
     file_between("a-pc", nas, "b-nas")
     file_between("b-pc", f"{FAR['lan']}.10", "a-nas")
     until("the NAS devices have their own tunnel, through that of the sites", 30, lambda: test.ping("a-nas", "10.3.0.2"))
-    for port in (53, 4747, 80):
+    for port in (53, 443, 80):
         check(test.tcp("inet", wan, port) != "open", f"port {port} is not open for the internet")
 
 

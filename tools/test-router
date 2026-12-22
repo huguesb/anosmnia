@@ -282,7 +282,7 @@ def wan_closed():
                 check(not ping("isp", to), f"{s}: {to} does not answer a ping from the WAN")
             check(not dns("isp", to), f"{s}: no DNS for the WAN at {to}")
             check(tcp("isp", to, 53) == "silent", f"{s}: nor over TCP")
-            check(tcp("isp", to, 4747) == "silent", f"{s}: nor the admin service")
+            check(tcp("isp", to, 443) == "silent", f"{s}: nor the admin service")
             if to != address:
                 on("isp", "ip", "route", "del", to, root=True)
 
@@ -475,7 +475,7 @@ def administration():
     check(ok and "packets are handled by core" in out, "a-pc: the log")
     ok, out = admin("a-pc", lan, "status", key=ROUTER_KEYS["b"])
     check(not ok, "a router with another key is not trusted")
-    check(tcp("b-pc", lan, 4747) == "refused", "the other site cannot connect")
+    check(tcp("b-pc", lan, 443) == "refused", "the other site cannot connect")
     check(admin("a-pc", lan, "flash", f"{OUT}/a.toml")[0] is False, "a file that is no image is refused")
     ok, out = admin("a-pc", lan, "config", "get")
     check(ok and open(f"{OUT}/a.toml").read() in out, "the config comes back as it was written")
@@ -531,7 +531,7 @@ def administration():
 
     # One that locks the administrator out, wherever he is.
     locked = [f'[[firewall.rule]]\nname = "no-{zone}"\nfrom = "{zone}"\nto = "self"\nprotocol = "tcp"\n'
-              f'ports = ["4747"]\nverdict = "drop"\n\n' for zone in ("lan", "hub")]
+              f'ports = ["443"]\nverdict = "drop"\n\n' for zone in ("lan", "hub")]
     router_out = '[[firewall.rule]]\nname = "router-out"'
     bad = changed("locked", (router_out, "".join(locked) + router_out), ("10.1.0.77", "10.1.0.78"))
     start = time.monotonic()
@@ -582,7 +582,7 @@ def from_hub():
     ok, out = admin("a-pc", lan, "config", "apply", closed)
     check(ok, f"a config that turns both off is confirmed from the LAN{'' if ok else ': ' + out}")
     check(name() == "" and dns("hub", hub) is False, "the hub's resolver gets no answer then")
-    check(not admin("hub", hub, "status", wait=10)[0] and tcp("hub", hub, 4747) != "open", "nor does an administrator there")
+    check(not admin("hub", hub, "status", wait=10)[0] and tcp("hub", hub, 443) != "open", "nor does an administrator there")
     check(admin("a-pc", lan, "status")[0] and dns("a-pc", lan), "the LAN does")
     check(ping("hub", hub) and ping("a-pc", pc("b")), "and the tunnels stay up")
     ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
@@ -597,14 +597,14 @@ def admin_port():
     moved = changed("moved", ("[[admin.key]]", "[admin]\nport = 8443\n\n[[admin.key]]"))
     ok, out = admin("a-pc", lan, "config", "apply", moved)
     check(ok and "confirmed" in out, f"a config with admin.port = 8443 is confirmed at the new port{'' if ok else ': ' + out}")
-    check(tcp("a-pc", lan, 4747) != "open" and tcp("a-pc", lan, 8443) == "open", "the old port is closed, the new one open")
+    check(tcp("a-pc", lan, 443) != "open" and tcp("a-pc", lan, 8443) == "open", "the old port is closed, the new one open")
     check(admin("hub", f"{hub}:8443", "status")[0], "an administrator through the hub finds it there")
     check(tcp("isp", wan("a"), 8443) == "silent", "the WAN does not")
     ok, out = admin("a-pc", f"{lan}:8443", "config", "try", f"{OUT}/a.toml")
     check(ok and "on trial" in out, f"going back is tried at the new port{'' if ok else ': ' + out}")
     ok, out = admin("a-pc", lan, "config", "confirm", f"{OUT}/a.toml")
     check(ok and "confirmed" in out, f"and confirmed at the port of that config{'' if ok else ': ' + out}")
-    check(tcp("a-pc", lan, 4747) == "open" and tcp("a-pc", lan, 8443) != "open", "4747 is open again")
+    check(tcp("a-pc", lan, 443) == "open" and tcp("a-pc", lan, 8443) != "open", "443 is open again")
 
 
 def curl(node, router, *args, name="curl", site="a", pin=None):
@@ -613,7 +613,7 @@ def curl(node, router, *args, name="curl", site="a", pin=None):
     folder = f"{OUT}/{name}"
     *args, url = args
     if url.startswith("/"):
-        url = f"https://{router}:4747{url}"
+        url = f"https://{router}:443{url}"
     trust = () if "--cacert" in args else ("-k", "--pinnedpubkey", pin or ROUTER_KEYS[site])
     done = sh(*LAB, "exec", node, "curl", "-sS", "-m", 60, "-w", "\n%{http_code}", "--cert", f"{folder}/omnia.crt",
               "--key", f"{folder}/omnia.key", *trust, *args, url)
@@ -663,15 +663,15 @@ def https():
         f.write(done[1])
     trust = ("--cacert", f"{OUT}/router.pem")
     says("with this certificate and the address", curl("a-pc", lan, *trust, "/status"), 200)
-    named = ("--resolve", f"a-ingress.a.home.arpa:4747:{lan}", "https://a-ingress.a.home.arpa:4747/status")
+    named = ("--resolve", f"a-ingress.a.home.arpa:443:{lan}", "https://a-ingress.a.home.arpa:443/status")
     says("and with the name", curl("a-pc", lan, *trust, *named), 200)
 
     check(fails("another pin", get(pin=ROUTER_KEYS["b"])) == 90, "before anything is sent")
     fails("a key that is not in the config", get(name="curl-stranger"))
     node = lambda *args: sh(*LAB, "exec", "a-pc", "timeout", 10, *args)
-    done = node("curl", "-sSk", "-m", 5, f"https://{lan}:4747/status")
+    done = node("curl", "-sSk", "-m", 5, f"https://{lan}:443/status")
     check(done.returncode != 0 and not done.stdout, f"no certificate fails: {done.stderr.strip()}")
-    done = node("curl", "-sS", "-m", 5, f"http://{lan}:4747/status")
+    done = node("curl", "-sS", "-m", 5, f"http://{lan}:443/status")
     check(done.returncode != 0 and not done.stdout, f"HTTP without TLS fails: {done.stderr.strip()}")
     for what, options in (("TLS 1.2", ("--tls-max", "1.2")), ("X25519 alone", ("--curves", "X25519")),
                           ("P-256 for the key exchange", ("--curves", "P-256")),
@@ -681,7 +681,7 @@ def https():
     if os.path.exists(session):
         os.unlink(session)
     key = ("-cert", f"{OUT}/curl/omnia.crt", "-key", f"{OUT}/curl/omnia.key")
-    out = sh(*LAB, "exec", "a-pc", "timeout", 10, "openssl", "s_client", "-connect", f"{lan}:4747", *key, "-ign_eof",
+    out = sh(*LAB, "exec", "a-pc", "timeout", 10, "openssl", "s_client", "-connect", f"{lan}:443", *key, "-ign_eof",
              "-sess_out", session, input="GET /keys HTTP/1.1\r\nHost: a-ingress\r\nConnection: close\r\n\r\n").stdout
     check("200 OK" in out and "X25519MLKEM768" in out and "TLSv1.3" in out and "CHACHA20" in out, f"openssl s_client works{'' if '200 OK' in out else ': ' + out[-600:]}")
     check(not os.path.exists(session) and "0-RTT" not in out.replace("Early data was not sent", ""), "it gets no ticket to come back with")
@@ -760,7 +760,7 @@ def own_keys(lan):
 def interrupted_upload(lan):
     """Whoever begins to send an image and does not go on."""
     begin = ("import socket, ssl, sys, time\nc = ssl._create_unverified_context()\nc.load_cert_chain(sys.argv[1], sys.argv[2])\n"
-             "s = c.wrap_socket(socket.create_connection((sys.argv[3], 4747)))\n"
+             "s = c.wrap_socket(socket.create_connection((sys.argv[3], 443)))\n"
              "s.sendall(b'PUT /image HTTP/1.1\\r\\nHost: a-ingress\\r\\nContent-Length: 9000000\\r\\n\\r\\n' + bytes(100))\n"
              "print('there', flush=True)\ntime.sleep(60)")
     slow = subprocess.Popen([*LAB, "exec", "a-pc", sys.executable, "-c", begin, f"{OUT}/curl/omnia.crt", f"{OUT}/curl/omnia.key", lan],
@@ -781,7 +781,7 @@ import os, select, socket, ssl, struct, sys, time
 router, sources, held = sys.argv[1], [f"10.1.0.{n}" for n in range(200, 220)], {}
 raw = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_RAW)
 raw.setblocking(False)
-segment = struct.pack("!HHIIBBHHH", 9999, 4747, 1, 0, 5 << 4, 2, 1000, 0, 0)
+segment = struct.pack("!HHIIBBHHH", 9999, 443, 1, 0, 5 << 4, 2, 1000, 0, 0)
 header = struct.pack("!BBHHHBBH4s4s", 0x45, 0, 40, 0, 0, 64, 6, 0, socket.inet_aton(sources[0]), socket.inet_aton(router))
 n = 0
 context = ssl._create_unverified_context()
@@ -802,7 +802,7 @@ while "invented" in sys.argv and not os.path.exists(sys.argv[3]):
     # 300 packets per second that ask for a connection, from 170 addresses in turn.
     n += 1
     source = socket.inet_aton(f"10.1.0.{30 + n * 7919 % 170}")
-    segment = struct.pack("!HHIIBBHHH", 1024 + n % 60000, 4747, 1, 0, 5 << 4, 2, 1000, 0, 0)
+    segment = struct.pack("!HHIIBBHHH", 1024 + n % 60000, 443, 1, 0, 5 << 4, 2, 1000, 0, 0)
     total = sum(struct.unpack("!16H", source + socket.inet_aton(router) + struct.pack("!HH", 6, 20) + segment))
     total = (total & 0xffff) + (total >> 16)
     total = ~((total & 0xffff) + (total >> 16)) & 0xffff
@@ -815,7 +815,7 @@ while not os.path.exists(sys.argv[3]):
         s.setblocking(False)
         s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
         s.bind((sources[n % 20], 0))
-        s.connect_ex((router, 4747))
+        s.connect_ex((router, 443))
         held[s] = n % 2
     for _ in range(200 if "flood" in sys.argv else 0):
         try:
@@ -845,7 +845,7 @@ SESSION = r"""
 import socket, ssl, sys, time
 context = ssl._create_unverified_context()
 context.load_cert_chain(sys.argv[1], sys.argv[2])
-s = context.wrap_socket(socket.create_connection((sys.argv[3], 4747)))
+s = context.wrap_socket(socket.create_connection((sys.argv[3], 443)))
 s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
 s.settimeout(5)
 print("in", flush=True)

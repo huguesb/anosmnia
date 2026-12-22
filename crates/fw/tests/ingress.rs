@@ -119,7 +119,7 @@ fn hub() {
     );
     let back = receive(&mut f, LAN, &answer, 0).on(HUB);
     assert_eq!(describe(&back), "192.168.1.40:22 > 10.9.0.7:4000");
-    syn(&mut f, HUB, "10.9.0.7", "10.9.0.1", 4747).local();
+    syn(&mut f, HUB, "10.9.0.7", "10.9.0.1", 443).local();
     refused(&mut f, HUB, "10.9.0.7", INTERNET, 443);
     refused(&mut f, HUB, "10.9.0.7", REMOTE, 22);
 }
@@ -143,7 +143,7 @@ fn internet() {
     receive(&mut f, WAN, &ping, 0).local();
     let handshake = udp("8.8.8.8:9", "100.64.0.11:51820", b"");
     receive(&mut f, WAN, &handshake, 0).local();
-    for port in [22, 53, 80, 443, 4747] {
+    for port in [22, 53, 80, 443] {
         let out = syn(&mut f, WAN, INTERNET, own, port);
         assert_eq!(out, Out::Dropped(Reason::Policy), "port {port}");
     }

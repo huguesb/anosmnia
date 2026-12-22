@@ -16,7 +16,7 @@ use tls::client::rustls::ClientConnection;
 /// As in `services/admind`.
 const CLIENTS: usize = 8;
 const OWN: Ipv4Addr = Ipv4Addr::new(10, 1, 0, 1);
-const PORT: u16 = 4747;
+const PORT: u16 = 443;
 const SECOND: u64 = 1000;
 const LAN: u8 = 0;
 const HUB: u8 = 1;

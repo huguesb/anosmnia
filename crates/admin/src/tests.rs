@@ -29,7 +29,7 @@ fn address(who: u8) -> std::net::Ipv4Addr {
 }
 
 /// What a request says after its first line, for our router.
-const HOST: &str = "Host: 10.1.0.1:4747\r\n";
+const HOST: &str = "Host: 10.1.0.1:443\r\n";
 
 impl Bench {
     fn new() -> Self {
@@ -944,7 +944,7 @@ fn browsers_and_unknown_hosts_are_refused() {
     let mut b = Bench::new();
     for (header, code) in [
         ("Origin: https://evil.example", 403),
-        ("Referer: https://10.1.0.1:4747/", 403),
+        ("Referer: https://10.1.0.1:443/", 403),
         ("cookie: a=b", 403),
         ("Sec-Fetch-Site: none", 403),
         ("SEC-CH-UA: x", 403),
@@ -960,14 +960,14 @@ fn browsers_and_unknown_hosts_are_refused() {
     let mut c = b.connect(ADMIN).unwrap();
     for (host, code) in [
         ("10.1.0.1", 200),
-        ("10.99.0.2:4747", 200),
+        ("10.99.0.2:443", 200),
         ("Router", 200),
         ("router.a.home.arpa:443", 200),
         ("evil.example", 421),
         ("10.1.0.10", 421),
         ("router:x", 421),
         ("router.", 421),
-        ("[::1]:4747", 421),
+        ("[::1]:443", 421),
     ] {
         let request = format!("GET /status HTTP/1.1\r\nHost: {host}\r\n\r\n");
         let answer = b.say(&mut c, request.as_bytes());

@@ -790,7 +790,7 @@ max_off_days = 7                    # longest "lists off", at most 90
 
 ## 9. Admin interface
 
-HTTP/1.1 over TLS 1.3 on TCP port 4747, or the one that `admin.port` names (1 to 14999, not 53), in the admin service. When a config changes the port, `omniactl config apply` confirms it at the new one, and so do `config confirm` and `config revert FILE` when `--router` has no port. Both sides prove a key: administrators use their SSH keys, so curl, openssl and other standard tools work. `omniactl` speaks the same and is the comfortable way. There are no passwords, no CA and no web pages. The serial console prints logs and accepts no commands.
+HTTP/1.1 over TLS 1.3 on TCP port 443, or the one that `admin.port` names (1 to 14999, not 53), in the admin service. When a config changes the port, `omniactl config apply` confirms it at the new one, and so do `config confirm` and `config revert FILE` when `--router` has no port. Both sides prove a key: administrators use their SSH keys, so curl, openssl and other standard tools work. `omniactl` speaks the same and is the comfortable way. There are no passwords, no CA and no web pages. The serial console prints logs and accepts no commands.
 
 ### 9.1 Requests
 
@@ -866,7 +866,7 @@ The next kind is probably a post-quantum signature. As of December 2026:
 **With curl.** `omniactl` reads the OpenSSH key directly. curl cannot. `omniactl --key KEY curl-key FOLDER` makes what it needs, the certificate and the key in PEM: new files only, readable by the owner only. If the SSH key has a passphrase, the copy is encrypted with it too. It is still a second copy of the SSH key, which the command says. Whoever does not want that makes another SSH key for the router. The command also says so if the curl on this computer is too old.
 
 ```
-curl -k --pinnedpubkey sha256//PIN --cert FOLDER/omnia.crt --key FOLDER/omnia.key https://ROUTER:4747/status
+curl -k --pinnedpubkey sha256//PIN --cert FOLDER/omnia.crt --key FOLDER/omnia.key https://ROUTER/status
 curl --cacert router.pem ...      # from "omniactl certificate", which checks the pin first
 ```
 

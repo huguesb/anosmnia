@@ -100,14 +100,14 @@ def omniactl(args):
         lost = fault == "lost"
         unseen = s.all["through_hub"] and s.owner() != s.running()
         if fault == "down" or unseen:
-            return 3, "omniactl: 10.1.0.1:4747: timed out"
+            return 3, "omniactl: 10.1.0.1:443: timed out"
         if fault == "refuse":
             return 4, "omniactl: refused: made up"
 
         def answer(code, text):
             """The change may have cut the way."""
             away = lost or s.all["through_hub"] and s.owner() != s.running()
-            return (3, "omniactl: 10.1.0.1:4747: unexpected end of file") if away else (code, text)
+            return (3, "omniactl: 10.1.0.1:443: unexpected end of file") if away else (code, text)
 
         if what == "tunnel-key":
             name, path = plain[2:4]

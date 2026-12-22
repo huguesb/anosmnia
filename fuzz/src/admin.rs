@@ -263,7 +263,7 @@ fn request(i: &mut Input, router: &Fake) -> Vec<u8> {
         }
     };
     line.push_str(" HTTP/1.1\r\n");
-    line.push_str("Host: 10.1.0.1:4747\r\n");
+    line.push_str("Host: 10.1.0.1:443\r\n");
     let length = match i.u8() {
         0..230 => body.len(),
         n => usize::from(n) * 7,

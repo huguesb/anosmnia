@@ -121,7 +121,7 @@ guaranteed_kbit = 100000
 # from the other site. "from_hub = false" closes the hub tunnel.
 # [admin]
 # from_hub = true
-# port = 4747                # omniactl --router ADDRESS:PORT for another
+# port = 443                # omniactl --router ADDRESS:PORT for another
 
 [[admin.key]]
 name = "laptop"

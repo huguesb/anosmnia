@@ -293,7 +293,7 @@ fn an_older_system_is_as_strict_about_each_new_key() {
             "[[admin.key]]",
             "[nat]\nwan_masquerade = false\n\n[[admin.key]]",
         ),
-        ("[[admin.key]]", "[admin]\nport = 443\n\n[[admin.key]]"),
+        ("[[admin.key]]", "[admin]\nport = 8443\n\n[[admin.key]]"),
         (
             "default = \"normal\"",
             "default = \"normal\"\noverhead = 46\nqueue_ms = 20",
@@ -926,7 +926,7 @@ fn each_rule_is_enforced() {
         ),
         (
             "[[admin.key]]",
-            "[admin]\nport = 443\n\n[[admin.key]]",
+            "[admin]\nport = 8443\n\n[[admin.key]]",
             "no problem",
         ),
         (

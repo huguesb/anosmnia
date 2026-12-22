@@ -276,9 +276,9 @@ fn begin(
 
 #[test]
 fn addresses_follow_the_admin_port() {
-    assert_eq!(follow("10.1.0.1:4747", 4747, 443), "10.1.0.1:443");
-    assert_eq!(follow("[fd00::1]:4747", 4747, 443), "[fd00::1]:443");
-    assert_eq!(follow("localhost:9000", 4747, 443), "localhost:9000");
+    assert_eq!(follow("10.1.0.1:443", 443, 8443), "10.1.0.1:8443");
+    assert_eq!(follow("[fd00::1]:443", 443, 8443), "[fd00::1]:8443");
+    assert_eq!(follow("localhost:9000", 443, 8443), "localhost:9000");
 }
 
 /// The address with the port of the new config, if it had the port of the old one.
