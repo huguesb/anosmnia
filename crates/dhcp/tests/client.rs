@@ -382,8 +382,8 @@ fn link_change_checks_the_address() {
     let (mut b, lease) = Bench::bound(3600);
     b.now = 10 * S;
     b.client.link_up(b.now);
-    // No answer: the lease stays in use.
-    for _ in 0..2 {
+    // No answer: the lease stays in use. The first request is repeated soon.
+    for _ in 0..3 {
         assert_eq!(b.sent().1.ip_option(50), Some(lease.address));
     }
     let (t, _) = b.sent();
@@ -396,6 +396,7 @@ fn link_change_checks_the_address() {
     b.client.link_up(b.now);
     b.sent();
     b.sent();
+    b.sent();
     let (t, m) = b.sent();
     assert_eq!((t.dst, m.ciaddr), (lease.server, lease.address));
 
@@ -404,6 +405,35 @@ fn link_change_checks_the_address() {
     let (_, m) = b.sent();
     b.receive(&nak(&m));
     b.deconfigured();
+}
+
+/// The far side may not pass frames yet when the link has just come up.
+#[test]
+fn repeats_the_first_message_after_the_link_comes_up() {
+    let mut b = Bench::new();
+    b.now = 7 * S;
+    b.client.link_up(b.now);
+    let (_, first) = b.sent();
+    assert_eq!((b.now, first.kind), (7 * S, DISCOVER));
+    let (_, second) = b.sent();
+    assert_eq!(
+        (b.now, second.kind, second.xid),
+        (7 * S + 250, DISCOVER, first.xid)
+    );
+    b.receive(&reply(OFFER, &first, 3600));
+    assert_eq!(b.sent().1.kind, REQUEST);
+
+    // Then the usual pauses.
+    let mut b = Bench::new();
+    b.client.link_up(b.now);
+    b.sent();
+    b.sent();
+    let mut at = b.now;
+    for want in [4, 8, 16] {
+        b.sent();
+        assert!((b.now - at).abs_diff(want * S) <= S, "{} after {at}", b.now);
+        at = b.now;
+    }
 }
 
 #[test]

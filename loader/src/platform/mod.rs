@@ -4,6 +4,7 @@
 //! - `init`: first thing at start
 //! - `now_us`: monotonic time
 //! - `putc`, `getc`: the serial line
+//! - `start_network`: what the network needs long before the system can use it
 //! - `feed`: restart the countdown of the watchdog
 //! - `reset`: restart the machine
 //! - `Disk`, `disk`: the disk driver; an instance of it, to be used once

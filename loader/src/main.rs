@@ -135,6 +135,7 @@ fn prepare(start: u64) -> Result<Machine, &'static str> {
 fn main(_: u32, dtb: usize) -> ! {
     let start = platform::now_us();
     println!("\nloader {}", env!("CARGO_PKG_VERSION"));
+    platform::start_network();
     if !platform::CAN_WRITE {
         println!("this build cannot write to the disk");
     }

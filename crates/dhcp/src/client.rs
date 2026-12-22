@@ -13,6 +13,9 @@ const REQUEST_ATTEMPTS: u32 = 4;
 const REBOOT_ATTEMPTS: u32 = 2;
 /// Discoveries for which a server that let us down is passed over.
 const AVOID_ATTEMPTS: u32 = 2;
+/// The first message after the link comes up is sent again this soon, as it is
+/// often lost: on the test bench, a switch passed nothing in the first moments.
+const LINK_REPEAT: u64 = 250;
 /// Pause after finding that another host uses the address (RFC 2131, 3.1).
 const DECLINE_PAUSE: u64 = 10 * SECOND;
 /// Shorter leases are treated as this long, to bound the renewal rate.
@@ -174,6 +177,8 @@ pub struct Client {
     /// Refusals since the last lease.
     refusals: u32,
     pending: Option<Action>,
+    /// Whether the next message is the first since the link came up.
+    link_new: bool,
 }
 
 impl Client {
@@ -191,6 +196,7 @@ impl Client {
             avoid: None,
             refusals: 0,
             pending: None,
+            link_new: false,
         }
     }
 
@@ -236,6 +242,7 @@ impl Client {
         };
         self.attempt = 0;
         self.timer_ms = now_ms;
+        self.link_new = true;
     }
 
     /// The caller found another host using our address.
@@ -247,6 +254,7 @@ impl Client {
             self.drop_lease();
             self.state = State::Declining { address, server };
             self.timer_ms = now_ms;
+            self.link_new = false;
         }
     }
 
@@ -431,7 +439,10 @@ impl Client {
             b.option(msg::PARAMETER_LIST, &wanted);
         }
 
+        // The repeat does not count as an attempt of its own.
+        let repeat = core::mem::take(&mut self.link_new);
         self.timer_ms = now_ms.saturating_add(match (self.state, self.lease) {
+            _ if repeat => LINK_REPEAT,
             (State::Renewing, Some(l)) => retry_delay(now_ms, l.rebind_ms, &l),
             (State::Rebinding, Some(l)) => retry_delay(now_ms, l.expiry_ms, &l),
             (State::Declining { .. }, _) => {
@@ -443,7 +454,9 @@ impl Client {
                 .saturating_sub(SECOND)
                 .saturating_add(u64::from(random % 2000)),
         });
-        self.attempt = self.attempt.saturating_add(1);
+        if !repeat {
+            self.attempt = self.attempt.saturating_add(1);
+        }
         self.sent_ms = now_ms;
 
         let unicast = match (self.state, self.lease) {

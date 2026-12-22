@@ -33,7 +33,8 @@ pub struct Service {
     pub cpu_us: u32,
     /// Whether it may restart the router.
     pub reboot: bool,
-    /// Whether it may set the WAN address.
+    /// Whether it may set the WAN address. It wakes up when the WAN link comes up or goes
+    /// down.
     pub lease: bool,
     /// Whether it runs the WireGuard handshakes. It wakes up when the WAN address or the time
     /// of day is set.

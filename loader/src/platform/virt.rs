@@ -46,6 +46,9 @@ pub fn init() {
     unsafe { *WATCHDOG.0.get() = Watchdog::start(WATCHDOG_SECONDS) };
 }
 
+/// QEMU's network needs no time to start.
+pub fn start_network() {}
+
 pub fn feed() {
     // SAFETY: nobody changes it after `init`.
     if let Some(watchdog) = unsafe { &*WATCHDOG.0.get() } {

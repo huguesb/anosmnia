@@ -3,7 +3,8 @@
 use core::ops::Range;
 
 use plat_omnia::emmc::{Emmc, Omnia};
-use plat_omnia::{timer, wdt};
+use plat_omnia::mdio::Mdio;
+use plat_omnia::{phy, timer, wdt};
 
 pub use plat_omnia::emmc::Error;
 pub use plat_omnia::timer::now_us;
@@ -46,6 +47,18 @@ pub fn putc(b: u8) {
 pub fn getc() -> Option<u8> {
     // SAFETY: the UART's receive register.
     (line_status() & RECEIVED != 0).then(|| unsafe { (UART as *const u32).read_volatile() } as u8)
+}
+
+/// Start the WAN PHY. It is in another mode after each reset, and the change ends
+/// a link that it may already have. Its next one takes some 3.5 seconds, so this
+/// is done as early as possible. The kernel keeps what it finds.
+pub fn start_network() {
+    // SAFETY: the MDIO controller's registers, among DEVICES; nothing else uses it
+    // until the system starts.
+    let mut mdio = unsafe { Mdio::new() };
+    if phy::init(&mut mdio).is_err() {
+        crate::println!("the WAN PHY does not answer");
+    }
 }
 
 pub fn feed() {

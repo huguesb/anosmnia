@@ -128,6 +128,8 @@ const ANNOUNCE_US: u64 = 10_000_000;
 /// Tells the forwarder that there is a new address, tunnel session, key, block or
 /// blocklist.
 static NEWS: AtomicBool = AtomicBool::new(false);
+/// Tells the first core that the WAN link has come up or gone down.
+static WAN_LINK_NEWS: AtomicBool = AtomicBool::new(false);
 /// Tells the first core that traffic waits for a tunnel.
 static TUNNEL_WANTED: AtomicBool = AtomicBool::new(false);
 /// Set while the first core sleeps and could encrypt instead.
@@ -412,6 +414,9 @@ impl Forwarder {
             if core::mem::replace(&mut self.ports.links[i], up) != up {
                 LINKS[i].store(up, Ordering::Relaxed);
                 crate::log!("net{i}: link {}", if up { "up" } else { "down" });
+                if i == usize::from(router::WAN.0) && !WAN_LINK_NEWS.swap(true, Ordering::Release) {
+                    GIC.wake(0);
+                }
             }
             // The first device has the socket of the WAN, the other those of the LAN.
             let speeds = device.iter().flat_map(NetDev::speeds);
@@ -1012,6 +1017,11 @@ impl Host {
             self.tunnels_place = place;
         }
         Ok(())
+    }
+
+    /// Whether the WAN link has come up or gone down since the last call.
+    pub fn wan_link_changed(&self) -> bool {
+        WAN_LINK_NEWS.swap(false, Ordering::Acquire)
     }
 
     /// Random numbers are available now.

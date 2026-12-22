@@ -591,6 +591,10 @@ impl Kernel {
         }
         event = event.min(self.seeder.next);
         event = event.min(self.net.poll(now, &mut self.queues));
+        if self.net.wan_link_changed() {
+            // The DHCP client would otherwise notice only at its next look.
+            self.wake(|s| s.lease);
+        }
 
         let mut cleared = false;
         for p in &mut self.processes {
@@ -825,12 +829,17 @@ impl Kernel {
         }
         if matches!(number, sys::SET_LEASE | sys::SET_CLOCK) {
             // Handshakes depend on both, and should not have to wait for the next look.
-            for p in self.processes.iter_mut().filter(|p| p.service.tunnel) {
-                match &mut p.state {
-                    State::Waiting(_, deadline) => *deadline = 0,
-                    // It may have looked just before.
-                    _ => p.woken = true,
-                }
+            self.wake(|s| s.tunnel);
+        }
+    }
+
+    /// End the waits of the services that are picked, now or at their next one.
+    fn wake(&mut self, which: impl Fn(&Service) -> bool) {
+        for p in self.processes.iter_mut().filter(|p| which(p.service)) {
+            match &mut p.state {
+                State::Waiting(_, deadline) => *deadline = 0,
+                // It may have looked just before.
+                _ => p.woken = true,
             }
         }
     }
