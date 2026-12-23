@@ -1,7 +1,7 @@
 //! The handshake side: runs in the tunnel process and owns the long-term keys.
 use crate::boundary::{Command, NewSession, PeerReport, Role};
 use crate::cookie::{Checker, Signer};
-use crate::limit::{LoadMeter, SourceLimiter};
+use crate::limit::{Allowance, LoadMeter, SourceLimiter};
 use crate::message::{
     INITIATION, INITIATION_LEN, Message, RESPONSE, RESPONSE_LEN, TIMESTAMP_LEN, header, parse,
 };
@@ -80,6 +80,9 @@ struct Peer {
     /// Newest timestamp accepted from the peer, and when it arrived.
     timestamp: [u8; TIMESTAMP_LEN],
     last_initiation: Option<u64>,
+    /// What it may send under load: answers to our handshakes, and handshakes of its own.
+    answers: Allowance,
+    initiations: Allowance,
 }
 
 impl Peer {
@@ -176,6 +179,8 @@ impl<const PEERS: usize> Handshaker<PEERS> {
             moved: None,
             timestamp: [0; TIMESTAMP_LEN],
             last_initiation: None,
+            answers: Allowance::default(),
+            initiations: Allowance::default(),
         });
         Ok(())
     }
@@ -384,7 +389,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
                     send: len.map(|n| (from, n)),
                 });
             }
-            if !self.limiter.allow(now, *from.ip()) {
+            if !self.allows(now, from, &message) {
                 return Err(Dropped::RateLimited);
             }
         }
@@ -398,6 +403,26 @@ impl<const PEERS: usize> Handshaker<PEERS> {
                 noise,
             } => self.response(from, sender, receiver, noise),
             Message::Cookie { .. } => Err(Dropped::Unexpected),
+        }
+    }
+
+    /// Whether there is time for this message under load. Strangers cannot use up what is
+    /// set aside for a peer. It is known by its answer to our own handshake, whose number
+    /// only somebody on the path can have seen, or by the address where it was last.
+    fn allows(&mut self, now: u64, from: SocketAddrV4, message: &Message) -> bool {
+        let own = match *message {
+            Message::Response { receiver, .. } => self
+                .peers
+                .get_mut(peer_of(receiver))
+                .and_then(Option::as_mut)
+                .map(|p| &mut p.answers),
+            _ => (self.peers.iter_mut().flatten())
+                .find(|p| p.endpoint.is_some_and(|e| e.ip() == from.ip()))
+                .map(|p| &mut p.initiations),
+        };
+        match own {
+            Some(own) => own.take(now),
+            None => self.limiter.allow(now, *from.ip()),
         }
     }
 

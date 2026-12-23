@@ -86,6 +86,22 @@ impl<'m> Stored<'m> {
         }
     }
 
+    /// An area that could not even be looked for.
+    pub fn nothing(region: Region) -> Self {
+        Self {
+            record: Record::empty(region, 0),
+            memory: &mut [],
+            len: None,
+            state: State::Stored,
+            earliest: 0,
+            paid: 0,
+            allowed: 0,
+            failed: false,
+            must_write: false,
+            hurried: 0,
+        }
+    }
+
     pub fn data(&self) -> Option<&[u8]> {
         self.memory.get(..self.len?)
     }

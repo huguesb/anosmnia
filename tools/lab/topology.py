@@ -316,7 +316,7 @@ class Lab:
         if self.ns("sw") in self.running() and f" {hw.DEV}:" in self.ip("sw", "link", "show"):
             # It would come back by itself, but later.
             self.ip("sw", "link", "set", hw.DEV, "netns", 1)
-            run("ip", "link", "set", hw.DEV, "up")
+            hw.bring_up()
         for ns in self.running():
             run("ip", "netns", "del", ns)
         shutil.rmtree(self.dir, ignore_errors=True)

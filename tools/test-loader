@@ -11,6 +11,7 @@ with host/mkdisk, signed with the keys of tools/test-keys. The cases:
   kernel      the loader starts the real kernel
   k-update    the kernel installs an update, which is confirmed and stays
   k-trial     the kernel ends the trial of an update that nobody confirms
+  k-no-disk   and that of an update that cannot open the disk
   k-config    a confirmed config is stored, and damage to it is survived
   k-broken    the kernel runs without a disk, and with one that fails
   k-damage    the kernel starts with whatever random damage to the disk has left
@@ -350,6 +351,20 @@ def k_trial(t):
         check(starts(log) == "ABA", f"started {starts(log)}")
         check("nobody has confirmed this system" in log.split("starting slot A")[-1], "no reason")
     return "back to the old version"
+
+
+def k_no_disk(t):
+    disk = kernel_disk(t, "2.0.0")
+    with boot_kernel(t, disk, "no-disk", "healthy=1 trial=3 no-disk-on-trial") as m:
+        m.wait("packets are handled by")
+        m.type(f"update {SPARE}")
+        m.wait("update: Ready")
+        m.type("reboot")
+        m.wait("on trial, and nobody can confirm it without a disk")
+        log = m.wait("version 1.0.0 in slot A(\n.*)*version 1.0.0 in slot A")
+        check(starts(log) == "ABA", f"started {starts(log)}")
+        check("nobody has confirmed this system" in log.split("starting slot A")[-1], "no reason")
+    return "back to the old version, which can"
 
 
 def config_file(t, name, generation):
@@ -924,6 +939,7 @@ CASES = {
     "kernel": kernel,
     "k-update": k_update,
     "k-trial": k_trial,
+    "k-no-disk": k_no_disk,
     "k-config": k_config,
     "k-broken": k_broken,
     "k-damage": None,

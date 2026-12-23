@@ -45,23 +45,50 @@ const SOURCES: usize = 32;
 const BURST: u64 = 5;
 /// ...and then one per this many milliseconds.
 const REFILL_MS: u64 = 50;
+/// The same for all strangers together, who get [`CALM_PER_SECOND`].
+const STRANGERS_REFILL_MS: u64 = 1000 / CALM_PER_SECOND as u64;
+
+/// How much one sender may still send.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Allowance {
+    /// The time at which it is full again.
+    full_at: u64,
+}
+
+impl Allowance {
+    pub fn take(&mut self, now: u64) -> bool {
+        self.take_from(now, BURST, REFILL_MS)
+    }
+
+    fn take_from(&mut self, now: u64, burst: u64, refill_ms: u64) -> bool {
+        let longest = now.saturating_add(burst.saturating_mul(refill_ms));
+        let used_until = self.full_at.clamp(now, longest);
+        let full_at = used_until.saturating_add(refill_ms);
+        let allowed = full_at <= longest;
+        self.full_at = if allowed { full_at } else { used_until };
+        allowed
+    }
+}
 
 #[derive(Clone, Copy)]
 struct Source {
     address: Ipv4Addr,
-    /// The time at which its allowance is full again.
-    full_at: u64,
+    allowance: Allowance,
 }
 
-/// Per-address limit, applied to senders whose cookie was valid.
+/// Limits for strangers whose cookie was valid: one for each address, and one for all
+/// together, as anybody may have many addresses. They can fill both, so the peers must
+/// not depend on them: each has an [`Allowance`] of its own.
 pub(crate) struct SourceLimiter {
     sources: [Option<Source>; SOURCES],
+    all: Allowance,
 }
 
 impl SourceLimiter {
     pub fn new() -> Self {
         Self {
             sources: [None; SOURCES],
+            all: Allowance::default(),
         }
     }
 
@@ -74,24 +101,23 @@ impl SourceLimiter {
                 // A full allowance is the same as no entry.
                 self.sources
                     .iter()
-                    .position(|s| s.is_none_or(|s| s.full_at <= now))
+                    .position(|s| s.is_none_or(|s| s.allowance.full_at <= now))
             });
         // With the table full of busy sources, newcomers wait.
         let Some(slot) = position.and_then(|p| self.sources.get_mut(p)) else {
             return false;
         };
-        let longest = now.saturating_add(BURST.saturating_mul(REFILL_MS));
-        let used_until = match slot {
-            Some(s) if s.address == address => s.full_at.clamp(now, longest),
-            _ => now,
+        let mut allowance = match slot {
+            Some(s) if s.address == address => s.allowance,
+            _ => Allowance::default(),
         };
-        let full_at = used_until.saturating_add(REFILL_MS);
-        let allowed = full_at <= longest;
-        *slot = Some(Source {
-            address,
-            full_at: if allowed { full_at } else { used_until },
-        });
+        let allowed = allowance.take(now);
+        *slot = Some(Source { address, allowance });
+        // As many as before there is a load, or strangers could keep it far above that.
         allowed
+            && self
+                .all
+                .take_from(now, CALM_PER_SECOND.into(), STRANGERS_REFILL_MS)
     }
 }
 
@@ -114,17 +140,26 @@ mod tests {
         let passed = (2000..3000).filter(|&t| l.allow(t, a)).count();
         assert!((20..=26).contains(&passed), "{passed}");
         // The clock going back does not lock anyone out for long.
-        assert!(l.allow(0, a) || l.allow(300, a));
+        assert!([0, 300, 400].into_iter().any(|t| l.allow(t, a)));
     }
 
     #[test]
     fn full_table_refuses_then_recovers() {
         let mut l = SourceLimiter::new();
-        for i in 0..32 {
-            assert!(l.allow(0, Ipv4Addr::from(i)));
-        }
+        // Together they get no more than one alone may send without a cookie.
+        let passed = (0..32).filter(|&i| l.allow(0, Ipv4Addr::from(i))).count();
+        assert_eq!(passed, 16);
         assert!(!l.allow(0, Ipv4Addr::from(99)));
-        assert!(l.allow(50, Ipv4Addr::from(99)));
+        assert!(l.allow(100, Ipv4Addr::from(99)));
+    }
+
+    #[test]
+    fn many_strangers_get_no_more_than_a_few() {
+        let mut l = SourceLimiter::new();
+        let passed = (0..10_000u32)
+            .filter(|&t| l.allow(t.into(), Ipv4Addr::from(t % 1000)))
+            .count();
+        assert!((160..=180).contains(&passed), "{passed}");
     }
 
     #[test]

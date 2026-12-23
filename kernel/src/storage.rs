@@ -49,6 +49,11 @@ pub use test::configure;
 
 pub struct Keeper {
     storage: Option<Storage<'static, Disk>>,
+    /// What the loader said. It holds without a disk as well: a new system that cannot
+    /// open the disk is the one that most needs to go away again.
+    started: Option<Started>,
+    /// When this system began. The clock may have run on since the one before.
+    since: u64,
     previous: Previous,
     public: Option<PublicKeys>,
     /// The name of the key for the tunnels, if the config that runs has one.
@@ -117,13 +122,21 @@ impl Keeper {
             unsafe { (restart::open(), platform::disk(), BUFFERS.take()) };
         log!("last start: {previous}");
         let started = Started::decode(r1 as u32);
+        #[cfg(feature = "dev")]
+        let disk = disk.filter(|_| !(started.is_some_and(|s| s.trial) && test::no_disk_on_trial()));
         let storage = disk.and_then(|disk| {
             let writable = platform::CAN_WRITE;
             Storage::open(disk, writable, started, buffers, platform::now_us)
                 .inspect_err(|e| log!("storage: {e:?}"))
                 .ok()
         });
+        if storage.is_none() && started.is_some_and(|s| s.trial) {
+            log!("on trial, and nobody can confirm it without a disk");
+        }
         if let Some(storage) = &storage {
+            if storage.ran_out_of_time() {
+                log!("storage: NOT EVERYTHING COULD BE READ IN TIME");
+            }
             let status = storage.status();
             match (started, status.version) {
                 (Some(s), Some(version)) => {
@@ -176,6 +189,8 @@ impl Keeper {
             // SAFETY: as for this function.
             lists: unsafe { Blocklists::new() },
             storage,
+            started,
+            since: platform::now_us(),
             public: None,
             tunnel_key: None,
             previous,
@@ -529,12 +544,12 @@ impl Keeper {
 
     pub fn system(&self) -> abi::System {
         let status = self.storage.as_ref().map(Storage::status);
-        let started = status.and_then(|s| s.started);
+        let started = self.started;
         let mut last_start = Text::<{ abi::LAST_START_LEN }>::new();
         let _ = write!(last_start, "{}", self.previous);
         abi::System {
             slot: started.map(|s| u8::from(s.slot == Slot::B)),
-            on_trial: self.storage.as_ref().is_some_and(Storage::on_trial),
+            on_trial: self.on_trial(),
             version: status
                 .and_then(|s| s.version)
                 .map(|v| [v.major.into(), v.minor.into(), v.patch]),
@@ -653,9 +668,21 @@ impl Keeper {
         next.unwrap_or(u64::MAX)
     }
 
+    /// Whether this system goes away unless somebody confirms it.
+    fn on_trial(&self) -> bool {
+        match &self.storage {
+            Some(storage) => storage.on_trial(),
+            None => self.started.is_some_and(|s| s.trial),
+        }
+    }
+
     /// Once a second. `well` is whether all services are running.
     pub fn check(&mut self, now: u64, well: bool) {
         restart::alive(now);
+        // Before anything that needs the disk.
+        if self.on_trial() && now.saturating_sub(self.since) >= self.limits.trial {
+            self.restart(format_args!("nobody has confirmed this system"));
+        }
         self.make_keys();
         self.announce_keys();
         let Some(storage) = &mut self.storage else {
@@ -669,9 +696,6 @@ impl Keeper {
             self.healthy = true;
             log!("all is well");
             storage.healthy();
-        }
-        if storage.on_trial() && now >= self.limits.trial {
-            self.restart(format_args!("nobody has confirmed this system"));
         }
     }
 
@@ -734,6 +758,7 @@ fn trust() -> Option<Trust> {
 #[cfg(feature = "dev")]
 mod test {
     use super::*;
+    use core::sync::atomic::{AtomicBool, Ordering};
 
     #[derive(Default)]
     pub struct Test {
@@ -751,10 +776,21 @@ mod test {
     /// Whoever waits for a config to be stored must have time to see it.
     const REPEAT_US: u64 = 3_000;
 
-    /// Take "trial=SECONDS" and "healthy=SECONDS" from the kernel command line.
+    static NO_DISK_ON_TRIAL: AtomicBool = AtomicBool::new(false);
+
+    /// Whether a system on trial must do without its disk, as if its driver did not work.
+    pub fn no_disk_on_trial() -> bool {
+        NO_DISK_ON_TRIAL.load(Ordering::Relaxed)
+    }
+
+    /// Take "trial=SECONDS", "healthy=SECONDS" and "no-disk-on-trial" from the kernel
+    /// command line.
     pub fn configure(command_line: &str) {
         let mut limits = LIMITS.lock();
         for word in command_line.split_ascii_whitespace() {
+            if word == "no-disk-on-trial" {
+                NO_DISK_ON_TRIAL.store(true, Ordering::Relaxed);
+            }
             let us = |s: &str| Some(u64::from(s.parse::<u32>().ok()?) * 1_000_000);
             if let Some(us) = word.strip_prefix("trial=").and_then(us) {
                 limits.trial = us;

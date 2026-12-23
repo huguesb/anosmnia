@@ -402,10 +402,16 @@ def isolation(attempt, cores):
         flood = m.rate(b"\x88\xb7")
         check(FLOOD_RATE * 0.5 < flood < FLOOD_RATE * 1.1, f"service sends {flood}/s", Late)
 
+        # More than this is beyond the emulator: both its cores wait for each other at every
+        # access to a device. "--hardware a flood" sends ten times as much to a real router.
+        rate = 20_000
         m.link.setblocking(False)
         sent = 0
-        end = time.monotonic() + 2
-        while time.monotonic() < end:
+        start = time.monotonic()
+        while (passed := time.monotonic() - start) < 2:
+            if sent > passed * rate:
+                time.sleep(0.0002)
+                continue
             # Every other frame is one that no service wants.
             kind = b"\x88\xb5" if sent % 2 else b"\x08\x07"
             try:
@@ -635,8 +641,49 @@ def start_router(router, name):
         return Router(router, name).wait_started()
 
 
+# Frames from the network: what they are, their Ethernet type, and their size without checksum.
+FLOODS = [("large ones for a service", 0x88b5, 1514), ("small ones for a service", 0x88b5, 60),
+          ("small ones for a service that reads none", 0x88b6, 60), ("small ones for nobody", 0x0807, 60)]
+
+
+def flood(r, name, seconds=4):
+    """As much as the test adapter can send. Whatever it is, it must not keep a service from
+    its CPU time. Returns what the services said, and how many frames there were."""
+    tools, results = os.environ.get("STRESS_TOOLS"), []
+    check(tools, "set STRESS_TOOLS, see tools/get-stress-tools")
+    for what, kind, size in FLOODS:
+        config = f"{LOGS}/{name}.trafgen"
+        with open(config, "w") as f:
+            head = [0xff] * 6 + [2, 0, 0, 0, 0, 0x77, kind >> 8, kind & 0xff]
+            f.write("{ " + ", ".join(map(str, head)) + f", fill(0, {size - len(head)}) }}\n")
+        script = ("n() { cat /sys/class/net/bench0/statistics/tx_packets; }; sleep 1; a=$(n); "
+                  f"timeout -k 1 -s INT {seconds} trafgen --notouch-irq --no-sock-mem -o bench0 -i {config} -t 1ns >/dev/null 2>&1; b=$(n); echo $((b - a))")
+        before = uptime(r.log())
+        done = subprocess.run(
+            [f"{ROOT}/tools/lab/lab", "hw", "run", "--root", "--wait", "60", "--timeout", "60", "--",
+             "env", f"LD_LIBRARY_PATH={tools}/lib", f"PATH={tools}/bin:{os.environ['PATH']}", "sh", "-c", script],
+            capture_output=True, text=True)
+        check(done.returncode == 0, f"no flood: {done.stderr}")
+        rate = int(done.stdout.split()[-1]) // seconds
+        check(rate > 10_000, f"{what}: only {rate} frames a second")
+        time.sleep(2.5)  # until the services have said how it was
+        log = r.log()
+        check("KERNEL" not in log and "U-Boot" not in log, f"{what}: the kernel failed")
+        check("watchdog not serviced" not in log, f"{what}: the watchdog was withheld")
+        late = lambda s: [int(us) for at, us in re.findall(rf"^\[ *([\d.]+)\] {s}: .*?worst_late_us=(\d+)", log, re.M) if float(at) > before]
+        ticker, burst = late("ticker"), late("burst")
+        check(len(ticker) >= seconds, f"{what}: the ticker spoke only {len(ticker)} times")
+        results.append((what, rate, max(ticker), max(burst)))
+        print(f"  {what}: {rate}/s, ticker at most {max(ticker)} us late, burst {max(burst)}", flush=True)
+    return results
+
+
 def hardware(router, case, name):
     with contextlib.closing(start_router(router, name)) as r:
+        if case == "flood":
+            worst = max(flood(r, name), key=lambda result: result[2])
+            check(worst[2] <= 5_000, f"ticker {worst[2]} us late with {worst[1]} {worst[0]} a second")
+            return f"ticker at most {worst[2]} us late with {worst[1]} {worst[0]} a second"
         if case == "isolation":
             r.wait_log("ticker: wakes=2000 ", 30)
             return check_isolation(r.log(), 5_000, 5)
@@ -683,7 +730,7 @@ LONG = [*ALWAYS_SIMULATED, "calls", "calls-one-core"]
 CASES = {c: CASES[c] for c in [*LONG, *(c for c in CASES if c not in LONG)]}
 
 
-HARDWARE_CASES = ["isolation", *(f"kernel-{f}" for f in KERNEL_FAULTS), "watchdog"]
+HARDWARE_CASES = ["isolation", "flood", *(f"kernel-{f}" for f in KERNEL_FAULTS), "watchdog"]
 
 
 def run(case, round_, router):

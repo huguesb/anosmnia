@@ -556,7 +556,7 @@ def admin(router):
 @contextlib.contextmanager
 def address(router):
     """An address on the router's LAN."""
-    own = [f"{LANS[router]}.2/24", "dev", "enp197s0f0u2u2"]
+    own = [f"{LANS[router]}.2/24", "dev", "bench0"]
     subprocess.run(["sudo", "ip", "addr", "add", *own], check=True)
     try:
         yield

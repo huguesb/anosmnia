@@ -192,6 +192,26 @@ mod tests {
         assert_eq!(layout.slot_a.blocks as usize * BLOCK, SLOT_SIZE);
     }
 
+    /// Whoever gives a router away erases what docs/install.md says.
+    #[test]
+    fn the_instructions_erase_every_area_with_secrets() {
+        let text = include_str!("../../../docs/install.md");
+        let (_, range) = text
+            .split_once("given away, write zeros to blocks ")
+            .unwrap();
+        let (range, _) = range.split_once(',').unwrap();
+        let (from, to) = range.split_once(" to ").unwrap();
+        let (from, to): (u32, u32) = (from.parse().unwrap(), to.parse().unwrap());
+        // Where host/mkdisk puts the partition.
+        let layout = Layout::new(Region {
+            first: 262_144,
+            blocks: BLOCKS,
+        })
+        .unwrap();
+        assert_eq!(from, layout.boot_state.first);
+        assert_eq!(to + 1, layout.slot_a.first);
+    }
+
     #[test]
     fn an_older_partition_only_lacks_the_lists() {
         let find = |blocks| Layout::find(&disk(&[(KIND, 512, blocks)])).unwrap();

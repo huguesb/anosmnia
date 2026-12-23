@@ -143,8 +143,29 @@ pub const MEMORY: usize = SIZES[0]
 
 /// How often to look whether the disk has finished, in microseconds.
 const POLL_US: u64 = 50;
-/// Reading the state must not hold up the start for longer than this.
-const OPEN_LIMIT_US: u64 = 5_000_000;
+/// Reading the state must not hold up the start for longer than this. U-Boot's watchdog
+/// allows a minute, from before the loader.
+const OPEN_LIMIT_US: u64 = 25_000_000;
+/// One area must not use up the time of the others. The driver needs up to 3 s to give up
+/// on a block, so there is time for two of those.
+const AREA_LIMIT_US: u64 = 7_000_000;
+/// What took longer than this to fail is not tried again: that would only cost time.
+const SLOW_US: u64 = 100_000;
+/// The order in which the areas are read, those first that the router cannot do without.
+const BY_NEED: [Area; AREAS] = [
+    Area::Boot,
+    Area::Config,
+    Area::Secrets,
+    Area::TunnelKeys,
+    Area::RouterKeys,
+    Area::Preshared,
+    Area::OlderConfig,
+    Area::Logins,
+    Area::Blocks,
+    Area::TimeMark,
+    Area::Addresses,
+    Area::Leases,
+];
 
 /// Why there is no storage.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -327,6 +348,7 @@ pub struct Storage<'m, D> {
     failures: u32,
     failing: bool,
     requests: [u32; 3],
+    out_of_time: bool,
     shelf: Shelf,
     #[cfg(feature = "fetch")]
     fetch: fetch::Fetch,
@@ -343,11 +365,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
         memory: &'m mut [u8],
         now_us: impl Fn() -> u64,
     ) -> Result<Self, Missing> {
-        let end = now_us().saturating_add(OPEN_LIMIT_US);
-        let mut disk = Waiting {
-            dev: &mut dev,
-            in_time: || now_us() < end,
-        };
+        let mut disk = Waiting::new(&mut dev, now_us);
         let mut block = [0; BLOCK];
         disk.read(0, &mut block).map_err(|()| Missing::Unreadable)?;
         let layout = Layout::find(&block).ok_or(Missing::NoPartition)?;
@@ -366,26 +384,30 @@ impl<'m, D: StepDev> Storage<'m, D> {
             layout.router_keys,
             layout.secrets,
         ];
-        let config = Record::copies(&mut disk, layout.config, CONFIG_SIZE);
-        let secrets = Record::copies(&mut disk, layout.secrets, SECRETS_SIZE);
-        let rings = [
-            layout.preshared,
-            layout.logins,
-            layout.tunnel_keys,
-            layout.router_keys,
-        ];
-        let mut kinds = Kind::ALL.into_iter().zip(rings);
-        let copies = [(); KINDS].map(|()| {
-            let (kind, region) = kinds.next()?;
-            Record::copies(&mut disk, region, kind.size())
-        });
         let mut rest = memory;
-        let areas = core::array::from_fn(|i| {
-            let size = SIZES.get(i).copied().unwrap_or(0);
-            let region = regions.get(i).copied().unwrap_or(layout.leases);
-            let own = rest.split_off_mut(..size).unwrap_or_default();
-            Stored::open(&mut disk, region, own)
-        });
+        let mut parts = SIZES.map(|size| rest.split_off_mut(..size).unwrap_or_default());
+        // Of those that there should be twice, how many there are.
+        let mut copies = [None; AREAS];
+        let mut opened = [const { None }; AREAS];
+        for area in BY_NEED {
+            let i = area as usize;
+            let (Some(region), Some(own)) = (regions.get(i), parts.get_mut(i)) else {
+                continue;
+            };
+            disk.begin_area();
+            let twice = matches!(area, Area::Config | Area::Secrets)
+                || Kind::ALL.map(area_of).contains(&area);
+            if twice && let Some(copies) = copies.get_mut(i) {
+                *copies = Record::copies(&mut disk, *region, own.len());
+            }
+            if let Some(place) = opened.get_mut(i) {
+                *place = Some(Stored::open(&mut disk, *region, core::mem::take(own)));
+            }
+        }
+        // All of them are there, as BY_NEED has every area.
+        let areas = opened.map(|a| a.unwrap_or_else(|| Stored::nothing(layout.leases)));
+        let copies = |area: Area| copies.get(area as usize).copied().flatten();
+        disk.begin_area();
         let mut header = |slot| {
             let mut block = [0; BLOCK];
             let first = layout.slot(slot).first;
@@ -393,6 +415,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             Header::parse(&block)
         };
         let headers = [header(Slot::A), header(Slot::B)];
+        let out_of_time = disk.out_of_time;
         let mut storage = Self {
             dev,
             writable,
@@ -415,6 +438,7 @@ impl<'m, D: StepDev> Storage<'m, D> {
             failures: 0,
             failing: false,
             requests: [0; 3],
+            out_of_time,
             shelf: Shelf::new(layout.lists, writable),
             #[cfg(feature = "fetch")]
             fetch: fetch::Fetch::NONE,
@@ -422,14 +446,20 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if let Some(state) = storage.read(Area::Boot).and_then(BootState::decode) {
             storage.boot = state;
         }
-        storage.config = Twice::found(config, storage.read(Area::Config).is_some());
-        storage.secrets = Twice::found(secrets, storage.read(Area::Secrets).is_some());
-        let mut found = copies.into_iter();
+        storage.config = Twice::found(copies(Area::Config), storage.read(Area::Config).is_some());
+        storage.secrets =
+            Twice::found(copies(Area::Secrets), storage.read(Area::Secrets).is_some());
         storage.rings = Kind::ALL.map(|kind| {
-            let copies = found.next().flatten();
-            Twice::found(copies, storage.read(area_of(kind)).is_some())
+            let area = area_of(kind);
+            Twice::found(copies(area), storage.read(area).is_some())
         });
         Ok(storage)
+    }
+
+    /// Whether the time was over before everything was read. What is missing then may
+    /// well be intact.
+    pub fn ran_out_of_time(&self) -> bool {
+        self.out_of_time
     }
 
     /// Whether the partition is large enough for blocklists.
@@ -940,25 +970,62 @@ impl<'m, D: StepDev> Storage<'m, D> {
     }
 }
 
-/// Reads and waits for the result.
+/// Reads and waits for the result, within limits.
 struct Waiting<'a, D, F> {
     dev: &'a mut D,
-    in_time: F,
+    now_us: F,
+    /// When there is no time left at all, and none for this area.
+    end: u64,
+    area_end: u64,
+    out_of_time: bool,
+    /// Blocks that took long to fail.
+    bad: [Option<u32>; 8],
 }
 
-impl<D: StepDev, F: Fn() -> bool> BlockDev for Waiting<'_, D, F> {
+impl<'a, D: StepDev, F: Fn() -> u64> Waiting<'a, D, F> {
+    fn new(dev: &'a mut D, now_us: F) -> Self {
+        let end = now_us().saturating_add(OPEN_LIMIT_US);
+        Self {
+            dev,
+            now_us,
+            end,
+            area_end: end,
+            out_of_time: false,
+            bad: [None; 8],
+        }
+    }
+
+    fn begin_area(&mut self) {
+        self.area_end = (self.now_us)().saturating_add(AREA_LIMIT_US).min(self.end);
+    }
+}
+
+impl<D: StepDev, F: Fn() -> u64> BlockDev for Waiting<'_, D, F> {
     type Error = ();
 
     fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), ()> {
         for (at, block) in (first..).zip(data.as_chunks_mut::<BLOCK>().0) {
-            if !(self.in_time)() {
+            if self.bad.contains(&Some(at)) {
+                return Err(());
+            }
+            let began = (self.now_us)();
+            if began >= self.area_end {
+                self.out_of_time = true;
                 return Err(());
             }
             self.dev.start(Request::Read(at));
-            loop {
+            let result = loop {
                 if let Poll::Ready(result) = self.dev.poll(block) {
-                    break result.map_err(|_| ())?;
+                    break result;
                 }
+            };
+            if result.is_err() {
+                if (self.now_us)().saturating_sub(began) > SLOW_US
+                    && let Some(free) = self.bad.iter_mut().find(|b| b.is_none())
+                {
+                    *free = Some(at);
+                }
+                return Err(());
             }
         }
         Ok(())

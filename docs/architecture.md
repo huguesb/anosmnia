@@ -555,6 +555,8 @@ The peer answers forwarded queries only for its own names, which prevents forwar
 
 **Private addresses in answers.** A web page can let a name of its own point to a device in the LAN and then read from that device as if it were its own server (DNS rebinding). An answer for a name of the last row is therefore replaced by an empty one if any record has an address that no internet host can have: private, shared, loopback, link-local or unspecified, also as IPv6 and in the hints of HTTPS records. The config can name exceptions in `private.names`. Zones that the hub itself answers for belong in `dns.hub_only`, which also keeps them from the public resolvers.
 
+**Handshakes from strangers.** With more than 16 handshake messages a second, a sender must first prove its address with a cookie, as WireGuard has it. That does not stop somebody with many addresses, so all strangers together get 16 a second from then on. The hub and the other site do not share that: each has an allowance of its own, for its answers to our handshakes, and for its own handshakes from the address where it was last. Only a peer that has moved while we do not call it counts as a stranger.
+
 **Detecting that the hub is down.** The hub is *up* when its DNS server answers through the tunnel. A recent handshake alone is not enough, since the DNS service may have failed. Three consecutive failures of queries or probes, each with a 2-second limit, mark it down. Two successful probes mark it up again. Probes run every 10 seconds when there is no traffic. On recovery, answers cached from public resolvers are discarded.
 
 **Bootstrap.** The hub's name must be resolved before its tunnel exists:
@@ -1068,7 +1070,9 @@ An image is a header (platform, version, length, hash) with an Ed25519 signature
 
 **Reason of the last restart.** The kernel keeps a note in a page of RAM that nothing else uses, and renews it every second. After a reset it tells whether the restart was planned or a failure, with the text, or came without a word, as from the watchdog. Without a note, the power was off.
 
-**Without a disk.** A missing or failing card stops neither routing nor any service. The kernel then uses the config in its image, if any, and the status shows the failure.
+**Without a disk.** A missing or failing card stops neither routing nor any service. The kernel then uses the config in its image, if any, and the status shows the failure. A system on trial that cannot open the disk cannot be confirmed either, so it goes away when its trial ends, like any other: the loader has already noted on the disk that it had its start.
+
+**A bad sector.** The driver may need 3 s to give up on a block. So the state is read in the order of need, with at most 7 s for each area and 25 s for all, well within the minute of U-Boot's watchdog, and a block that was slow to fail is not tried again. One such block costs nothing but time, as each area has a second copy. If the time runs out, the console says `NOT EVERYTHING COULD BE READ IN TIME`.
 
 **Which builds can write.** The code that writes to the eMMC is only in builds made with `DISK_WRITE=1`. `tools/check` looks for it in the default build. Such a kernel reads what is stored, but keeps nothing, and cannot tell the loader that it is healthy.
 
@@ -1092,7 +1096,7 @@ This applies only when neither slot holds a correctly signed image. The loader l
 | System calls | In QEMU, services with every right make random calls, beside others that must not notice |
 | QEMU, single router | Boot, W^X faults, storage, A/B logic, panic and reset paths |
 | QEMU network | Two routers, a hub and LAN clients, joined by QEMU [socket networking](https://www.qemu.org/docs/master/system/invocation.html), which needs no host privileges |
-| Hardware | Drivers, coherency, second core, watchdog, throughput, long runs |
+| Hardware | Drivers, coherency, second core, watchdog, throughput, long runs. A flood from the LAN port must not make a service late (`tools/test-kernel --hardware a flood`): the emulator cannot tell, as its cores wait for each other at every access to a device |
 
 The network test harness must be able to drop, delay and reorder packets, change either site's WAN address, stop the hub and forge DNS answers. Each failure row in sections 6.3 and 8.2 becomes a test.
 

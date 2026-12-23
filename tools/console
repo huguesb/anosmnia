@@ -6,7 +6,7 @@
 #   tools/console status       show ports, log files and sizes
 #   tools/console run a|b      internal: the loop that runs inside tmux
 #
-# Routers are identified by FTDI serial number, never by ttyUSBn (which can swap).
+# Routers are identified by the names in /dev/bench, never by ttyUSBn (which can swap).
 # Logs live outside the repo so that jj does not snapshot them.
 set -euo pipefail
 
@@ -17,8 +17,7 @@ SELF="$(readlink -f "$0")"
 
 port() {
   case "$1" in
-    a) echo /dev/serial/by-id/usb-FTDI_TTL232R-3V3_FTBUVT1D-if00-port0 ;;
-    b) echo /dev/serial/by-id/usb-FTDI_TTL232R-3V3_FTBUVSLD-if00-port0 ;;
+    a|b) echo "/dev/bench/$1" ;;
     *) echo "unknown router '$1' (want a or b)" >&2; return 1 ;;
   esac
 }

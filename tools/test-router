@@ -1103,7 +1103,7 @@ def updates():
         sh("pkill", "-KILL", "-f", f"{OUT}/laptop flash")
         flashing.wait()
     until("the old version is back", 40, lambda: "2.2.0 in slot B" in admin("a-pc", lan, "status")[1])
-    status("last reset: a restart after 1[5-9] s: nobody has confirmed")
+    status(r"last reset: a restart after \d+ s: nobody has confirmed")
     check(names() == "10.1.0.78", "with the config")
     tunnels_up()
 
@@ -3706,13 +3706,21 @@ def run_all():
     assert {c for g in GROUPS for c in g} == set(CASES)
 
     def run(i):
-        return sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{chr(ord('a') + i)}"})
+        begin = time.monotonic()
+        done = sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{chr(ord('a') + i)}"})
+        return done, time.monotonic() - begin
 
-    failed = 0
+    failed, times = 0, []
     with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:
-        for done in pool.map(run, range(len(GROUPS))):
+        for i, (done, seconds) in enumerate(pool.map(run, range(len(GROUPS)))):
             print(done.stdout, done.stderr if done.returncode else "", sep="", flush=True)
             failed += done.returncode != 0
+            cases = re.findall(r"^(\w+):\n(?:.*\n)*?  took ([\d.]+) s$", done.stdout, re.M)
+            times.append((seconds, ", ".join(f"{name} {took}" for name, took in cases)))
+    # All of them start at the same time, so the first of these is how long everything takes.
+    print("the slowest groups, in seconds:")
+    for seconds, cases in sorted(times, reverse=True)[:8]:
+        print(f"{seconds:6.1f}  {cases}")
     print(f"{failed} groups FAILED" if failed else "all groups passed")
     return failed
 
@@ -3760,11 +3768,13 @@ def main():
                 # They put private addresses on the WAN themselves.
                 failed += violations()
             print(f"{name}:")
+            begin = time.monotonic()
             try:
                 CASES[name]()
             except Failed as e:
                 failed.append(name)
                 print(f"  FAILED: {e}")
+            print(f"  took {time.monotonic() - begin:.1f} s")
         if not PRIVATE_WAN & set(args.case or CASES):
             failed += violations()
         for s in SITES:

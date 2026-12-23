@@ -37,7 +37,7 @@ impl Rng {
     }
 }
 
-fn region(layout: &Layout, area: Area) -> store::Region {
+pub(super) fn region(layout: &Layout, area: Area) -> store::Region {
     match area {
         Area::Boot => layout.boot_state,
         Area::TimeMark => layout.time_mark,

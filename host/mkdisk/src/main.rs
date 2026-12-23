@@ -137,7 +137,12 @@ fn boot_files(files: &[(&str, &[u8])]) -> Result<Vec<u8>> {
 fn first_config(path: &Path) -> Result<(Config, Vec<u8>)> {
     let text = std::fs::read_to_string(path)?;
     let config: Config = toml::from_str(&text)?;
-    config.check().map_err(|e| e.to_string())?;
+    let at = |e: &str| format!("{}: {e}", path.display());
+    // The router has nobody to tell if it cannot use its first config.
+    usable::check(&config).map_err(|e| at(&e))?;
+    for warning in config.warnings() {
+        eprintln!("{}", at(&format!("warning: {warning}")));
+    }
     let mut document = vec![0; MAX_DOCUMENT];
     let len = Document::write(1, &config, &text, &mut document)?;
     document.truncate(len);
@@ -299,6 +304,19 @@ mod tests {
         let mut file = system.root_dir().open_file("loader.bin").unwrap();
         file.read_to_end(&mut found).unwrap();
         assert!(found == [7; 70_000]);
+    }
+
+    #[test]
+    fn a_config_that_the_router_would_refuse_is_refused_here() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let good = std::fs::read_to_string("../../crates/config/example.toml").unwrap();
+        std::fs::write(&path, &good).unwrap();
+        first_config(&path).unwrap();
+        let rule = "[[firewall.rule]]\nname = \"odd\"\nfrom = \"lan\"\nto = \"wan\"\nstate = \"established\"\nverdict = \"reject\"\n";
+        std::fs::write(&path, format!("{good}\n{rule}")).unwrap();
+        let why = first_config(&path).unwrap_err().to_string();
+        assert!(why.contains("established"), "{why}");
     }
 
     /// Release builds would not notice.

@@ -10,6 +10,7 @@ use super::*;
 
 mod damage;
 mod lists;
+mod slow;
 
 const FIRST: usize = 512;
 

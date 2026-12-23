@@ -21,7 +21,7 @@ import time
 
 from net import *
 
-DEV = "enp197s0f0u2u2"
+DEV = "bench0"
 NS = "omlab-hw"
 LOCK = "/run/lock/omnia-hw.lock"
 ADDRESS = "10.77.0.1"
@@ -92,6 +92,13 @@ def status():
     print(run("ip", *where, "-br", "addr", "show", "dev", DEV, check=False).strip() or f"{DEV}: not found")
 
 
+def bring_up():
+    """In the machine's own namespace, where a router must not give us an address or a
+    route: IPv6 would take both from anyone who announces them. IPv4 needs a client."""
+    run("sysctl", "-qw", f"net.ipv6.conf.{DEV}.disable_ipv6=1")
+    run("ip", "link", "set", DEV, "up")
+
+
 def restore():
     if moved():
         for pid in run("ip", "netns", "pids", NS).split():
@@ -102,7 +109,7 @@ def restore():
         run("ip", "netns", "del", NS)
     for _ in range(50):
         if os.path.exists(f"/sys/class/net/{DEV}"):
-            run("ip", "link", "set", DEV, "up")
+            bring_up()
             return
         time.sleep(0.1)
     raise RuntimeError(f"{DEV} did not come back")

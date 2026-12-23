@@ -206,6 +206,9 @@ class Run:
                 normal = statistics.median(self.usual[name][-20:])
                 if ok and seconds > 1.5 * normal + 1:
                     note = f"  SLOW: usually {normal:.1f} s"
+            with open(log, errors="replace") as f:
+                if again := f.read().count("in simulated time; before,"):
+                    note += f"  {again} ONLY IN A SECOND TRY, see {os.path.relpath(log, ROOT)}"
             print(f"{'ok    ' if ok else 'FAILED'} {seconds:6.1f} s  {name}{note}", flush=True)
             if not ok:
                 with open(log) as f:

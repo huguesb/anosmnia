@@ -27,7 +27,7 @@ import subprocess
 import sys
 import time
 
-DEV = "enp197s0f0u2u2"
+DEV = "bench0"
 PEER_NS = "omdrv-peer"
 ROUTER, PEER = "10.77.0.2", "10.77.1.1"
 USER = os.environ.get("SUDO_USER", "")

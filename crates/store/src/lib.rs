@@ -199,7 +199,8 @@ fn is_after(a: u64, b: u64) -> bool {
 }
 
 impl Record {
-    fn empty(region: Region, most: usize) -> Self {
+    /// A record of which nothing is known.
+    pub fn empty(region: Region, most: usize) -> Self {
         Self {
             region,
             most,

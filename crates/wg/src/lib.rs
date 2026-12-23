@@ -66,6 +66,8 @@ mod allowed;
 mod boundary;
 mod control;
 mod cookie;
+#[cfg(test)]
+mod crowd;
 mod data;
 mod limit;
 mod message;

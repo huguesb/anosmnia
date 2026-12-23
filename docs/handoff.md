@@ -21,8 +21,7 @@ matters most: it carries the backups between two NAS.
 
 ## State
 
-- `main` is complete for these and passes `tools/check --full`. It was also on the
-  remote `buro` at 9124331, before this document.
+- `main` is complete for these and passes `tools/check --full`.
 - Last long run on both real routers (`tools/soak`): 9 h 53 min on 8abd17e without a
   fault, every disturbance repaired within about 5 s of its end. The one before: 4 h 15 min
   on the version before, also without a fault.
@@ -70,9 +69,11 @@ matters most: it carries the backups between two NAS.
 - Never write SPI flash or U-Boot settings, eMMC boot partitions, RPMB or permanent
   EXT_CSD, or anything to the MCU. The eMMC user area of both test routers may be written,
   after checking the serial number on the console.
-- Never touch the machine's own LAN interface, default route or firewall. No DHCP or NTP
-  server may be reachable from it. The bench adapter is only used through
-  `tools/lab/lab hw` and its lock.
+- The work runs in a VM that is lent the bench: the adapter is `bench0`, the consoles are
+  `/dev/bench/a` and `/dev/bench/b`. They are missing while the VM does not hold it.
+- Never touch the VM's other network interface or its default route. No DHCP or NTP
+  server may be reachable from it, and no router may give the VM an address, a route or
+  DNS. The bench adapter is only used through `tools/lab/lab hw` and its lock.
 - No serial numbers, MAC addresses, private keys, host names of the homelab or MQTT details
   in the repository.
 - Both routers never run with the same tunnel key at once.
@@ -97,9 +98,9 @@ matters most: it carries the backups between two NAS.
   resets instead.
 - Serial consoles: `tools/console start`, logs in `~/.local/state/omnia/console/`.
 - /tmp is in RAM here: large worktrees and `target` folders belong under /home.
-- Commits: author Hugues Bruant, trailer `Co-Authored-By: Claude Opus 5.5
-  <noreply@anthropic.com>`. Work in a branch or worktree; `main` only moves forward after
-  `tools/check --full` on exactly the commit that becomes `main`.
+- Commits: author Hugues Bruant, with a `Co-Authored-By` trailer for the Claude model that
+  helped. Work reaches `main` as a change request (`crq submit`), which the user reviews and
+  lands, after `tools/check --full` on exactly the commit that is submitted.
 
 ## Open
 
@@ -114,6 +115,9 @@ matters most: it carries the backups between two NAS.
   covers it again.
 
 ## Branches kept besides main
+
+They are not on the server, only in `omnia.bundle` of the hand-off kit
+(`git fetch ~/omnia-handoff/omnia.bundle BRANCH`).
 
 - `review-2`, `review-3`, `review-4`: tests that showed attacks found in reviews. The
   fixes are in `main`; these keep the demonstrations.

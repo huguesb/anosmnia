@@ -17,7 +17,7 @@ import identity
 import plug
 
 NS = "omlab-hw"  # as in tools/lab/hw.py
-DEV = "enp197s0f0u2u2"
+DEV = "bench0"
 RESET = b"U-Boot SPL"
 UP = b"packets are handled by core"
 PLANNED = b"restarting: requested by admin"

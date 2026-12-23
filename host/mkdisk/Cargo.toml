@@ -17,6 +17,7 @@ layout = { path = "../../crates/layout" }
 storage = { path = "../../crates/storage" }
 store = { path = "../../crates/store" }
 toml = "0.9"
+usable = { path = "../usable" }
 zeroize = "1.9"
 
 [dev-dependencies]

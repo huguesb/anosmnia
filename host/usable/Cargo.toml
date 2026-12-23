@@ -1,0 +1,16 @@
+[package]
+name = "usable"
+version.workspace = true
+edition.workspace = true
+description = "Whether a router can use a config: what all programs on the host ask before they send or store one"
+
+[lints]
+workspace = true
+
+[dependencies]
+config = { path = "../../crates/config" }
+router = { path = "../../crates/router" }
+webtls = { path = "../../crates/webtls" }
+
+[dev-dependencies]
+toml = "0.9"
