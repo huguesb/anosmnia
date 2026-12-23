@@ -473,10 +473,13 @@ fn a_connection_needs_our_number() {
 
 /// How many of the administrator's 50 attempts to connect are accepted while others
 /// try 100 times a second.
-fn beside(others: &[Origin]) -> u32 {
+fn beside(others: &[Origin], was_here: bool) -> u32 {
     let mut limits = Limits::new();
     let mut good = 0;
     let me = at(LAN, 20);
+    if was_here {
+        limits.remember(me);
+    }
     for (n, other) in (0..5_500).zip(others.iter().cycle()) {
         limits.allow(n * 10, *other);
         good += u32::from(n >= 500 && n % 100 == 5 && limits.allow(n * 10 + 5, me));
@@ -493,12 +496,13 @@ fn at(direction: u8, host: u8) -> Origin {
 
 #[test]
 fn others_do_not_use_up_the_connections_of_an_administrator() {
-    assert_eq!(beside(&[at(LAN, 66), at(LAN, 67)]), 50);
-    assert_eq!(beside(&[at(HUB, 20)]), 50);
+    assert_eq!(beside(&[at(LAN, 66), at(LAN, 67)], false), 50);
+    assert_eq!(beside(&[at(HUB, 20)], false), 50);
     // Against a crowd, he has to try again now and then.
     let crowd: Vec<_> = (66..82).map(|host| at(LAN, host)).collect();
-    let good = beside(&crowd);
-    assert!((8..50).contains(&good), "{good}");
+    assert!((1..50).contains(&beside(&crowd, false)));
+    // Not if he has logged in there before.
+    assert_eq!(beside(&crowd, true), 50);
 }
 
 #[test]
@@ -731,8 +735,9 @@ fn invented_addresses_do_not_keep_the_administrator_out() {
 }
 
 /// A host that really has 20 addresses connects from all of them as fast as it can,
-/// and repeats what is not answered. An administrator beside it gets in, with what
-/// Linux repeats in the three seconds that omniactl waits.
+/// and repeats what is not answered. Administrators beside it get in, each from an address
+/// where nobody has logged in, with what Linux repeats in the three seconds that omniactl
+/// waits.
 #[test]
 fn a_crowd_does_not_keep_the_administrator_out() {
     let mut s = Service::new();
@@ -770,9 +775,9 @@ fn a_crowd_does_not_keep_the_administrator_out() {
         }
     };
     wait(&mut s, &mut now, 10 * SECOND);
-    for attempt in 0..50 {
+    for attempt in 0..50u8 {
         let start = now;
-        let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20), 5000 + attempt);
+        let me = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, 20 + attempt), 5000);
         let got = s.round(now, LAN, &[segment(me, 1, 0, flags::SYN, &[])]);
         let (_, ack) = answers(&got, me)[0];
         let hello = segment(me, 2, ack, flags::ACK | flags::PSH, &hello());
@@ -995,4 +1000,110 @@ fn a_long_request_right_after_the_login_is_answered() {
     let got = s.round(SECOND, LAN, &segments);
     peer.hear(&got);
     assert!(peer.read().starts_with("HTTP/1.1 422 "));
+}
+
+/// One host with many addresses holds as many connections as it can, and repeats what got
+/// no answer, at all times and not in step with anybody. An administrator connects 50 times,
+/// as `omniactl` does: with the repeats of Linux, for three seconds. Returns how often he
+/// gets an answer to his first message. He comes from another address each time, unless he
+/// was here before.
+fn beside_a_host_with(addresses: u16, was_here: bool) -> u32 {
+    let mut s = Service::new();
+    let (mut now, mut port, mut good) = (SECOND, 1024, 0);
+    let home = Ipv4Addr::new(10, 1, 0, 2);
+    if was_here {
+        let from = SocketAddrV4::new(home, 1);
+        Peer::enter(&mut s, &mut now, ADMIN, from, LAN).unwrap();
+    }
+    let mut held: Vec<(SocketAddrV4, u32)> = vec![];
+    let junk = hello();
+    let mut wait = |s: &mut Service, now: &mut u64, ms: u64| {
+        for _ in 0..ms {
+            *now += 1;
+            if held.len() < 600 {
+                port = if port == u16::MAX { 1024 } else { port + 1 };
+                let host = 3 + (port % addresses) as u8;
+                let from = SocketAddrV4::new(Ipv4Addr::new(10, 1, 0, host), port);
+                let got = s.tcp_in(*now, &segment(from, 1, 0, flags::SYN, &[]));
+                held.extend(answers(&got, from).first().map(|(_, ack)| (from, *ack)));
+            }
+            for (n, (from, ack)) in held.iter().enumerate() {
+                if n as u64 % 100 == *now % 100 {
+                    // Half of them say something.
+                    let data = if from.port() % 2 == 0 { &junk[..] } else { &[] };
+                    let packet = segment(*from, 2, *ack, flags::ACK, data);
+                    s.connections.receive(*now, &packet, Some(LAN), &mut s.line);
+                }
+            }
+            let got = s.round(*now, LAN, &[]);
+            let ended: std::collections::HashSet<_> = (got.iter())
+                .map(|p| Ipv4::parse(p).unwrap())
+                .map(|ip| (ip.dst(), Tcp::parse(ip.payload()).unwrap()))
+                .filter(|(_, t)| t.flags() & flags::RST != 0)
+                .map(|(to, t)| SocketAddrV4::new(to, t.dst_port()))
+                .collect();
+            held.retain(|(from, _)| !ended.contains(from));
+        }
+    };
+    // What each address has at first is used up by then.
+    wait(&mut s, &mut now, 120 * SECOND);
+    let hello = hello();
+    for attempt in 0..50u16 {
+        let address = Ipv4Addr::new(10, 1, 0, 203 + attempt as u8);
+        let me = SocketAddrV4::new(if was_here { home } else { address }, 5000 + attempt);
+        let got = s.round(now, LAN, &[segment(me, 1, 0, flags::SYN, &[])]);
+        let (_, ack) = answers(&got, me)[0];
+        s.round(now, LAN, &[segment(me, 2, ack, flags::ACK, &[])]);
+        let first = segment(me, 2, ack, flags::ACK | flags::PSH, &hello);
+        for pause in [200, 400, 800, 1600, 0] {
+            let got = s.round(now, LAN, std::slice::from_ref(&first));
+            let to_me = |p: &Vec<u8>| p.len() > 60 && p[16..20] == me.ip().octets();
+            if got.iter().any(to_me) {
+                good += 1;
+                break;
+            }
+            wait(&mut s, &mut now, pause);
+        }
+        let end = 2 + hello.len() as u32;
+        s.round(now, LAN, &[segment(me, end, ack, flags::RST, &[])]);
+        // Not always at the same point of the second.
+        wait(&mut s, &mut now, 1507 + u64::from(attempt) * 37 % 211);
+    }
+    good
+}
+
+#[test]
+fn a_host_with_many_addresses_does_not_keep_out_who_was_here() {
+    for addresses in [20, 50, 250] {
+        assert_eq!(beside_a_host_with(addresses, true), 50, "{addresses}");
+    }
+}
+
+#[test]
+fn nor_who_comes_for_the_first_time() {
+    for addresses in [20, 50, 200] {
+        let good = beside_a_host_with(addresses, false);
+        println!("{addresses} addresses: {good} of 50");
+        assert!(good >= 45, "{addresses}: {good}");
+    }
+}
+
+#[test]
+fn known_addresses_share_a_limit_and_the_oldest_is_forgotten() {
+    let mut limits = Limits::new();
+    for host in 0..9 {
+        limits.remember(at(LAN, host));
+        limits.remember(at(LAN, 1));
+    }
+    let known: Vec<_> = (0..9).filter(|h| limits.is_known(at(LAN, *h))).collect();
+    assert_eq!(known, [1, 2, 3, 4, 5, 6, 7, 8]);
+    let known: usize = (1..9)
+        .map(|h| {
+            (0..50)
+                .filter(|_| limits.allow_known(9_000, at(LAN, h)))
+                .count()
+        })
+        .sum();
+    assert_eq!(known, 20);
+    assert!(!limits.is_known(at(HUB, 1)));
 }

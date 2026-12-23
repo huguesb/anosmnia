@@ -101,6 +101,9 @@ impl Key {
     }
 }
 
+/// Why the router starts again, once.
+const NO_DISK: &str = "the disk cannot be used";
+
 /// How the keys are stored: this number, then one after the other.
 const KEYS_VERSION: u8 = 1;
 
@@ -123,15 +126,20 @@ impl Keeper {
         log!("last start: {previous}");
         let started = Started::decode(r1 as u32);
         #[cfg(feature = "dev")]
-        let disk = disk.filter(|_| !(started.is_some_and(|s| s.trial) && test::no_disk_on_trial()));
+        let disk = disk.filter(|_| !test::no_disk(started.is_some_and(|s| s.trial)));
         let storage = disk.and_then(|disk| {
             let writable = platform::CAN_WRITE;
             Storage::open(disk, writable, started, buffers, platform::now_us)
                 .inspect_err(|e| log!("storage: {e:?}"))
                 .ok()
         });
-        if storage.is_none() && started.is_some_and(|s| s.trial) {
-            log!("on trial, and nobody can confirm it without a disk");
+        // The loader has just read this system from there. Without its config the router is
+        // of no use, so a reset is worth a try, but only one. It also ends a trial.
+        if storage.is_none() && started.is_some() {
+            if previous.kind != restart::Kind::Planned || previous.text() != NO_DISK {
+                restart::restart(format_args!("{NO_DISK}"));
+            }
+            log!("storage: NONE, also after another start");
         }
         if let Some(storage) = &storage {
             if storage.ran_out_of_time() {
@@ -776,18 +784,22 @@ mod test {
     /// Whoever waits for a config to be stored must have time to see it.
     const REPEAT_US: u64 = 3_000;
 
+    static NO_DISK: AtomicBool = AtomicBool::new(false);
     static NO_DISK_ON_TRIAL: AtomicBool = AtomicBool::new(false);
 
-    /// Whether a system on trial must do without its disk, as if its driver did not work.
-    pub fn no_disk_on_trial() -> bool {
-        NO_DISK_ON_TRIAL.load(Ordering::Relaxed)
+    /// Whether this system must do without its disk, as if the driver did not work.
+    pub fn no_disk(on_trial: bool) -> bool {
+        NO_DISK.load(Ordering::Relaxed) || on_trial && NO_DISK_ON_TRIAL.load(Ordering::Relaxed)
     }
 
-    /// Take "trial=SECONDS", "healthy=SECONDS" and "no-disk-on-trial" from the kernel
-    /// command line.
+    /// Take "trial=SECONDS", "healthy=SECONDS", "no-disk" and "no-disk-on-trial" from
+    /// the kernel command line.
     pub fn configure(command_line: &str) {
         let mut limits = LIMITS.lock();
         for word in command_line.split_ascii_whitespace() {
+            if word == "no-disk" {
+                NO_DISK.store(true, Ordering::Relaxed);
+            }
             if word == "no-disk-on-trial" {
                 NO_DISK_ON_TRIAL.store(true, Ordering::Relaxed);
             }

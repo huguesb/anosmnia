@@ -12,6 +12,8 @@ before. "--full" leaves out nothing.
 "--full" runs docs/playbook.yml with Ansible, but does not install it. Name the program if it is
 not in PATH:  ANSIBLE_PLAYBOOK=/path/to/ansible-playbook tools/check --full
 Without it the step is shown as NOT RUN, also in the last line.
+The same goes for TELEMETRY_SERVER=FOLDER, a folder of tools/get-telemetry-server, without which
+"two routers" leaves out a case.
 
 Host tests, the builds for the router and the tests in QEMU run at the same time.
 After a failure no new step is started. Output of a step is in target/check/, and after
@@ -25,6 +27,7 @@ import glob
 import hashlib
 import json
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -207,8 +210,12 @@ class Run:
                 if ok and seconds > 1.5 * normal + 1:
                     note = f"  SLOW: usually {normal:.1f} s"
             with open(log, errors="replace") as f:
-                if again := f.read().count("in simulated time; before,"):
-                    note += f"  {again} ONLY IN A SECOND TRY, see {os.path.relpath(log, ROOT)}"
+                text = f.read()
+            if again := text.count("in simulated time; before,"):
+                note += f"  {again} ONLY IN A SECOND TRY, see {os.path.relpath(log, ROOT)}"
+            if left_out := re.findall(r"^ +NOT RUN: (.*)", text, re.M):
+                note += f"  NOT ALL OF IT: {'; '.join(left_out)}"
+                self.not_run.append(f"part of {name}")
             print(f"{'ok    ' if ok else 'FAILED'} {seconds:6.1f} s  {name}{note}", flush=True)
             if not ok:
                 with open(log) as f:

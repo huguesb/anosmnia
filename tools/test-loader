@@ -11,7 +11,8 @@ with host/mkdisk, signed with the keys of tools/test-keys. The cases:
   kernel      the loader starts the real kernel
   k-update    the kernel installs an update, which is confirmed and stays
   k-trial     the kernel ends the trial of an update that nobody confirms
-  k-no-disk   and that of an update that cannot open the disk
+  k-no-disk   an update that cannot open the disk goes away, and a confirmed
+              system starts once more and then runs without
   k-config    a confirmed config is stored, and damage to it is survived
   k-broken    the kernel runs without a disk, and with one that fails
   k-damage    the kernel starts with whatever random damage to the disk has left
@@ -360,11 +361,16 @@ def k_no_disk(t):
         m.type(f"update {SPARE}")
         m.wait("update: Ready")
         m.type("reboot")
-        m.wait("on trial, and nobody can confirm it without a disk")
         log = m.wait("version 1.0.0 in slot A(\n.*)*version 1.0.0 in slot A")
         check(starts(log) == "ABA", f"started {starts(log)}")
-        check("nobody has confirmed this system" in log.split("starting slot A")[-1], "no reason")
-    return "back to the old version, which can"
+        check("the disk cannot be used" in log.split("starting slot A")[-1], "no reason")
+    with boot_kernel(t, kernel_disk(t), "none", "healthy=1 no-disk") as m:
+        m.wait("NONE, also after another start(\n.*)*packets are handled by")
+        time.sleep(3)
+        log = m.log()
+        check(starts(log) == "AA", f"started {starts(log)}")
+        healthy(log)
+    return "back to the old version; a confirmed one started twice"
 
 
 def config_file(t, name, generation):

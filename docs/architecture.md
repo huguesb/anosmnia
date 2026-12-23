@@ -904,6 +904,8 @@ Measured in QEMU, which says little about the CPU of the Omnia. A LAN host with 
 
 Nothing helps the LAN itself against packets as fast as an attacker there can send them, about 50,000 a second. The hub is not affected.
 
+**Many addresses.** A host in the LAN can take more than 20. So the last 8 addresses where an administrator has logged in, since the service started, have connections that strangers cannot use up: 5 a second together. Whoever is new shares a reserve, of which each address gets one connection in two minutes. In a model with `crates/admin/src/lockout.rs`, against one host that has used up its first connections, an administrator who was there before got in 50 of 50 times beside 250 addresses, and one who was new 47 of 50 times beside 200. What remains: for about a minute after such an attack begins, somebody new does not get in, and in a LAN larger than 254 addresses perhaps never. A host that takes the address of the administrator can shut him out too. Then the way is through the hub.
+
 ### 9.5 CPU time
 
 Measured with `tools/measure-router ROUTER --admin` on 2026-12-19, from a host in the LAN. Medians of 40, without the 0.5 ms that a packet takes there and back; both routers agree within 0.5 ms. The estimate came from counting instructions in QEMU. Since then, the router also checks the signature of a client whose key it does not know. So the first line is for a stranger who sends nothing after his first message. One who shows a certificate costs almost as much as a login, as anyone who has the public key of an administrator could cause before.
@@ -914,7 +916,7 @@ Measured with `tools/measure-router ROUTER --admin` on 2026-12-19, from a host i
 | Complete login with an answer, Ed25519 | 8.8 ms | 11 ms | 9 ms |
 | Complete login with an answer, P-256 | 12.2 ms | 15 ms | 14 ms |
 
-The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN costs 62 ms a second, less than half of the 15% of core 0 that the service always has. The hub has its own share.
+The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN costs 62 ms a second, less than half of the 15% of core 0 that the service always has. Addresses where administrators have logged in may use another 5 a second. The hub has its own share.
 
 The attacks of section 9.4 on the hardware, with the attacker in the LAN. Both routers, ten logins each, the worse one:
 
@@ -1070,7 +1072,9 @@ An image is a header (platform, version, length, hash) with an Ed25519 signature
 
 **Reason of the last restart.** The kernel keeps a note in a page of RAM that nothing else uses, and renews it every second. After a reset it tells whether the restart was planned or a failure, with the text, or came without a word, as from the watchdog. Without a note, the power was off.
 
-**Without a disk.** A missing or failing card stops neither routing nor any service. The kernel then uses the config in its image, if any, and the status shows the failure. A system on trial that cannot open the disk cannot be confirmed either, so it goes away when its trial ends, like any other: the loader has already noted on the disk that it had its start.
+**Without a disk.** A missing or failing card stops neither routing nor any service. The kernel then uses the config in its image, if any, and the status shows the failure. But the loader has just read this system from the disk, so the kernel tries for some 8 s to open it, and then restarts the router once. A system on trial goes away with that, as the loader has already noted that it had its start.
+
+**Without the network.** If the PHY of the WAN or the switch of the LAN does not answer, the kernel tries three times at the start, and again after 5 s, 10 s and so on, up to every 5 minutes. The console says what failed, and `works now` after that. An attempt can hold up the packets of the other side for a second or more.
 
 **A bad sector.** The driver may need 3 s to give up on a block. So the state is read in the order of need, with at most 7 s for each area and 25 s for all, well within the minute of U-Boot's watchdog, and a block that was slow to fail is not tried again. One such block costs nothing but time, as each area has a second copy. If the time runs out, the console says `NOT EVERYTHING COULD BE READ IN TIME`.
 

@@ -128,7 +128,12 @@ pub fn classify(ip: &Ipv4) -> Option<(Key, Kind)> {
         // The first fragment holds the whole transport header, so no other may
         // overwrite any of it (RFC 1858).
         let min = if key.proto == proto::TCP { 60 } else { 8 };
-        return (ip.fragment_offset() >= min).then_some((key, Kind::LaterFragment));
+        // Nor may it reach beyond the largest packet: split again for a smaller link, its
+        // end would come out at the front, as a packet that no rule has seen.
+        let end = (ip.header_len().saturating_add(ip.fragment_offset()))
+            .saturating_add(ip.payload().len());
+        let fits = ip.fragment_offset() >= min && end <= usize::from(u16::MAX);
+        return fits.then_some((key, Kind::LaterFragment));
     }
     let kind = match key.proto {
         proto::TCP => {

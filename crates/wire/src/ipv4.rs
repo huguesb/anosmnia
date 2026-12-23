@@ -307,7 +307,7 @@ impl<'a> Fragments<'a> {
     }
 
     /// Writes the next fragment to `out` and returns its length. `None` at the
-    /// end, or if `out` is too small.
+    /// end, if `out` is too small, or if the place of the fragment has no number.
     pub fn write_next(&mut self, out: &mut [u8]) -> Option<usize> {
         let rest = self.packet.payload.get(self.done..)?;
         if rest.is_empty() {
@@ -327,7 +327,7 @@ impl<'a> Fragments<'a> {
         }
         [head[2], head[3]] = u16::try_from(total).ok()?.to_be_bytes();
         let offset = self.packet.fragment_offset().checked_add(self.done)? >> 3;
-        let mut word = u16::try_from(offset).ok()? & OFFSET;
+        let mut word = u16::try_from(offset).ok().filter(|o| *o <= OFFSET)?;
         if !last || self.packet.more_fragments() {
             word |= MORE_FRAGMENTS;
         }
@@ -483,5 +483,25 @@ mod tests {
             assert_eq!(whole, original.payload());
         }
         assert!(Fragments::new(original, 35).is_none());
+    }
+
+    /// A fragment near the end of the largest packet, and longer than what is left there.
+    #[test]
+    fn no_piece_starts_again_at_the_front() {
+        let mut b = packet(1000);
+        b[6..8].copy_from_slice(&(OFFSET - 9).to_be_bytes());
+        b[10..12].fill(0);
+        let sum = checksum(&b[..20]);
+        b[10..12].copy_from_slice(&sum.to_be_bytes());
+        let original = Ipv4::parse(&b).unwrap();
+        let mut frags = Fragments::new(original, 100).unwrap();
+        let mut out = [0u8; 1500];
+        let mut last = original.fragment_offset();
+        assert_eq!(frags.write_next(&mut out), Some(100));
+        while let Some(len) = frags.write_next(&mut out) {
+            let at = Ipv4::parse(&out[..len]).unwrap().fragment_offset();
+            assert!(at > last, "{at} after {last}");
+            last = at;
+        }
     }
 }

@@ -131,6 +131,13 @@ impl<const N: usize> Connections<N> {
                 *direction = self.turns;
             }
             self.step(client, now_ms, router, io, &mut restart);
+            if self.server.rank(client.number) == Some(Rank::Essential)
+                && let Some(remote) = self.tcp.remote(client.connection)
+                && let Some(direction) = self.tcp.tag(client.connection)
+            {
+                let address = *remote.ip();
+                self.limits.remember(Origin { direction, address });
+            }
             // If that was his login, the rest of what he has sent is due now.
             while self.server.rank(client.number) > Some(Rank::New)
                 && self.step(client, now_ms, router, io, &mut restart)

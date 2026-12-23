@@ -14,6 +14,7 @@ use plat_omnia::link::Link;
 use plat_omnia::mbus::{self, DmaWindows};
 use plat_omnia::mdio::Mdio;
 use plat_omnia::mvneta::{Mvneta, Port, Rings};
+use plat_omnia::retry::{self, Retry};
 use plat_omnia::switch::{LAN_PORTS, Switch};
 use plat_omnia::{dt, mcu, phy};
 
@@ -186,15 +187,28 @@ unsafe fn map_boot_rom() {
 pub type Disk = Emmc<emmc::Omnia>;
 pub const CAN_WRITE: bool = cfg!(feature = "disk-write");
 
-/// Set up the eMMC.
+/// Set up the eMMC. The loader has just read this system from it, so it is worth some
+/// time, though not all that the watchdog of U-Boot allows.
 ///
 /// # Safety
 /// Must be called once, with the final page tables.
 pub unsafe fn disk() -> Option<Disk> {
-    // SAFETY: the registers are mapped strongly ordered, the counter runs, and
-    // the caller promises the rest.
-    let disk = Emmc::new(unsafe { emmc::Omnia::new() });
-    disk.inspect_err(|e| crate::log!("eMMC: {e:?}")).ok()
+    const LIMIT_US: u64 = 8_000_000;
+    let start = now_us();
+    loop {
+        // SAFETY: the registers are mapped strongly ordered, the counter runs, and
+        // the caller promises the rest. What failed before is gone.
+        match Emmc::new(unsafe { emmc::Omnia::new() }) {
+            Ok(disk) => return Some(disk),
+            Err(e) => {
+                crate::log!("eMMC: {e:?}");
+                if matches!(e, emmc::Error::Unsupported(_)) || now_us() - start > LIMIT_US {
+                    return None;
+                }
+            }
+        }
+        plat_omnia::timer::delay_us(500_000);
+    }
 }
 
 /// Station addresses of the WAN and the LAN port, set by U-Boot.
@@ -222,6 +236,8 @@ pub struct NetDevice {
     /// The switch of the LAN, if it works, or none for the WAN.
     switch: Option<Switch>,
     is_wan: bool,
+    /// The PHY or the switch does not work yet.
+    failed: Option<Retry>,
     /// Of the switch's sockets.
     speeds: [u16; LAN_PORTS as usize],
     /// The socket whose link is looked at next.
@@ -257,8 +273,11 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
     // SAFETY: the registers are mapped strongly ordered, and the pool and rings
     // cached and shareable, as the windows say. The boot code has made the
     // cores and the snoop control unit take part in coherency. Each port and
-    // its rings are used once, as the caller promises.
-    let port = unsafe { Mvneta::new(port, mac, rings, &POOL, RESERVE, offset, &windows) };
+    // its rings are used once, as the caller promises: one that failed is gone, and
+    // had not begun to use the rings.
+    let port = retry::at_start(|| unsafe {
+        Mvneta::new(port, mac, rings, &POOL, RESERVE, offset, &windows)
+    });
     let port = match port {
         // SAFETY: as above.
         Ok(port) => unsafe { ETHERNETS[index].take() }.write(port),
@@ -270,29 +289,39 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
     let mut mdio = MANAGEMENT.lock();
     // SAFETY: the registers are mapped, and there is no other instance.
     let mdio = mdio.get_or_insert_with(|| unsafe { Mdio::new() });
-    let mut switch = None;
-    if index == 0 {
-        if let Err(e) = phy::init(mdio) {
-            crate::log!("net{index}: PHY: {e:?}");
-        }
-    } else {
-        match Switch::new(mdio) {
-            Ok(s) => {
-                // That to the switch itself is fixed.
-                port.set_link(Link::GIGABIT);
-                switch = Some(s);
-            }
-            Err(e) => crate::log!("net{index}: switch: {e:?}"),
-        }
-    }
-    let device = NetDevice {
+    let mut device = NetDevice {
         port,
-        switch,
+        switch: None,
         is_wan: index == 0,
+        failed: None,
         speeds: [0; _],
         next: 0,
     };
+    if !(0..retry::AT_START).any(|_| device.set_up(mdio)) {
+        device.failed = Some(Retry::new(now_us()));
+    }
     Some((device, None))
+}
+
+impl NetDevice {
+    /// Set up what is between the port and the sockets. Returns whether that worked.
+    fn set_up(&mut self, mdio: &mut Mdio) -> bool {
+        if self.is_wan {
+            phy::init(mdio)
+                .inspect_err(|e| crate::log!("net0: PHY: {e:?}"))
+                .is_ok()
+        } else {
+            let switch = Switch::new(mdio);
+            self.switch = switch
+                .inspect_err(|e| crate::log!("net1: switch: {e:?}"))
+                .ok();
+            if self.switch.is_some() {
+                // That to the switch itself is fixed.
+                self.port.set_link(Link::GIGABIT);
+            }
+            self.switch.is_some()
+        }
+    }
 }
 
 impl NetDev for NetDevice {
@@ -303,6 +332,14 @@ impl NetDev for NetDevice {
     fn link_up(&mut self) -> bool {
         let mut mdio = MANAGEMENT.lock();
         let Some(mdio) = &mut *mdio else { return false };
+        if let Some(failed) = &mut self.failed {
+            if failed.is_due(now_us()) && self.set_up(mdio) {
+                crate::log!("net{}: works now", usize::from(!self.is_wan));
+                self.failed = None;
+            } else {
+                return false;
+            }
+        }
         if self.is_wan {
             self.port.set_link(phy::link(mdio).unwrap_or(Link::DOWN));
         } else if let Some(switch) = &mut self.switch {

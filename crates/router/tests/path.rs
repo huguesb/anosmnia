@@ -1870,3 +1870,84 @@ fn the_lan_hears_where_the_router_is() {
     a.router.announce();
     assert_eq!(heard(&mut a, 60), 6, "after a cable was plugged in");
 }
+
+/// The example policy lets the NAS reach one port of the hub. A last fragment that reaches
+/// beyond the largest packet must not come out as a whole packet for another port, when it
+/// is split for the tunnel.
+#[test]
+fn no_fragment_turns_into_a_packet_for_another_port() {
+    let raw = |word: u16, body: &[u8]| {
+        let mut b = common::with_header(ip(NAS), ip(HUB_SERVER), 17, body);
+        b[4..6].copy_from_slice(&9u16.to_be_bytes());
+        b[6..8].copy_from_slice(&word.to_be_bytes());
+        b[10..12].fill(0);
+        let sum = wire::checksum::checksum(&b[..20]);
+        b[10..12].copy_from_slice(&sum.to_be_bytes());
+        b
+    };
+    let step = (1420 - 20) / 8 * 8;
+    // Where the last fragment begins, and whether it may pass.
+    for (offset, passes) in [(4 * step, true), (65536 - step, false)] {
+        let mut a = site(1);
+        a.install(HUB_PEER, Role::Responder, [1, 2], "203.0.113.10:51900");
+        let everything = [Cidr::new(ip("0.0.0.0"), 0)];
+        let peer = |allowed| PeerRoutes {
+            allowed,
+            endpoint: None,
+            persistent_keepalive: 0,
+        };
+        let peers = [peer(&everything[..]), peer(&[])];
+        let far = Tunnel::new(aead::Portable, 1420, &peers).unwrap();
+        far.apply(
+            a.now,
+            &Command::Install(NewSession {
+                peer: HUB_PEER,
+                role: Role::Initiator,
+                local_index: 16 + u32::from(HUB_PEER),
+                remote_index: 16 + u32::from(HUB_PEER),
+                send: Secret::from_bytes([2; 32]),
+                receive: Secret::from_bytes([1; 32]),
+                endpoint: addr("198.51.100.10:51900"),
+                timestamp: [1; 12],
+            }),
+        )
+        .unwrap();
+        // The first message shows that we may send.
+        let mut m = vec![0; 64];
+        let sealed = far.seal(a.now, HUB_PEER, &mut m, 0).unwrap();
+        let from_hub = udp(
+            "203.0.113.10:51900",
+            &format!("{WAN_A}:51900"),
+            &m[..sealed.len],
+        );
+        a.input(WAN, &from_hub);
+
+        a.io.valid = false;
+        let allowed = udp(
+            &format!("{NAS}:4000"),
+            &format!("{HUB_SERVER}:443"),
+            &[0; 32],
+        );
+        a.input(LAN, &raw(0x2000, &allowed[20..]));
+        a.io.sent.clear();
+        let hidden = udp(&format!("{NAS}:4000"), &format!("{HUB_SERVER}:5454"), b"no");
+        let body = [&vec![0; step][..], &hidden[20..]].concat();
+        a.input(LAN, &raw((offset / 8) as u16, &body));
+        let sent = std::mem::take(&mut a.io.sent);
+        let got: Vec<_> = (sent.iter().filter(|(i, _)| *i == WAN))
+            .map(|(_, frame)| {
+                let p = Frame::parse(frame).unwrap().payload;
+                let mut m = p[28..Ipv4::parse(p).unwrap().total_len()].to_vec();
+                let from = addr("198.51.100.10:51900");
+                let packet = far.open(a.now, from, &mut m).unwrap().packet;
+                Ipv4::parse(&m[packet]).unwrap().fragment_offset()
+            })
+            .collect();
+        let whole = if passes {
+            vec![offset, offset + step]
+        } else {
+            vec![]
+        };
+        assert_eq!(got, whole, "{offset}");
+    }
+}

@@ -28,6 +28,7 @@ mod mmio;
 mod model;
 pub mod mvneta;
 pub mod phy;
+pub mod retry;
 pub mod switch;
 pub mod timer;
 pub mod wdt;
