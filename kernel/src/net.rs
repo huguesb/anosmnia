@@ -21,6 +21,7 @@ use heapless::Vec;
 use hosts::{Blocks, Census};
 use route::Iface;
 use router::{Io, Lease, PEERS, Settings};
+use wire::eth;
 use wire::ipv4::Ipv4;
 
 pub const DEVICES: usize = 2;
@@ -317,7 +318,11 @@ impl Forwarder {
                 });
                 busy |= received > 0;
             }
-            for frame in frames {
+            for mut frame in frames {
+                // Some providers send all frames like this.
+                if eth::has_priority_only(&frame) && eth::untag(&mut frame).is_some() {
+                    let _ = frame.trim_front(eth::TAG_LEN);
+                }
                 if let Some(q) = receiver(i, &frame) {
                     let router = self.router.as_mut();
                     if router.is_none_or(|r| r.admits(Iface(i as u8), &frame, now)) {

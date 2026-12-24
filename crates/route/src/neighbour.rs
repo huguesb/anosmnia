@@ -6,7 +6,7 @@
 //!   addresses. An address scan therefore replaces other unanswered entries
 //!   and never a working one.
 //! - Unsolicited ARP adds an entry only if it asks for our address, and only
-//!   to a free place.
+//!   to a free place. Senders outside the subnet get an answer and add nothing.
 //! - With at least as many places as the subnet has addresses, every address
 //!   has a place of its own, so entries cannot push each other out.
 
@@ -272,11 +272,13 @@ impl<P, const SETS: usize> Neighbours<P, SETS> {
             return out;
         }
         let asks_us = arp.op == Op::Request && arp.target == own;
-        // A station that checks whether an address is free has no address yet.
-        let probe = arp.sender.is_unspecified();
-        if !probe && (!net.contains(arp.sender) || arp.sender == net.last()) {
+        if arp.sender.is_multicast() || arp.sender.is_broadcast() || arp.sender == net.last() {
             return out;
         }
+        // A station that checks whether an address is free has no address yet. A provider's
+        // gateway may ask from another of its addresses, and gets no packets to us without an
+        // answer. Neither tells us anything that we could use.
+        let stranger = !net.contains(arp.sender);
         if asks_us {
             out.reply = Some(Arp {
                 op: Op::Reply,
@@ -286,7 +288,7 @@ impl<P, const SETS: usize> Neighbours<P, SETS> {
                 target: arp.sender,
             });
         }
-        if probe {
+        if stranger {
             return out;
         }
         let set = self.set(arp.sender);
@@ -506,6 +508,20 @@ mod tests {
         };
         assert!(c.receive(&probe, 0).reply.is_some());
         assert_eq!(c.lookup(Ipv4Addr::UNSPECIFIED), None);
+        // So is one from another subnet, as a provider's gateway may send it.
+        let outside = Arp {
+            sender: Ipv4Addr::new(10, 0, 0, 7),
+            ..ask(8)
+        };
+        let reply = c.receive(&outside, 0).reply.unwrap();
+        assert_eq!((reply.target, reply.target_mac), (outside.sender, mac(8)));
+        assert_eq!(c.lookup(outside.sender), None);
+        let answer = Arp {
+            op: Op::Reply,
+            ..outside
+        };
+        assert_eq!(c.receive(&answer, 0).reply, None);
+        assert_eq!(c.lookup(outside.sender), None);
         // Not for us.
         let other = Arp {
             target: ip(3),
@@ -528,7 +544,11 @@ mod tests {
                 ..ask(7)
             },
             Arp {
-                sender: Ipv4Addr::new(10, 0, 0, 7),
+                sender: Ipv4Addr::BROADCAST,
+                ..ask(7)
+            },
+            Arp {
+                sender: Ipv4Addr::new(224, 0, 0, 1),
                 ..ask(7)
             },
             Arp {

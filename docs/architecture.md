@@ -215,6 +215,8 @@ A packet that must go into a tunnel without a session waits, up to 16 for each t
 
 **Its own address.** When the router starts or somebody plugs a cable into a LAN port, the LAN hears by ARP six times within 31 seconds which Ethernet address the router's own has. Devices that knew another router with this address, such as the one it replaces, would otherwise go on sending to that one for about half a minute. Six times, because a switch in between may need time before it passes anything on. The WAN hears no such thing.
 
+**What providers may do.** A gateway may ask by ARP from an address outside our subnet, and gets an answer, but no place in the table of neighbours. All frames may have a tag with a priority and no VLAN (number 0), which the kernel takes off before anything else looks at them. Frames of other VLANs are dropped. A lease whose gateway is outside its subnet is refused, unlike with OpenWrt: neither site has one. `tools/test-router cables` tests the first three. So far the router has only been tested with simulated providers, never with a real one.
+
 A gigabit link carries about 81,000 full-size (1500-byte) packets per second in each direction, so one 1.6 GHz core has roughly 9,800 cycles per packet with both directions full. Small packets are far tighter: 1.49 million per second per direction is the theoretical maximum. The design goal is full-size gigabit; the small-packet rate will be measured and reported.
 
 ### 5.2 Buffer ownership

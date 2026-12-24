@@ -1001,6 +1001,26 @@ def cable(site, side, up):
     qemu(site, "set_link", name=side, up=up)
 
 
+# INTERFACE SENDER TARGET: asks who has the target, in the name of any sender.
+ARP_QUESTION = """
+import socket, struct, sys, time
+device, sender, target = sys.argv[1:]
+sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0806))
+sock.bind((device, 0))
+mac, sender, target = sock.getsockname()[4], socket.inet_aton(sender), socket.inet_aton(target)
+sock.send(b"\\xff" * 6 + mac + struct.pack("!HHHBBH", 0x0806, 1, 0x0800, 6, 4, 1) + mac + sender + bytes(6) + target)
+sock.settimeout(0.2)
+end = time.monotonic() + 2
+while time.monotonic() < end:
+    try:
+        got = sock.recv(100)
+    except TimeoutError:
+        continue
+    if got[:6] == mac and got[20:22] == b"\\0\\2" and got[28:32] == target and got[38:42] == sender:
+        sys.exit("answered" == print("answered"))
+"""
+
+
 def cables():
     """When a cable comes back, the LAN hears where the router's address is, and the WAN not:
     the devices may have known another router with it."""
@@ -1028,6 +1048,28 @@ def cables():
     check(out is not None and not out.strip(), "the WAN has never heard one")
     until("the LAN has the internet again", 20, lambda: ping("a-pc", WEB))
     tunnels_up()
+    # The provider's gateway may ask from another of its networks.
+    wan = re.findall(r"dhcpc: lease: ([0-9.]+)/", log())[-1]
+    [route] = json.loads(on("isp", "ip", "-j", "route", "get", wan))
+    for sender in ("203.0.113.7", "0.0.0.0", route["prefsrc"]):
+        done = sh(*LAB, "exec", "--root", "isp", sys.executable, "-c", ARP_QUESTION, route["dev"], sender, wan)
+        check(done.stdout.strip() == "answered", f"the router answers ARP for {sender}{done.stderr[-300:]}")
+    # Some providers mark all frames with a priority, in a tag for no VLAN. Another VLAN is not ours.
+    dev = route["dev"]
+    assert on("isp", "tc", "qdisc", "add", "dev", dev, "clsact", root=True) is not None
+    for vlan, works in ((7, False), (0, True)):
+        on("isp", "tc", "filter", "del", "dev", dev, "egress", root=True)
+        assert on("isp", "tc", "filter", "add", "dev", dev, "egress", "matchall",
+                  "action", "vlan", "push", "id", str(vlan), "priority", "5", root=True) is not None
+        if works:
+            before = log().count("dhcpc: lease:")
+            lab("fault", "address", "a")
+            until("a gets a new address in frames with a priority", 60, lambda: log().count("dhcpc: lease:") > before)
+            until("and the LAN has the internet", 10, lambda: ping("a-pc", WEB))
+            tunnels_up()
+        else:
+            check(not ping("a-pc", WEB), "nothing gets in from another VLAN")
+    on("isp", "tc", "qdisc", "del", "dev", dev, "clsact", root=True)
 
 
 def reboot():

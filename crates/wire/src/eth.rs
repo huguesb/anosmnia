@@ -78,6 +78,14 @@ impl<'a> Frame<'a> {
     }
 }
 
+/// Whether a frame has a tag with a priority but no VLAN (IEEE 802.1Q: number 0). To its
+/// receiver it is as good as a frame without a tag.
+#[inline]
+pub fn has_priority_only(frame: &[u8]) -> bool {
+    let [t0, t1] = ethertype::VLAN.to_be_bytes();
+    matches!(frame.get(12..16), Some(&[a, b, c, d]) if a == t0 && b == t1 && c & 0xf == 0 && d == 0)
+}
+
 /// Writes an untagged header at the start of `frame`. Returns its length.
 #[inline]
 pub fn write(frame: &mut [u8], dst: Mac, src: Mac, ethertype: u16) -> Option<usize> {
@@ -135,6 +143,11 @@ mod tests {
         assert_eq!((f.dst, f.src, f.tag), (A, B, Some(0x2005)));
         assert_eq!((f.ethertype, f.payload), (ethertype::IPV4, &b"hello!"[..]));
 
+        assert!(!has_priority_only(&buf) && !has_priority_only(&buf[4..]));
+        buf[14..16].copy_from_slice(&[0xe0, 0]);
+        assert!(has_priority_only(&buf));
+        buf[14..16].copy_from_slice(&[0x20, 5]);
+
         let (frame, tci) = untag(&mut buf).unwrap();
         assert_eq!((&*frame, tci), (&plain[..], 0x2005));
         assert!(untag(frame).is_none());
@@ -146,6 +159,7 @@ mod tests {
         buf[12] = 0x81;
         for len in 0..18 {
             assert!(Frame::parse(&buf[..len]).is_none(), "{len}");
+            assert!(!has_priority_only(&buf[..len.min(15)]));
             assert!(tag(&mut buf[..len], 1).is_none());
         }
         assert!(Frame::parse(&buf).is_some());
