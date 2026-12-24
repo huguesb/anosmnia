@@ -19,5 +19,9 @@ opt-level = 1
 [profile.release]
 panic = "abort"
 lto = true
+# For reproducible releases. With several units, rustc 1.100 puts all others behind the one
+# with the most functions, and if two have as many, behind the one that was compiled last.
+# dhcpd had two with 47, and so came out differently in about one of 60 builds.
+codegen-units = 1
 debug = true
 overflow-checks = true

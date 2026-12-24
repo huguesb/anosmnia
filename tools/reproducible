@@ -4,6 +4,8 @@
 #
 # - The time of the build, which the tunnel needs. It is that of the commit.
 # - Names of folders, which are in the messages of a panic.
+# - The order in which the parts of a program are compiled at the same time. So each program
+#   is only one: codegen-units in Cargo.toml.
 # - What the caller has set for cargo and rustc. rust-toolchain.toml and Cargo.lock say which
 #   compiler and crates are used.
 if [ -z "${BUILD_TIME:-}" ]; then

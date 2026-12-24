@@ -17,14 +17,19 @@ build the same one get the same files.
                       never changes: for anything else, take a new one.
 
 Makes the folder target/release-VERSION:
-  SHA256SUMS   of the two files, with the commit and the keys
+  SHA256SUMS   of what was built, with the commit and the keys
   loader.bin   for host/mkdisk
   kernel.bin   without signatures
   omnia.img    signed: for host/mkdisk and "omniactl flash"
   header.txt   its signatures and what they are for, 8 KB of text. Not secret
+  omniactl     for Linux on x86-64, without need for any library
+  hubd         the same, for the hub
+Only omnia.img has signatures. Whoever installs one of the others has to know its hash, from
+tools/get-release.
 """
 import argparse
 import base64
+import concurrent.futures
 import hashlib
 import os
 import re
@@ -33,9 +38,12 @@ import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEADER = 12 * 512  # crates/image
-OMNIACTL = f"{ROOT}/target/release/omniactl"
+OMNIACTL = f"{ROOT}/target/omniactl-release"
 NAME = "anosmnia"  # in the artifact store
-FILES = ("SHA256SUMS", "loader.bin", "kernel.bin", "omnia.img", "header.txt")
+BUILT = {"loader.bin": "loader-omnia-release.bin", "kernel.bin": "kernel-omnia-write-release.bin",
+         "omniactl": "omniactl-release", "hubd": "hubd-release"}
+PROGRAMS = ("omniactl", "hubd")
+FILES = ("SHA256SUMS", *BUILT, "omnia.img", "header.txt")
 
 
 def run(*args, **env):
@@ -109,16 +117,20 @@ def main():
     if header and len(header) != HEADER:
         sys.exit(f"{args.header} has {len(header)} bytes instead of {HEADER}")
 
-    run("cargo", "build", "--locked", "--release", "-p", "omniactl")
+    # Neither a folder nor a time of the caller's own.
+    env = {k: v for k, v in os.environ.items() if k not in ("BUILD_DIR", "BUILD_TIME", "CONFIG", "TUNNEL_KEY", "ADMIN_KEY")}
+    env |= {"RELEASE": "1", "DISK_WRITE": "1", "IMAGE_KEYS": ",".join(keys), "RELEASE_VERSION": args.version}
+    # Each has a folder of its own in target/.
+    commands = ["build-host"], ["build-loader", "omnia"], ["build", "omnia"]
+    with concurrent.futures.ThreadPoolExecutor() as pool:
+        builds = [pool.submit(subprocess.run, [f"{ROOT}/tools/{c[0]}", *c[1:]], cwd=ROOT, env=env) for c in commands]
+        failed = [c[0] for c, b in zip(commands, builds) if b.result().returncode]
+    if failed:
+        sys.exit(f"failed: {', '.join(failed)}")
     if args.signing_key:
         own = subprocess.run([OMNIACTL, "pubkey", args.signing_key], check=True, capture_output=True, text=True).stdout.strip()
         if own not in keys:
             sys.exit(f"{args.signing_key} is not one of the keys that may sign: no router would accept what it signs")
-    release = {"RELEASE": "1", "DISK_WRITE": "1", "IMAGE_KEYS": ",".join(keys)}
-    for tool in ("build-loader", "build"):
-        # Neither a folder nor a time of the caller's own.
-        env = {k: v for k, v in (os.environ | release).items() if k not in ("BUILD_DIR", "BUILD_TIME", "CONFIG", "TUNNEL_KEY", "ADMIN_KEY")}
-        subprocess.run([f"{ROOT}/tools/{tool}", "omnia"], cwd=ROOT, env=env, check=True)
 
     out = f"{ROOT}/target/release-{args.version}"
     os.makedirs(out, exist_ok=True)
@@ -126,14 +138,18 @@ def main():
         if os.path.exists(f"{out}/{old}"):
             os.unlink(f"{out}/{old}")
     sums = f"# commit {commit}\n# IMAGE_KEYS={','.join(keys)}\n"
-    for name, built in (("loader.bin", "loader-omnia-release.bin"), ("kernel.bin", "kernel-omnia-write-release.bin")):
+    for name, built in BUILT.items():
         data = read(f"{ROOT}/target/{built}")
         write(f"{out}/{name}", data)
+        os.chmod(f"{out}/{name}", 0o755 if name in PROGRAMS else 0o644)
         sums += f"{hashlib.sha256(data).hexdigest()}  {name}\n"
     write(f"{out}/SHA256SUMS", sums.encode())
     print(sums, end="")
     if expected is not None:
         if expected.split() != sums.split():
+            for line in expected.splitlines():
+                if line not in sums.splitlines():
+                    print(f"expected: {line}")
             sys.exit(f"NOT THE SAME as {args.expect}, so nothing is signed")
         print(f"the same as {args.expect}")
 

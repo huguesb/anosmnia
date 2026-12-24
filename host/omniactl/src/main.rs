@@ -28,9 +28,15 @@ use failure::OrUsage;
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
 
+/// That of the release that it belongs to, from tools/release.
+const VERSION: &str = match option_env!("RELEASE_VERSION") {
+    Some(version) => version,
+    None => "not of a release",
+};
+
 /// Configures, updates and inspects Omnia routers.
 #[derive(Parser)]
-#[command(version, after_help = failure::EXIT_CODES)]
+#[command(version = VERSION, after_help = failure::EXIT_CODES)]
 struct Cli {
     #[command(flatten)]
     target: TargetArgs,

@@ -7,10 +7,11 @@
 The artifact store is not trusted. A release is only taken if
 - one of the keys in tools/release-keys of this checkout signed it, with this version,
 - its commit is on the main branch of a remote, and
-- building that commit here gives the same files. The loader has no signature, so nothing
-  else would tell whether it is the right one.
+- building that commit here gives the same files. Only the image has signatures, so nothing
+  else would tell whether the loader and the programs are the right ones.
 
-The files are then in target/published-VERSION. To update a router that has this system:
+The files are then in target/published-VERSION, and SHA256SUMS there has the hashes that
+another machine can rely on, which gets omniactl or hubd from the store by itself. To update a router that has this system:
 "omniactl flash target/published-VERSION/omnia.img".
 
 --install ERASES the router: see tools/install-router. Both slots get the image. FILE of
@@ -33,17 +34,33 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 source = importlib.machinery.SourceFileLoader("release", f"{ROOT}/tools/release")
 release = importlib.util.module_from_spec(importlib.util.spec_from_loader("release", source))
 source.exec_module(release)
+release.OMNIACTL = f"{ROOT}/target/release/omniactl"  # this checkout's own, usually there
+
+
+def refuse(version, new, built, why):
+    """Keep both, to find out where the difference is from."""
+    kept = f"{ROOT}/target/refused-{version}"
+    shutil.rmtree(kept, ignore_errors=True)
+    shutil.copytree(new, f"{kept}/published")
+    if os.path.isdir(built):
+        shutil.copytree(built, f"{kept}/built")
+    sys.exit(f"{why}: NOT TAKEN. Both are in {kept}")
 
 
 def rebuild(commit, version, keys, new):
-    """Its folder of files, built here from the same commit."""
+    """Compares its files with those built here from the same commit."""
     args = [version, "--expect", f"{new}/SHA256SUMS", "--header", f"{new}/header.txt"]
     env = os.environ | {"IMAGE_KEYS": ",".join(keys)}
 
     def build(tree):
+        out = f"{tree}/target/release-{version}"
         if subprocess.run([f"{tree}/tools/release", *args], cwd=tree, env=env).returncode:
-            sys.exit(f"building {commit} here does not give what was published: NOT TAKEN")
-        return {name: release.read(f"{tree}/target/release-{version}/{name}") for name in release.FILES}
+            refuse(version, new, out, f"building {commit} here does not give what was published")
+        # What that commit makes: older ones have no programs.
+        for name in sorted({*os.listdir(out), *os.listdir(new)}):
+            if not all(os.path.isfile(f"{d}/{name}") for d in (out, new)) or release.read(f"{new}/{name}") != release.read(f"{out}/{name}"):
+                refuse(version, new, out, f"{name} is not what building {commit} gives")
+            os.chmod(f"{new}/{name}", 0o755 if name in release.PROGRAMS else 0o644)
 
     if release.git("rev-parse", "HEAD") == commit and not release.git("status", "--porcelain"):
         return build(ROOT)
@@ -72,12 +89,10 @@ def get(version):
     for old in (out, new):
         shutil.rmtree(old, ignore_errors=True)
     try:
-        release.run("artifacts", "get", release.NAME, version, "-o", new, *release.FILES)
+        release.run("artifacts", "get", release.NAME, version, "-o", new)
         if (found := release.signed_version(f"{new}/omnia.img", keys)) != version:
             sys.exit(f"the image is {f'version {found}' if found else 'not signed with one of the keys'}: NOT TAKEN")
-        for name, built in rebuild(commit, version, keys, new).items():
-            if release.read(f"{new}/{name}") != built:
-                sys.exit(f"{name} is not what building {commit} gives: NOT TAKEN")
+        rebuild(commit, version, keys, new)
         os.rename(new, out)
     finally:
         shutil.rmtree(new, ignore_errors=True)

@@ -80,7 +80,7 @@ The router tells the hub and the other site only its own names: those under its 
 ### The hub
 
 - [ ] **Owner:** a way into the hub that does not use either site's tunnel.
-- [ ] Build `hubd` (`cargo build --release -p hubd`) and install it as a service without privileges. **Owner:** where, and in the hub's provisioning. Its config:
+- [ ] Install `hubd` as a service without privileges. It is part of a release, as a program for Linux on x86-64 that needs no library: `artifacts get anosmnia VERSION hubd`. It has no signature, so its hash belongs in the hub's provisioning, taken from `SHA256SUMS` after `tools/get-release` has checked the release. The same goes for `omniactl`. **Owner:** where, and in the hub's provisioning. Its config:
 
   ```toml
   listen = "HUB-TUNNEL:LOOKUP-PORT"

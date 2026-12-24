@@ -1,0 +1,16 @@
+#!/bin/bash
+# Build the programs of a release that run on Linux: tools/build-host
+#
+# Produces target/omniactl-release and target/hubd-release for x86-64. They need no library
+# of the system they run on. Like the rest of a release, they are the same on every machine
+# (tools/reproducible). So the linker is the one that comes with the compiler.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+. tools/reproducible
+target=x86_64-unknown-linux-musl
+CARGO_ENCODED_RUSTFLAGS+=$'\x1f-Clinker=rust-lld\x1f-Clinker-flavor=ld.lld\x1f-Cstrip=symbols'
+CARGO_TARGET_DIR=target/host-release cargo build --locked --release --target $target -p omniactl -p hubd
+for program in omniactl hubd; do
+  cp target/host-release/$target/release/$program target/$program-release
+  echo "$PWD/target/$program-release $(stat -c %s target/$program-release) bytes"
+done
