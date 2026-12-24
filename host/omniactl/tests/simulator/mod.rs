@@ -11,7 +11,7 @@ use admin::*;
 use config::{Config, Document};
 use image::{BootState, Check, Loader, Slot, Start, Trust, Update};
 use store::{BLOCK, Block, BlockDev, Record, Region};
-use tls::PrivateKey;
+use tls::HostKeys;
 
 const STATE: Region = Region {
     first: 0,
@@ -106,7 +106,7 @@ impl Simulator {
             .unwrap();
         let (header, payload) = image.split_first_chunk().unwrap();
         let slot = region(Slot::A);
-        let mut update = Update::begin(&mut disk, slot, header, &trust, None).unwrap();
+        let mut update = Update::begin::<()>(slot, header, &trust, None).unwrap();
         update.write(&mut disk, payload).unwrap();
         update.finish().unwrap();
 
@@ -154,7 +154,7 @@ impl Simulator {
         let (header, payload) = image.split_first_chunk().unwrap();
         let state = shared.state().unwrap().begin_update(Slot::A).unwrap();
         let slot = region(Slot::B);
-        let mut update = Update::begin(&mut shared.disk, slot, header, &trust, None).unwrap();
+        let mut update = Update::begin::<()>(slot, header, &trust, None).unwrap();
         update.write(&mut shared.disk, payload).unwrap();
         update.finish().unwrap();
         shared.save(&state.finish_update(Slot::A));
@@ -282,6 +282,7 @@ fn refusal(error: image::Error<()>) -> Refusal {
 
 impl Router for Kernel {
     fn status(&mut self) -> Status {
+        let curl = self.identity().unwrap().pins().curl.to_string();
         let waiting = {
             let slot = self.slot.other();
             let mut shared = self.shared();
@@ -306,6 +307,7 @@ impl Router for Kernel {
             last_reset: self.last_reset.try_into().unwrap(),
             keys: admin::Keys {
                 tunnel: Some(config::Key([7; 32])),
+                curl: Some(curl.as_str().try_into().unwrap()),
                 in_image: false,
             },
             config: ConfigStatus {
@@ -460,24 +462,25 @@ impl Router for Kernel {
         }
         Ok(true)
     }
-    fn identity(&mut self) -> Option<PrivateKey> {
+    fn identity(&mut self) -> Option<HostKeys> {
         let [_, name] = self.config.own_keys();
         let shared = self.shared();
         let mut keys = shared.router_keys.iter();
         let named = keys.find(|(n, _)| name.is_some_and(|name| n == name.as_str()));
         let key = named.map_or(shared.secret, |(_, key)| key[..].try_into().unwrap());
-        Some(PrivateKey::ed25519(&key))
+        Some(HostKeys::derive(&key))
     }
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal> {
         let (slot, oldest) = (self.slot, (!allow_older).then_some(self.version));
         let mut shared = self.shared();
         let trust = shared.trust;
-        // Nothing may change unless the header is acceptable.
-        image::Header::check(header, &trust).map_err(Refusal::Image)?;
+        // Nothing may change unless the first block is acceptable. The kernel also waits for
+        // the second signature.
+        image::Claim::check(header, &trust).map_err(Refusal::Image)?;
         let state = shared.state().unwrap().begin_update(slot);
         let state = state.map_err(|_| Refusal::SystemOnTrial)?;
         let target = region(slot.other());
-        let update = Update::begin(&mut shared.disk, target, header, &trust, oldest);
+        let update = Update::begin::<()>(target, header, &trust, oldest);
         let update = update.map_err(refusal)?;
         if !shared.save(&state) {
             return Err(Refusal::Storage);
@@ -639,7 +642,7 @@ fn serve(
     let shared = kernel.shared.clone();
     let clock = || (born.elapsed() * RATE + shared.lock().unwrap().skip).as_millis() as u64;
     let random: fn(&mut [u8]) = |out| getrandom::fill(out).unwrap();
-    let key = PrivateKey::ed25519(&secret);
+    let key = HostKeys::derive(&secret);
     let server = Server::<4>::new(clock(), tls::provider(random), key, trial, &mut kernel);
     let mut server = Box::new(server);
     let mut clients: Vec<(u32, TcpStream)> = Vec::new();

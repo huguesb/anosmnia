@@ -11,19 +11,37 @@ use rustls::{
     SignatureScheme, version,
 };
 
-use crate::keys::{Pin, PrivateKey, verify};
+use crate::keys::{HYBRID, Pin, PrivateKey, public_of, verify};
 use crate::provider::Provider;
 
 pub use rustls;
 
-/// Begins a connection to the router with this pin. Whatever its certificate says
-/// about names and addresses does not matter.
+/// Which of its keys the router has to use.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum HostKey {
+    Hybrid,
+    /// The one for curl.
+    P384,
+}
+
+/// Begins a connection to the router with this pin, that of its hybrid key. Whatever its
+/// certificate says about names and addresses does not matter.
 pub fn connect(
     provider: &Provider,
     key: &PrivateKey,
     router: Pin,
 ) -> Result<ClientConnection, Error> {
-    let config = config(provider, key, router)?;
+    connect_to(provider, key, router, HostKey::Hybrid)
+}
+
+/// The same, with a choice.
+pub fn connect_to(
+    provider: &Provider,
+    key: &PrivateKey,
+    router: Pin,
+    kind: HostKey,
+) -> Result<ClientConnection, Error> {
+    let config = config(provider, key, router, kind)?;
     let name = ServerName::try_from("router").map_err(|_| Error::General("name".into()))?;
     ClientConnection::new(Arc::new(config), name)
 }
@@ -32,13 +50,14 @@ pub(crate) fn config(
     provider: &Provider,
     key: &PrivateKey,
     router: Pin,
+    kind: HostKey,
 ) -> Result<ClientConfig, Error> {
     let certificate = key.certificate("omniactl", &[], &[]);
     let own = CertifiedKey::new(vec![certificate], Arc::new(key.clone()));
     let mut config = ClientConfig::builder_with_provider(provider.clone())
         .with_protocol_versions(&[&version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Router(router)))
+        .with_custom_certificate_verifier(Arc::new(Router(router, kind)))
         .with_client_cert_resolver(Arc::new(Own(Arc::new(own))));
     config.alpn_protocols = vec![crate::HTTP.to_vec()];
     config.enable_sni = false;
@@ -58,7 +77,7 @@ impl ResolvesClientCert for Own {
 }
 
 #[derive(Debug)]
-struct Router(Pin);
+struct Router(Pin, HostKey);
 
 impl ServerCertVerifier for Router {
     fn verify_server_cert(
@@ -90,14 +109,18 @@ impl ServerCertVerifier for Router {
         certificate: &CertificateDer<'_>,
         signed: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, Error> {
-        let key = crate::keys::ed25519_of(certificate)?;
-        if !verify(&key, signed.scheme, message, signed.signature()) {
+        let key = public_of(certificate).ok_or(CertificateError::BadEncoding)?;
+        let offered = self.supported_verify_schemes().contains(&signed.scheme);
+        if !offered || !verify(&key, signed.scheme, message, signed.signature()) {
             return Err(CertificateError::BadSignature.into());
         }
         Ok(HandshakeSignatureValid::assertion())
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![match self.1 {
+            HostKey::Hybrid => HYBRID,
+            HostKey::P384 => SignatureScheme::ECDSA_NISTP384_SHA384,
+        }]
     }
 }

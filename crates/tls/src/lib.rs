@@ -28,11 +28,12 @@ extern crate alloc;
 #[cfg(feature = "client")]
 pub mod client;
 mod exchange;
+mod hybrid;
 mod keys;
 mod provider;
 mod server;
 
-pub use keys::{Pin, PrivateKey, PublicKey};
+pub use keys::{HostKeys, Pin, Pins, PrivateKey, PublicKey};
 pub use provider::{Provider, Random, provider};
 pub use server::{Connection, FIRST_INPUT, Failed, MAX_INPUT, Server};
 

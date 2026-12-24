@@ -743,6 +743,14 @@ impl Kernel {
                 if line == "busy" {
                     p.keep_busy(); // all of them
                 }
+                if line == "stacks"
+                    && let Some(space) = &p.space
+                {
+                    // It was all zeros at the start.
+                    let free = space.stack.iter().take_while(|b| **b == 0).count();
+                    let (all, name) = (space.stack.len(), p.service.name);
+                    log!("stack of {name}: {free} of {all} never used");
+                }
             }
             self.keeper.command(line);
         }) {

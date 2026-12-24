@@ -50,6 +50,7 @@ WEB = "192.0.2.80"
 HUB = "10.99.0.1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
 ROUTER_KEYS = {}
+CURL_KEYS = {}  # what curl wants for the router that omniactl knows by this key
 ROUTERS = {}
 SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "ntp", "telemetry", "time", "tunnel")
 SITES = {
@@ -168,7 +169,8 @@ def build(site, info):
     secret = sh("wg", "genkey").stdout
     with open(os.open(f"{OUT}/{site}.identity", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(secret)
-    ROUTER_KEYS[site] = identity.pin(secret)
+    ROUTER_KEYS[site], curl_key = identity.pins(secret)
+    CURL_KEYS[ROUTER_KEYS[site]] = curl_key
     key = f"{OUT}/{site}.key"
     with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
         f.write(sh("sudo", "cat", f"/run/omnia-lab/{NAME}/{site}.key").stdout)
@@ -215,6 +217,38 @@ def start(site, info, cores=2, installed=None, writes=None, waits=False):
         *drive, "-device", "virtio-blk-device,drive=disk", *(["-S"] if waits else []),
     ]
     return subprocess.Popen([str(c) for c in command], start_new_session=True)
+
+
+def type_in(site, line):
+    """On the console, which takes in a few characters per second."""
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(f"{OUT}/{site}.sock")
+        s.sendall(f"{line}\n".encode())
+        s.settimeout(0.1)
+        end = time.monotonic() + 1
+        while time.monotonic() < end:
+            # QEMU stands still if nobody takes the output: there is room for a few lines.
+            with contextlib.suppress(TimeoutError):
+                s.recv(1 << 16)
+
+
+def tight_stacks(site):
+    """The services that have used more than seven eighths of their stack since they started."""
+    log = f"{OUT}/{site}.log"
+    look = lambda: re.findall(r"stack of (\S+): (\d+) of (\d+) never used", open(log, errors="replace").read())
+    with socket.socket(socket.AF_UNIX) as s:
+        s.connect(f"{OUT}/{site}.sock")
+        s.sendall(b"\nstacks\n")
+        s.settimeout(0.1)
+        end = time.monotonic() + 10
+        while len(look()) < len(SERVICES) and time.monotonic() < end:
+            with contextlib.suppress(TimeoutError):
+                s.recv(1 << 16)
+    found = look()
+    if len(found) < len(SERVICES):
+        return [f"only {len(found)} services answered"]
+    print(f"  {site}: KiB of stack used:", ", ".join(f"{n} {(int(all) - int(free)) >> 10}" for n, free, all in found))
+    return [n for n, free, all in found if int(free) < int(all) / 8]
 
 
 def stop_service(site, name, how="stop"):
@@ -493,13 +527,17 @@ def administration():
     # One that is good. The transfer between the sites goes on.
     flow = subprocess.Popen([*LAB, "exec", "a-pc", "iperf3", "-J", "-t", "8", "-c", pc("b")],
                             stdout=subprocess.PIPE, text=True)
-    record = '[[dns.record]]\nname = "printer"\naddress = "10.1.0.77"\n\n[tunnel]'
+    record = ('[[dns.record]]\nname = "printer"\naddress = "10.1.0.77"\n\n'
+              '[[dns.override]]\nname = "example.net"\naddress = "10.2.0.9"\n\n[tunnel]')
     # It also has a DHCP pool of 923 addresses.
     good = changed("good", ("[tunnel]", record), ('"10.1.0.1/24"', '"10.1.0.1/22"'), ('last = "10.1.0.199"', 'last = "10.1.3.254"'))
     ok, out = admin("a-pc", lan, "config", "apply", good)
     check(ok, f"a config is applied and confirmed{'' if ok else ': ' + out}")
     names = lambda: (on("a-pc", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", "printer.a.home.arpa") or "").strip()
     until("the new name is known", 5, lambda: names() == "10.1.0.77")
+    ask = lambda *what: (on("a-pc", "dig", f"@{lan}", "+short", "+time=1", "+tries=1", *what) or "").strip()
+    check(ask("www.example.net") == "10.2.0.9" and not ask("www.example.net", "AAAA"),
+          "a name of the internet has the address from the config")
     check(generation() == first + 1, "it has the next generation")
     until("the leases have stayed", 5, lambda: pc("a") in admin("a-pc", lan, "leases")[1])
     steps = [i["sum"]["bits_per_second"] / 1e6 for i in json.loads(flow.communicate()[0])["intervals"]]
@@ -508,7 +546,7 @@ def administration():
     # Without tunnels, back again, and then with others, so with new sessions.
     good_text = open(good).read()
     with open(f"{OUT}/alone.toml", "w") as f:
-        f.write(without_tunnels(good_text))
+        f.write(without_tunnels(good_text).replace('"example.net"', '"example.org"'))
     # Hosts go on trying to reach the other site. The check of the WAN's traffic
     # at the end finds what gets out.
     trying = [subprocess.Popen([*LAB, "exec", "a-pc", "ping", "-n", "-q", "-i", "0.01", to], stdout=subprocess.DEVNULL)
@@ -615,11 +653,21 @@ def curl(node, router, *args, name="curl", site="a", pin=None):
     *args, url = args
     if url.startswith("/"):
         url = f"https://{router}:443{url}"
-    trust = () if "--cacert" in args else ("-k", "--pinnedpubkey", pin or ROUTER_KEYS[site])
+    trust = () if "--cacert" in args else ("-k", "--pinnedpubkey", pin or curl_pin(site))
     done = sh(*LAB, "exec", node, "curl", "-sS", "-m", 60, "-w", "\n%{http_code}", "--cert", f"{folder}/omnia.crt",
               "--key", f"{folder}/omnia.key", *trust, *args, url)
     out, _, code = done.stdout.rpartition("\n")
     return done.returncode, int(code or 0), out + done.stderr
+
+
+def curl_pin(site):
+    """The router's fingerprint for curl. If it has a new key, omniactl knows."""
+    known = ROUTER_KEYS[site]
+    if known not in CURL_KEYS:
+        ok, out = admin(f"{site}-pc", f"{SITES[site]['lan']}.1", "keys", site=site)
+        check(ok, f"omniactl shows the key for curl{'' if ok else ': ' + out}")
+        CURL_KEYS[known] = re.search(r"^curl +(\S+)$", out, re.M)[1]
+    return CURL_KEYS[known]
 
 
 def curl_key(name, key):
@@ -667,7 +715,10 @@ def https():
     named = ("--resolve", f"a-ingress.a.home.arpa:443:{lan}", "https://a-ingress.a.home.arpa:443/status")
     says("and with the name", curl("a-pc", lan, *trust, *named), 200)
 
-    check(fails("another pin", get(pin=ROUTER_KEYS["b"])) == 90, "before anything is sent")
+    check(fails("another pin", get(pin=curl_pin("b"))) == 90, "before anything is sent")
+    check(fails("the pin for omniactl", get(pin=ROUTER_KEYS["a"])) == 90, "as curl does not know the hybrid key")
+    ok, out = admin("a-pc", lan, "status", key=curl_pin("a"))
+    check(not ok and "expected key" in out, "and omniactl does not take the one for curl")
     fails("a key that is not in the config", get(name="curl-stranger"))
     node = lambda *args: sh(*LAB, "exec", "a-pc", "timeout", 10, *args)
     done = node("curl", "-sSk", "-m", 5, f"https://{lan}:443/status")
@@ -731,7 +782,7 @@ def https():
 
 def own_keys(lan):
     """A key for a second computer comes, and that of the first one goes."""
-    entry = f'[[admin.key]]\nname = "desktop"\nssh = "{identity.ssh(f"{OUT}/desktop")}"\nrole = "admin"\n'
+    entry = f'[[admin.key]]\nname = "desktop"\nssh = "{identity.ssh(f"{OUT}/desktop", identity.HYBRID)}"\nrole = "admin"\n'
     good_text = open(f"{OUT}/a.toml").read()
     laptop = re.search(r'\[\[admin.key\]\]\nname = "laptop"\nssh = .*\nrole = "admin"\n', good_text)[0]
     session = subprocess.Popen([*LAB, "exec", "a-pc", sys.executable, "-c", SESSION, f"{OUT}/curl/omnia.crt", f"{OUT}/curl/omnia.key", lan],
@@ -1190,16 +1241,21 @@ def older_system():
     restart()
     runs("1.0.0", "10.1.0.75")
 
-    # It fails three times, here for lack of power.
+    # It fails again and again: each time it is reset before it counts as healthy. The first
+    # start is one after a loss of power, which gives it all its tries back.
     cut_power("a")
     sh("cp", "--sparse=always", f"{OUT}/newer.disk", f"{OUT}/a.disk")
-    for _ in range(3):
-        os.unlink(f"{OUT}/a.log")
-        ROUTERS["a"] = start("a", info, installed="")
-        until("the newer system starts", 10, lambda: os.path.exists(f"{OUT}/a.log") and "version 2.0.0 in slot B" in open(f"{OUT}/a.log").read())
-        cut_power("a")
-    restart()
+    os.unlink(f"{OUT}/a.log")
+    ROUTERS["a"] = start("a", info, installed="")
+    starts = lambda: re.findall(r"version (\S+) in slot", open(f"{OUT}/a.log", errors="replace").read()) if os.path.exists(f"{OUT}/a.log") else []
+    for n in range(1, 5):
+        until(f"start {n} is one of the newer system", 20, lambda: starts() == ["2.0.0"] * n)
+        time.sleep(1)
+        type_in("a", "cut")
+    until("the older system starts", 20, lambda: starts() == ["2.0.0"] * 4 + ["1.0.0"])
+    until("a answers", 20, lambda: admin("a-pc", lan, "status")[0])
     runs("1.0.0", "10.1.0.74")
+    check("THIS IS THE OLDER SYSTEM: 2.0.0 was confirmed" in open(f"{OUT}/a.log").read(), "the log says so")
     config("last", "10.1.0.76", OMNIACTL)
     tunnels_up()
 
@@ -1362,7 +1418,7 @@ def first_start():
         ROUTERS[site] = start(site, info, installed="")
         console = lambda: open(f"{OUT}/{site}.log", errors="replace").read() if os.path.exists(f"{OUT}/{site}.log") else ""
         keys = lambda: dict(re.findall(r"public keys: (\w+) (\S+)\s*\n", console()))
-        until(f"{site} says who it is", 30, lambda: len(keys()) == 2)
+        until(f"{site} says who it is", 30, lambda: len(keys()) == 3)
         said[site] += console()
         return keys()
 
@@ -1382,8 +1438,8 @@ def first_start():
         ROUTER_KEYS[s] = public[s]["admin"]
         until(f"{s}: the administrator gets in with the key from the console", 20, lambda: ask(s, "status")[0])
         ok, out = ask(s, "keys")
-        check(ok and all(key in out for key in public[s].values()) and "IMAGE" not in out, f"{s}: omniactl shows both keys")
-    check(len({k for keys in public.values() for k in keys.values()}) == 4, "all keys differ")
+        check(ok and all(key in out for key in public[s].values()) and "IMAGE" not in out, f"{s}: omniactl shows all keys")
+    check(len({k for keys in public.values() for k in keys.values()}) == 6, "all keys differ")
 
     built = {s: info["sites"][s]["key"] for s in SITES}
     for s in SITES:
@@ -1748,7 +1804,7 @@ def playbook():
     values = {
         "secrets": folder, "build": folder, "hub_secrets": folder, "image": image, "look": "",
         "loader": f"{ROOT}/target/loader-virt.bin", "tunnel_ip": tunnel, "lan": "10.1.0.0/24", "router_key": "a-router-1",
-        "tunnel_key": "a-tunnel-1", "hub_psk": "hub-1", "site_psk": "site-1", "metrics_login": "metrics-1",
+        "without_key": False, "tunnel_key": "a-tunnel-1", "hub_psk": "hub-1", "site_psk": "site-1", "metrics_login": "metrics-1",
         "hub": "", "ansible_check_mode": False, "trial": 300, "note": f"{folder}/tunnel-key.change", "wg_hub": "wg0",
     }
 
@@ -3781,8 +3837,15 @@ def main():
             log = open(f"{OUT}/{s}.log", errors="replace").read()
             if "attack" in (args.case or CASES):
                 log = re.sub(r"queue \d+: full, refused", "", log)  # that was the point
+            if "hosts" in (args.case or CASES):
+                # Its flood is 1000 questions a second for DNS, with room for 32. A short wait
+                # for a CPU is enough.
+                log = re.sub(r"queue 12: full, refused", "", log)
             if "trial_and_lease" in (args.case or CASES):
                 log = log.replace("config: the packet path refused it: Refused", "", 1)  # so was that
+            if tight := tight_stacks(s):
+                failed.append(f"stacks of {s}")
+                print(f"  less than an eighth of the stack is left: {tight}")
             # That address is where the command "busy" sends a service.
             if bad := re.findall(r".*(?:PANIC|FAULT|failed: (?!exit|hung at pc=0x00010020)|refused).*", log):
                 failed.append(f"log of {s}")

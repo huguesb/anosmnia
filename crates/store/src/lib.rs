@@ -198,6 +198,11 @@ fn is_after(a: u64, b: u64) -> bool {
     a.wrapping_sub(b).cast_signed() > 0
 }
 
+/// The last number, if a header cannot be read and there is no valid copy. What is there may
+/// be read again one day, and must not count as newer than what is written now. No area is
+/// written so often that it gets there by itself.
+const UNKNOWN: u64 = 1 << 40;
+
 impl Record {
     /// A record of which nothing is known.
     pub fn empty(region: Region, most: usize) -> Self {
@@ -218,6 +223,9 @@ impl Record {
     pub fn open<D: BlockDev>(dev: &mut D, region: Region, most: usize) -> Self {
         let mut record = Self::empty(region, most);
         let found = [Half::First, Half::Second].map(|half| record.look(dev, half));
+        if found.iter().any(|f| matches!(f, Found::Damaged(None))) {
+            record.last = UNKNOWN;
+        }
         for half in &found {
             if let Found::Valid(stored) = half
                 && (record.current).is_none_or(|c| is_after(stored.sequence, c.sequence))

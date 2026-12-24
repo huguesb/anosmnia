@@ -14,7 +14,7 @@ use image::Trust;
 
 global_asm!(include_str!("boot.s"), options(raw));
 
-/// The public keys given to the build in IMAGE_KEYS.
+/// What IMAGE_KEYS has for this build: the hashes of two pairs of public keys.
 const KEYS: Option<[[u8; 32]; 2]> = include!(concat!(env!("OUT_DIR"), "/keys.rs"));
 
 /// Which images this platform accepts.

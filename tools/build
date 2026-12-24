@@ -17,7 +17,7 @@
 # NEXT_SCHEMA=1 pretends that there is a newer config schema, to test the way back from one.
 # BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
-# Produces target/kernel-<platform>[-write][-selftest|-calls].{elf,bin}, or the same in BUILD_DIR.
+# Produces target/kernel-<platform>[-write][-selftest|-calls][-release].{elf,bin}, or the same in BUILD_DIR.
 # Every variant has a folder of its own there: different ones can be built at the
 # same time, and one that has not changed takes no time.
 set -euo pipefail
@@ -30,6 +30,9 @@ features="$p"
 name="kernel-$p"
 if [ -n "${RELEASE:-}" ] && [ -n "${TUNNEL_KEY:-}${ADMIN_KEY:-}" ]; then
   echo "a release must not contain keys" >&2; exit 2
+fi
+if [ -n "${RELEASE:-}" ] && [ -n "${DISK_WRITE:-}" ] && [ -z "${IMAGE_KEYS:-}" ]; then
+  echo "a release without IMAGE_KEYS could never be updated" >&2; exit 2
 fi
 if [ -n "${RELEASE:-}" ] && [ -n "${NEXT_SCHEMA:-}" ]; then
   echo "a release must have the real config schema" >&2; exit 2
@@ -56,6 +59,8 @@ case "${2:-}" in
     CONFIG=crates/config/example.toml ;;
   *) echo "$usage" >&2; exit 2 ;;
 esac
+# Another name, or the next tools/check would put its own in the place of the release.
+[ -z "${RELEASE:-}" ] || name+=-release
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"

@@ -12,7 +12,7 @@ use ::tls::client::rustls::sign::CertifiedKey;
 use ::tls::client::rustls::{
     ClientConfig, ClientConnection, DigitallySignedStruct, Error, SignatureScheme, version,
 };
-use ::tls::{Connection, MAX_INPUT, PrivateKey, Provider, Server, provider};
+use ::tls::{Connection, HostKeys, MAX_INPUT, PrivateKey, Provider, Server, provider};
 
 use crate::input::{Input, random as seeds_of};
 
@@ -31,8 +31,8 @@ fn random(out: &mut [u8]) {
 struct Fixed {
     provider: Provider,
     server: Server,
-    /// Two known ones and a stranger's.
-    keys: [PrivateKey; 3],
+    /// Three known ones and a stranger's.
+    keys: [PrivateKey; 4],
 }
 
 static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
@@ -40,10 +40,11 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
     let keys = [
         PrivateKey::ed25519(&[1; 32]),
         PrivateKey::p256(&[2; 32]).unwrap(),
+        PrivateKey::hybrid(&[4; 64]),
         PrivateKey::ed25519(&[3; 32]),
     ];
-    let known = [keys[0].public().id(), keys[1].public().id()];
-    let own = PrivateKey::ed25519(&[9; 32]);
+    let known = [0, 1, 2].map(|n: usize| keys[n].public().id());
+    let own = HostKeys::derive(&[9; 32]);
     let address = "10.1.0.1".parse().unwrap();
     Fixed {
         server: Server::new(&provider, &own, &[address], &["router"], &known).unwrap(),
@@ -54,7 +55,7 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
 
 /// A client that shows any certificate.
 #[derive(Debug)]
-struct Any(Arc<CertifiedKey>);
+struct Any(Arc<CertifiedKey>, SignatureScheme);
 
 impl ResolvesClientCert for Any {
     fn resolve(&self, _: &[&[u8]], _: &[SignatureScheme]) -> Option<Arc<CertifiedKey>> {
@@ -93,7 +94,7 @@ impl ServerCertVerifier for Any {
         Ok(HandshakeSignatureValid::assertion())
     }
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ED25519]
+        vec![self.1]
     }
 }
 
@@ -141,8 +142,8 @@ pub fn run(data: &[u8]) {
         return;
     }
 
-    let signer = i.below(3);
-    let shown = i.below(3);
+    let signer = i.below(4);
+    let shown = i.below(4);
     let mut certificate = FIXED.keys[shown].certificate("omniactl", &[], &[]).to_vec();
     if mode & 7 == 1 {
         i.damage(&mut certificate);
@@ -151,7 +152,14 @@ pub fn run(data: &[u8]) {
         vec![certificate.into()],
         Arc::new(FIXED.keys[signer].clone()),
     );
-    let any = Arc::new(Any(Arc::new(own)));
+    let any = Arc::new(Any(
+        Arc::new(own),
+        // The hybrid one, or that for curl.
+        match mode & 32 {
+            0 => SignatureScheme::Unknown(0xfe44),
+            _ => SignatureScheme::ECDSA_NISTP384_SHA384,
+        },
+    ));
     let mut config = ClientConfig::builder_with_provider(FIXED.provider.clone())
         .with_protocol_versions(&[&version::TLS13])
         .unwrap()
@@ -182,7 +190,7 @@ pub fn run(data: &[u8]) {
         let (good, answer) = give(&mut server, &bytes, piece, &mut got);
         if let Some(who) = server.client() {
             assert_eq!(*who, FIXED.keys[signer].public().id(), "not his key");
-            assert!(signer < 2 && (shown == signer || !clean), "a stranger");
+            assert!(signer < 3 && (shown == signer || !clean), "a stranger");
         } else {
             assert!(got.is_empty(), "data from someone unknown");
         }
@@ -230,7 +238,7 @@ pub fn run(data: &[u8]) {
             }
         }
     }
-    if clean && signer == shown && signer < 2 && mode & 8 == 0 {
+    if clean && signer == shown && signer < 3 && mode & 8 == 0 {
         assert!(server.client().is_some(), "a known client was refused");
     }
 }

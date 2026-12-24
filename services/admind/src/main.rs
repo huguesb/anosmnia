@@ -12,7 +12,7 @@ use config::MAX_DOCUMENT;
 use erase::Erasing;
 use gate::Gate;
 use linked_list_allocator::LockedHeap;
-use tls::PrivateKey;
+use tls::HostKeys;
 use zeroize::Zeroizing;
 
 abi::entry!(main);
@@ -21,6 +21,18 @@ abi::entry!(main);
 /// so it erases what is freed.
 #[global_allocator]
 static ALLOCATOR: Erasing<LockedHeap> = Erasing(LockedHeap::empty());
+
+/// For the table that the first use of P-384 fills.
+struct OneThread;
+critical_section::set_impl!(OneThread);
+
+// SAFETY: this service has one thread and no signal handlers, so nothing can run between
+// `acquire` and `release` that should not.
+unsafe impl critical_section::Impl for OneThread {
+    unsafe fn acquire() -> critical_section::RawRestoreState {}
+
+    unsafe fn release(_: critical_section::RawRestoreState) {}
+}
 
 /// Each direction has queues of its own, so that a flood in one does not reach the
 /// others: the LAN, the hub and the other site.
@@ -36,6 +48,8 @@ const LEASES_WANTED: Port = Port(7);
 const CLIENTS: usize = 8;
 /// Segments taken per round, from each direction.
 const BATCH: usize = 16;
+/// The least room for the text of the log and of the numbers. Static data takes from it.
+const TEXT: usize = 60 << 10;
 /// Time for the last answer to arrive before a restart.
 const REBOOT_MS: u64 = 500;
 
@@ -66,6 +80,10 @@ fn main(env: Env) -> ! {
     // SAFETY: nobody else has this memory, now or later, and this happens once.
     unsafe { ALLOCATOR.0.lock().init(heap.as_mut_ptr(), heap.len()) };
     let (document, log) = rest.split_at_mut(MAX_DOCUMENT);
+    assert!(
+        log.len() >= TEXT,
+        "the kernel gives this service too little memory"
+    );
     let Some(gate) = Gate::new(document, log) else {
         common::idle("no config");
     };
@@ -105,10 +123,10 @@ impl Admin {
         if !common::key(&mut key) {
             common::idle("no key");
         }
-        let key = PrivateKey::ed25519(&key);
+        let keys = HostKeys::derive(&key);
         let provider = tls::provider(common::random);
         let on_trial = abi::system().on_trial;
-        let connections = Connections::new(abi::now_ms(), provider, key, on_trial, &mut gate);
+        let connections = Connections::new(abi::now_ms(), provider, keys, on_trial, &mut gate);
         Self { connections, gate }
     }
 

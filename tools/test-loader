@@ -11,6 +11,8 @@ with host/mkdisk, signed with the keys of tools/test-keys. The cases:
   kernel      the loader starts the real kernel
   k-update    the kernel installs an update, which is confirmed and stays
   k-trial     the kernel ends the trial of an update that nobody confirms
+  k-stack     checking signatures leaves room on the stacks of loader and kernel
+  k-power     short failures of the power do not undo an update
   k-no-disk   an update that cannot open the disk goes away, and a confirmed
               system starts once more and then runs without
   k-config    a confirmed config is stored, and damage to it is survived
@@ -64,6 +66,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.realpath(__file__)))
 WORK = f"{ROOT}/target/test-loader"
 KEYS = f"{ROOT}/target/test-keys"
 BLOCK = 512
+HEADER = 12 * BLOCK  # of an image
 # As in crates/layout and host/mkdisk.
 AREA = 262144
 STATE = AREA
@@ -340,6 +343,62 @@ def k_update(t):
     return took
 
 
+def symbols(program):
+    """Where the names of a program are."""
+    host = re.search(r"host: (.*)", run("rustc", "-vV"))[1]
+    nm = f"{run('rustc', '--print', 'sysroot').strip()}/lib/rustlib/{host}/bin/llvm-nm"
+    lines = run(nm, f"{ROOT}/target/{program}-virt.elf").splitlines()
+    return {name: int(at, 16) for at, _, name in (line.split() for line in lines if len(line.split()) == 3)}
+
+
+def stack_used(memory, bottom, top):
+    """Of a stack that was all zeros at first. The addresses are places in the file."""
+    with open(memory, "rb") as f:
+        f.seek(bottom)
+        stack = f.read(top - bottom)
+    return len(stack.lstrip(b"\0"))
+
+
+def k_stack(t):
+    """One check of an ML-DSA signature takes some 200 KB."""
+    disk, memory = kernel_disk(t, "2.0.0"), f"{t.dir}/memory"
+    share = ("-object", f"memory-backend-file,id=ram,size=256M,share=on,mem-path={memory}", "-machine", "memory-backend=ram")
+    with t.boot(disk, "log", watchdog=False, cores=2, console=True, extra=("-append", "healthy=1", *share)) as m:
+        m.wait("all is well")
+        kernel, loader = symbols("kernel"), symbols("loader")
+        stacks = {"loader": (loader["__exc_stack_top"] - 0x4000_0000, loader["__stack_top"] - 0x4000_0000),
+                  "kernel": (kernel["__stacks_start"] - 0x8000_0000, kernel["__stack0_top"] - 0x8000_0000)}
+        at_start = stack_used(memory, *stacks["kernel"])
+        m.type(f"update {SPARE}")
+        took = re.search(r"update: Ready after .*", m.wait("update: Ready"))[0]
+        used = {name: stack_used(memory, *place) for name, place in stacks.items()}
+    os.unlink(memory)
+    for name, (bottom, top) in stacks.items():
+        check(0 < used[name] <= (top - bottom) * 7 // 8, f"{name}: {used[name]} of {top - bottom} bytes of stack")
+    return (f"loader {used['loader'] >> 10} KiB, kernel {at_start >> 10} KiB at the start and {used['kernel'] >> 10} with an "
+            f"update; {took}")
+
+
+def k_power(t):
+    """Short failures of the power, each before the system counts as healthy."""
+    disk = kernel_disk(t, "2.0.0")
+    with boot_kernel(t, disk, "update") as m:
+        m.wait("all is well")
+        m.type(f"update {SPARE}")
+        m.wait("update: Ready")
+        m.type("reboot")
+        m.wait("version 2.0.0 in slot B, on trial")
+        m.type("confirm")
+        m.wait(r"confirm: Ok")
+        time.sleep(0.5)
+    for n in range(5):
+        with boot_kernel(t, disk, f"cut-{n}", "healthy=1000") as m:
+            log = m.wait("packets are handled by")
+            check(starts(log) == "B" and "version 2.0.0 in slot B\n" in log, f"start {n + 1}: {starts(log)}")
+            time.sleep(0.5)
+    return "5 short starts, and still the new version"
+
+
 def k_trial(t):
     disk = kernel_disk(t, "2.0.0")
     with boot_kernel(t, disk, "trial", "healthy=1 trial=3") as m:
@@ -400,9 +459,19 @@ def k_config(t):
     old, new = config_file(t, "older", 1), config_file(t, "newer", 2)
     patch(disk, CONFIG, record(1, old))
     patch(disk, CONFIG + 4096, record(2, new))
+    stacks = {}
     def router(name, until="packets are handled by"):
         with boot_kernel(t, disk, name) as m:
             log = m.wait(until)
+            if name == "both":
+                # Every service has read its config by now, which takes the most.
+                m.type("stacks")
+                time.sleep(1)
+                free = re.findall(r"stack of (\S+): (\d+) of (\d+) never used", m.log())
+                check(len(free) > 5, "no answer about the stacks")
+                tight = [s for s in free if int(s[1]) < int(s[2]) / 8]
+                check(not tight, f"less than an eighth of the stack is left: {tight}")
+                stacks.update({s: (int(all) - int(left)) >> 10 for s, left, all in free})
         healthy(log)
         return re.search(r"config[^,\n]*", log)[0]
     check(router("both", "all is well") == "config stored: router newer", "not the latest")
@@ -444,7 +513,8 @@ def k_config(t):
     patch(disk, CONFIG, record(1, old))
     check(router("again") == "config stored: router older", "not the new one")
     patch(disk, CONFIG, bytes(BLOCK))
-    return "latest, the one for older systems, older, none"
+    used = ", ".join(f"{name} {kib}" for name, kib in stacks.items())
+    return f"latest, the one for older systems, older, none; KiB of stack used: {used}"
 
 
 def k_broken(t):
@@ -635,7 +705,8 @@ def corrupt(t):
     good = open(t.images.test_system("1.0.0"), "rb").read()
     damaged = []
     for at, why in ((3, "NotAnImage"), (30, "WrongSignature"), (450, "WrongSignature"),
-                    (600, "WrongPayload"), (len(good) - 1, "WrongPayload")):
+                    (600, "WrongSignature"), (3000, "WrongSignature"), (6000, "WrongSignature"),
+                    (HEADER + 88, "WrongPayload"), (len(good) - 1, "WrongPayload")):
         bad = bytearray(good)
         bad[at] ^= 0x10
         path = f"{t.dir}/bad{at}"
@@ -945,6 +1016,8 @@ CASES = {
     "kernel": kernel,
     "k-update": k_update,
     "k-trial": k_trial,
+    "k-stack": k_stack,
+    "k-power": k_power,
     "k-no-disk": k_no_disk,
     "k-config": k_config,
     "k-broken": k_broken,

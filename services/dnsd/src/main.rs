@@ -67,6 +67,8 @@ fn main(mut env: Env) -> ! {
     let time = config::Time::default();
     let allowed: Vec<&str, { 16 + 1 + 8 }> = c.never_blocked(&time).collect();
     let private: Vec<&str, 16> = c.private.names.iter().map(|s| &**s).collect();
+    let overrides = c.dns.overrides.iter().map(|o| (&*o.name, o.address));
+    let overrides: Vec<(&str, Ipv4Addr), 16> = overrides.collect();
     let tunnel = c.tunnel.as_ref();
     let hub = tunnel.and_then(|t| t.hub.as_ref());
     // A name, not an address.
@@ -87,6 +89,7 @@ fn main(mut env: Env) -> ! {
         hub_only: &hub_only,
         private_names: &private,
         allowed: &allowed,
+        overrides: &overrides,
     };
     let mut server = Server::new(&config, env.heap, abi::now_ms());
     let site = config.peer.as_ref().map(|p| p.server);

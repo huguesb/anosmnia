@@ -64,11 +64,13 @@ def build(platform="omnia", more="", write=False):
     for name, public in keys.items():
         with open(f"{OUT}/{name}.pub", "w") as f:
             f.write(public)
-    if sh("cargo", "build", "--release", "-p", "omniactl", cwd=ROOT).returncode:
-        sys.exit("omniactl does not build")
+    for what in (("-p", "omniactl"), ("-p", "keys", "--example", "logins")):
+        if sh("cargo", "build", "--release", *what, cwd=ROOT).returncode:
+            sys.exit(f"{what[-1]} does not build")
     text = test.config("a", {"hub": {"key": keys["hub"]}, "sites": {n: {"key": keys[n], "nas_mac": "02:00:00:00:01:10"} for n in "ab"}})
     text = text.replace("192.0.2.10", "10.77.0.4")  # there is no hub
     text = identity.administrator(text, identity.ssh(f"{OUT}/laptop"))
+    text += f'\n[[admin.key]]\nname = "hybrid"\nssh = "{identity.ssh(f"{OUT}/hybrid", identity.HYBRID)}"\nrole = "read"\n'
     text += f'\n[[admin.key]]\nname = "p256"\nssh = "{identity.ssh(f"{OUT}/p256", "ecdsa")}"\nrole = "read"\n'
     text += '\n[private]\nwan = ["10.77.0.0/24"]\n'  # the network of the bench
     # Only for this: route from the WAN back to the WAN.
@@ -201,11 +203,13 @@ def administration(name, router):
     test.check(ok, f"leases:\n{out}")
     ok, out = tool("config", "get")
     test.check(ok and open(f"{OUT}/a.toml").read() in out, "the config comes back as it was written")
-    for kind, ssh_key in (("Ed25519", "laptop"), ("P-256", "p256")):
-        test.curl_key(f"curl-{ssh_key}", ssh_key)
-        folder = f"{OUT}/curl-{ssh_key}"
-        print(f"{kind}: " + root(sys.executable, "-B", f"{ROOT}/tools/handshake.py", "10.1.0.1",
-                                f"{folder}/omnia.crt", f"{folder}/omnia.key", ns=LAN).strip(), flush=True)
+    test.curl_key("curl-laptop", "laptop")
+    with open(f"{OUT}/identity.key") as f:
+        pins = dict(zip(("hybrid", "p384"), identity.pins(f.read())))
+    # omniactl with a new key, and curl with an old one of each kind.
+    for ssh_key, kind in (("hybrid", "hybrid"), ("laptop", "p384"), ("p256", "p384")):
+        print(f"{ssh_key}, router key {kind}: " + root(f"{ROOT}/target/release/examples/logins", "10.1.0.1", pins[kind],
+                                                       f"{OUT}/{ssh_key}", kind, ns=LAN).strip(), flush=True)
     attack(router)
     for to in (router, "10.1.0.1", "10.99.0.2"):
         if to != router:

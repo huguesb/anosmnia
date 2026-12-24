@@ -29,13 +29,31 @@
 #               Without a tunnel to the other site, leave out site_psk; without telemetry
 #               over HTTPS with a login, metrics_login.
 #   hub_interface  the WireGuard interface of the hub, if it is not wg0
+#   old_router_runs  true while the router that this one replaces is in service with the same
+#               tunnel key. Two routers with one key take the tunnel from each other, so the key
+#               then gets neither onto the disk nor to the router, and none is made if the file
+#               is missing. The last step of the move is by hand: omniactl tunnel-key add.
 
 - name: Files on this computer
   hosts: routers
   connection: local
   gather_facts: false
   tags: [always]
+  vars:
+    without_key: "{{ old_router_runs | default(false) | bool }}"
   tasks:
+    # One that is made here would be another key than the hub has.
+    - name: Look for the tunnel key of the old router
+      ansible.builtin.stat:
+        path: "{{ secrets }}/{{ tunnel_key }}"
+      register: old_key_file
+      when: without_key
+    - name: Stop if the tunnel key of the old router is missing
+      ansible.builtin.fail:
+        msg: >-
+          Nothing was changed. {{ secrets }}/{{ tunnel_key }} is missing. With old_router_runs,
+          it must be the key of the old router.
+      when: without_key and not old_key_file.stat.exists
     - name: Make the router key
       ansible.builtin.command:
         cmd: ssh-keygen -q -t ed25519 -N '' -C '' -f {{ secrets }}/{{ router_key }}
@@ -46,6 +64,7 @@
         cmd: umask 077 && wg genkey > {{ secrets }}/{{ tunnel_key }}.new && mv {{ secrets }}/{{ tunnel_key }}.new {{ secrets }}/{{ tunnel_key }}
         creates: "{{ secrets }}/{{ tunnel_key }}"
       register: made
+      when: not without_key
     # The preshared keys and the password have another end, so they come from a vault.
     - name: Write the config
       ansible.builtin.template:
@@ -70,6 +89,8 @@
   connection: local
   gather_facts: false
   tags: [never, disk]
+  vars:
+    without_key: "{{ old_router_runs | default(false) | bool }}"
   tasks:
     # The router that starts with it has all its secrets, and the pin that we know already.
     # Delete the disk as soon as it is installed.
@@ -79,7 +100,7 @@
           mkdisk {{ build }}/router.disk --loader {{ loader }}
           --slot-a {{ image }} --slot-b {{ image }} --config {{ build }}/router.toml
           --router-key {{ router_key }}={{ secrets }}/{{ router_key }}
-          --tunnel-key {{ tunnel_key }}={{ secrets }}/{{ tunnel_key }}
+          {{ '' if without_key else ('--tunnel-key ' ~ tunnel_key ~ '=' ~ secrets ~ '/' ~ tunnel_key) }}
           --psk {{ hub_psk }}={{ secrets }}/{{ hub_psk }}
           {{ ('--psk ' ~ site_psk ~ '=' ~ secrets ~ '/' ~ site_psk) if site_psk is defined else '' }}
           {{ ('--login ' ~ metrics_login ~ '=router:' ~ secrets ~ '/' ~ metrics_login) if metrics_login is defined else '' }}
@@ -93,6 +114,7 @@
   any_errors_fatal: true
   vars:
     look: "{{ '--check' if ansible_check_mode else '' }}"
+    without_key: "{{ old_router_runs | default(false) | bool }}"
   environment: &router
     OMNIA_ROUTER: "{{ address }}"
     OMNIA_ROUTER_KEY: "{{ (pin.stdout | from_json).public_key }}"
@@ -128,7 +150,7 @@
       ansible.builtin.command:
         cmd: omniactl tunnel-key add --json {{ look }} {{ tunnel_key }} {{ secrets }}/{{ tunnel_key }}
       # With --check, a new key is not there yet.
-      when: not (ansible_check_mode and made is changed)
+      when: not without_key and not (ansible_check_mode and made is changed)
       register: result
       changed_when: result.rc == 0 and (result.stdout | from_json).changed
       check_mode: false
@@ -176,6 +198,11 @@
     leaves: "{{ hub_has or (new if uses == old else old) }}"
     uses: "{{ router['keys'].tunnel | default('', true) | regex_search('^[A-Za-z0-9+/]{43}=\\Z') or '' }}"
   tasks:
+    - name: Stop while the old router is in service
+      ansible.builtin.fail:
+        msg: >-
+          Nothing was changed. With old_router_runs, the hub's tunnel belongs to the old router.
+      when: old_router_runs | default(false) | bool
     # These get into commands for the shell of the hub.
     - name: Check the inventory
       ansible.builtin.assert:

@@ -11,7 +11,6 @@ abi = { path = "../../crates/abi" }
 admin = { path = "../../crates/admin" }
 clap = { version = "4", features = ["derive", "env"] }
 config = { path = "../../crates/config" }
-ed25519-dalek = "3"
 serde = "1"
 getrandom = "0.3"
 image = { path = "../../crates/image" }

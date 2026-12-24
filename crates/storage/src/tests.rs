@@ -2,9 +2,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{LazyLock, Mutex};
 
-use ed25519_dalek::SigningKey;
-use image::{Check, Loader, SlotState, Start, boot, platform, verify};
+use image::{Check, Loader, SigningKey, SlotState, Start, boot, platform, verify};
 
 use super::*;
 
@@ -277,15 +277,15 @@ fn run(storage: &mut Storage<Disk>, disk: &Disk, now: &mut u64) {
     }
 }
 
-fn key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
-}
+static KEYS: LazyLock<[SigningKey; 2]> =
+    LazyLock::new(|| [1, 2].map(|n| SigningKey::from_seeds(&[n; 32], &[n; 32])));
 
 fn trust() -> Trust {
-    Trust {
+    static TRUST: LazyLock<Trust> = LazyLock::new(|| Trust {
         platform: platform("test").unwrap(),
-        keys: [key(1), key(2)].map(|k| k.verifying_key().to_bytes()),
-    }
+        keys: KEYS.each_ref().map(SigningKey::id),
+    });
+    *TRUST
 }
 
 fn version(major: u16) -> Version {
@@ -295,12 +295,25 @@ fn version(major: u16) -> Version {
     }
 }
 
-/// A signed header and its payload.
+type Samples = HashMap<(u16, usize), (Block, Vec<u8>)>;
+
+/// The first block of an image, and what follows it.
 fn sample(major: u16, len: usize) -> (Block, Vec<u8>) {
-    let payload: Vec<u8> = (0..len).map(|i| (i * i / 7) as u8 ^ major as u8).collect();
-    let header = Header::sign(trust().platform, version(major), &payload, &key(1));
-    (header.unwrap(), payload)
+    // Signing takes much longer than what most tests do.
+    static MADE: LazyLock<Mutex<Samples>> = LazyLock::new(Mutex::default);
+    let mut made = MADE.lock().unwrap();
+    let image = made.entry((major, len)).or_insert_with(|| {
+        let payload: Vec<u8> = (0..len).map(|i| (i * i / 7) as u8 ^ major as u8).collect();
+        let header = KEYS[0].sign(trust().platform, version(major), &payload, &[0; 32]);
+        let image = [&header.unwrap()[..], &payload].concat();
+        let (first, rest) = image.split_first_chunk().unwrap();
+        (*first, rest.to_vec())
+    });
+    image.clone()
 }
+
+/// Bytes between the first block and the payload.
+const PROOF: usize = size_of::<Proof>();
 
 /// A disk with version 1 in slot A.
 fn installed() -> Disk {
@@ -308,7 +321,7 @@ fn installed() -> Disk {
     let layout = Layout::find(&disk.0.borrow().blocks[0]).unwrap();
     let (header, payload) = sample(1, 1300);
     let mut all = [&header[..], &payload[..]].concat();
-    all.resize(4 * BLOCK, 0);
+    all.resize(all.len().next_multiple_of(BLOCK), 0);
     disk.clone().write(layout.slot_a.first, &all).unwrap();
     disk.clone().flush().unwrap();
     disk
@@ -679,7 +692,24 @@ fn bad_updates_leave_the_other_slot_empty() {
     assert_eq!(update(&mut storage, &disk, now, &bad), refused);
     assert_eq!(storage.update_data(&[1]), Err(Refusal::NoUpdate));
 
-    payload[4321] ^= 1;
+    // The other signature is wrong. Until that is known, nothing has changed.
+    let before = storage.status();
+    payload[2000] ^= 1;
+    let bad = (header, payload.clone());
+    let failed = Update::Failed(Failure::Image(image::Reject::WrongSignature));
+    assert_eq!(update(&mut storage, &disk, now, &bad), Ok(failed));
+    assert_eq!(storage.status(), before);
+    payload[2000] ^= 1;
+
+    // It stops before the other signature is complete.
+    storage.begin_update(&header, &trust(), false).unwrap();
+    assert_eq!(storage.update_data(&payload[..PROOF - 1]), Ok(PROOF - 1));
+    run(&mut storage, &disk, now);
+    storage.abort_update();
+    run(&mut storage, &disk, now);
+    assert_eq!(storage.status(), before);
+
+    payload[PROOF + 4321] ^= 1;
     let bad = (header, payload.clone());
     let failed = Update::Failed(Failure::Image(image::Reject::WrongPayload));
     assert_eq!(update(&mut storage, &disk, now, &bad), Ok(failed));
@@ -687,10 +717,13 @@ fn bad_updates_leave_the_other_slot_empty() {
 
     // One that stops half way.
     storage.begin_update(&header, &trust(), false).unwrap();
-    assert_eq!(storage.update_data(&[0; 5001]), Err(Refusal::TooLong));
-    assert_eq!(storage.update_data(&payload[..2000]), Ok(2000));
+    let too_long = vec![0; payload.len() + 1];
+    assert_eq!(storage.update_data(&too_long), Err(Refusal::TooLong));
+    let some = PROOF + 2000;
+    assert_eq!(storage.update_data(&payload[..some]), Ok(some));
     run(&mut storage, &disk, now);
-    assert_eq!(storage.update(), Update::Receiving(2000, 5000));
+    let (some, all) = (some as u32, payload.len() as u32);
+    assert_eq!(storage.update(), Update::Receiving(some, all));
     storage.abort_update();
     run(&mut storage, &disk, now);
     assert_eq!(storage.update(), Update::None);
@@ -841,7 +874,9 @@ fn goes_on_without_a_working_disk() {
     assert_eq!(storage.progress(Area::Config), Progress::Failed);
     let new = sample(2, 3000);
     storage.begin_update(&new.0, &trust(), false).unwrap();
-    while storage.update() == Update::Receiving(0, 3000) {
+    // Enough to begin with.
+    assert_eq!(storage.update_data(&new.1[..PROOF]), Ok(PROOF));
+    while matches!(storage.update(), Update::Receiving(..)) {
         *now = storage.poll(*now).unwrap().max(*now + 1);
     }
     assert_eq!(storage.update(), Update::Failed(Failure::Disk));
@@ -934,8 +969,8 @@ fn an_update_from_the_disk() {
     load(&disk);
     let (header, payload) = sample(2, 20_000);
     let mut all = [&header[..], &payload[..]].concat();
-    all.resize(41 * BLOCK, 0);
-    let spare = disk.0.borrow().blocks.len() as u32;
+    all.resize(all.len().next_multiple_of(BLOCK), 0);
+    let spare = disk.0.borrow().blocks.len as u32;
     disk.0.borrow_mut().blocks.len += 60;
     disk.clone().write(spare, &all).unwrap();
     let mut storage = open(&disk, Some(A));

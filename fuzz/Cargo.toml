@@ -22,7 +22,6 @@ aead = { package = "omnia-aead", path = "../crates/aead" }
 blake2 = "0.11"
 config = { path = "../crates/config" }
 base64ct = { version = "1", features = ["alloc"] }
-ed25519-dalek = { version = "3", default-features = false }
 dhcp = { path = "../crates/dhcp" }
 dns = { path = "../crates/dns" }
 fdt = { path = "../crates/fdt" }
@@ -30,7 +29,7 @@ fw = { path = "../crates/fw", features = ["inspect"] }
 hal = { path = "../crates/hal" }
 hosts = { path = "../crates/hosts" }
 heapless = { version = "0.9", features = ["serde"] }
-image = { path = "../crates/image" }
+image = { path = "../crates/image", features = ["sign"] }
 layout = { path = "../crates/layout" }
 libfuzzer-sys = { version = "0.4", optional = true }
 lists = { path = "../crates/lists", features = ["build"] }
@@ -270,6 +269,10 @@ debug-assertions = false
 overflow-checks = false
 
 [profile.release.package.keccak]
+debug-assertions = false
+overflow-checks = false
+
+[profile.release.package.ml-dsa]
 debug-assertions = false
 overflow-checks = false
 

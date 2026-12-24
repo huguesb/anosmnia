@@ -33,6 +33,11 @@ redirect = true
 name = "printer"
 address = "10.1.0.20"
 
+# A name of the internet, and all below it, that has another address for the LAN.
+[[dns.override]]
+name = "game.example.org"
+address = "10.1.0.20"
+
 # A tunnel to the hub, to the other site, or to both. Without a hub, the other site needs
 # "endpoint" below.
 [tunnel]
@@ -73,6 +78,18 @@ remote = "10.2.0.10:51821"
 [[firewall.set]]
 name = "guests"
 networks = ["10.1.0.192/26"]
+
+# Nothing reaches the router unless a rule says so: DNS, a ping, and the administrators.
+[[firewall.rule]]
+name = "lan-to-router"
+from = "lan"
+to = "self"
+verdict = "accept"
+
+[[firewall.rule]]
+name = "router-out"
+from = "self"
+verdict = "accept"
 
 [[firewall.rule]]
 name = "guests-stay-out"

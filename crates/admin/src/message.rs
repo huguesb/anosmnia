@@ -375,10 +375,13 @@ pub enum Disk {
 }
 
 /// The router's own tunnel key. Whoever can ask knows its other one.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Keys {
     /// The public key, for the hub and the other site.
     pub tunnel: Option<Key>,
+    /// What curl knows the router by, as omniactl uses another key.
+    #[serde(default)]
+    pub curl: Option<String<52>>,
     /// Whether the keys came with the image, so that they are known elsewhere.
     pub in_image: bool,
 }

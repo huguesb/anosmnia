@@ -97,7 +97,7 @@ fn eight_clients_fit() {
         log: vec![b'x'; 64 << 10],
         ..Fake::default()
     };
-    let (provider, key) = (provider(), secret(ROUTER));
+    let (provider, key) = (provider(), host_keys(ROUTER));
     let server = counted(|| Server::new(0, provider, key, false, &mut router));
     let mut b = Bench {
         server: Box::new(server),
@@ -195,7 +195,7 @@ fn greedy(kind: u16, entry: &[u8], lengths: usize) -> Vec<u8> {
 #[test]
 fn a_greedy_hello_needs_little() {
     let mut router = Fake::default();
-    let (provider, key) = (provider(), secret(ROUTER));
+    let (provider, key) = (provider(), host_keys(ROUTER));
     let mut server: Box<Server<CLIENTS>> = Box::new(counted(|| {
         Server::new(0, provider, key, false, &mut router)
     }));

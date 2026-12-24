@@ -4,7 +4,7 @@ use core::net::Ipv4Addr;
 
 use config::{Name, Role};
 use tcp::Rank;
-use tls::{PrivateKey, Provider};
+use tls::{HostKeys, Provider};
 use zeroize::Zeroizing;
 
 use crate::access::Access;
@@ -55,7 +55,7 @@ pub struct Step {
 /// since it holds a complete config document, and the connections need a heap.
 pub struct Server<const N: usize> {
     provider: Provider,
-    key: PrivateKey,
+    keys: HostKeys,
     access: Access,
     tls: Option<tls::Server>,
     sessions: [Option<Session>; N],
@@ -132,13 +132,13 @@ impl<const N: usize> Server<N> {
     pub fn new(
         now_ms: u64,
         provider: Provider,
-        key: PrivateKey,
+        keys: HostKeys,
         system_on_trial: bool,
         router: &mut impl Router,
     ) -> Self {
         let mut server = Self {
             provider,
-            key,
+            keys,
             access: Access::default(),
             tls: None,
             sessions: [const { None }; N],
@@ -155,12 +155,12 @@ impl<const N: usize> Server<N> {
     fn renew(&mut self, router: &mut impl Router) {
         self.work.changed = false;
         self.access = router.access();
-        if let Some(key) = router.identity() {
-            self.key = key;
+        if let Some(keys) = router.identity() {
+            self.keys = keys;
         }
         self.tls = tls::Server::new(
             &self.provider,
-            &self.key,
+            &self.keys,
             &self.access.addresses,
             &self.access.names(),
             &self.access.keys(),
@@ -447,6 +447,10 @@ impl Session {
             let count = self.records.len().min(out.len());
             for (to, from) in out.iter_mut().zip(self.records.drain(..count)) {
                 *to = from;
+            }
+            if self.records.is_empty() {
+                // The answer to a hybrid login is long, and later ones do not come this way.
+                self.records = Vec::new();
             }
             return Some(Some(Step {
                 reply: count,

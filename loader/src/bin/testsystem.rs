@@ -9,7 +9,7 @@
 #![no_main]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-use image::{BootState, Header, Slot, SlotState, Started, Update};
+use image::{BootState, Claim, Header, Slot, SlotState, Started, Update};
 use layout::Layout;
 use loader::platform::{self, Disk};
 use loader::{println, trust};
@@ -137,7 +137,8 @@ fn reset_within(ms: u32) {
 fn update(storage: &mut Storage, layout: &Layout, slot: Slot, running: &Header, always: bool) {
     let mut block = [0; BLOCK];
     storage.read_update(0, &mut block);
-    let header = match Header::check(&block, &trust()) {
+    let claim = Claim::check(&block, &trust());
+    let header = match claim.map(|claim| *claim.header()) {
         Ok(header) if always || header.version > running.version => header,
         Ok(_) => return,
         Err(reject) => {
@@ -153,11 +154,10 @@ fn update(storage: &mut Storage, layout: &Layout, slot: Slot, running: &Header, 
     storage.save(storage.state.begin_update(slot).expect("not on trial"));
     let target = layout.slot(slot.other());
     let oldest = (!always).then_some(running.version);
-    let mut update =
-        Update::begin(&mut storage.disk, target, &block, &trust(), oldest).expect("begin");
-    for n in 0..header.len.div_ceil(BLOCK as u32) {
+    let mut update = Update::begin::<()>(target, &block, &trust(), oldest).expect("begin");
+    for n in 0..header.rest().div_ceil(BLOCK as u32) {
         storage.read_update(1 + n, &mut block);
-        let left = (header.len - update.received()) as usize;
+        let left = (header.rest() - update.received()) as usize;
         let part = &block[..left.min(BLOCK)];
         if let Err(error) = update.write(&mut storage.disk, part) {
             println!("update failed: {error:?}");

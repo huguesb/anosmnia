@@ -83,7 +83,7 @@ UPDATE = SPARE[0]  # as in loader/src/platform/omnia.rs
 LIBRARY = UPDATE + 2048  # copies of all images, to fill slots from
 RAM = 0x10000000
 MARK = b"TRIAL-ACTION-IS:"
-BIG = (32 << 20) - 512
+BIG = (32 << 20) - 12 * BLOCK  # the largest payload in a slot
 LANS = {"a": "10.87.0", "b": "10.88.0"}  # a LAN for each router: it is .1 there, the lab .2
 UBOOT = {"a": "10.77.0.11", "b": "10.77.0.12"}  # beside the lab's DHCP range
 
@@ -444,6 +444,10 @@ def k_trial(r, _):
     return "back to the old version"
 
 
+# With the end of the line, or only a part of the last key may be there yet.
+KEYS_SHOWN = r"(?s)(public keys: \w+ \S+\s*\n.*?){3}"
+
+
 def k_keys(r, _):
     def forget():
         for block in SECRETS:
@@ -459,19 +463,19 @@ def k_keys(r, _):
         return sums
 
     def public(log):
-        return re.findall(r"public keys: \w+ \S+", log)
+        return sorted(re.findall(r"public keys: \w+ \S+", log))  # two services show them
 
     r.prepare("k-plain")
     r.fill(CONFIG, "config")
     forget()
-    log = r.start("public keys: admin .*")
+    log = r.start(KEYS_SHOWN)
     check("this is the first start" in log and "config stored: router" in log, log[-1500:])
-    first, when = public(log), re.search(r"\[ *([\d.]+)\] public keys", log)[1]
+    first, when = public(log), re.search(r"\[ *([\d.]+)\] (?:\w+: )?public keys", log)[1]
     r.prompt()
     stored = copies()
     check(stored[0][1] == stored[1][1], "the copies differ")
-    log = r.start("public keys: admin .*")
-    check(public(log) == first and "first start" not in log, "other keys after a restart")
+    log = r.start(KEYS_SHOWN)
+    check(public(log) == first and "first start" not in log, f"other keys after a restart: {first}, {public(log)}")
     r.prompt()
     check(copies() == stored, "the keys were written again")
     for block in SECRETS:
@@ -482,7 +486,7 @@ def k_keys(r, _):
     r.prompt()
     check(copies() == damaged, "damaged keys were changed")
     r.flip(SECRETS[1], 20)
-    log = r.start("public keys: admin .*")
+    log = r.start(KEYS_SHOWN)
     check(public(log) == first, "other keys from the second copy")
     time.sleep(1)
     r.prompt()
@@ -535,7 +539,7 @@ def admin(router):
         with open(f"{out}/config.toml") as f:
             text = f.read()
         with open(f"{out}/changed.toml", "w") as f:
-            f.write(text.replace("[tunnel]", '[[dns.record]]\nname = "stored"\naddress = "{lan}.78"\n\n[tunnel]', 1))
+            f.write(text.replace("[tunnel]", f'[[dns.record]]\nname = "stored"\naddress = "{lan}.78"\n\n[tunnel]', 1))
         # The WAN has to be there, or its return would not be checked.
         status()
         ok, text, took = tool("config", "apply", f"{out}/changed.toml")
@@ -702,6 +706,9 @@ def main():
     if "k-keys" in names:
         files["k-plain"] = images.sign(images.plain, "1.0.0")
         files["config"] = images.first_config
+    room = SPARE[1] - LIBRARY - sum(-(-len(data) // BLOCK) for data in files.values())
+    if room < 0:
+        parser.error("the images do not all fit into the space for tests: run k-big and k-keys one after the other")
     print(f"building took {time.monotonic() - began:.1f} s", flush=True)
     router = Router(args.router, args.unit_file)
     start = time.monotonic()

@@ -7,8 +7,7 @@ use std::sync::LazyLock;
 use std::task::Poll;
 
 use ::layout::{BLOCKS, KIND, Layout};
-use ed25519_dalek::SigningKey;
-use image::{BootState, Check, Header, Loader, Slot, Start, Started, Trust, Version, verify};
+use image::{BootState, Check, Loader, SigningKey, Slot, Start, Started, Trust, Version, verify};
 use storage::keyring::{Keyring, Kind};
 use storage::{
     ADDRESSES_SIZE, Area, CONFIG_SIZE, LEASES_SIZE, MEMORY, Refusal, SECRETS_SIZE, Secrets,
@@ -137,7 +136,7 @@ struct Fixed {
     trust: Trust,
     layout: Layout,
     table: Block,
-    /// Each with whether it is what was signed.
+    /// The first block, all that follows it, and whether it is what was signed.
     images: Vec<(Block, Vec<u8>, bool)>,
 }
 
@@ -147,7 +146,7 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
     table[454..458].copy_from_slice(&FIRST.to_le_bytes());
     table[458..462].copy_from_slice(&BLOCKS.to_le_bytes());
     table[510..].copy_from_slice(&[0x55, 0xaa]);
-    let key = |n| SigningKey::from_bytes(&[n; 32]);
+    let key = |n| SigningKey::from_seeds(&[n; 32], &[n; 32]);
     let platform = image::platform("test").unwrap();
     let image = |(n, len): (u16, usize)| {
         let mut payload: Vec<u8> = (0..len).map(|i| (i * i / 7) as u8 ^ n as u8).collect();
@@ -156,18 +155,20 @@ static FIXED: LazyLock<Fixed> = LazyLock::new(|| {
             ..Version::default()
         };
         let who = key(if n == 7 { 3 } else { 1 + (n % 2) as u8 });
-        let header = Header::sign(platform, version, &payload, &who).unwrap();
+        let header = who.sign(platform, version, &payload, &[0; 32]).unwrap();
         // One is damaged on the way, and one is from a stranger.
         if n == 6 {
             payload[len / 2] ^= 1;
         }
-        (header, payload, n < 6)
+        let image = [&header[..], &payload].concat();
+        let (first, rest) = image.split_first_chunk().unwrap();
+        (*first, rest.to_vec(), n < 6)
     };
     let sizes = [1300, 1, 512, 20_000, 3000, 2000, 1500];
     Fixed {
         trust: Trust {
             platform,
-            keys: [key(1), key(2)].map(|k| k.verifying_key().to_bytes()),
+            keys: [key(1), key(2)].map(|k| k.id()),
         },
         layout: Layout::find(&table).unwrap(),
         table,
@@ -387,7 +388,7 @@ fn use_it(
                 }
             }
             12..17 => {
-                let n = (usize::from(i.u8()) * 20).min(payload.len());
+                let n = (usize::from(i.u8()) * 60).min(payload.len());
                 if let Ok(taken) = storage.update_data(&payload[..n]) {
                     payload = &payload[taken..];
                 }

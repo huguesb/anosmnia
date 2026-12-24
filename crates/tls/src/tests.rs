@@ -3,7 +3,7 @@ use std::io::{Read, Write};
 use config::SshKey;
 use rustls::ClientConnection;
 
-use crate::client::connect;
+use crate::client::{HostKey, connect, connect_to};
 use crate::*;
 
 fn random(out: &mut [u8]) {
@@ -19,8 +19,19 @@ fn random(out: &mut [u8]) {
     }
 }
 
+fn host_keys() -> HostKeys {
+    HostKeys::derive(&[9; 32])
+}
+
+/// What omniactl knows the router by.
 fn router() -> PrivateKey {
-    PrivateKey::ed25519(&[9; 32])
+    host_keys().hybrid
+}
+
+fn hybrid() -> PrivateKey {
+    let mut seeds = [1; 64];
+    seeds[32..].fill(2);
+    PrivateKey::hybrid(&seeds)
 }
 
 fn ed25519() -> PrivateKey {
@@ -33,7 +44,7 @@ fn p256() -> PrivateKey {
 
 fn server(provider: &Provider, clients: &[SshKey]) -> Server {
     let address = "10.1.0.1".parse().unwrap();
-    Server::new(provider, &router(), &[address], &["router"], clients).unwrap()
+    Server::new(provider, &host_keys(), &[address], &["router"], clients).unwrap()
 }
 
 struct Pair {
@@ -46,7 +57,7 @@ struct Pair {
 impl Pair {
     fn new(key: &PrivateKey, pin: Pin) -> Self {
         let provider = provider(random);
-        let known = [ed25519().public().id(), p256().public().id()];
+        let known = [ed25519(), p256(), hybrid()].map(|k| k.public().id());
         Self {
             client: connect(&provider, key, pin).unwrap(),
             server: server(&provider, &known).accept().unwrap(),
@@ -87,7 +98,13 @@ impl Pair {
 
 #[test]
 fn both_sides_prove_their_keys() {
-    for (key, piece) in [(ed25519(), 1), (ed25519(), 5000), (p256(), 700)] {
+    for (key, piece) in [
+        (ed25519(), 1),
+        (ed25519(), 5000),
+        (p256(), 700),
+        (hybrid(), 1),
+        (hybrid(), 5000),
+    ] {
         let mut p = Pair::new(&key, router().pin());
         assert!(p.server.client().is_none());
         assert!(p.run(piece, |_| ()));
@@ -159,7 +176,7 @@ fn each_check_alone_refuses_a_stranger() {
 #[test]
 fn a_known_certificate_is_not_enough() {
     for scheme in keys::SCHEMES {
-        for key in [ed25519(), p256()] {
+        for key in [ed25519(), p256(), hybrid()] {
             assert!(!keys::verify(&key.public(), scheme, b"message", &[1; 64]));
             assert!(!keys::verify(&key.public(), scheme, b"message", b""));
         }
@@ -239,8 +256,14 @@ fn pins_have_the_form_of_curl() {
 
 #[test]
 fn damaged_certificates_never_panic() {
-    let good = p256().certificate("me", &["10.1.0.1".parse().unwrap()], &["router"]);
-    assert_eq!(keys::public_of(&good), Some(p256().public()));
+    for key in [p256(), hybrid(), host_keys().curl] {
+        damaged_certificate_never_panics(&key);
+    }
+}
+
+fn damaged_certificate_never_panics(key: &PrivateKey) {
+    let good = key.certificate("me", &["10.1.0.1".parse().unwrap()], &["router"]);
+    assert_eq!(keys::public_of(&good), Some(key.public()));
     for at in 0..good.len() {
         for bit in [1, 0x10, 0x80] {
             let mut bytes = good.to_vec();
@@ -250,6 +273,91 @@ fn damaged_certificates_never_panic() {
             assert_eq!(keys::public_of(&bytes.into()), None);
         }
     }
+}
+
+const KEY: &[u8; 1344] = include_bytes!("vectors/mldsa44_ed25519_kat_pk.bin");
+const SEEDS: &[u8; 64] = include_bytes!("vectors/mldsa44_ed25519_kat_sk.bin");
+const MESSAGE: &[u8] = include_bytes!("vectors/mldsa44_ed25519_kat_m.bin");
+const SIGNATURE: &[u8; 2484] = include_bytes!("vectors/mldsa44_ed25519_kat_s.bin");
+
+/// The example of RFC 10073, as OpenSSH has it among its tests.
+#[test]
+fn hybrid_signatures_are_those_of_the_standard() {
+    let key = PrivateKey::hybrid(SEEDS);
+    assert_eq!(key.public(), PublicKey::Hybrid(Box::new(*KEY)));
+    assert!(hybrid::verify(KEY, MESSAGE, SIGNATURE));
+    assert!(!hybrid::verify(KEY, b"another", SIGNATURE));
+    let own = hybrid::SigningKey::new(SEEDS).sign(MESSAGE).unwrap();
+    assert_eq!(own.len(), SIGNATURE.len());
+    assert!(hybrid::verify(KEY, MESSAGE, &own));
+}
+
+/// Neither half is enough, and each is looked at.
+#[test]
+fn a_hybrid_signature_needs_both_halves() {
+    let (one, two) = (
+        hybrid::SigningKey::new(SEEDS),
+        hybrid::SigningKey::new(&[5; 64]),
+    );
+    let (good, other) = (one.sign(MESSAGE).unwrap(), two.sign(MESSAGE).unwrap());
+    let old_wrong = [&good[..2420], &other[2420..]].concat();
+    let new_wrong = [&other[..2420], &good[2420..]].concat();
+    let old_missing = [&good[..2420], &[0; 64]].concat();
+    let new_missing = [&[0; 2420], &good[2420..]].concat();
+    for bad in [&old_wrong, &new_wrong, &old_missing, &new_missing] {
+        assert!(!hybrid::verify(KEY, MESSAGE, bad));
+    }
+    for len in [0, 64, 2420, 2483] {
+        assert!(!hybrid::verify(KEY, MESSAGE, &good[..len]), "{len}");
+    }
+    assert!(!hybrid::verify(KEY, MESSAGE, &[&good[..], &[0]].concat()));
+    for at in (0..good.len()).step_by(7).chain(2400..2484) {
+        let mut bad = good.clone();
+        bad[at] ^= 1 << (at % 8);
+        assert!(!hybrid::verify(KEY, MESSAGE, &bad), "{at}");
+    }
+    for at in (0..KEY.len()).step_by(11).chain(1312..1344) {
+        let mut key = *KEY;
+        key[at] ^= 1 << (at % 8);
+        assert!(!hybrid::verify(&key, MESSAGE, &good), "key {at}");
+    }
+}
+
+/// The router takes the best key that the client can check, and omniactl never accepts the
+/// other one.
+#[test]
+fn the_client_says_which_key_the_router_shows() {
+    let pins = host_keys().pins();
+    assert!(pins.hybrid != pins.curl);
+    for (kind, pin, good) in [
+        (HostKey::Hybrid, pins.hybrid, true),
+        (HostKey::P384, pins.curl, true),
+        (HostKey::Hybrid, pins.curl, false),
+        (HostKey::P384, pins.hybrid, false),
+    ] {
+        let mut p = Pair::new(&ed25519(), pin);
+        p.client = connect_to(&provider(random), &ed25519(), pin, kind).unwrap();
+        assert_eq!(p.run(5000, |_| ()), good, "{kind:?}");
+        assert_eq!(p.server.client().is_some(), good);
+    }
+}
+
+/// Every key of a router depends on its secret and on nothing else. If these change, all
+/// routers have other fingerprints after an update. tools/identity.py computes them with OpenSSL.
+#[test]
+fn host_keys_stay_the_same() {
+    let pins = host_keys().pins();
+    assert_eq!(
+        (
+            pins.hybrid.to_string().as_str(),
+            pins.curl.to_string().as_str()
+        ),
+        (
+            "sha256//eeSAQ7fa2GckIyknTfex8srtjp1xsp2PXlM+bsWOtYc=",
+            "sha256//lvi/sYQlMI2zt/3aq2sw9KnG1N4btYiYEyXYMMukl2o="
+        )
+    );
+    assert!(HostKeys::derive(&[8; 32]).pins().curl != pins.curl);
 }
 
 /// Cuts what is inside plain records into other records.
@@ -353,7 +461,9 @@ fn a_stranger_does_not_learn_whose_keys_are_known() {
         let certificate = whose.certificate("me", &[], &[]);
         let key = CertifiedKey::new(vec![certificate], Arc::new(own.clone()));
         let mut p = Pair::new(&own, router().pin());
-        let config = crate::client::config(&provider(random), &own, router().pin()).unwrap();
+        let config =
+            crate::client::config(&provider(random), &own, router().pin(), HostKey::Hybrid)
+                .unwrap();
         let mut config = config;
         config.client_auth_cert_resolver = Arc::new(Borrowed(Arc::new(key)));
         p.client = ClientConnection::new(Arc::new(config), "router".try_into().unwrap()).unwrap();

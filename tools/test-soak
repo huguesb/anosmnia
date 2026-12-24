@@ -181,6 +181,12 @@ def logs():
     assert not soak.complaints([f"[    1.100000] {early}", start, f"[  155.904815] {early}", "[  156.0] last start: a panic: PANIC"])
     late = [f"[   11.100000] {early}", "[    2.000000] queue 1: full, refused 1 messages", f"[  164.904815] {early}", "[  200.000000] service dns failed: hung"]
     assert soak.complaints([late[0], start, *late[1:]]) == late
+    # What the hub has kept during an outage, but nothing like it at other times.
+    back, full = "[ 1419.621545] tunnel: session with the hub", "queue 12: full, refused 9 messages"
+    assert not soak.complaints([back, f"[ 1420.375045] {full}"])
+    for lines in ([f"[ 1420.375045] {full}"], [back, f"[ 1423.000000] {full}"], [back, start, f"[  155.000000] {full}"],
+                  [back, "[ 1420.0] queue 12: full, refused 129 messages"], [back, "[ 1420.0] queue 13: full, refused 9 messages"]):
+        assert soak.complaints(lines) == lines[-1:]
 
 
 def order():

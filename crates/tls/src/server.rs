@@ -24,12 +24,12 @@ use rustls::{
 
 use zeroize::Zeroize;
 
-use crate::keys::{Known, PrivateKey, SCHEMES, public_of, verify};
+use crate::keys::{HYBRID, HostKeys, Known, SCHEMES, public_of, verify};
 use crate::provider::Provider;
 
 /// Memory for what a stranger sends. The largest message before he has proven who he
-/// is has less than half of this.
-pub const FIRST_INPUT: usize = 4096;
+/// is, a hybrid key with two signatures, has less than half of this.
+pub const FIRST_INPUT: usize = 14 << 10;
 /// The same afterwards: the largest record that TLS allows.
 pub const MAX_INPUT: usize = 5 + 16384 + 256;
 /// Data in one record from us. More would need more memory.
@@ -46,21 +46,24 @@ impl Server {
     /// rustls does not like what we give it, which would be a mistake here.
     pub fn new(
         provider: &Provider,
-        key: &PrivateKey,
+        keys: &HostKeys,
         addresses: &[Ipv4Addr],
         names: &[&str],
         clients: &[SshKey],
     ) -> Option<Self> {
         let known = Arc::new(Known::new(clients));
         let name = names.first().unwrap_or(&"router");
-        let certificate = key.certificate(name, addresses, names);
-        let own = CertifiedKey::new(vec![certificate], Arc::new(key.clone()));
+        let [hybrid, curl] = [&keys.hybrid, &keys.curl].map(|key| {
+            let certificate = key.certificate(name, addresses, names);
+            let key = Arc::new(key.clone());
+            Arc::new(CertifiedKey::new(vec![certificate], key))
+        });
         let config = ServerConfig::builder_with_details(provider.clone(), Arc::new(NoClock))
             .with_protocol_versions(&[&version::TLS13])
             .ok()?;
         let mut config = config
             .with_client_cert_verifier(Arc::new(Clients(known.clone())))
-            .with_cert_resolver(Arc::new(Always(Arc::new(own))));
+            .with_cert_resolver(Arc::new(Own { hybrid, curl }));
         // Every connection proves the key again.
         config.session_storage = Arc::new(NoServerSessionStorage {});
         config.send_tls13_tickets = 0;
@@ -186,6 +189,10 @@ impl Connection {
         // What was decrypted is still there.
         self.input.get_mut(..used).unwrap_or_default().zeroize();
         self.input.drain(..used.min(self.input.len()));
+        if self.input.is_empty() {
+            // Most connections are idle most of the time.
+            self.input = Vec::new();
+        }
         if self.client.is_none() && !self.failed && !self.tls.is_handshaking() {
             let certificate = self.tls.peer_certificates().and_then(<[_]>::first);
             let key = certificate.and_then(public_of);
@@ -235,6 +242,7 @@ fn encode(
     // The first attempt only asks for the length.
     if let Err(EncodeError::InsufficientSize(e)) = message.encode(&mut []) {
         let start = out.len();
+        out.reserve_exact(e.required_size);
         out.resize(start.saturating_add(e.required_size), 0);
         let place = out.get_mut(start..).unwrap_or_default();
         message.encode(place).map_err(|_| Failed)?;
@@ -253,11 +261,18 @@ impl TimeProvider for NoClock {
 }
 
 #[derive(Debug)]
-struct Always(Arc<CertifiedKey>);
+struct Own {
+    hybrid: Arc<CertifiedKey>,
+    curl: Arc<CertifiedKey>,
+}
 
-impl ResolvesServerCert for Always {
-    fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
-        Some(self.0.clone())
+impl ResolvesServerCert for Own {
+    fn resolve(&self, client: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+        let knows = |scheme| client.signature_schemes().contains(&scheme);
+        if knows(HYBRID) {
+            return Some(self.hybrid.clone());
+        }
+        knows(SignatureScheme::ECDSA_NISTP384_SHA384).then(|| self.curl.clone())
     }
 }
 

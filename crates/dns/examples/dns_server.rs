@@ -219,6 +219,7 @@ fn main() -> io::Result<()> {
         hub_only: &options("--hub-only"),
         private_names: &options("--private-name"),
         allowed: &[],
+        overrides: &[],
     };
 
     let listen = (needed("--listen").parse::<Ipv4Addr>().expect("address"), 53);

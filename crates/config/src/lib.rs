@@ -26,7 +26,9 @@ use sha2::{Digest, Sha256};
 
 pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
 pub use schema::*;
-pub use value::{Certificate, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey, public_key};
+pub use value::{
+    Certificate, Endpoint, HYBRID_KEY, Key, Mac, Net, Ports, ServerKey, SshKey, public_key,
+};
 
 /// The schema of the binary form. Every system reads its own and the older ones.
 ///
@@ -38,7 +40,7 @@ pub use value::{Certificate, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey, 
 /// The test build with `NEXT_SCHEMA=1` has schema 2, which adds [`Config::next`].
 pub const SCHEMA: u16 = if cfg!(next_schema) { 2 } else { 1 };
 /// Upper limit for a whole document. The binary part alone cannot exceed
-/// 38 KiB, whatever the config contains.
+/// 40 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;
 
 /// The schema that a config needs.

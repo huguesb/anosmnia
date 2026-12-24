@@ -125,7 +125,7 @@ Without a valid config the router does nothing for the network: it forwards no p
 - **No shared locks on the packet path.** The cores exchange packet handles over fixed-size single-producer, single-consumer queues. When a queue is full the packet is dropped and counted.
 - **Config changes** reach core 1 as a new immutable table set. Core 1 switches between batches and acknowledges, after which core 0 may reuse the old one.
 - **WireGuard data encryption is in the kernel** and may use both cores, because site-to-site speed is a priority. Handshakes run in the `tunnel` process. The split across cores is set by the measurements in section 6.
-- **The disk is never waited for.** Core 0 gives the eMMC one block at a time and looks every 50 µs whether it has finished, without interrupts. Installing a 32 MiB image took 49 s on router b, of which core 0 worked for 7.3 s, and pings every millisecond took at most 0.51 ms. In two runs their median rose by 4 µs to 0.31 ms, and the 99th percentile by up to 0.1 ms. The longest single step is 2.0 ms: checking the signature.
+- **The disk is never waited for.** Core 0 gives the eMMC one block at a time and looks every 50 µs whether it has finished, without interrupts. Installing a 32 MiB image took 49 s on router b, of which core 0 worked for 7.3 s, and pings every millisecond took at most 0.51 ms. In two runs their median rose by 4 µs to 0.31 ms, and the 99th percentile by up to 0.1 ms. The longest single step was 2.0 ms: checking the Ed25519 signature. Since then there is a longer one, checking the ML-DSA signature. It takes 5.2 million instructions (counted in QEMU, built for the A9), against 3.0 million for the other, so about 3.4 ms (estimated, not yet measured on a router). It comes once in each update. Meanwhile core 0 does nothing else, so an answer from DNS or DHCP can be late by that much. Core 1 goes on forwarding.
 - **Supervisor.** Core 0 services the watchdog only if the scheduler and core 1 have made progress. A failing service is restarted and never withholds the watchdog.
 
 Starting the second core means writing its entry address to the power management unit and releasing its reset ([platsmp-a9.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mach-mvebu/platsmp-a9.c)). Until that works, both loops can alternate on core 0.
@@ -179,7 +179,7 @@ There are few traits: `NetDev` in `hal` (receive batch, transmit batch, link sta
 
 **Device tree.** Hardware addresses are compiled into the platform crate. From the device tree we take only the memory size and the MAC addresses, checked as untrusted input. This avoids a general driver-binding layer that two platforms do not justify.
 
-**Dependencies.** RustCrypto (`chacha20poly1305`, `blake2`, `sha2`), dalek (`x25519`, `ed25519`), `subtle`, `zeroize`, `heapless`, `postcard`, `rustls` and `ml-kem`. TCP on the router itself, for DNS and admin sessions, is our own crate `tcp`. Forwarded traffic never enters it. Versions are pinned and reviewed on update.
+**Dependencies.** RustCrypto (`chacha20poly1305`, `blake2`, `sha2`), dalek (`x25519`, `ed25519`), `subtle`, `zeroize`, `heapless`, `postcard`, `rustls`, `ml-kem` and `ml-dsa`. TCP on the router itself, for DNS and admin sessions, is our own crate `tcp`. Forwarded traffic never enters it. Versions are pinned and reviewed on update.
 
 ## 5. Packet path
 
@@ -475,6 +475,7 @@ This gives strangers nothing: only the hub, inside its tunnel, can name an addre
 - **Request**, sent every 30 seconds, whenever the WAN lease changes, and in growing steps from 1 second while the other site is lost (section 6.3): version, random nonce, the sender's WAN address and port, and the name of the peer it wants.
 - **Reply:** the nonce, the peer's last registered address and port, and the age of that entry.
 - **Authentication** is by tunnel source address, which WireGuard ties to the sender's key. A table on the hub states which address may register and look up which name.
+- **Its interface** may be made again, as `wg-quick` does with each restart. `hubd` looks every 10 seconds, and then listens on the new one.
 - **State** is in memory only. After a restart it refills within one interval.
 - **A router with another system** does not register. For one, the table can have a fixed `address = "IP:PORT"`, which is given as if it had just been seen, until that router registers another one. If it then stays silent for five minutes, as after going back to the other system, the fixed address counts again. `hubd` does not start with an address that routers ignore, such as `0.0.0.0` or port 0.
 
@@ -520,7 +521,7 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 
 **Interaction with updates.** While firmware is on trial, config changes are refused. A rollback therefore never meets a config it cannot read.
 
-**Going back to an older system.** The loader may start the other slot long after an update was confirmed, when the new system fails three times or its image is damaged. Once there is a second schema, the system there may know only the one before. So the kernel stores every config twice: as it is, and in the previous schema, in an area of its own. The rules:
+**Going back to an older system.** The loader may start the other slot long after an update was confirmed, when the new system fails three times or its image is damaged. A start that ended because the power went off is no failure: at the next one the kernel gives the system all its tries back. If the older of two confirmed systems runs, the console says so. Once there is a second schema, the system there may know only the one before. So the kernel stores every config twice: as it is, and in the previous schema, in an area of its own. The rules:
 
 - Both have the same generation and the same text. A config is written in the oldest schema that has room for all of it, so the copy is the same document unless the config uses a newer field.
 - The copy leaves out what the older system does not know. If that would allow more than the config says, it has something stricter instead (`Document::write_previous`), with a test for each such field. The kernel logs what the older system would lack.
@@ -547,9 +548,12 @@ Queries are routed by the most specific matching suffix:
 | Local suffix and local reverse zone | Answered here, authoritatively | Not applicable |
 | Peer suffix and its reverse zone | Peer router, over the site tunnel | Server failure, never forwarded elsewhere |
 | Suffixes marked hub-only | Hub DNS, over the hub tunnel | Server failure, never forwarded elsewhere |
+| Names in `dns.override`, and all below them | Answered here, for the LAN only | Not applicable |
 | Everything else | Hub DNS, over the hub tunnel | Public resolvers, only while the hub is down, unless `dns.public_fallback = false` |
 
 With `dns.upstream = "public"` the last row goes to the public resolvers instead, also while the hub is up, and the hub only gets the hub-only suffixes. Without a tunnel that is the default. `tunnel.hub.dns` can have a port, as in `"10.99.0.1:5353"`.
+
+**Other addresses for names of the internet.** `dns.override` gives a name and all names below it one IPv4 address. It works while the hub is down, the address may be private, and blocklists do not matter. Questions for other types than A get an empty answer, since an IPv6 address or a hint in an HTTPS record would lead past it. Names below the site's own suffix or that of the other site are refused in the config. A client with a resolver of its own, such as one over HTTPS, does not see any of this.
 
 The peer answers forwarded queries only for its own names, which prevents forwarding loops. The server listens on LAN and both tunnels, never on WAN. The hub's own resolver may forward each site's suffix to that site's router, so that clients behind the hub (on its VPN) find the names of DHCP clients there; `dns.from_hub = false` stops the router from answering through the hub tunnel. Without public resolvers (`dns.public = []`, allowed with a public `tunnel.hub.fallback`), the hub is found by that address. The hub, like the other site, is only told our own names. It supports TCP as well as UDP, which [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) requires. The cache has a fixed size, and queries use random ports and IDs. The number of queries that wait for another server is limited too, in all and for each client address. When all places are taken, the address with the most waiting loses its oldest one, so that a client which asks for names that nobody answers does not stop the others. A host can forge its address on the LAN, and its Ethernet address just as well, so it can still push out the queries of others by sending more than about 120 queries in the time that a server needs to answer: a few thousand per second for most names. DNSSEC data is passed through but not validated in v1.
 
@@ -807,7 +811,7 @@ HTTP/1.1 over TLS 1.3 on TCP port 443, or the one that `admin.port` names (1 to 
 | The same with `/tunnel-key` and `/router-key` | admin | The router's own private keys (section 6.1.3) |
 | `PUT /login/NAME`, `DELETE /login/NAME`, `POST /login/discard-damaged` | admin | Logins for servers (section 9.6). The body is what the header `Authorization` will say |
 | `PUT` or `DELETE` of one of these with `?check=1` | admin | The same answer, but nothing changes |
-| `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). The header block is checked before the rest is taken. The answer comes when the image has been read back |
+| `PUT /image`, `?older=1` | admin | `curl -T IMAGE` (section 10). Both signatures, in the first 6 KiB, are checked before anything is written. The answer comes when the image has been read back |
 | `DELETE /image` | admin | The image that waits for a restart will not be started |
 | `POST /image/confirm`, `/reboot` | admin | |
 
@@ -841,9 +845,10 @@ The client shows a self-signed certificate. The router looks only at its public 
 
 | SSH key | |
 |---|---|
+| ML-DSA-44 with Ed25519 (`ssh-mldsa44-ed25519`) | Yes, with `omniactl` |
 | Ed25519, ECDSA P-256 | Yes |
 | RSA | No, for 101 KB of code. It worked in the prototype and can be added in `crates/tls` and `SshKey` |
-| Post-quantum keys (`ssh-mldsa44-ed25519`) | Not yet, see below |
+| `ssh-mldsa87-p384` | No. Can be added in the same places |
 | Keys on a security key (`sk-...`) | No. They sign in a format of their own, which TLS does not have |
 | Keys only in an agent, or on a smart card | No. `omniactl` could ask the agent to sign; not done |
 
@@ -851,11 +856,11 @@ A signature for TLS cannot be used for an SSH login, or the other way round: wha
 
 **Other kinds of keys.** The router's form of the config has the SHA-256 of each public key, in the form that certificates have, and not the key. That has the same size for every kind. So a new kind needs a case where the line is read (`config::SshKey`) and one where signatures are checked (`tls::PublicKey`), but no new format of the config.
 
-The next kind is probably a post-quantum signature. As of December 2026:
+**Hybrid keys.** `ssh-mldsa44-ed25519`, which OpenSSH 10.6 makes, has a key for ML-DSA-44 and one for Ed25519. The router accepts a login only if both have signed, as RFC 10073 describes it. So it stays safe if a quantum computer breaks Ed25519, and also if somebody finds a mistake in ML-DSA or in the crate `ml-dsa`, which is young and has not been audited independently.
 
-- OpenSSH 10.6 has `ssh-mldsa44-ed25519`: ML-DSA-44 and Ed25519 in one key. OpenSSL 4.1 signs TLS with ML-DSA alone and has no such pair. So an SSH key of this kind cannot be used in TLS as it is. Either its ML-DSA half counts alone, or there is a separate ML-DSA key for the routers.
-- A login with an ML-DSA-44 certificate works between OpenSSL and curl of this version.
-- rustls knows the names of these signatures but leaves the check to the provider, which is ours. The crate `ml-dsa` could do it, and is young. Key and signatures make the client's message 6 to 7 KB, so `FIRST_INPUT` has to grow from 4 KB. Code size and time are not measured.
+- **The number in TLS.** As of December 2026 the draft for such signatures in TLS (draft-ietf-tls-composite-mldsa) has no numbers yet, and OpenSSL 4.1 does not know them. `omniactl` and the routers use 0xfe44, from the range for private use. Once there is an official number, the router can accept both for a while.
+- **Not with curl.** It could only use the ML-DSA half, and we do not accept one half. Whoever wants curl adds an Ed25519 key for it.
+- **RAM.** Key and signatures make the client's message some 7 KB. So `FIRST_INPUT` is 14 KB, and the buffers of idle connections are freed.
 
 **With curl.** `omniactl` reads the OpenSSH key directly. curl cannot. `omniactl --key KEY curl-key FOLDER` makes what it needs, the certificate and the key in PEM: new files only, readable by the owner only. If the SSH key has a passphrase, the copy is encrypted with it too. It is still a second copy of the SSH key, which the command says. Whoever does not want that makes another SSH key for the router. The command also says so if the curl on this computer is too old.
 
@@ -864,7 +869,16 @@ curl -k --pinnedpubkey sha256//PIN --cert FOLDER/omnia.crt --key FOLDER/omnia.ke
 curl --cacert router.pem ...      # from "omniactl certificate", which checks the pin first
 ```
 
-**Who the router is.** It has an Ed25519 key, brought from outside (section 6.1.3) or made at its first start. The console prints the hash of the public key at each start, in curl's form. The certificate is made from the key each time and not stored. It carries the router's addresses and names from the config, and is valid until 9999. With a wrong pin, curl and `omniactl` end before they send a request. With `-k` only the pin counts, whatever the address. The pin survives changes of the address; the certificate does not.
+**Who the router is.** It has a secret of 32 bytes, brought from outside (section 6.1.3) or made at its first start. From this it derives two keys with HKDF, and the client's first message says which one it can check:
+
+| Key | For | On the console |
+|---|---|---|
+| ML-DSA-44 with Ed25519 | `omniactl`, which accepts nothing else | `public keys: admin sha256//...` |
+| ECDSA P-384 | curl and other programs | `public keys: curl sha256//...` |
+
+So nobody on the way can make `omniactl` accept the weaker one. curl has to know the second hash, which `omniactl keys` and `omniactl router-key show --curl FILE` print too. A key from outside is the file of an Ed25519 SSH key, of which only the secret is used: its public half says nothing about the two keys.
+
+The console prints the hashes of the public keys at each start, in curl's form. The certificates are made from the keys each time and not stored. They carry the router's addresses and names from the config, and is valid until 9999. With a wrong pin, curl and `omniactl` end before they send a request. With `-k` only the pin counts, whatever the address. The pin survives changes of the address; the certificate does not.
 
 ### 9.3 TLS
 
@@ -876,11 +890,11 @@ rustls 0.23 has a server for `no_std` that works on buffers of ours, does no inp
 | Key exchange | X25519MLKEM768 only | A plain X25519 session could be recorded now and read by a future quantum computer. With one group, an old client fails visibly and does not get a weaker session in silence |
 | Cipher | ChaCha20-Poly1305 with SHA-256 only | No AES instructions on this CPU, and table-based AES leaks through the cache |
 | Resumption, tickets, early data | None | Every connection proves the key again. Early data could be replayed |
-| Router's signature | Ed25519 | |
+| Router's signature | ML-DSA-44 with Ed25519, or ECDSA P-384 | Section 9.2 |
 
 OpenSSL offers this group by default since 3.5 of April 2025 ([NEWS](https://github.com/openssl/openssl/blob/openssl-3.5/NEWS.md)), and curl offers what its TLS library does. So curl does not work with OpenSSL 3.0 to 3.4, nor, by reports not checked here, as it comes with macOS (LibreSSL 3.3); curl from Homebrew does. `omniactl` has its own TLS and works everywhere.
 
-Signatures stay classical, because SSH keys are. That matters only once an attacker has a quantum computer during the login. It does not expose recorded traffic.
+With a classical SSH key, or with curl, one of the signatures is classical. That matters only once an attacker has a quantum computer during the login. It does not expose recorded traffic.
 
 ### 9.4 Limits
 
@@ -888,8 +902,8 @@ Signatures stay classical, because SSH keys are. That matters only once an attac
 - **Connections.** Eight, and idle ones end. One is only worth something after its client has proven its key: strangers make room for new connections, then those with role `read` or `lists`, who get half of the places; administrators never do. An address gets half of the places at most, and one direction (LAN, hub, other site) all but two.
 - **Time.** A handshake with a stranger costs milliseconds, and the service does one thing at a time. So it serves all known clients first, and then does one step of one stranger before it looks again. The directions take turns. Whoever is logged in thus waits for one stranger at most, and whoever comes through the hub for one or two.
 - **Floods.** The router keeps nothing about someone who asks for a connection until he has answered. Its first sequence number is his plus a hash of who he is, with a secret that changes every minute (SYN cookies, RFC 4987). So invented addresses cost little and use nothing up. After that, connections are limited for each address and each direction. One beyond the limit gets no answer, and the client repeats its first message, which is all that is needed to try again. The kernel has separate queues for each direction, so nothing in the LAN keeps out an administrator who comes through the hub.
-- **Memory.** The admin service has a heap of 1280 KiB in its own memory; only the time and telemetry services have one too. The largest need that a test could produce is 814 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
-- **Stack.** 1 MB. A config takes 41 KB in memory, and reading one some 300 KB of stack. The connections take 213 KB, for as long as the service runs.
+- **Memory.** The admin service has a heap of 1280 KiB in its own memory, and 192 KiB for the config's text, the table for P-384 and the text of answers; only the time and telemetry services have one too. The largest need that a test could produce is 786 KB: eight clients with full records, a config on its way and the largest answers. Answers together are limited to 400 KiB, and those for readers to half of that.
+- **Stack.** 1152 KB, of which applying a config takes 975. A config takes 46 KB in memory, and reading one some 270 KB of stack. `tools/test-loader k-config` and every group of `tools/test-router` measure all services and want an eighth of each stack free. The connections take 213 KB, for as long as the service runs.
 - **Long requests.** Only one client at a time can send a body. It must be complete after a minute, and an image after ten. An answer must have been taken after two minutes, also by a client whose key was removed in the meantime. The role counts for each part of a body, not only when the request begins.
 - **Secrets in memory.** The libraries erase their keys, but not every copy: rustls leaves one secret of its key schedule in memory that it has freed. So the heap of this service erases whatever is freed (`crates/erase`), some 60 KB for each login, which should cost about 1% of its time (estimated, not measured), and a body with a preshared key or a login is erased however it ends. Copies on the stack last until something else is written there. Only this service could read any of it.
 - **Failures.** If the heap is full or anything panics, only this service starts again, which takes 0.1 s. A config on trial goes on: the kernel keeps its deadline and restores the old one when that has passed. The service does not confirm it either; that takes an administrator with a new connection. If the service fails three times in a row, the kernel restores the old config at once, as it may be the reason.
@@ -908,26 +922,30 @@ Nothing helps the LAN itself against packets as fast as an attacker there can se
 
 ### 9.5 CPU time
 
-Measured with `tools/measure-router ROUTER --admin` on 2026-12-19, from a host in the LAN. Medians of 40, without the 0.5 ms that a packet takes there and back; both routers agree within 0.5 ms. The estimate came from counting instructions in QEMU. Since then, the router also checks the signature of a client whose key it does not know. So the first line is for a stranger who sends nothing after his first message. One who shows a certificate costs almost as much as a login, as anyone who has the public key of an administrator could cause before.
+Measured with `tools/measure-router a --admin` on 2026-12-23, from a host in the LAN. 40 logins each, without the 1 ms that a packet takes there and back:
 
-| | Measured | Longest | Estimate |
-|---|---|---|---|
-| One first message of a stranger | 6.2 ms | 8.0 ms | 6.5 ms |
-| Complete login with an answer, Ed25519 | 8.8 ms | 11 ms | 9 ms |
-| Complete login with an answer, P-256 | 12.2 ms | 15 ms | 14 ms |
+| Key of the administrator | Key of the router | First message | Longest | The rest, with an answer |
+|---|---|---|---|---|
+| ML-DSA-44 with Ed25519 | The same kind | 13.5 ms | 23 ms (41 ms in an earlier run) | 5.5 ms |
+| Ed25519 | P-384, as for curl | 10.5 ms | 13 ms | 2.9 ms |
+| P-256 | P-384, as for curl | 10.5 ms | 11 ms | 6.3 ms |
 
-The limits allow 5 connections a second from one direction and as many again in reserve. So a flood from the LAN costs 62 ms a second, less than half of the 15% of core 0 that the service always has. Addresses where administrators have logged in may use another 5 a second. The hub has its own share.
+A stranger who sends nothing more costs the first message. One who shows a certificate costs almost as much as a login, as the router checks the signature of a client whose key it does not know. ML-DSA signs by trying until a result is good, so its time varies.
 
-The attacks of section 9.4 on the hardware, with the attacker in the LAN. Both routers, ten logins each, the worse one:
+**P-384 has a table.** Without one, the first message took 24 ms. The table takes 57 KB of the service's memory and is made at its first use (`precomputed-tables` of the crate `p384`).
+
+The limits allow 5 connections a second from one direction and as many again in reserve. So first messages from the LAN cost some 135 ms a second, just within the 15% of core 0 that the service always has. Strangers who show certificates can go beyond that, and then the service takes time that nobody else wants. Addresses where administrators have logged in may use another 5 a second. The hub has its own share.
+
+The attacks of section 9.4 on the hardware, with the attacker in the LAN. Router a, ten logins each. The first messages ask for the P-384 key:
 
 | The attacker sends | Administrator | Logs in | One who is logged in waits |
 |---|---|---|---|
-| nothing | either | 10 of 10, 0.03 s at most | 3 ms at most |
-| packets as fast as its adapter takes them, with first messages and silent connections | through the hub | 10 of 10, 0.04 s | 3 ms |
-| first messages and silent connections | through the hub | 10 of 10, 0.04 s | 7 ms |
-| the same | in the LAN | 10 of 10, 1.5 s | 7 ms |
-| 300 requests a second from invented addresses | in the LAN | 10 of 10, 0.03 s | 1 ms |
-| packets as fast as its adapter takes them | in the LAN | 1 of 10 | loses the connection |
+| nothing | either | 10 of 10, 0.08 s at most | 3 ms at most |
+| packets as fast as its adapter takes them, with first messages and silent connections | through the hub | 10 of 10, 0.06 s | 14 ms |
+| first messages and silent connections | through the hub | 10 of 10, 0.07 s | 11 ms |
+| the same | in the LAN | 10 of 10, 0.07 s | 10 ms |
+| 300 requests a second from invented addresses | in the LAN | 10 of 10, 0.05 s | 1 ms |
+| packets as fast as its adapter takes them | in the LAN | 2 of 10 | loses the connection |
 
 The last row is as expected: nothing helps the LAN against that, and the way through the hub stays open.
 
@@ -1047,7 +1065,15 @@ It moves itself out of the way, then loads the image to the address where U-Boot
 
 ### 10.3 Images
 
-An image is a header (platform, version, length, hash) with an Ed25519 signature, then the kernel. The signing key stays on the admin's machine. The loader and kernel contain two public keys, so one can be replaced. The signature is checked twice: before anything is written, and by the loader on every boot. The hash of the payload is checked after reading the slot back, before it is marked bootable. Installing an older version needs an explicit flag, and so does any version if that of the running system could not be read.
+An image is a header of 6 KiB, then the kernel. The header has platform, version, length and hash, and two signatures of them: Ed25519 and ML-DSA-65 (FIPS 204). `crates/image` has the exact format.
+
+**Both signatures must be right.** Ed25519 falls to a quantum computer. The crate `ml-dsa` has not been audited independently, and the method is young. An attacker needs both secrets, or a fault in both. This matters from the first installation on, because the normal update does not replace the loader: a router whose loader believes Ed25519 alone would have to be installed again.
+
+**Keys.** `omniactl keygen` puts the two secrets into one file, which stays on the admin's machine. What it prints, and what `IMAGE_KEYS` has, is one SHA-256 for both public keys. The loader and kernel know two such hashes, so one pair can be replaced. Halves of different pairs do not work together. ML-DSA signs with a random number (hedged), which protects the key from faults while signing.
+
+**Order of the checks.** The first block has the Ed25519 public key, the hash of the other one, and the Ed25519 signature. So it is enough to refuse images of strangers, for another platform, or of an older version. The next 11 blocks have the ML-DSA key and signature. Until they are there and right, the other slot and the loader's state stay as they are. Then all of the image is written, the first block last, and read back.
+
+The signatures are checked twice: before anything is written, and by the loader on every boot. One check of ML-DSA takes 201 KB of stack (measured in QEMU's user mode). The loader has 512 KB, of which it used 162 KB in QEMU; the kernel's start needs 323 KB of its 1 MB, more than an update does. `tools/test-loader k-stack` watches both. The code made the loader 47 KB larger and the kernel 70 KB. The hash of the payload is checked after reading the slot back, before it is marked bootable. Installing an older version needs an explicit flag, and so does any version if that of the running system could not be read.
 
 ### 10.4 Boot sequence
 

@@ -72,7 +72,7 @@ impl Bench {
         let image = std::fs::read(bench_dir.image("good", "1.0.0")).unwrap();
         let secret = [77; 32];
         let router = Simulator::start(secret, trust, &document[..len], &image);
-        let router_key = tls::PrivateKey::ed25519(&secret).pin();
+        let router_key = tls::HostKeys::derive(&secret).pins().hybrid;
         let environment = vec![
             ("OMNIA_ROUTER", router.address.to_string()),
             ("OMNIA_ROUTER_KEY", router_key.to_string()),
@@ -272,8 +272,13 @@ fn secrets_say_whether_they_would_change() {
     allow(&psk, 0o600);
     ssh_key("ed25519", &key);
     let pin = good(&["router-key", "show", &key]);
+    let curl = good(&["router-key", "show", "--curl", &key]);
+    assert_ne!(curl, pin);
     let shown = good(&["router-key", "show", "--json", &key]);
-    assert_eq!(shown, format!("{{\"public_key\":\"{pin}\"}}"));
+    assert_eq!(
+        shown,
+        format!("{{\"curl\":\"{curl}\",\"public_key\":\"{pin}\"}}")
+    );
     let answer = |changed| (0, format!("{{\"changed\":{changed}}}"));
     for (kind, file) in [
         (&["psk"][..], &psk),
@@ -509,7 +514,7 @@ fn the_exit_code_says_what_went_wrong() {
         assert_eq!(b.code(usage), 2, "{usage:?}");
     }
     assert_eq!(run(&["status"], &[]).status.code(), Some(2));
-    let wrong = tls::PrivateKey::ed25519(&[5; 32]).pin().to_string();
+    let wrong = tls::HostKeys::derive(&[5; 32]).pins().hybrid.to_string();
     assert_eq!(b.code(&["--router-key", &wrong, "status"]), 3);
     assert_eq!(b.code(&["--router", "127.0.0.1:9", "status"]), 3);
     let stranger = b.dir.path().join("stranger").to_str().unwrap().to_string();
@@ -781,6 +786,24 @@ fn mistakes_are_found_before_anything_is_sent() {
 }
 
 #[test]
+fn a_signing_key_of_another_kind_is_named() {
+    let b = Bench::new();
+    let path = b.dir.path().join("old").to_str().unwrap().to_string();
+    let secret = config::Key([7; 32]);
+    let write = |text: String| {
+        std::fs::write(&path, text).unwrap();
+        allow(&path, 0o600);
+    };
+    write(format!("omnia-signing-secret {secret}\n"));
+    b.fails(&["pubkey", &path], "before images had two signatures");
+    // Half of a key.
+    write(format!("omnia-signing-seeds {secret}\n"));
+    b.fails(&["pubkey", &path], "not an omnia-signing-seeds");
+    write(String::new());
+    b.fails(&["pubkey", &path], "not an omnia-signing-seeds");
+}
+
+#[test]
 fn files_that_cannot_be_right_are_not_read() {
     let b = Bench::new();
     let path = |name: &str| b.dir.path().join(name).to_str().unwrap().to_string();
@@ -838,7 +861,7 @@ fn strangers_get_nothing_and_readers_cannot_write() {
     allow(&key, 0o604);
     b.fails(&["--key", &key, "status"], "others may read this key");
     allow(&key, 0o600);
-    let wrong = tls::PrivateKey::ed25519(&[5; 32]).pin().to_string();
+    let wrong = tls::HostKeys::derive(&[5; 32]).pins().hybrid.to_string();
     let unexpected = "does not have the expected key";
     b.fails(&["--router-key", &wrong, "status"], unexpected);
     let tunnel = config::Key([7; 32]).to_string();
@@ -1057,15 +1080,54 @@ fn only_images_with_a_good_signature_are_accepted() {
     assert!(!check(&config::Key([8; 32]).to_string()).0);
 
     let mut image = std::fs::read(&path).unwrap();
-    image[30] ^= 1;
-    std::fs::write(&path, &image).unwrap();
-    b.fails(&["flash", &path], "not signed with a trusted key");
-    image[30] ^= 1;
-    image[600] ^= 1;
+    // In what both signatures cover, and in the second one.
+    for at in [30, 3000] {
+        image[at] ^= 1;
+        std::fs::write(&path, &image).unwrap();
+        b.fails(&["flash", &path], "not signed with a trusted key");
+        assert!(!check(&key).0);
+        image[at] ^= 1;
+    }
+    image[image::HEADER + 100] ^= 1;
     std::fs::write(&path, &image).unwrap();
     b.fails(&["flash", &path], "damaged");
     b.router.power_cut();
     b.status_has("1.0.0 in slot A\n");
+}
+
+/// As OpenSSH 10.6 makes them, with and without a passphrase.
+#[test]
+fn a_hybrid_ssh_key_logs_in() {
+    let b = Bench::new();
+    let path = |name: &str| b.dir.path().join(name).to_str().unwrap().to_string();
+    let (key, stranger) = (path("hybrid"), path("stranger"));
+    let line = ssh_key("mldsa44-ed25519", &key);
+    ssh_key("mldsa44-ed25519", &stranger);
+    b.fails(&["status", "--key", &key], "does not know your key");
+    let new = b.config(
+        "[[admin.key]]",
+        &format!(
+            "[[admin.key]]\nname = \"pq\"\nssh = \"{line}\"\nrole = \"admin\"\n\n[[admin.key]]"
+        ),
+    );
+    b.good(&[
+        "config",
+        "apply",
+        "--key",
+        &path("admin"),
+        "--confirm-with",
+        &key,
+        &new,
+    ]);
+    let status = b.good(&["status", "--key", &key]);
+    assert!(status.contains("pq (admin)"), "{status}");
+    b.fails(&["status", "--key", &stranger], "does not know your key");
+    b.fails(
+        &["curl-key", &path("no-curl"), "--key", &key],
+        "cannot use a hybrid key",
+    );
+    // The two halves are not keys of their own.
+    assert!(!std::path::Path::new(&path("no-curl")).exists());
 }
 
 /// With the real curl, if it can do this.
@@ -1093,6 +1155,9 @@ fn curl_works_with_a_copy_of_the_key() {
     }
 
     let command = text.lines().find(|l| l.starts_with("curl ")).unwrap();
+    let keys = b.good(&["keys"]);
+    let pin = keys.lines().find_map(|l| l.strip_prefix("curl    "));
+    let command = command.replace("sha256//ROUTER-KEY-FOR-CURL", pin.unwrap());
     let (command, url) = command.rsplit_once(' ').unwrap();
     let url = url.strip_suffix("/status").unwrap();
     let curl = |more: &str| {

@@ -37,6 +37,7 @@ One for each site, kept outside the repository. **Owner** provides all of it, mo
 | DHCP range, lease time, fixed addresses with their Ethernet addresses | `[dhcp]` |
 | Local DNS suffix, extra names; same as now | `[dns]` |
 | Names that only the hub may be asked about | `dns.hub_only` |
+| Names of the internet with another address in the LAN | `[[dns.override]]` |
 | Router's address in the tunnel; same as now | `tunnel.address` |
 | Router's WireGuard port | `tunnel.port` |
 | Hub: public key, public name, port, networks, DNS address, address and port of `hubd` | `[tunnel.hub]` |
@@ -106,15 +107,15 @@ The router tells the hub and the other site only its own names: those under its 
 
 ### Keys and image
 
-- [ ] `omniactl keygen FILE` twice, on different machines. The router trusts both keys, so that losing one does not matter. **Owner:** where they are kept.
-- [ ] An SSH key of each administrator, Ed25519 or ECDSA P-256: the line from the `.pub` file goes into the config. There should be a second one that is usable if the first one's computer is lost.
+- [ ] `omniactl keygen FILE` twice, on different machines. Each file has an Ed25519 and an ML-DSA-65 key, which sign together. The router trusts both files, so that losing one does not matter. **Owner:** where they are kept.
+- [ ] An SSH key of each administrator, `ssh-mldsa44-ed25519`, Ed25519 or ECDSA P-256: the line from the `.pub` file goes into the config. There should be a second one that is usable if the first one's computer is lost.
 - [ ] Build from a tagged commit after `tools/check`, `tools/test-router` and `tools/test-loader` have passed. Both routers get the same image:
 
   ```
-  export IMAGE_KEYS=SIGNING-KEY-1,SIGNING-KEY-2     # public, from omniactl pubkey
-  DISK_WRITE=1 tools/build-loader omnia
+  export IMAGE_KEYS=SIGNING-KEY-1,SIGNING-KEY-2     # hashes of the public keys, from omniactl pubkey
+  RELEASE=1 DISK_WRITE=1 tools/build-loader omnia
   RELEASE=1 DISK_WRITE=1 tools/build omnia
-  omniactl image sign --platform omnia --version 1.0.0 --signing-key FILE target/kernel-omnia-write.bin IMAGE
+  omniactl image sign --platform omnia --version 1.0.0 --signing-key FILE target/kernel-omnia-write-release.bin IMAGE
   omniactl image check --platform omnia --public-key SIGNING-KEY-1 IMAGE
   ```
 
@@ -130,7 +131,7 @@ The router tells the hub and the other site only its own names: those under its 
 - [ ] Pull the plug and start it again. `omniactl status` still shows a good disk and every service running. Its keys are the same.
 - [ ] Sign the same kernel once more with a higher version and install that with `omniactl flash`, to see that updates work. The image that runs already would change nothing.
 - [ ] Label the router: site, WAN port, LAN ports, and "not on the internet while the old one is".
-- [ ] **Last of all, with the WAN cable unplugged:** `omniactl tunnel-key add NAME FILE`. It must print the public key that the hub has. From now on the WAN cable stays out until the move. If the router got onto the internet, it would take the hub's tunnel from the old one, which gets it back when it sends its next packet.
+- [ ] **Last of all, with the WAN cable unplugged:** `omniactl tunnel-key add NAME FILE`. It must print the public key that the hub has. If a playbook like [playbook.yml](playbook.yml) prepares the router, `old_router_runs: true` in its inventory keeps it from doing this too early, and from making a new key if the file is missing. Take that out after the move. From now on the WAN cable stays out until the move. If the router got onto the internet, it would take the hub's tunnel from the old one, which gets it back when it sends its next packet.
 
 Set these in the shell for each router:
 

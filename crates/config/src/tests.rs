@@ -605,6 +605,11 @@ fn each_rule_is_enforced() {
     example().check().unwrap();
     let key = |n: u8| Key([n; 32]).to_string();
     let record = "[[dns.record]]\nname = \"nas\"\naddress = \"10.1.0.21\"\n\n[tunnel]";
+    let renamed = |name: &str| {
+        format!("[[dns.override]]\nname = \"{name}\"\naddress = \"10.1.0.21\"\n\n[tunnel]")
+    };
+    let ours = example().dns.suffix.to_string();
+    let theirs = example().tunnel.unwrap().site.unwrap().suffix.to_string();
     let rule = "[[firewall.rule]]\nname = \"extra\"\nverdict = \"accept\"\n";
     let with_rule = |extra: &str| format!("{rule}{extra}\n[[nat.forward]]");
     let forward = |extra: &str| {
@@ -674,6 +679,33 @@ fn each_rule_is_enforced() {
             "dhcp.fixed number 1: the name",
         ),
         ("[tunnel]", record, "dns.record number 2: the name"),
+        ("[tunnel]", &renamed("play.example.com"), "no problem"),
+        (
+            "[tunnel]",
+            &renamed("play..com"),
+            "dns.override number 2: not a",
+        ),
+        (
+            "[tunnel]",
+            &renamed("game.example.org"),
+            "dns.override number 2: the name",
+        ),
+        (
+            "[tunnel]",
+            &renamed(&ours),
+            "dns.override number 2: names of",
+        ),
+        (
+            "[tunnel]",
+            &renamed(&format!("x.{ours}")),
+            "dns.override number 2: names of",
+        ),
+        ("[tunnel]", &renamed(&format!("x{ours}")), "no problem"),
+        (
+            "[tunnel]",
+            &renamed(&theirs),
+            "dns.override number 2: names of",
+        ),
         (
             "[\"1.1.1.1\", \"8.8.8.8\", \"9.9.9.9\"]",
             "[]",
@@ -826,22 +858,22 @@ fn each_rule_is_enforced() {
         (
             "source = \"guests\"",
             "source = \"nobody\"",
-            "firewall.rule number 1: there is no address",
+            "firewall.rule number 3: there is no address",
         ),
         (
             "protocol = \"tcp\"\nports = [",
             "ports = [",
-            "firewall.rule number 4: ports need",
+            "firewall.rule number 6: ports need",
         ),
         (
             "[[nat.forward]]",
             &with_rule("per_second = 0"),
-            "firewall.rule number 5: per_second",
+            "firewall.rule number 7: per_second",
         ),
         (
             "class = \"bulk\"",
             "class = \"none\"",
-            "firewall.rule number 4: there is no shaping",
+            "firewall.rule number 6: there is no shaping",
         ),
         (
             "[shaping]",
@@ -959,6 +991,13 @@ fn sizes_stay_within_their_limits() {
         },
     );
     fill(&mut c.dns.hub_only, long());
+    fill(
+        &mut c.dns.overrides,
+        Override {
+            name: long(),
+            address: ip,
+        },
+    );
     let mut set = AddressSet {
         name: long(),
         networks: heapless::Vec::new(),
@@ -1056,8 +1095,8 @@ fn sizes_stay_within_their_limits() {
     // The tunnel and shaping parts of the example are not at their limit; they
     // can grow by less than 1 KiB.
     println!("largest binary {binary}, in memory {}", size_of::<Config>());
-    assert!(binary + 1024 <= 38 * 1024);
-    assert!(size_of::<Config>() <= 44 * 1024);
+    assert!(binary + 1024 <= 40 * 1024);
+    assert!(size_of::<Config>() <= 46 * 1024);
 }
 
 #[test]
@@ -1079,6 +1118,9 @@ fn pools_have_a_limit() {
 /// A line made by ssh-keygen for this test.
 const P256: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBFCbe27Uiywn2YhVb3ttFJOVViNL50xWtNxbMcXZjNbNd17KnAOrw/q9dr1jZs0YfNJgXSKrcYc4J8v2y4/VBYE= someone@example";
 
+/// Another one.
+const HYBRID: &str = "ssh-mldsa44-ed25519 AAAAE3NzaC1tbGRzYTQ0LWVkMjU1MTkAAAVA9DqSokMLMdNpoZ8AfUYKBcKShDS+g6HrOIxycuiW/vxSN2csAlSzSzEmcDUgwhQ134yk9+xYyCUJJGoxuYwBL/sca43ztug5BlxvNcdfFxPTZUEKmBz0XPQV+MuPxa8XSVdf4/0zRrYG5uEadMhDPljfDSzHzdqyKQE6gQKpCSKjbJjaBla5wrovaY36rybi8UjVFLUDYqXJKJ6G93VfOYKOxIsEob0cwj+bb3U79LZnPbamzI7T3v35uVZO4Hs1G1RmeuOgcq2TezPMZa8/QwXRjUOj4DP99bq612iPoPN+gbM+4po+WgVkmTZdUyHqJpIr5jJf54GSW4I7AnNKpTX3tTLUD0gR4oEXt8NDuU4HclbwIvQDNbfTaTwpisEDUvNetYnLNYsvrsIFZD3ePqSlza2UalFSNsplYUPFTWDCylEPp3sNg2iUrdXK4jwdDvLTu/5MjraDdP/SR2uEH+lS8HI07sKzGwuc5xAZ5B9dwqxocuHvw7avPeszfXChxevKnyL5SY7ojTAP6vv40UCuwuIE/TlwPU2gNBxPmkD4xEldYaj/3SmQANNQNhZaoFJrpwhb85FOVDUsDpbDtAu7c3gOKTYtVCg0tuySHzUM1cUAW0JHDyw1azaM53xcO4KMSpIZxVAhTqecL7KNlB8tm0n9ApTnMqgBeYQ55s2J9yS243d6KhpfOCBbXDxKrvlEHLYUPpDVaGzlWrPsWCs944BASyVAknf1W1qvOBS7D7LThgQq31HiSm3fweqQQg669tg8wtgw2zvtQUgx9pJYblpwHpiOqQDL03paPkWYKOHxkLFPCwl0LWzLMi4vXoCeg1nLdUIL5AdUTqisjL8eidFVlHuyBHPLq7/eQSBLYW7QUvVrFRbllcVJbb1+r5BfLv57FcFtkWycRq5lA0n1C3+WOy521L+j8DoLQVhU/MJ64/jLnpfNy+8VVa9gR2L6b4vdoNZROWDXAq/1gfb03ZNY/pwlV5Hkhm3KlTcRmdj9R/sE6mssuDQHnmZfMkEvzSKKNF42yalPePjm3u91aCk1xAfysAolqVwEt3rlFVaT+547E22i/OCryfC9eMv9Wmw1N4Y16za1BUg59RtamQyW1n9t1uNph8PhJ7IDkkWh6R8c75VYwkpNlnkVfRYy1a9cR8QKvVqspYLqAKKtaT/udFmCCYEnkfHnEu9xkuLHhuau3hkwN+Gpk4wChqHk31R/YsGErZDILKvXKlXo47hO8LqEuyxCyXfqzxrqauMI7tNXNhEniAPPkiZ8aIcXxXDZhTYR2GzeFvLlduD2uAkVrPGdWFOoMB/xS7S6raNlagZJdC/bk6i3nP96CXBPENBU3xcWFm6ydzDZzCiO8XzHH5QXJvetlenVkhxE4Yimqp0kbA18iSZS4KiRl7UTIoRRG/rZgINAiGu13OYTr1R6YYgJoyYbChlCy6J6k7MtFsftbR5Ky1PBRhyGlBdX9xSmey2NzynjSlxmXz06wp/D/mB4eKryvS1LZyhKa/DH7AsK3VqXspZnJqPEeBZBkTvohd/9laqhUmyjrEVQiKmrl2fx4QZ4pABX52h3P9WEL0NLK42DhjsDXQoEFgd9qRXn0Y1Vfz4VL6wmHiFuYHMPO11xvDyr6ZCEN32D+gPFkOuP9wRQLRm4hzUez230RWujEWPrySXSRv0KMghGgNnF8uuuXtIDp4aoful2x63wXdvw64w5tPXaPikYGyEKRjwsbpUguHb+ZTNh7SQ3+Jn1rW/UlxS/TUKJKytXghO+Nm5EaTx8pUPl/rCK someone@example";
+
 #[test]
 fn ssh_keys_are_read_as_in_their_files() {
     let read = |text: &str| text.parse::<SshKey>();
@@ -1087,6 +1129,10 @@ fn ssh_keys_are_read_as_in_their_files() {
     // From "openssl pkey -pubin -outform DER" and sha256.
     let hashes = [
         (line, "sha256//JRv3xDc3XiHzRWDNfSoRFfHKXjwCPElbHpHQ0SFXrn4="),
+        (
+            HYBRID,
+            "sha256//1auGVDVqeOTQ4It2mVJaIw/Ygba+/zIuSpQNYMm0VV4=",
+        ),
         (P256, "sha256//CgyOtc3QISMkKjRiHW2ZNuLie9IqbK7WS6avryk2Gbo="),
     ];
     for (line, hash) in hashes {
@@ -1110,7 +1156,8 @@ fn ssh_keys_are_read_as_in_their_files() {
     for (kind, why) in [
         ("ssh-rsa", "RSA"),
         ("sk-ssh-ed25519@openssh.com", "security key"),
-        ("ssh-mldsa44-ed25519", "post-quantum"),
+        ("ssh-mldsa44-ed25519", "expected"),
+        ("ssh-mldsa87-p384", "post-quantum"),
         ("ecdsa-sha2-nistp256", "expected"),
     ] {
         assert!(read(&of(kind)).unwrap_err().contains(why), "{kind}");
@@ -1337,4 +1384,43 @@ fn time_servers_are_trusted_for_a_reason() {
     let mut c = example();
     c.time.as_mut().unwrap().ca = Some(pem(&der).parse().unwrap());
     assert_eq!(c.check().unwrap_err().field, "time.server");
+}
+
+/// The example must not shut administrators out, and a config that does must say so.
+#[test]
+fn a_config_that_shuts_the_lan_out_is_noticed() {
+    let shut_out = |c: &Config| c.warnings().any(|w| w.contains("admin.port"));
+    let c = example();
+    assert!(!shut_out(&c));
+    let at = c
+        .firewall
+        .rule
+        .iter()
+        .position(|r| r.name == "lan-to-router")
+        .unwrap();
+    let with = |change: &dyn Fn(&mut Rule)| {
+        let mut c = c.clone();
+        change(&mut c.firewall.rule[at]);
+        shut_out(&c)
+    };
+    assert!(with(&|r| r.verdict = Verdict::Drop));
+    assert!(with(&|r| r.to = Some(Zone::Wan)));
+    assert!(with(&|r| r.protocol = Some(Protocol::Udp)));
+    assert!(with(&|r| {
+        r.protocol = Some(Protocol::Tcp);
+        r.ports.push(Ports::new(53, 53).unwrap()).unwrap();
+    }));
+    assert!(!with(&|r| {
+        r.protocol = Some(Protocol::Tcp);
+        r.ports
+            .push(Ports::new(c.admin.port, c.admin.port).unwrap())
+            .unwrap();
+    }));
+    // Some get in, or some do not.
+    assert!(!with(&|r| r.source = Some("guests".try_into().unwrap())));
+    let mut c = c.clone();
+    let mut first = c.firewall.rule[at].clone();
+    (first.source, first.verdict) = (Some("guests".try_into().unwrap()), Verdict::Reject);
+    c.firewall.rule.insert(at, first).unwrap();
+    assert!(!shut_out(&c));
 }

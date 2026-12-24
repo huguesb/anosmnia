@@ -12,12 +12,14 @@ use admin::{
 };
 use common::lease::Lease;
 use config::{Document, Key, MAX_POOL, Mac, Name, Net, OwnKeys, is_label};
+use core::fmt::Write as _;
 use core::net::Ipv4Addr;
+
 use heapless::{String, Vec};
 use hosts::{Blocks, Command, Report};
 use image::{Reject, Slot, Version};
 use numbers::{Format, HUB, SITE, report};
-use tls::{Pin, PrivateKey};
+use tls::{HostKeys, Pins};
 use zeroize::Zeroizing;
 
 /// The disk needs milliseconds for each of these, so a client can wait for it. The
@@ -35,7 +37,7 @@ pub struct Gate {
     outdated_secs: u64,
     max_off_secs: u32,
     /// The public key that we prove now.
-    pin: Option<Pin>,
+    pins: Option<Pins>,
     /// The preshared keys that the tunnels need, by peer.
     preshared: [Option<Name>; 2],
     /// The login for the server that gets the numbers.
@@ -74,7 +76,7 @@ impl Gate {
             from_hub: false,
             outdated_secs: admin::OUTDATED_SECS,
             max_off_secs: 7 * 86_400,
-            pin: None,
+            pins: None,
             preshared: [None, None],
             login: None,
             own_keys: OwnKeys::default(),
@@ -310,6 +312,11 @@ impl Router for Gate {
             last_reset: text(&system.last_start).try_into().unwrap_or_default(),
             keys: Keys {
                 tunnel: (system.keys != abi::Keys::None).then_some(Key(system.tunnel_key)),
+                curl: self.pins.and_then(|pins| {
+                    let mut text = String::new();
+                    write!(text, "{}", pins.curl).ok()?;
+                    Some(text)
+                }),
                 in_image: system.keys == abi::Keys::Image,
             },
             config: ConfigStatus {
@@ -491,15 +498,16 @@ impl Router for Gate {
         }
     }
 
-    fn identity(&mut self) -> Option<PrivateKey> {
+    fn identity(&mut self) -> Option<HostKeys> {
         let mut bytes = Zeroizing::new([0; 32]);
         abi::key(&mut bytes).ok()?;
-        let key = PrivateKey::ed25519(&bytes);
-        let pin = key.pin();
-        if self.pin.replace(pin) != Some(pin) {
-            abi::log!("public keys: admin {pin}");
+        let keys = HostKeys::derive(&bytes);
+        let pins = keys.pins();
+        if self.pins.replace(pins) != Some(pins) {
+            abi::log!("public keys: admin {}", pins.hybrid);
+            abi::log!("public keys: curl {}", pins.curl);
         }
-        Some(key)
+        Some(keys)
     }
 
     fn change_secret(

@@ -122,7 +122,7 @@ The disk has two slots, each with a complete signed system. One is in use, the o
 flowchart TB
     on(["Power on, or reset"]) --> uboot["U-Boot starts a watchdog of 60 s"]
     uboot -->|"rescue was requested"| rescue["Rescue shell: needs someone on site"]
-    uboot -->|"otherwise"| loader["Loader picks a slot, notes the attempt, checks the signature"]
+    uboot -->|"otherwise"| loader["Loader picks a slot, notes the attempt, checks both signatures"]
     loader -->|"both images are bad: asks for rescue and resets"| rescue
     loader -->|"this image is good, or else the other"| run["System runs and serves the watchdog"]
     run -->|"panic, hang, power cut"| on
@@ -141,7 +141,7 @@ flowchart TB
 ```
 
 - **Confirm.** `omniactl flash` does it by itself, once the router can be reached again and all that worked before works again.
-- **A bad start** is one that does not reach good health: all services running for 30 seconds without a failure, with the stored config in use. Once it does, the count begins anew. An outage of the ISP does not count.
+- **A bad start** is one that does not reach good health: all services running for 30 seconds without a failure, with the stored config in use. Once it does, the count begins anew. An outage of the ISP does not count, and neither does a loss of power.
 - If the old system fails three times as well, the loader goes back to the other one. It never gives up.
 
 More: architecture, section 10.

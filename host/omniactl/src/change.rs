@@ -4,9 +4,8 @@ use std::time::Duration;
 
 use admin::{Disk, HashText, Health, Refusal, SecretKind, Status};
 use config::{Config, Document, MAX_DOCUMENT, Role};
-use image::{Header, Slot, Trust, Version};
+use image::{Claim, HEADER, Header, Slot, Trust, Version};
 use serde::Serialize;
-use store::BLOCK;
 
 use crate::Result;
 use crate::client::{Client, Refused, Target};
@@ -556,10 +555,11 @@ pub fn flash(
 ) -> Result<Flashed> {
     // The router checks this as well, but only once it has replaced what was in the slot.
     let (block, payload) = image
-        .split_first_chunk::<BLOCK>()
+        .split_first_chunk::<HEADER>()
         .ok_or("not an image")
         .or_usage()?;
-    let header = Header::parse(block).ok_or("not an image").or_usage()?;
+    let header = block.first_chunk().and_then(Header::parse);
+    let header = header.ok_or("not an image").or_usage()?;
     if !header.matches(payload) {
         return Err(failure(Kind::Usage, "the image is damaged"));
     }
@@ -692,10 +692,13 @@ pub fn sign(
     platform: &str,
     version: Version,
     payload: &[u8],
-    key: &ed25519_dalek::SigningKey,
+    key: &image::SigningKey,
 ) -> Result<Vec<u8>> {
     let platform = image::platform(platform).ok_or("the platform name is too long")?;
-    let header = Header::sign(platform, version, payload, key).ok_or("the payload is too large")?;
+    let mut random = [0; 32];
+    keys::random(&mut random);
+    let header = key.sign(platform, version, payload, &random);
+    let header = header.ok_or("the payload is too large")?;
     Ok([&header[..], payload].concat())
 }
 
@@ -705,8 +708,11 @@ pub fn check(image: &[u8], platform: &str, key: config::Key) -> Result<Header> {
         platform: image::platform(platform).ok_or("the platform name is too long")?,
         keys: [key.0; 2],
     };
-    let (header, payload) = image.split_first_chunk::<BLOCK>().ok_or("not an image")?;
-    let header = Header::check(header, &trust).map_err(|e| Refusal::Image(e).to_string())?;
+    let (header, payload) = image.split_first_chunk::<HEADER>().ok_or("not an image")?;
+    let (first, proof) = header.split_first_chunk().ok_or("not an image")?;
+    let proof = proof.try_into().map_err(|_| "not an image")?;
+    let proven = Claim::check(first, &trust).and_then(|claim| claim.prove(proof));
+    let header = *proven.map_err(|e| Refusal::Image(e).to_string())?.header();
     if !header.matches(payload) {
         return Err("the payload is damaged".into());
     }

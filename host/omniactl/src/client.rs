@@ -7,6 +7,7 @@ use std::time::Duration;
 
 use admin::{Applied, HOST, HashText, Problem, Status};
 use serde_json::from_slice;
+use tls::client::HostKey;
 use tls::client::rustls::{ClientConnection, Error as TlsError, StreamOwned};
 use tls::{Pin, PrivateKey};
 
@@ -97,6 +98,23 @@ fn explain(e: std::io::Error) -> crate::Error {
 
 impl Client {
     pub fn connect(target: &Target) -> Result<Self> {
+        Self::connect_to(target, HostKey::Hybrid)
+    }
+
+    /// The router's certificate for curl, whose key is not the one that we use.
+    pub fn curl_certificate(target: &Target) -> Result<Vec<u8>> {
+        // Whoever has the key that we know says which one is for curl.
+        let curl = Self::connect(target)?.status()?.keys.curl;
+        let curl = curl.ok_or("the router does not say which key is for curl")?;
+        let target = Target {
+            router_key: curl.parse()?,
+            ..target.clone()
+        };
+        let client = Self::connect_to(&target, HostKey::P384)?;
+        Ok(client.certificate().ok_or("the router has none")?.to_vec())
+    }
+
+    fn connect_to(target: &Target, kind: HostKey) -> Result<Self> {
         let fail =
             |e: std::io::Error| failure(Kind::Unreachable, format!("{}: {e}", target.address));
         let mut stream = Err(std::io::Error::other("no IPv4 or IPv6 address found"));
@@ -112,7 +130,7 @@ impl Client {
         stream.set_read_timeout(Some(CONNECT))?;
 
         let provider = tls::provider(keys::random);
-        let mut tls = tls::client::connect(&provider, &target.key, target.router_key)?;
+        let mut tls = tls::client::connect_to(&provider, &target.key, target.router_key, kind)?;
         while tls.is_handshaking() {
             tls.complete_io(&mut stream).map_err(|e| {
                 let e = explain(e);
@@ -128,7 +146,7 @@ impl Client {
     }
 
     /// The router's certificate, whose key is the expected one.
-    pub fn certificate(&self) -> Option<&[u8]> {
+    fn certificate(&self) -> Option<&[u8]> {
         Some(self.stream.conn.peer_certificates()?.first()?)
     }
 
@@ -298,16 +316,18 @@ mod tests {
     #[test]
     fn a_refusal_is_read_even_if_nothing_can_be_sent_any_more() {
         let key = PrivateKey::ed25519(&[1; 32]);
+        let router_keys = tls::HostKeys::derive(&[2; 32]);
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let target = Target {
             address: listener.local_addr().unwrap().to_string(),
-            router_key: key.pin(),
+            router_key: router_keys.pins().hybrid,
             key: key.clone(),
         };
         let router = std::thread::spawn(move || {
             let provider = tls::provider(keys::random);
             let clients = [key.public().id()];
-            let server = tls::Server::new(&provider, &key, &[], &["router"], &clients).unwrap();
+            let server =
+                tls::Server::new(&provider, &router_keys, &[], &["router"], &clients).unwrap();
             let (mut socket, _) = listener.accept().unwrap();
             let mut connection = server.accept().unwrap();
             while connection.client().is_none() {

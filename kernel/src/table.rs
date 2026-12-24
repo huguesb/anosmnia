@@ -190,7 +190,7 @@ pub const SERVICES: &[Service] = &[
         image: service_image!("dhcpd"),
         arg: 0,
         ram: 192 << 10,
-        stack: 512 << 10,
+        stack: 448 << 10,
         cpu_us: 10_000,
         reboot: false,
         lease: false,
@@ -221,7 +221,7 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         // The cache gets what is left of this.
         ram: 640 << 10,
-        stack: 1 << 20,
+        stack: 960 << 10,
         cpu_us: 25_000,
         reboot: false,
         lease: false,
@@ -255,7 +255,7 @@ pub const SERVICES: &[Service] = &[
         image: service_image!("tunnel"),
         arg: 0,
         ram: 128 << 10,
-        stack: 512 << 10,
+        stack: 448 << 10,
         cpu_us: 30_000,
         reboot: false,
         lease: false,
@@ -284,8 +284,8 @@ pub const SERVICES: &[Service] = &[
         image: service_image!("admind"),
         arg: 0,
         // What the connections need, a document, and the log.
-        ram: abi::admin::HEAP + (128 << 10),
-        stack: 1 << 20,
+        ram: abi::admin::HEAP + (192 << 10),
+        stack: 1152 << 10,
         cpu_us: 15_000,
         reboot: true,
         lease: false,
@@ -316,7 +316,7 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         // The config, the text of one sample, and a heap for TLS.
         ram: 336 << 10,
-        stack: 512 << 10,
+        stack: 448 << 10,
         cpu_us: 2_000,
         reboot: false,
         lease: false,
@@ -338,7 +338,7 @@ pub const SERVICES: &[Service] = &[
         arg: BUILD_TIME,
         // The config, and a heap for the connection and the cookies.
         ram: 256 << 10,
-        stack: 512 << 10,
+        stack: 448 << 10,
         cpu_us: 2_000,
         reboot: false,
         lease: false,
@@ -365,10 +365,10 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         // The config, and the places of the limits.
         ram: 80 << 10,
-        // Reading the config takes most of it: 128 KiB are too little. The others have
-        // 512 KiB, but then the memory of all services reaches the next 16 MiB, where the
-        // buffers for packets begin (kernel/link.ld).
-        stack: 256 << 10,
+        // Reading the config takes 260 KiB, and 302 with another schema. With 512
+        // KiB, the memory of all services would reach the next 16 MiB, where the buffers for
+        // packets begin. kernel/link.ld refuses that.
+        stack: 384 << 10,
         // An answer takes a few microseconds.
         cpu_us: 1_000,
         reboot: false,

@@ -584,6 +584,9 @@ pub struct Dns {
     pub hub_only: Vec<Domain, 8>,
     #[serde(default)]
     pub record: Vec<Record, 64>,
+    /// Names of the internet that have another address here.
+    #[serde(default, rename = "override")]
+    pub overrides: Vec<Override, 16>,
     /// Answers the hub's resolver, which may ask for our names for clients behind the hub.
     #[serde(default = "yes")]
     pub from_hub: bool,
@@ -650,6 +653,15 @@ impl Config {
 #[serde(deny_unknown_fields)]
 pub struct Record {
     pub name: Label,
+    pub address: Ipv4Addr,
+}
+
+/// A name that is not ours. For it and all names below it, the LAN gets this address, also
+/// while the hub is down. Nobody else is asked, and blocklists do not matter.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Override {
+    pub name: Domain,
     pub address: Ipv4Addr,
 }
 

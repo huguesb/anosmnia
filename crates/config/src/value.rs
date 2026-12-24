@@ -253,6 +253,15 @@ pub struct SshKey(pub [u8; 32]);
 pub mod public_key {
     /// Before 32 bytes.
     pub const ED25519: [u8; 12] = [0x30, 42, 0x30, 5, 6, 3, 0x2b, 0x65, 0x70, 3, 33, 0];
+    /// ML-DSA-44 and Ed25519 together (RFC 10073), before the bytes of both.
+    pub const HYBRID: [u8; 21] = [
+        0x30, 0x82, 5, 0x51, 0x30, 10, 6, 8, 0x2b, 6, 1, 5, 5, 7, 6, 39, 3, 0x82, 5, 0x41, 0,
+    ];
+    /// Before the 97 bytes of a point that is not compressed.
+    pub const P384: [u8; 23] = [
+        0x30, 118, 0x30, 16, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 5, 0x2b, 0x81, 4, 0, 34,
+        3, 98, 0,
+    ];
     /// Before the 65 bytes of a point that is not compressed.
     pub const P256: [u8; 26] = [
         0x30, 89, 0x30, 19, 6, 7, 0x2a, 0x86, 0x48, 0xce, 0x3d, 2, 1, 6, 8, 0x2a, 0x86, 0x48, 0xce,
@@ -260,8 +269,11 @@ pub mod public_key {
     ];
 }
 
-/// The largest key inside the base64.
-const SSH_MAX: usize = 104;
+/// A public key of ML-DSA-44, and then one of Ed25519.
+pub const HYBRID_KEY: usize = 1312 + 32;
+
+/// The largest key inside the base64: a hybrid one, with its kind and two lengths.
+const SSH_MAX: usize = 4 + 19 + 4 + HYBRID_KEY;
 
 impl SshKey {
     /// The hash of a key in the form of certificates, which may come in parts.
@@ -278,6 +290,11 @@ impl SshKey {
             // Zeros are what somebody left empty, and no real key.
             ("ssh-ed25519", [_, Some(key), None]) if key.len() == 32 && key != [0; 32] => {
                 Some(Self::of(&[&public_key::ED25519, key]))
+            }
+            ("ssh-mldsa44-ed25519", [_, Some(key), None])
+                if key.len() == HYBRID_KEY && key.iter().any(|b| *b != 0) =>
+            {
+                Some(Self::of(&[&public_key::HYBRID, key]))
             }
             ("ecdsa-sha2-nistp256", [_, Some(b"nistp256"), Some(point)])
                 if point.len() == 65 && point.first() == Some(&4) =>
@@ -315,10 +332,10 @@ impl FromStr for SshKey {
             return Err("a key on a security key cannot be used for TLS");
         }
         if kind == "ssh-rsa" {
-            return Err("RSA keys are not supported; use ssh-ed25519 or ecdsa-sha2-nistp256");
+            return Err("RSA keys are not supported; use ssh-ed25519 or ssh-mldsa44-ed25519");
         }
-        if kind.contains("mldsa") {
-            return Err("post-quantum SSH keys are not supported yet; use ssh-ed25519");
+        if kind.contains("mldsa") && kind != "ssh-mldsa44-ed25519" {
+            return Err("of the post-quantum SSH keys, only ssh-mldsa44-ed25519 is supported");
         }
         let mut bytes = [0; SSH_MAX];
         let mut rest = Base64::decode(words.next().ok_or(WRONG)?, &mut bytes).map_err(|_| WRONG)?;

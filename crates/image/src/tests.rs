@@ -1,3 +1,6 @@
+use std::sync::LazyLock;
+
+use ed25519_dalek::Signer;
 use store::Record;
 
 use super::*;
@@ -9,22 +12,37 @@ const V: Version = Version {
 };
 
 fn key(n: u8) -> SigningKey {
-    SigningKey::from_bytes(&[n; 32])
+    SigningKey::from_seeds(&[n; 32], &[n; 32])
 }
 
 fn trust() -> Trust {
-    Trust {
+    static TRUST: LazyLock<Trust> = LazyLock::new(|| Trust {
         platform: platform("test").unwrap(),
-        keys: [key(1), key(2)].map(|k| k.verifying_key().to_bytes()),
-    }
+        keys: [1, 2].map(|n| key(n).id()),
+    });
+    *TRUST
 }
 
 fn payload(n: u8) -> Vec<u8> {
     (0..1300u32).map(|i| (i as u8).wrapping_mul(n)).collect()
 }
 
-fn sign(version: Version, payload: &[u8]) -> Block {
-    Header::sign(trust().platform, version, payload, &key(2)).unwrap()
+type Head = [u8; HEADER];
+
+fn sign(version: Version, payload: &[u8]) -> Head {
+    sign_by(&key(2), version, payload)
+}
+
+fn sign_by(key: &SigningKey, version: Version, payload: &[u8]) -> Head {
+    key.sign(trust().platform, version, payload, &[0; 32])
+        .unwrap()
+}
+
+/// Whether the device takes this header.
+fn check(head: &Head) -> Result<Header, Reject> {
+    let (first, proof) = head.split_first_chunk().unwrap();
+    let claim = Claim::check(first, &trust())?;
+    Ok(*claim.prove(proof.try_into().unwrap())?.header())
 }
 
 /// A disk that stores every write at once but loses power at a chosen
@@ -38,7 +56,7 @@ struct Disk {
 impl Disk {
     fn new() -> Self {
         Self {
-            blocks: vec![[0x55; BLOCK]; 40],
+            blocks: vec![[0x55; BLOCK]; 80],
             power: None,
         }
     }
@@ -91,13 +109,14 @@ const STATE: Region = Region {
 };
 
 fn region(slot: Slot) -> Region {
-    let first = if slot == Slot::A { 10 } else { 20 };
-    Region { first, blocks: 8 }
+    let first = if slot == Slot::A { 10 } else { 40 };
+    Region { first, blocks: 20 }
 }
 
-fn install(disk: &mut Disk, slot: Slot, signed: &Block, data: &[u8]) -> Result<(), Error<()>> {
-    let mut update = Update::begin(disk, region(slot), signed, &trust(), None)?;
-    for part in data.chunks(700) {
+fn install(disk: &mut Disk, slot: Slot, head: &Head, data: &[u8]) -> Result<(), Error<()>> {
+    let (first, proof) = head.split_first_chunk().unwrap();
+    let mut update = Update::begin(region(slot), first, &trust(), None)?;
+    for part in [proof, data].concat().chunks(700) {
         update.write(disk, part)?;
     }
     Ok(update.finish()?)
@@ -120,7 +139,7 @@ fn an_image_is_written_verified_and_loaded() {
 fn changed_bits_are_refused() {
     let (mut disk, data) = (Disk::new(), payload(7));
     install(&mut disk, Slot::A, &sign(V, &data), &data).unwrap();
-    for byte in (0..70).chain((70..BLOCK + 1300).step_by(23)) {
+    for byte in (0..140).chain((140..HEADER + 1300).step_by(23)) {
         let block = 10 + byte / BLOCK;
         disk.blocks[block][byte % BLOCK] ^= 4;
         let verified = verify(&mut disk, region(Slot::A), &trust());
@@ -134,30 +153,27 @@ fn changed_bits_are_refused() {
 #[test]
 fn only_trusted_images_for_this_platform_replace_a_slot() {
     let (mut disk, data) = (Disk::new(), payload(7));
-    let platform = trust().platform;
     let other = crate::platform("other").unwrap();
+    let other = key(1).sign(other, V, &data, &[0; 32]).unwrap();
+    let mut half = sign(V, &data);
+    half[3000] ^= 1;
     let cases = [
-        (
-            Header::sign(platform, V, &data, &key(3)),
-            Reject::WrongSignature,
-        ),
-        (
-            Header::sign(other, V, &data, &key(1)),
-            Reject::WrongPlatform,
-        ),
-        (Some([0; BLOCK]), Reject::NotAnImage),
-        (Some(sign(V, &[0; 8 * BLOCK])), Reject::WrongPayload),
+        (sign_by(&key(3), V, &data), Reject::WrongSignature),
+        (half, Reject::WrongSignature),
+        (other, Reject::WrongPlatform),
+        ([0; HEADER], Reject::NotAnImage),
+        (sign(V, &[0; 9 * BLOCK]), Reject::WrongPayload),
     ];
     for (header, reject) in cases {
-        let result = install(&mut disk, Slot::A, &header.unwrap(), &data);
+        let result = install(&mut disk, Slot::A, &header, &data);
         assert_eq!(result, Err(Error::Rejected(reject)));
     }
     assert_eq!(disk.blocks, Disk::new().blocks); // nothing was erased
 
     let header = sign(V, &data);
-    let mut begin = |oldest| {
-        let slot = region(Slot::A);
-        Update::begin(&mut disk, slot, &header, &trust(), oldest).map(|_| ())
+    let begin = |oldest| {
+        let (first, slot) = (header.first_chunk().unwrap(), region(Slot::A));
+        Update::begin::<()>(slot, first, &trust(), oldest).map(|_| ())
     };
     let newer = Version {
         minor: 3,
@@ -174,6 +190,145 @@ fn only_trusted_images_for_this_platform_replace_a_slot() {
     ] {
         assert_eq!(install(&mut disk, Slot::A, &header, &sent), wrong);
     }
+}
+
+/// Every bit of the header is covered by both signatures or by one of the hashes, or must
+/// be zero.
+#[test]
+fn no_bit_of_the_header_can_change() {
+    let good = sign(V, &payload(7));
+    let same = |header: Header| (header.version, header.len) == (V, 1300);
+    assert!(check(&good).is_ok_and(same));
+    let refused = |range: std::ops::Range<usize>| {
+        for bit in range {
+            let mut head = good;
+            head[bit / 8] ^= 1 << (bit % 8);
+            let result = check(&head);
+            let reject = if bit < 64 {
+                Reject::NotAnImage // the magic number and the format
+            } else {
+                Reject::WrongSignature
+            };
+            assert_eq!(result, Err(reject), "bit {bit}");
+        }
+    };
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
+    let part = (8 * HEADER).div_ceil(threads);
+    let refused = &refused;
+    std::thread::scope(|s| {
+        for n in 0..threads {
+            s.spawn(move || refused(n * part..((n + 1) * part).min(8 * HEADER)));
+        }
+    });
+}
+
+#[test]
+fn one_signature_is_not_enough() {
+    let data = payload(7);
+    let good = sign(V, &data);
+    let wrong = Err(Reject::WrongSignature);
+    let (ed25519, ml_dsa) = (448..BLOCK, BLOCK + ML_DSA_KEY..HEADER - 371);
+
+    // Each is right for another version, signed with the same keys.
+    let other = sign(Version { major: 9, ..V }, &data);
+    for part in [ed25519.clone(), ml_dsa.clone()] {
+        let mut head = good;
+        head[part.clone()].copy_from_slice(&other[part.clone()]);
+        assert_eq!(check(&head), wrong);
+        // Or missing.
+        head[part].fill(0);
+        assert_eq!(check(&head), wrong);
+    }
+
+    // Somebody has one of the two secrets, and signs with an own key instead of the other.
+    for (a, b) in [(2, 9), (9, 2)] {
+        let mixed = SigningKey::from_seeds(&[a; 32], &[b; 32]);
+        assert_eq!(check(&sign_by(&mixed, V, &data)), wrong);
+    }
+    // Both are trusted, but not together.
+    for (a, b) in [(1, 2), (2, 1)] {
+        let mixed = SigningKey::from_seeds(&[a; 32], &[b; 32]);
+        assert_eq!(check(&sign_by(&mixed, V, &data)), wrong);
+    }
+
+    // The key of the attacker behind a first block that somebody else has signed.
+    let own = SigningKey::from_seeds(&[2; 32], &[9; 32]);
+    let own = sign_by(&own, V, &data);
+    let mut head = good;
+    head[BLOCK..].copy_from_slice(&own[BLOCK..]);
+    assert_eq!(check(&head), wrong);
+
+    // Named as trusted, but signed by an own key: with the first secret known, all of the
+    // first block can be made.
+    let mut signed = good;
+    signed[24] = 77;
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+    let signature = ed.sign(&signed[..SIGNED]).to_bytes();
+    signed[ed25519].copy_from_slice(&signature);
+    assert!(Claim::check(signed.first_chunk().unwrap(), &trust()).is_ok());
+    assert_eq!(check(&signed), wrong);
+}
+
+#[test]
+fn the_format_before_is_refused() {
+    let mut old = sign(V, &payload(7));
+    old[4] = 1;
+    old[68..448].fill(0);
+    let ed = ed25519_dalek::SigningKey::from_bytes(&[2; 32]);
+    let signature = ed.sign(&old[..SIGNED]).to_bytes();
+    old[448..BLOCK].copy_from_slice(&signature);
+    assert_eq!(check(&old), Err(Reject::NotAnImage));
+    assert!(Header::parse(old.first_chunk().unwrap()).is_none());
+}
+
+/// OpenSSL 4.1.1 makes the same key and the same signature:
+/// openssl genpkey -algorithm ML-DSA-65 -pkeyopt hexseed:0707... -out KEY
+/// openssl pkeyutl -sign -rawin -pkeyopt context-string:"omnia system image"
+///   -pkeyopt deterministic:1 -inkey KEY -in MESSAGE
+#[test]
+fn ml_dsa_agrees_with_openssl() {
+    let seed = [7; 32];
+    let key = ml_dsa::ExpandedSigningKey::<MlDsa65>::from_seed(&seed.into());
+    let message: Vec<u8> = (0..SIGNED).map(|i| (3 * i) as u8).collect();
+    let signature = key.sign_deterministic(&message, CONTEXT).unwrap().encode();
+    let public = key.verifying_key().encode();
+    let hex = |bytes: &[u8]| {
+        let hash = Sha256::digest(bytes);
+        hash.iter().map(|b| format!("{b:02x}")).collect::<String>()
+    };
+    assert_eq!(
+        hex(&public),
+        "d3a1e51ecf491b79ca7691bd269271f8d8e8d94313a6abcc6c8ae8bc34b5f9aa"
+    );
+    assert_eq!(
+        hex(&signature),
+        "872d0ba6065658758a4e2432ed6632dc3229d246a77ecf60778f01ddaab25c81"
+    );
+    let good = |context| {
+        let (key, signature) = (public.as_ref(), signature.as_ref());
+        ml_dsa_verify(key, &message, context, signature)
+    };
+    assert!(good(CONTEXT) && !good(b"") && !good(b"omnia system imagf"));
+}
+
+/// The random part changes the signature and nothing else.
+#[test]
+fn any_random_number_makes_a_good_signature() {
+    let data = payload(7);
+    let heads = [0, 1].map(|n| {
+        let head = key(1).sign(trust().platform, V, &data, &[n; 32]);
+        head.unwrap()
+    });
+    assert_ne!(heads[0], heads[1]);
+    assert_eq!(heads[0][..BLOCK], heads[1][..BLOCK]);
+    assert!(heads.iter().all(|h| check(h).is_ok()));
+}
+
+#[test]
+fn an_empty_payload_is_an_image_too() {
+    let mut disk = Disk::new();
+    install(&mut disk, Slot::A, &sign(V, &[]), &[]).unwrap();
+    assert!(verify(&mut disk, region(Slot::A), &trust()).is_ok());
 }
 
 #[test]

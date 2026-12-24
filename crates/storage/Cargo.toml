@@ -18,6 +18,6 @@ store = { path = "../store" }
 zeroize = { version = "1.9", default-features = false }
 
 [dev-dependencies]
+image = { path = "../image", features = ["sign"] }
 lists = { path = "../lists", features = ["build"] }
-ed25519-dalek = { version = "3", default-features = false }
 sha2 = { version = "0.11", default-features = false }

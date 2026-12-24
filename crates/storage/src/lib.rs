@@ -29,7 +29,7 @@ mod tests;
 use core::task::Poll;
 
 use area::{Pace, Stored};
-use image::{BootState, Header, Install, Need, Slot, Started, Trust, Version};
+use image::{BootState, Claim, Header, Install, Need, Proof, Slot, Started, Trust, Version};
 use keyring::{KINDS, Keyring, Kind};
 use layout::Layout;
 use shelf::Shelf;
@@ -270,7 +270,7 @@ pub enum Failure {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Update {
     None,
-    /// Bytes accepted, and the length of the payload.
+    /// Bytes accepted after the first block, and how many there are.
     Receiving(u32, u32),
     /// All is there, but not yet written and checked.
     Checking,
@@ -300,9 +300,11 @@ pub struct Status {
 
 enum Stage {
     None,
+    /// The second signature comes with the data. Until it is checked, nothing changes.
+    Prove(Claim),
     /// The loader must not start the slot any more. That has to be stored first.
     Empty(Install),
-    /// The payload that the image still needs for its next step, if any.
+    /// The data that the image still needs for its next step, if any.
     Write(Install, usize),
     /// The loader has to know about the new image.
     Mark,
@@ -338,7 +340,7 @@ pub struct Storage<'m, D> {
 
     stage: Stage,
     image_block: Block,
-    /// Parts of the payload that are not written yet, from the start.
+    /// Data for the update that is not written yet, from the start.
     input: &'m mut [u8],
     waiting: usize,
     accepted: u32,
@@ -696,11 +698,12 @@ impl<'m, D: StepDev> Storage<'m, D> {
         Ok(())
     }
 
-    /// Begins to replace the image in the other slot. Checking the signature in
-    /// `signed`, the first block of the image, takes a while.
+    /// Begins to replace the image in the other slot, which stays as it is until
+    /// [`Self::update_data`] has brought the second signature. Checking the first one, in
+    /// the first block of the image, takes a while, and so does the other.
     pub fn begin_update(
         &mut self,
-        signed: &Block,
+        first: &Block,
         trust: &Trust,
         allow_older: bool,
     ) -> Result<(), Refusal> {
@@ -712,23 +715,45 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if self.on_trial() {
             return Err(Refusal::OnTrial);
         }
-        let boot = self.boot.begin_update(started.slot);
-        let boot = boot.map_err(|_| Refusal::OnTrial)?;
+        let ready = self.boot.begin_update(started.slot);
+        ready.map_err(|_| Refusal::OnTrial)?;
         let running = self.status().version;
         if running.is_none() && !allow_older {
             return Err(Refusal::UnknownVersion);
         }
         let oldest = running.filter(|_| !allow_older);
         let slot = self.layout.slot(started.slot.other());
-        let install = Install::new::<()>(slot, signed, trust, oldest).map_err(|e| match e {
+        let claim = Claim::check(first, trust).map_err(Refusal::Image)?;
+        claim.suits::<()>(slot, oldest).map_err(|e| match e {
             image::Error::Rejected(reject) => Refusal::Image(reject),
             image::Error::Older | image::Error::Device(()) => Refusal::Older,
         })?;
+        (self.waiting, self.accepted) = (0, 0);
+        self.stage = Stage::Prove(claim);
+        Ok(())
+    }
+
+    /// With the second signature, the image may replace the one in the other slot.
+    fn prove(&mut self, claim: &Claim) -> Stage {
+        let reject = |reject| Stage::Failed(Failure::Image(reject));
+        let Some(proof) = self.input.first_chunk::<{ size_of::<Proof>() }>() else {
+            return reject(image::Reject::WrongSignature);
+        };
+        let image = match claim.prove(proof) {
+            Ok(image) => image,
+            Err(why) => return reject(why),
+        };
+        let Some(started) = self.started else {
+            return Stage::None;
+        };
+        // Something may have changed meanwhile, but nobody can have begun a trial.
+        let Ok(boot) = self.boot.begin_update(started.slot) else {
+            return Stage::None;
+        };
         self.set_boot(boot);
         *self.other_header(started) = None;
-        (self.waiting, self.accepted) = (0, 0);
-        self.stage = Stage::Empty(install);
-        Ok(())
+        let slot = self.layout.slot(started.slot.other());
+        Stage::Empty(Install::new(slot, image))
     }
 
     fn other_header(&mut self, started: Started) -> &mut Option<Header> {
@@ -736,13 +761,15 @@ impl<'m, D: StepDev> Storage<'m, D> {
         if started.slot == Slot::A { b } else { a }
     }
 
-    /// Takes the next part of the payload. Returns how much of it, which is less
+    /// Takes the next part of what follows the first block. Returns how much of it, which is less
     /// than all if the disk cannot keep up.
     pub fn update_data(&mut self, data: &[u8]) -> Result<usize, Refusal> {
-        let (Stage::Empty(install) | Stage::Write(install, _)) = &self.stage else {
-            return Err(Refusal::NoUpdate);
+        let header = match &self.stage {
+            Stage::Prove(claim) => claim.header(),
+            Stage::Empty(install) | Stage::Write(install, _) => install.header(),
+            _ => return Err(Refusal::NoUpdate),
         };
-        let left = install.header().len.saturating_sub(self.accepted);
+        let left = header.rest().saturating_sub(self.accepted);
         if usize::try_from(left).is_ok_and(|left| data.len() > left) {
             return Err(Refusal::TooLong);
         }
@@ -755,9 +782,13 @@ impl<'m, D: StepDev> Storage<'m, D> {
         Ok(taken)
     }
 
-    /// Gives up an update that is not complete. The other slot stays empty.
+    /// Gives up an update that is not complete. If any of it was written, the other slot
+    /// stays empty.
     pub fn abort_update(&mut self) {
-        if matches!(self.stage, Stage::Empty(_) | Stage::Write(..)) {
+        if matches!(
+            self.stage,
+            Stage::Prove(_) | Stage::Empty(_) | Stage::Write(..)
+        ) {
             self.stage = Stage::None;
         }
     }
@@ -779,16 +810,14 @@ impl<'m, D: StepDev> Storage<'m, D> {
     }
 
     pub fn update(&self) -> Update {
+        let progress = |header: &Header| match header.rest() {
+            all if self.accepted < all => Update::Receiving(self.accepted, all),
+            _ => Update::Checking,
+        };
         match &self.stage {
             Stage::None => Update::None,
-            Stage::Empty(install) | Stage::Write(install, _) => {
-                let len = install.header().len;
-                if self.accepted < len {
-                    Update::Receiving(self.accepted, len)
-                } else {
-                    Update::Checking
-                }
-            }
+            Stage::Prove(claim) => progress(claim.header()),
+            Stage::Empty(install) | Stage::Write(install, _) => progress(install.header()),
             Stage::Mark => Update::Checking,
             Stage::Ready => Update::Ready,
             Stage::Failed(failure) => Update::Failed(*failure),
@@ -914,6 +943,11 @@ impl<'m, D: StepDev> Storage<'m, D> {
         let boot_is_stored = self.boot_is_stored();
         loop {
             match core::mem::replace(&mut self.stage, Stage::None) {
+                Stage::Prove(claim) if self.waiting >= size_of::<Proof>() => {
+                    // The next call stores that the slot is empty.
+                    self.stage = self.prove(&claim);
+                    return None;
+                }
                 Stage::Empty(install) if boot_is_stored => {
                     self.stage = Stage::Write(install, 0);
                 }

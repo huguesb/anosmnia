@@ -1,5 +1,5 @@
 //! Keys: SSH keys that say who we are, and our own files with signing keys, which have one
-//! line with the kind of key and the secret in base64.
+//! line with the kind of key and the secrets in base64.
 
 #![forbid(unsafe_code)]
 
@@ -12,19 +12,22 @@ use std::path::{Path, PathBuf};
 
 use base64ct::{Base64, Encoding, LineEnding};
 use config::Key;
-use ed25519_dalek::SigningKey;
+use image::SigningKey;
 use pkcs8::der::asn1::{AnyRef, OctetStringRef};
 use pkcs8::{
     AlgorithmIdentifierRef, EncryptedPrivateKeyInfoRef, PrivateKeyInfoRef, SecretDocument,
 };
 use pkcs8::{ObjectIdentifier, der::pem::PemLabel};
 use ssh_key::private::{EcdsaKeypair, KeypairData};
-use tls::{Pin, PrivateKey};
+use tls::{HostKeys, Pins, PrivateKey};
 use zeroize::Zeroizing;
 
 pub type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const SIGNING: &str = "omnia-signing-secret";
+/// The random numbers from which an Ed25519 and an ML-DSA-65 key are made, in this order.
+const SIGNING: &str = "omnia-signing-seeds";
+/// Files that have only an Ed25519 key.
+const OLD_SIGNING: &str = "omnia-signing-secret";
 
 pub fn random(out: &mut [u8]) {
     getrandom::fill(out).expect("the system has no random numbers");
@@ -49,11 +52,11 @@ fn read_secret(path: &Path, limit: usize) -> Result<Zeroizing<String>> {
     crate::files::read_secret(path, limit)
 }
 
-/// Makes a key to sign images with.
+/// Makes the two keys that sign images together.
 pub fn generate(path: &Path) -> Result<Key> {
-    let mut secret = Zeroizing::new([0; 32]);
-    random(&mut *secret);
-    let text = Zeroizing::new(Base64::encode_string(&*secret));
+    let mut seeds = Zeroizing::new([0; 64]);
+    random(&mut *seeds);
+    let text = Zeroizing::new(Base64::encode_string(&*seeds));
     let line = Zeroizing::new(format!("{SIGNING} {}\n", *text));
     create(path, line.as_bytes())?;
     public(path)
@@ -66,14 +69,27 @@ pub fn signing(path: &Path) -> Result<SigningKey> {
         eprintln!("warning: others may read {}", path.display());
     }
     let text = crate::files::read_secret(path, 1024)?;
-    let secret = text.trim().strip_prefix(SIGNING);
-    let secret = secret.ok_or_else(|| format!("{}: not an {SIGNING}", path.display()))?;
-    Ok(SigningKey::from_bytes(&secret.trim().parse::<Key>()?.0))
+    let at = |what: &str| format!("{}: {what}", path.display());
+    let (kind, text) = text.trim().split_once(' ').unwrap_or_default();
+    if kind == OLD_SIGNING {
+        return Err(at(
+            "this key is from before images had two signatures; make one with \"omniactl keygen\"",
+        )
+        .into());
+    }
+    let mut seeds = Zeroizing::new([0; 64]);
+    let both = Base64::decode(text, &mut *seeds).ok();
+    let both = both.filter(|_| kind == SIGNING).and_then(|b| {
+        let (ed25519, ml_dsa) = b.split_first_chunk()?;
+        Some((ed25519, ml_dsa.try_into().ok()?))
+    });
+    let (ed25519, ml_dsa) = both.ok_or_else(|| at(&format!("not an {SIGNING}")))?;
+    Ok(SigningKey::from_seeds(ed25519, ml_dsa))
 }
 
-/// The public key that belongs to a signing key.
+/// What the routers know of a signing key: the hash of its two public keys.
 pub fn public(path: &Path) -> Result<Key> {
-    Ok(Key(signing(path)?.verifying_key().to_bytes()))
+    Ok(Key(signing(path)?.id()))
 }
 
 /// A key as "wg genpsk" prints it.
@@ -98,15 +114,17 @@ pub fn tunnel(path: &Path) -> Result<(Zeroizing<String>, Key)> {
     Ok((Zeroizing::new(text.trim().into()), Key(public.0)))
 }
 
-/// A private SSH key as the router's own key for the admin interface, with the public key
-/// that `--router-key` takes.
-pub fn router(path: &Path) -> Result<(Zeroizing<String>, Pin)> {
+/// The secret of a private SSH key as that of a router, which makes its own keys for the
+/// admin interface from it. With what `--router-key` and curl take. The SSH key itself is not
+/// used, and its public half says nothing about them.
+pub fn router(path: &Path) -> Result<(Zeroizing<String>, Pins)> {
     let identity = Identity::open(path, false)?;
     let Secret::Ed25519(secret) = &identity.secret else {
-        return Err(format!("{}: a router needs an Ed25519 key", path.display()).into());
+        let why = "a router makes its keys from the secret of an Ed25519 key; this is another kind";
+        return Err(format!("{}: {why}", path.display()).into());
     };
     let text = Zeroizing::new(Base64::encode_string(&secret[..]));
-    Ok((text, identity.key()?.pin()))
+    Ok((text, HostKeys::derive(secret).pins()))
 }
 
 /// What a client says to a server in the header `Authorization`: a name with the password in
@@ -135,6 +153,9 @@ pub fn login(user: Option<&str>, path: &Path) -> Result<Zeroizing<String>> {
     Ok(login)
 }
 
+const NOT_FOR_CURL: &str = "curl and OpenSSL cannot use a hybrid key. Make an Ed25519 key for \
+    curl, and add it to the config";
+
 /// An SSH key of a kind that the routers accept.
 pub struct Identity {
     secret: Secret,
@@ -142,6 +163,8 @@ pub struct Identity {
 }
 
 enum Secret {
+    /// The seeds for ML-DSA-44 and Ed25519.
+    Hybrid(Zeroizing<[u8; 64]>),
     Ed25519(Zeroizing<[u8; 32]>),
     P256(Zeroizing<Vec<u8>>),
 }
@@ -173,19 +196,28 @@ impl Identity {
         }
         let secret = match key.key_data() {
             KeypairData::Ed25519(pair) => Secret::Ed25519(Zeroizing::new(pair.private.to_bytes())),
+            KeypairData::MlDsa44Ed25519(pair) => {
+                Secret::Hybrid(Zeroizing::new(pair.private.to_bytes()))
+            }
             KeypairData::Ecdsa(EcdsaKeypair::NistP256 { private, .. }) => {
                 Secret::P256(Zeroizing::new(private.as_slice().to_vec()))
             }
             KeypairData::SkEcdsaSha2NistP256(_) | KeypairData::SkEd25519(_) => {
                 return Err(at("a security key cannot sign for TLS; use another key").into());
             }
-            _ => return Err(at("the routers accept Ed25519 and ECDSA P-256 only").into()),
+            _ => {
+                return Err(at(
+                    "the routers accept ssh-mldsa44-ed25519, Ed25519 and ECDSA P-256 only",
+                )
+                .into());
+            }
         };
         Ok(Self { secret, passphrase })
     }
 
     pub fn key(&self) -> Result<PrivateKey> {
         Ok(match &self.secret {
+            Secret::Hybrid(seeds) => PrivateKey::hybrid(seeds),
             Secret::Ed25519(secret) => PrivateKey::ed25519(secret),
             Secret::P256(secret) => PrivateKey::p256(secret).ok_or("not a P-256 key")?,
         })
@@ -197,6 +229,7 @@ impl Identity {
         const EC_KEY: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.2.1");
         const P256: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.10045.3.1.7");
         let (oid, parameters, inner) = match &self.secret {
+            Secret::Hybrid(_) => return Err(NOT_FOR_CURL.into()),
             // An octet string of 32 bytes.
             Secret::Ed25519(secret) => (ED25519, None, [&[4, 32], &secret[..]].concat()),
             // A sequence of the version, 1, and the same.
@@ -235,6 +268,9 @@ pub fn certificate_pem(der: &[u8]) -> String {
 pub fn for_curl(path: &Path, folder: &Path) -> Result<(PathBuf, PathBuf)> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", folder.display());
     let identity = Identity::read(path)?;
+    if matches!(identity.secret, Secret::Hybrid(_)) {
+        return Err(format!("{}: {NOT_FOR_CURL}", path.display()).into());
+    }
     if !folder.exists() {
         let mut builder = std::fs::DirBuilder::new();
         builder.mode(0o700).create(folder).map_err(|e| at(&e))?;

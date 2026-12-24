@@ -13,8 +13,12 @@ erase = { path = "../../crates/erase" }
 heapless = { version = "0.9", default-features = false }
 hosts = { path = "../../crates/hosts" }
 image = { path = "../../crates/image" }
+critical-section = "1"
 linked_list_allocator = "0.10.6"
 numbers = { path = "../numbers" }
+# Only for the features: tables that halve the time for a signature with P-384, in 57 KB.
+p384 = { version = "0.14", default-features = false, features = ["precomputed-tables"] }
+primeorder = { version = "0.14", default-features = false, features = ["critical-section"] }
 store = { path = "../../crates/store" }
 tcp = { path = "../../crates/tcp" }
 tls = { path = "../../crates/tls" }

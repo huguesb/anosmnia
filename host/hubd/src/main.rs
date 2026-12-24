@@ -5,8 +5,9 @@
 #![forbid(unsafe_code)]
 
 use std::error::Error;
+use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use peerlookup::{Entry, MESSAGE_LEN, Name};
 use serde::Deserialize;
@@ -37,11 +38,22 @@ fn name(text: &str) -> Result<Name, String> {
     Name::new(text).ok_or(format!("'{text}' is not a valid router name"))
 }
 
+/// How often to look whether the interface is still the same one.
+const LOOK: Duration = Duration::from_secs(10);
+
 fn open(config: &Config) -> std::io::Result<UdpSocket> {
     let socket = Socket::new(Domain::IPV4, Type::DGRAM, None)?;
     socket.bind_device(Some(config.interface.as_bytes()))?;
     socket.bind(&config.listen.into())?;
+    socket.set_read_timeout(Some(LOOK))?;
     Ok(socket.into())
+}
+
+/// The number of an interface. One that is made again gets another, and a socket stays with
+/// the one that is gone, without an error.
+fn index(interface: &str) -> Option<u32> {
+    let text = std::fs::read_to_string(format!("/sys/class/net/{interface}/ifindex")).ok()?;
+    text.trim().parse().ok()
 }
 
 /// Routers register every 30 seconds. One that has been silent for this long and has an address
@@ -85,15 +97,33 @@ fn main() -> Result<(), Box<dyn Error>> {
         });
     }
 
-    let socket =
+    let mut bound = index(&config.interface);
+    let mut socket =
         open(&config).map_err(|e| format!("{} on {}: {e}", config.listen, config.interface))?;
     println!("listening on {} ({})", config.listen, config.interface);
     let start = Instant::now();
+    let mut looked = start;
     // One byte more than a message, so that longer ones are recognised.
     let mut buffer = [0; MESSAGE_LEN + 1];
     loop {
-        let (len, from) = match socket.recv_from(&mut buffer) {
+        let received = socket.recv_from(&mut buffer);
+        if looked.elapsed() >= LOOK {
+            looked = Instant::now();
+            let now = index(&config.interface);
+            if now.is_some() && now != bound {
+                // It may not have its address yet. Then this is tried again.
+                match open(&config) {
+                    Ok(new) => {
+                        (socket, bound) = (new, now);
+                        println!("{} was made again: listening there", config.interface);
+                    }
+                    Err(e) => eprintln!("{} was made again: {e}", config.interface),
+                }
+            }
+        }
+        let (len, from) = match received {
             Ok(received) => received,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => continue,
             Err(e) => {
                 eprintln!("receive: {e}");
                 continue;

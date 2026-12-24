@@ -38,7 +38,13 @@ impl Bench {
 
     fn start(system_on_trial: bool) -> Self {
         let mut router = Fake::default();
-        let server = Server::new(0, provider(), secret(ROUTER), system_on_trial, &mut router);
+        let server = Server::new(
+            0,
+            provider(),
+            host_keys(ROUTER),
+            system_on_trial,
+            &mut router,
+        );
         Self {
             server: Box::new(server),
             router,
@@ -49,7 +55,7 @@ impl Bench {
     /// The service fails and starts again.
     fn crash(&mut self) {
         let router = &mut self.router;
-        *self.server = Server::new(self.now, provider(), secret(ROUTER), false, router);
+        *self.server = Server::new(self.now, provider(), host_keys(ROUTER), false, router);
     }
 
     fn poll(&mut self, now: u64) -> bool {

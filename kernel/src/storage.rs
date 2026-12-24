@@ -9,7 +9,7 @@ use crate::sync::{Lock, Once};
 use abi::{Error, ListsArrival, ListsStep, SecretAnswer, SecretChange, UpdateAnswer, UpdateStep};
 use core::fmt::Write;
 use hosts::Blocks;
-use image::{Reject, Slot, Started, Trust};
+use image::{Reject, Slot, SlotState, Started, Trust};
 use noise::SecretKey;
 use storage::keyring::{self, Keyring, Kind, Refused};
 use storage::{
@@ -17,7 +17,7 @@ use storage::{
 };
 use zeroize::Zeroizing;
 
-/// The public keys given to the build in IMAGE_KEYS.
+/// What IMAGE_KEYS has for this build: the hashes of two pairs of public keys.
 const KEYS: Option<[[u8; 32]; 2]> = include!(concat!(env!("OUT_DIR"), "/keys.rs"));
 
 const _: () = assert!(config::MAX_DOCUMENT <= storage::CONFIG_SIZE);
@@ -127,7 +127,7 @@ impl Keeper {
         let started = Started::decode(r1 as u32);
         #[cfg(feature = "dev")]
         let disk = disk.filter(|_| !test::no_disk(started.is_some_and(|s| s.trial)));
-        let storage = disk.and_then(|disk| {
+        let mut storage = disk.and_then(|disk| {
             let writable = platform::CAN_WRITE;
             Storage::open(disk, writable, started, buffers, platform::now_us)
                 .inspect_err(|e| log!("storage: {e:?}"))
@@ -141,6 +141,14 @@ impl Keeper {
             }
             log!("storage: NONE, also after another start");
         }
+        // The loader counts starts that did not last. If the power was off, that says nothing
+        // about this system, or a few short failures of the power would bring back the one
+        // before it. After one that has failed there is a note.
+        if previous.kind == restart::Kind::Power
+            && let Some(storage) = &mut storage
+        {
+            storage.healthy();
+        }
         if let Some(storage) = &storage {
             if storage.ran_out_of_time() {
                 log!("storage: NOT EVERYTHING COULD BE READ IN TIME");
@@ -153,6 +161,13 @@ impl Keeper {
                 }
                 (Some(s), None) => log!("slot {:?}, but its version cannot be read", s.slot),
                 (None, _) => log!("not started from a slot"),
+            }
+            if let (Some(version), Some(other)) = (status.version, status.other)
+                && let Some(s) = started
+                && matches!(status.boot.get(s.slot.other()), SlotState::Confirmed { .. })
+                && other > version
+            {
+                log!("THIS IS THE OLDER SYSTEM: {other} was confirmed, but failed to start");
             }
             for area in [
                 Area::Boot,
@@ -582,7 +597,8 @@ impl Keeper {
     }
 
     /// A step of an update, with the number of bytes taken from `data`. The first
-    /// one checks a signature, which takes 2 ms on the Omnia.
+    /// one checks a signature, which takes 2 ms on the Omnia. The other signature is checked
+    /// by `poll`, once it has arrived.
     pub fn update(&mut self, step: u32, data: &[u8]) -> (UpdateAnswer, usize) {
         let (Some(storage), Some(trust)) = (&mut self.storage, trust()) else {
             return (UpdateAnswer::Unsupported, 0);

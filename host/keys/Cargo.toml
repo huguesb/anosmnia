@@ -10,11 +10,14 @@ workspace = true
 [dependencies]
 base64ct = { version = "1", features = ["std"] }
 config = { path = "../../crates/config" }
-ed25519-dalek = "3"
 getrandom = "0.3"
+image = { path = "../../crates/image", features = ["sign"] }
 noise = { path = "../../crates/noise" }
 pkcs8 = { version = "0.11", features = ["encryption", "getrandom", "pem"] }
 rpassword = "7"
-ssh-key = { version = "0.7", default-features = false, features = ["ecdsa", "encryption", "std"] }
+ssh-key = { version = "0.7", default-features = false, features = ["ecdsa", "encryption", "mldsa44-ed25519", "std"] }
 tls = { path = "../../crates/tls", features = ["client"] }
 zeroize = "1.9"
+
+[dev-dependencies]
+rustls = { version = "0.23.49", default-features = false, features = ["std"] }

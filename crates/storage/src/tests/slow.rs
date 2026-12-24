@@ -138,3 +138,22 @@ fn a_dying_card_does_not_hold_up_the_start_for_ever() {
         "{lost:?} after {took} us"
     );
 }
+
+/// If nothing in an area can be read at the start, what is written then must still be there
+/// after another start, when the old copies can be read again.
+#[test]
+fn what_could_not_be_read_does_not_come_back() {
+    let (disk, layout) = full();
+    let region = damage::region(&layout, Area::Blocks);
+    let heads = [region.first, region.first + region.blocks / 2];
+    let contents = b"block this host";
+    disk.0.borrow_mut().bad = heads.to_vec();
+    let mut storage = open(&disk, None);
+    disk.0.borrow_mut().bad.clear();
+    assert_eq!(storage.read(Area::Blocks), None);
+    storage.write(Area::Blocks, contents).unwrap();
+    run(&mut storage, &disk, &mut 0);
+    assert!(storage.is_stored(Area::Blocks, contents));
+    let storage = open(&disk, None);
+    assert_eq!(storage.read(Area::Blocks), Some(&contents[..]));
+}

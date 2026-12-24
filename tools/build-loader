@@ -5,8 +5,10 @@
 # tools/test-keys.
 # DISK_WRITE=1 lets an omnia build write to the eMMC. Without it, that code is
 # not compiled at all.
+# RELEASE=1 gives the files names of their own, which no test replaces, and needs
+# IMAGE_KEYS and DISK_WRITE=1.
 # RAM_IMAGE is the absolute path of a signed image to put into ramboot.
-# Produces target/{loader,testsystem,ramboot,disktest}-<platform>.{elf,bin}
+# Produces target/{loader,testsystem,ramboot,disktest}-<platform>[-release].{elf,bin}
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
 p="${1:?usage: tools/build-loader omnia|virt}"
@@ -14,6 +16,13 @@ target=armv7a-none-eabi
 features="$p"
 if [ "$p" = virt ]; then export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}"; fi
 if [ "$p" = virt ] || [ -n "${DISK_WRITE:-}" ]; then features+=",write"; fi
+name_end=$p
+if [ -n "${RELEASE:-}" ]; then
+  if [ -z "${IMAGE_KEYS:-}" ] || [ -z "${DISK_WRITE:-}" ]; then
+    echo "a release needs IMAGE_KEYS and DISK_WRITE=1" >&2; exit 2
+  fi
+  name_end+=-release
+fi
 [ -n "${IMAGE_KEYS:-}" ] || echo "no IMAGE_KEYS: this loader will not start anything" >&2
 
 host=$(rustc -vV | sed -n 's/^host: //p')
@@ -28,9 +37,9 @@ cargo build --release -p loader --target "$target" --features "$features"
 programs="loader testsystem ramboot disktest"
 [[ "$features" != *write* ]] || programs+=" writetest"
 for name in $programs; do
-  cp "$CARGO_TARGET_DIR/$target/release/$name" "target/$name-$p.elf.new"
-  "$objcopy" -O binary "target/$name-$p.elf.new" "target/$name-$p.bin.new"
-  mv "target/$name-$p.elf.new" "target/$name-$p.elf"
-  mv "target/$name-$p.bin.new" "target/$name-$p.bin"
-  stat -c '%n %s bytes' "target/$name-$p.bin"
+  cp "$CARGO_TARGET_DIR/$target/release/$name" "target/$name-$name_end.elf.new"
+  "$objcopy" -O binary "target/$name-$name_end.elf.new" "target/$name-$name_end.bin.new"
+  mv "target/$name-$name_end.elf.new" "target/$name-$name_end.elf"
+  mv "target/$name-$name_end.bin.new" "target/$name-$name_end.bin"
+  stat -c '%n %s bytes' "target/$name-$name_end.bin"
 done

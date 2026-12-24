@@ -108,6 +108,10 @@ WRONG = "samples_bad", "tcp_bad", "udp_bad", "udp_repeated", "checksum_errors"
 # asks for a handshake again and again when there is traffic for the other site.
 EXPECTED = re.compile(r"last start:")
 EARLY = re.compile(r"queue 0: full, refused")  # in the first ten seconds
+# Linux keeps the last 128 packets for a tunnel that is down, and sends them all at once when
+# it is up. After an outage, a third of the hub's are DNS questions: more than fit the queue.
+HUB_IS_BACK = re.compile(r"tunnel: session with the hub")
+BACKLOG = re.compile(r"queue 12: full, refused (\d+) messages")
 DATE = re.compile(r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d (?=\[)")
 COMPLAINTS = re.compile(r"PANIC|FAULT|DAMAGED|stuck|failed|refused|no CPU time|lines dropped")
 # A dropped packet of this kind means that a table is full.
@@ -116,13 +120,16 @@ FULL = "dropped: table full", "dropped: zone limit", "dropped: source limit"
 
 def complaints(lines):
     """Those of a router's log that are a fault."""
-    start, bad = 0, []
+    start, back, bad = 0, None, []
     for line in lines:
         at = float((re.match(r"\[ *(\d+\.\d+)\]", line) or [0, 0])[1])
         if re.search(r"\] kernel \S+ on ", line):
-            start = at  # in QEMU, the clock goes on after a restart
+            start, back = at, None  # in QEMU, the clock goes on after a restart
+        if HUB_IS_BACK.search(line):
+            back = at
         early = EARLY.search(line) and at - start < 10
-        if COMPLAINTS.search(line) and not EXPECTED.search(line) and not early:
+        backlog = (m := BACKLOG.search(line)) and int(m[1]) <= 128 and back is not None and at - back < 3
+        if COMPLAINTS.search(line) and not EXPECTED.search(line) and not early and not backlog:
             bad.append(line)
     return bad
 
@@ -222,7 +229,7 @@ def prepare(name, args):
     secret(f"{out}/hub.key", sh("wg", "genkey"))
     for tunnel in ("hub-a", "hub-b", "site"):
         secret(f"{out}/{tunnel}.psk", sh("wg", "genpsk"))
-    identity.ssh(f"{out}/laptop")
+    identity.ssh(f"{out}/laptop", identity.HYBRID)
     book = {"name": name, "id": f"{random.randrange(1 << 16):04x}", "every": args.every, "mbit": args.mbit, "hours": args.hours,
             "began": time.time(), "ran": 0, "parts": 0, "jobs": {}, "changes": {}, "light": 0, "heavy": 0, "next_heavy": 0,
             "record": 0, "bench": bool(args.routers), "routers": {s: {} for s in SITES}, "quiet": {}, "fault": None, "now": "", "paired": False}
@@ -285,7 +292,7 @@ def config(out, site, keys, record=0, preshared=False):
     info = {"hub": {"key": sh("wg", "pubkey", input=open(f"{out}/hub.key").read()).strip()},
             "sites": {s: {"key": keys[s], "nas_mac": f"02:00:00:00:0{n}:10"} for s in SITES}}
     text = test.config(site, info).replace("lease_secs = 43200", "lease_secs = 120")
-    text = identity.administrator(text, identity.ssh(f"{out}/laptop"))
+    text = identity.administrator(text, identity.ssh(f"{out}/laptop", identity.HYBRID))
     if preshared:
         text = replace(text, '# preshared_key = "hub-1"', 'preshared_key = "hub"')
         text = replace(text, '# preshared_key = "site-1"', 'preshared_key = "site"')

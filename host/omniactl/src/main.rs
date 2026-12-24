@@ -45,10 +45,10 @@ struct TargetArgs {
     /// "config revert FILE" if no port is given here.
     #[arg(long, global = true, env = "OMNIA_ROUTER")]
     router: Option<String>,
-    /// The router's key, as on its console: sha256//...
+    /// The router's key, as on its console after "admin": sha256//...
     #[arg(long, global = true, env = "OMNIA_ROUTER_KEY")]
     router_key: Option<String>,
-    /// Your private SSH key: Ed25519 or ECDSA P-256.
+    /// Your private SSH key: ssh-mldsa44-ed25519, Ed25519 or ECDSA P-256.
     #[arg(long, global = true, env = "OMNIA_KEY")]
     key: Option<PathBuf>,
 }
@@ -147,14 +147,15 @@ impl ProofArgs {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Create a key to sign images with, and print its public key.
+    /// Create the keys to sign images with, in one file, and print what the routers must
+    /// know of them (IMAGE_KEYS).
     Keygen { file: PathBuf },
-    /// Print the public key of a signing key.
+    /// Print what the routers must know of a signing key: the hash of its two public keys.
     Pubkey { file: PathBuf },
     /// Put a copy of your SSH key into FOLDER in the form that curl needs. Whoever gets
     /// that copy can use it like the key itself, so consider a separate SSH key for this.
     CurlKey { folder: PathBuf },
-    /// Print the router's certificate after checking its key, for "curl --cacert".
+    /// Print the router's certificate for "curl --cacert", after checking its key.
     Certificate,
     /// Sign and check system images.
     #[command(subcommand)]
@@ -262,7 +263,7 @@ enum ImageCommand {
     Check {
         #[arg(long)]
         platform: String,
-        /// Public signing key.
+        /// What "omniactl pubkey" prints for the signing key.
         #[arg(long)]
         public_key: String,
         image: PathBuf,
@@ -326,6 +327,9 @@ enum RouterKeyCommand {
     /// Print what --router-key takes for this key, without contacting a router.
     Show {
         file: PathBuf,
+        /// Print what curl takes for --pinnedpubkey instead.
+        #[arg(long, conflicts_with = "json")]
+        curl: bool,
         /// For programs.
         #[arg(long)]
         json: bool,
@@ -530,11 +534,15 @@ fn get_config(mut client: Client) -> Result<()> {
 fn curl_key(target: &TargetArgs, folder: &Path) -> Result<()> {
     let (certificate, key) = keys::for_curl(target.ssh_key()?, folder).or_usage()?;
     let router = with_port(target.router.as_deref().unwrap_or("ROUTER"));
-    let pin = target.router_key.as_deref().unwrap_or("sha256//ROUTER-KEY");
+    let pin = "sha256//ROUTER-KEY-FOR-CURL";
     println!(
         "curl -k --pinnedpubkey '{pin}' --cert '{}' --key '{}' https://{router}/status",
         certificate.display(),
         key.display()
+    );
+    eprintln!(
+        "\"omniactl keys\" shows the router's key for curl. It is not the one for omniactl, as \
+         curl knows no hybrid keys."
     );
     eprintln!(
         "{} is a second copy of your SSH key: protect it as well, and remove it when it is \
@@ -556,9 +564,8 @@ fn run(cli: Cli) -> Result<()> {
         Command::Pubkey { file } => println!("{}", keys::public(&file).or_usage()?),
         Command::CurlKey { folder } => curl_key(target, &folder)?,
         Command::Certificate => {
-            let client = target.connect()?;
-            let certificate = client.certificate().ok_or("the router has none")?;
-            print!("{}", keys::certificate_pem(certificate));
+            let certificate = Client::curl_certificate(&target.target()?)?;
+            print!("{}", keys::certificate_pem(&certificate));
         }
 
         Command::Image(ImageCommand::Sign {
@@ -573,7 +580,7 @@ fn run(cli: Cli) -> Result<()> {
             let signed = change::sign(
                 &platform,
                 version,
-                &files::read(&kernel, "a kernel", layout::SLOT_SIZE - store::BLOCK).or_usage()?,
+                &files::read(&kernel, "a kernel", layout::SLOT_SIZE - image::HEADER).or_usage()?,
                 &key,
             )?;
             std::fs::write(&image, signed).or_usage()?;
@@ -716,13 +723,18 @@ fn run(cli: Cli) -> Result<()> {
 
         Command::RouterKey(RouterKeyCommand::Add { name, file, output }) => {
             let (key, public) = keys::router(&file).or_usage()?;
-            let public = Some(public.to_string());
+            let public = Some(public.hybrid.to_string());
             store(target, ("router-key", &name), &key, public, output)?;
         }
-        Command::RouterKey(RouterKeyCommand::Show { file, json }) => {
-            let pin = keys::router(&file).or_usage()?.1.to_string();
+        Command::RouterKey(RouterKeyCommand::Show { file, curl, json }) => {
+            let pins = keys::router(&file).or_usage()?.1;
+            let (pin, for_curl) = (pins.hybrid.to_string(), pins.curl.to_string());
             match json {
-                true => print_json(true, &serde_json::json!({ "public_key": pin }))?,
+                true => print_json(
+                    true,
+                    &serde_json::json!({ "public_key": pin, "curl": for_curl }),
+                )?,
+                false if curl => println!("{for_curl}"),
                 false => println!("{pin}"),
             }
         }
@@ -748,11 +760,14 @@ fn run(cli: Cli) -> Result<()> {
             if json {
                 let (tunnel, in_image) = (keys.tunnel, keys.in_image);
                 let all = serde_json::json!({
-                    "admin": admin, "tunnel": tunnel, "in_image": in_image,
+                    "admin": admin, "curl": keys.curl, "tunnel": tunnel, "in_image": in_image,
                 });
                 return print_json(true, &all);
             }
             println!("admin   {admin}");
+            if let Some(curl) = keys.curl {
+                println!("curl    {curl}");
+            }
             match keys.tunnel {
                 Some(key) => println!("tunnel  {key}"),
                 None => println!("tunnel  none"),

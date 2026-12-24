@@ -61,6 +61,11 @@ pub fn config() -> &'static Config<'static> {
         hub_only: &["vpn.example.net"],
         private_names: &["inside.example"],
         allowed: &["good.ads.example"],
+        overrides: &[
+            ("play.example", Ipv4Addr::new(192, 168, 20, 9)),
+            ("other.play.example", Ipv4Addr::new(192, 168, 20, 8)),
+            ("mine.ads.example", Ipv4Addr::new(192, 168, 20, 7)),
+        ],
     };
     &CONFIG
 }

@@ -13,7 +13,7 @@ There are two ways. The rest of this page is about the first, which keeps OpenWr
 This erases OpenWrt and everything else in the first 214 MiB of the eMMC, which is all that OpenWrt's image uses. Our partition goes on for another 938 MiB. Of those, only the first MiB of each copy of the blocklists is erased, and what else was there stays. It needs no OpenWrt that works, only the serial console and the network adapter of the lab:
 
 ```
-mkdisk DISK --loader target/loader-omnia.bin --slot-a IMAGE --slot-b IMAGE --config FIRST.toml
+mkdisk DISK --loader target/loader-omnia-release.bin --slot-a IMAGE --slot-b IMAGE --config FIRST.toml
 tools/install-router a DISK --unit-file FILE
 ```
 
@@ -74,7 +74,7 @@ The loader must be built with `DISK_WRITE=1` and the right `IMAGE_KEYS`. On the 
 
 ```
 umask 077  # with keys from outside (see below), these files are secret
-mkdisk disk --loader target/loader-omnia.bin --slot-a IMAGE --config FIRST.toml
+mkdisk disk --loader target/loader-omnia-release.bin --slot-a IMAGE --config FIRST.toml
 dd if=disk of=area.bin bs=512 skip=262144 count=176128
 dd if=disk of=entry.bin bs=1 skip=478 count=16
 mkimage -A arm -T script -d loader/boot.cmd boot.scr
@@ -103,16 +103,17 @@ sync; echo 3 > /proc/sys/vm/drop_caches
 
 ## The first start
 
-`FIRST.toml` is the router's config with the admin's SSH key: the line from `~/.ssh/id_ed25519.pub`. Ed25519 and ECDSA P-256 work, RSA and keys on security keys do not. Without it nobody can log in. Give each computer a key of its own and a name in `[[admin.key]]`; the log and `omniactl status` show it. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
+`FIRST.toml` is the router's config with the admin's SSH key: the line from `~/.ssh/id_ed25519.pub`. `ssh-mldsa44-ed25519`, Ed25519 and ECDSA P-256 work, RSA and keys on security keys do not. The hybrid kind works with `omniactl` only, not with curl. Without it nobody can log in. Give each computer a key of its own and a name in `[[admin.key]]`; the log and `omniactl status` show it. The keys of the other routers may not exist yet; put any valid public key there and correct it later.
 
 If the keys come from the provisioning machine, which is the usual way, go on with "Keys from outside" after this list. In any case the router makes keys of its own at its first start and prints the public ones on the serial console:
 
 ```
 public keys: tunnel ...
 public keys: admin sha256//...
+public keys: curl sha256//...
 ```
 
-1. Copy both from the console, not from the network. Whoever could change them there could pose as the router.
+1. Copy all from the console, not from the network. Whoever could change them there could pose as the router.
 2. Check from the LAN: `omniactl --router-key sha256//... --router ADDRESS --key ~/.ssh/id_ed25519 keys` only gets an answer from a router that has the private key. It must show the same tunnel key.
 3. Store the preshared keys that the config names: `omniactl psk add hub-1 FILE`, with a file made by `(umask 077; wg genpsk > FILE)`. Like ssh, `omniactl` refuses private and preshared keys that others may read. Until then those tunnels stay down, and the console says so. The hub and the other site need the same keys. If the config names a login for the server that gets the numbers, store it too: `omniactl login add metrics-1 --user NAME FILE`, with the password in a file that only you can read, or `--token FILE`. Until then no numbers are sent.
 4. Give the tunnel key to the hub and put it into the other site's config, with `omniactl config apply`. Not needed if they know it already.
@@ -155,7 +156,7 @@ The tunnels start at once. Everything can be repeated: what is there already sta
 `mkdisk` can put the same secrets on the disk, so that the router comes up complete, and with a pin that is known before it exists:
 
 ```
-mkdisk DISK --loader target/loader-omnia.bin --slot-a IMAGE --slot-b IMAGE --config FIRST.toml \
+mkdisk DISK --loader target/loader-omnia-release.bin --slot-a IMAGE --slot-b IMAGE --config FIRST.toml \
   --router-key a-router-1=FILE --tunnel-key a-tunnel-1=FILE --psk hub-1=FILE --psk site-1=FILE --login metrics-1=NAME:FILE
 ```
 
@@ -276,7 +277,7 @@ source 0x1800000
 | The new system does not work | After 3 starts the other slot is tried. With one slot filled, the same image starts again and again | Start OpenWrt at the prompt. Fill both slots before a router leaves the bench |
 | Entry 3 of the partition table is lost or wrong | The loader restarts again and again, and does not ask for rescue: it cannot tell whether there is a good image | Serial console or rescue shell; write block 0 again |
 | Neither slot has a good image | Rescue shell; the router does not route | Someone on site, with the serial console |
-| The loader was built with the wrong public keys | It trusts no image, so rescue | Test the exact `loader.bin` from RAM first |
+| The loader was built with the wrong `IMAGE_KEYS` | It trusts no image, so rescue | Test the exact `loader.bin` from RAM first |
 | `loader.bin` is missing or cannot be read | Rescue shell, after three attempts | As above |
 | An OpenWrt upgrade | May replace the partition table, which removes entry 3 **[assumption]** | Do not upgrade OpenWrt while both are installed |
 

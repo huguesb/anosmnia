@@ -1,5 +1,5 @@
 use tcp::{Id, Io, Rank, Stack};
-use tls::{PrivateKey, Provider};
+use tls::{HostKeys, Provider};
 
 use crate::limits::{DIRECTIONS, Limits, Origin};
 use crate::server::{MAX_OUT, Server};
@@ -55,13 +55,13 @@ impl<const N: usize> Connections<N> {
     pub fn new(
         now_ms: u64,
         provider: Provider,
-        key: PrivateKey,
+        keys: HostKeys,
         system_on_trial: bool,
         router: &mut impl Router,
     ) -> Self {
         Self {
             tcp: Stack::ranked(),
-            server: Server::new(now_ms, provider, key, system_on_trial, router),
+            server: Server::new(now_ms, provider, keys, system_on_trial, router),
             limits: Limits::new(),
             clients: [None; N],
             turns: 0,

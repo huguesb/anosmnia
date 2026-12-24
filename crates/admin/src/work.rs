@@ -9,7 +9,7 @@ use config::{AdminKey, Document, Key, MAX_DOCUMENT, Mac, Name, Role};
 use heapless::String;
 use hosts::{Blocks, Command, Report};
 use store::{BLOCK, Block};
-use tls::PrivateKey;
+use tls::HostKeys;
 use zeroize::Zeroize;
 
 use crate::access::Access;
@@ -81,9 +81,9 @@ pub trait Router {
         change: SecretChange<'_>,
         check: bool,
     ) -> Result<bool, Refusal>;
-    /// The private key with which the running config wants us to prove who we are, or our
-    /// own if there is none with that name. `None` if nobody knows, so that it stays.
-    fn identity(&mut self) -> Option<PrivateKey>;
+    /// The private keys with which the running config wants us to prove who we are, or our
+    /// own if there are none with that name. `None` if nobody knows, so that it stays.
+    fn identity(&mut self) -> Option<HostKeys>;
 
     /// These follow `image::BootState` and `image::Update`.
     fn flash_begin(&mut self, header: &Block, allow_older: bool) -> Result<(), Refusal>;

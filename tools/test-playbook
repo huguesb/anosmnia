@@ -380,6 +380,25 @@ def fewer(b):
     b.repaired()
 
 
+def replacement(b):
+    """While the old router runs, its key gets nowhere, and no other is made in its place."""
+    b.inventory("site_psk=s-1", "site_psk=s-1\nold_router_runs=true")
+    log = lambda: open(f"{b.folder}/log").read() if os.path.exists(f"{b.folder}/log") else ""
+    for more in ((), ("--tags", "disk")):
+        b.check(b.run(*more) != 0 and "must be the key of the old router" in b.said, "it asks for the key")
+    b.check(not b.key() and "genkey" not in log() and "mkdisk" not in log(), "no key is made, and no disk")
+    b.check(b.run(key="a-1") == 0 and "failed=0" in b.said, "the ordinary play")
+    b.check(b.run("--tags", "disk", key="a-1") == 0, "a disk")
+    b.check(len(stored(b)) == 6, f"all other secrets are stored and on the disk: {stored(b)}")
+    b.check("mkdisk" in log() and "tunnel-key" not in log(), "the tunnel key gets nowhere")
+    b.stops("must be the key of the old router")
+    refused = b.run("--tags", "rotate", key="a-1") != 0 and "belongs to the old router" in b.said
+    b.check(refused and b.sets() == 0, "no other key while the old router runs")
+    b.inventory("old_router_runs=true", "old_router_runs=false")
+    b.check(b.run("--tags", "disk", key="a-1") == 0 and "--tunnel-key a-1=" in log(), "then the disk has it")
+    b.repaired()
+
+
 def no_key(b):
     """A failure while the key is made leaves nothing that looks like one."""
     b.change(faults={"genkey 1": "refuse"})
@@ -591,6 +610,7 @@ CASES = {
     "usual": usual,
     "fewer": fewer,
     "no key": no_key,
+    "replacement": replacement,
     "not mine": not_mine,
     "left over": left_over,
     "store down": fault({"tunnel-key 1": "down"}, "timed out"),

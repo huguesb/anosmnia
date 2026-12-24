@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Print the two public keys that virtual routers accept, separated by a comma.
+# Print the hashes of the public keys that virtual routers accept, separated by a comma.
 # The first call makes them, and another key that is not accepted. The private
 # keys stay in target/test-keys and must never sign anything for a real router.
 set -euo pipefail
@@ -9,7 +9,8 @@ mkdir -p "$dir"
 exec 9>"$dir/lock"
 flock 9
 for name in one two wrong; do
-  [ -f "$dir/$name.pub" ] && continue
+  # Those from before images had two signatures are of no use any more.
+  [ -f "$dir/$name.pub" ] && grep -qs "^omnia-signing-seeds " "$dir/$name.key" && continue
   rm -f "$dir/$name.key"
   # Without the caller's IMAGE_KEYS or SERVICE_DIR, which do not matter here.
   cargo run -q -p omniactl -- keygen "$dir/$name.key" >"$dir/$name.new"

@@ -1048,3 +1048,41 @@ fn blocked_names_lead_nowhere() {
     assert_eq!(b.only_upstream().server, HUB);
     assert_eq!(b.io.looked_up, before);
 }
+
+/// The LAN gets the address from the config, whether the hub is up or not, and nobody is asked.
+/// The address may be private, and a blocklist does not matter.
+#[test]
+fn overrides_win_over_the_internet() {
+    let mut b = Bench::new();
+    for _ in 0..2 {
+        for (name, last) in [
+            ("play.example", 9),
+            ("PLAY.example", 9),
+            ("x.y.play.example", 9),
+            ("other.play.example", 8),
+            ("a.other.play.example", 8),
+            ("mine.ads.example", 7),
+        ] {
+            let m = b.ask(name, A);
+            assert_eq!(m.addresses(), [Ipv4Addr::new(192, 168, 20, last)], "{name}");
+            assert_eq!(m.rcode(), OK);
+            // An IPv6 address or another port from the internet would lead past it.
+            const HTTPS: u16 = 65;
+            for kind in [AAAA, HTTPS] {
+                let m = b.ask(name, kind);
+                assert_eq!((m.rcode(), m.sections[0].len()), (OK, 0), "{name}");
+            }
+        }
+        b.take_hub_down();
+        b.upstream();
+    }
+    b.query(lan(50, 5000), &Msg::query(7, "myplay.example", A));
+    b.only_upstream();
+    // The other site has its own config.
+    let peer = Client {
+        origin: Origin::Peer,
+        ..lan(50, 5000)
+    };
+    b.query(peer, &Msg::query(1, "play.example", A));
+    assert_eq!(b.only_reply().rcode(), REFUSED);
+}

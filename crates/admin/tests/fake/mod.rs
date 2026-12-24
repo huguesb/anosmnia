@@ -11,7 +11,7 @@ use image::{Reject, Slot};
 use store::Block;
 use tls::client::connect;
 use tls::client::rustls::ClientConnection;
-use tls::{PrivateKey, Provider};
+use tls::{HostKeys, PrivateKey, Provider};
 
 use hosts::{Blocks, Command, Report};
 
@@ -46,8 +46,13 @@ pub fn secret(n: u8) -> PrivateKey {
     PrivateKey::ed25519(&[n; 32])
 }
 
+/// The router's own keys.
+pub fn host_keys(n: u8) -> HostKeys {
+    HostKeys::derive(&[n; 32])
+}
+
 pub fn client(who: u8) -> ClientConnection {
-    let mut client = connect(&provider(), &secret(who), secret(ROUTER).pin()).unwrap();
+    let mut client = connect(&provider(), &secret(who), host_keys(ROUTER).pins().hybrid).unwrap();
     client.set_buffer_limit(None);
     client
 }
@@ -210,6 +215,7 @@ impl Router for Fake {
             last_reset: "power".try_into().unwrap(),
             keys: Keys {
                 tunnel: None,
+                curl: None,
                 in_image: false,
             },
             config: ConfigStatus {
@@ -326,13 +332,13 @@ impl Router for Fake {
             damaged: false,
         }
     }
-    fn identity(&mut self) -> Option<PrivateKey> {
+    fn identity(&mut self) -> Option<HostKeys> {
         let document = Document::parse(&self.running).unwrap();
         let [_, name] = document.config.own_keys();
         let key = self.router_keys.iter().find(|(n, _)| Some(n) == name);
         Some(match key {
-            Some((_, key)) => PrivateKey::ed25519(key[..].try_into().unwrap()),
-            None => secret(ROUTER),
+            Some((_, key)) => HostKeys::derive(key[..].try_into().unwrap()),
+            None => host_keys(ROUTER),
         })
     }
     fn change_secret(

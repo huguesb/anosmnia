@@ -95,9 +95,10 @@ impl Secrets {
             public: String::new(),
         };
         for From { name, file } in &options.router_key {
-            let (key, pin) = keys::router(file)?;
+            let (key, pins) = keys::router(file)?;
             all.add_key(Kind::Router, name, &key)?;
-            writeln!(all.public, "router key {name}: {pin}")?;
+            writeln!(all.public, "router key {name}: {}", pins.hybrid)?;
+            writeln!(all.public, "router key {name} for curl: {}", pins.curl)?;
         }
         for From { name, file } in &options.tunnel_key {
             let (key, public) = keys::tunnel(file)?;

@@ -31,7 +31,7 @@ use sync::Once;
 
 global_asm!(include_str!("boot.s"), options(raw));
 
-#[unsafe(link_section = ".noinit")]
+#[unsafe(link_section = ".late")]
 static QUEUE_STORAGE: Once<[u8; services::QUEUE_STORAGE]> = Once::new([0; services::QUEUE_STORAGE]);
 
 #[unsafe(link_section = ".noinit")]

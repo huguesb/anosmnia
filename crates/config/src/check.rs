@@ -207,8 +207,11 @@ impl Config {
         // The authority of one's own counts as one, and each key as its own.
         let count = |t| time.iter().filter(|s| s.trust == t).count();
         let most = time.iter().any(|s| count(s.trust) > time.len() / 2);
+        let shut_out = "no rule lets the LAN reach the router at admin.port, so administrators \
+             can only come through the hub. A rule from \"lan\" to \"self\" does";
         let all = [
             (wan.is_none(), missing),
+            (!self.lan_reaches_admin(), shut_out),
             (lost, hub),
             (site_lost, site_hidden),
             (hub_key, no_hub_key),
@@ -216,6 +219,23 @@ impl Config {
             (most, one_signs),
         ];
         all.into_iter().filter_map(|(on, text)| on.then_some(text))
+    }
+
+    /// Whether somebody in the LAN gets to the admin port. A rule with a condition may let
+    /// some in, and does not keep all out.
+    fn lan_reaches_admin(&self) -> bool {
+        let applies = |r: &&Rule| {
+            r.from.is_none_or(|z| z == Zone::Lan)
+                && r.to.is_none_or(|z| z == Zone::Router)
+                && r.protocol.is_none_or(|p| p == Protocol::Tcp)
+                && (r.ports.is_empty() || r.ports.iter().any(|p| p.contains(self.admin.port)))
+                && r.state.is_none_or(|s| s == State::New)
+        };
+        let certain =
+            |r: &Rule| r.source.is_none() && r.destination.is_none() && r.per_second.is_none();
+        let mut rules = self.firewall.rule.iter().filter(applies);
+        let first = rules.find(|r| r.verdict == Verdict::Accept || certain(r));
+        first.is_some_and(|r| r.verdict == Verdict::Accept)
     }
 
     /// A LAN address that a device other than the router can have.
@@ -309,7 +329,21 @@ impl Config {
             !twice,
             "dns.suffix",
             "the same suffix has two owners (local, site or hub)",
-        )
+        )?;
+
+        for (i, o) in dns.overrides.iter().enumerate() {
+            need_at(is_domain(&o.name), "dns.override", i, DOMAIN)?;
+            need_at(!is_dead_end(o.address), "dns.override", i, DEAD)?;
+            let within = |suffix: &Domain| {
+                let rest = o.name.strip_suffix(suffix.as_str());
+                rest.is_some_and(|r| r.is_empty() || r.ends_with('.'))
+            };
+            let ours = suffixes.into_iter().flatten().any(within);
+            let problem = "names of this site belong in dns.record, and those of the other site \
+                 in its config";
+            need_at(!ours, "dns.override", i, problem)?;
+        }
+        unique(dns.overrides.iter().map(|o| &o.name), "dns.override", taken)
     }
 
     fn check_tunnel(&self, tunnel: &Tunnel) -> Check {

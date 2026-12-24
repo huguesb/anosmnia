@@ -10,7 +10,7 @@ use wire::tcp::{Tcp, flags};
 
 use super::*;
 use crate::limits::{Limits, Origin};
-use crate::tests::{ADMIN, Fake, READER, ROUTER, STRANGER, client, output, provider, secret};
+use crate::tests::{ADMIN, Fake, READER, ROUTER, STRANGER, client, host_keys, output, provider};
 use tls::client::rustls::ClientConnection;
 
 /// As in `services/admind`.
@@ -53,7 +53,7 @@ fn hello() -> Vec<u8> {
 impl Service {
     fn new() -> Self {
         let mut router = Fake::default();
-        let connections = Connections::new(0, provider(), secret(ROUTER), false, &mut router);
+        let connections = Connections::new(0, provider(), host_keys(ROUTER), false, &mut router);
         Self {
             connections: Box::new(connections),
             router,
@@ -622,10 +622,18 @@ impl Peer {
     /// Sends what he has to say. `None` if there is no answer.
     fn exchange(&mut self, s: &mut Service, now: u64) -> Option<()> {
         let segments = [self.segment()];
-        let got = s.round(now, self.direction, &segments);
-        let count = self.hear(&got);
-        let ok = segment(self.from, self.seq, self.ack, flags::ACK, &[]);
-        s.round(now, self.direction, &[ok]);
+        let mut got = s.round(now, self.direction, &segments);
+        let mut count = 0;
+        // A long answer comes in several parts, the next one after he has confirmed the last.
+        loop {
+            let more = self.hear(&got);
+            count += more;
+            let ok = segment(self.from, self.seq, self.ack, flags::ACK, &[]);
+            got = s.round(now, self.direction, &[ok]);
+            if more == 0 {
+                break;
+            }
+        }
         (count > 0).then_some(())
     }
 

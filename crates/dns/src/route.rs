@@ -59,6 +59,15 @@ pub(crate) fn is_below(name: &[u8], suffixes: &[&str]) -> bool {
     names.any(|n| suffixes.iter().any(|s| is_name(n, s)))
 }
 
+/// The address that the config gives to a name. The longest suffix counts.
+pub(crate) fn override_of(name: &[u8], overrides: &[(&str, Ipv4Addr)]) -> Option<Ipv4Addr> {
+    let mut names = core::iter::successors(Some(name), |n| parent(n));
+    names.find_map(|n| {
+        let mut all = overrides.iter();
+        all.find(|(s, _)| is_name(n, s)).map(|(_, a)| *a)
+    })
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Network {
     pub address: Ipv4Addr,
@@ -233,6 +242,7 @@ mod tests {
             hub_name: "hub.example.net",
             hub_only: &["vpn.example.net", "x.a.example.net"],
             private_names: &[],
+            overrides: &[],
             allowed: &[],
         };
         use Route::{Default, HubOnly, Local, Peer as ToPeer};

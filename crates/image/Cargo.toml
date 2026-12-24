@@ -6,8 +6,17 @@ edition.workspace = true
 [lints]
 workspace = true
 
+[features]
+# To make images, for tools and tests.
+sign = ["ed25519-dalek/zeroize", "ml-dsa/alloc", "ml-dsa/zeroize"]
+
 [dependencies]
 ed25519-dalek = { version = "3", default-features = false }
+ml-dsa = { version = "0.1.3", default-features = false }
 serde = { version = "1", default-features = false, features = ["derive"] }
 sha2 = { version = "0.11", default-features = false }
 store = { path = "../store" }
+
+[dev-dependencies]
+# Itself, or the tests could not sign.
+image = { path = ".", features = ["sign"] }

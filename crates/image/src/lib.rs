@@ -2,18 +2,27 @@
 //! (docs/architecture.md, sections 10.3 and 10.4). Shared by the loader, the
 //! kernel and the host tools.
 //!
-//! An image is one header block followed by the payload:
+//! An image is a header of twelve blocks followed by the payload:
 //!
 //! | Offset | Size | Field (integers are little-endian) |
 //! |---|---|---|
 //! | 0 | 4 | "OIMG" |
-//! | 4 | 4 | format, 1 |
+//! | 4 | 4 | format, 2 |
 //! | 8 | 16 | platform name, padded with zeros |
 //! | 24 | 8 | version: major and minor (16 bits each), patch (32 bits) |
 //! | 32 | 4 | payload length in bytes |
 //! | 36 | 32 | SHA-256 of the payload |
-//! | 68 | 380 | zero |
+//! | 68 | 32 | Ed25519 public key |
+//! | 100 | 32 | SHA-256 of the ML-DSA-65 public key |
+//! | 132 | 316 | zero |
 //! | 448 | 64 | Ed25519 signature of the 448 bytes before it |
+//! | 512 | 1952 | ML-DSA-65 public key |
+//! | 2464 | 3309 | ML-DSA-65 signature of the first 448 bytes, with the context [`CONTEXT`] |
+//! | 5773 | 371 | zero |
+//!
+//! Both signatures must be right. The first block is enough to see who made the image:
+//! the devices know the SHA-256 of the two keys together. What follows it is the
+//! [`Proof`], which has to be checked before anything else happens.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
 #![cfg_attr(
@@ -27,22 +36,42 @@
     )
 )]
 
+#[cfg(feature = "sign")]
+mod sign;
 mod slots;
 mod update;
 
 use core::fmt;
 
-use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use ml_dsa::MlDsa65;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use store::{BLOCK, Block, BlockDev, Region};
 
+#[cfg(feature = "sign")]
+pub use sign::SigningKey;
 pub use slots::{BootState, Check, Loader, NotReady, Slot, SlotState, Start, Started, TRIES, boot};
 pub use update::{Error, Install, Need, Update, verify};
 
 const MAGIC: &[u8; 4] = b"OIMG";
-const FORMAT: u32 = 1;
+const FORMAT: u32 = 2;
 const SIGNED: usize = 448;
+const ED25519_AT: usize = 68;
+const ML_DSA_AT: usize = 100;
+/// Only for images: no signature for anything else counts, and the other way round.
+pub const CONTEXT: &[u8] = b"omnia system image";
+/// In front of the keys when they are hashed.
+const KEYS: &[u8] = b"omnia image keys: Ed25519, ML-DSA-65";
+const ML_DSA_KEY: usize = 1952;
+const ML_DSA_SIGNATURE: usize = 3309;
+
+/// Blocks between the first and the payload.
+const PROOF_BLOCKS: u32 = 11;
+/// What follows the first block: a public key, a signature and zeros.
+pub type Proof = [u8; 11 * BLOCK];
+/// Blocks and bytes in front of the payload.
+pub const HEADER_BLOCKS: u32 = 1 + PROOF_BLOCKS;
+pub const HEADER: usize = size_of::<Proof>() + BLOCK;
 
 pub type Platform = [u8; 16];
 
@@ -89,8 +118,15 @@ impl core::str::FromStr for Version {
 #[derive(Clone, Copy, Debug)]
 pub struct Trust {
     pub platform: Platform,
-    /// Two, so that one can be replaced.
+    /// Two, so that one can be replaced. Each is the hash of an Ed25519 and an ML-DSA-65
+    /// public key; see [`key_id`].
     pub keys: [[u8; 32]; 2],
+}
+
+/// What devices know of the two keys that sign together.
+pub fn key_id(ed25519: &[u8; 32], hash_of_ml_dsa: &[u8; 32]) -> [u8; 32] {
+    let hash = Sha256::new().chain_update(KEYS).chain_update(ed25519);
+    hash.chain_update(hash_of_ml_dsa).finalize().into()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -103,7 +139,7 @@ pub enum Reject {
     WrongPayload,
 }
 
-/// The contents of a header whose signature was checked.
+/// The contents of a header.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Header {
     pub platform: Platform,
@@ -113,53 +149,6 @@ pub struct Header {
 }
 
 impl Header {
-    /// Describes and signs a payload. `None` if it is 4 GiB or longer.
-    pub fn sign(
-        platform: Platform,
-        version: Version,
-        payload: &[u8],
-        key: &SigningKey,
-    ) -> Option<Block> {
-        let len = u32::try_from(payload.len()).ok()?;
-        let hash = Sha256::digest(payload);
-        let fields: [&[u8]; 8] = [
-            MAGIC,
-            &FORMAT.to_le_bytes(),
-            &platform,
-            &version.major.to_le_bytes(),
-            &version.minor.to_le_bytes(),
-            &version.patch.to_le_bytes(),
-            &len.to_le_bytes(),
-            &hash,
-        ];
-        let mut block = [0; BLOCK];
-        let bytes = fields.iter().flat_map(|f| f.iter());
-        block.iter_mut().zip(bytes).for_each(|(o, b)| *o = *b);
-        let (signed, signature) = block.split_first_chunk_mut::<SIGNED>()?;
-        signature.copy_from_slice(&key.sign(signed).to_bytes());
-        Some(block)
-    }
-
-    /// Reads a header if one of the trusted keys signed it for this platform.
-    pub fn check(block: &Block, trust: &Trust) -> Result<Self, Reject> {
-        let header = Self::parse(block).ok_or(Reject::NotAnImage)?;
-        let (signed, signature) = block
-            .split_first_chunk::<SIGNED>()
-            .ok_or(Reject::NotAnImage)?;
-        let signature = Signature::from_slice(signature).map_err(|_| Reject::WrongSignature)?;
-        let by = |key| {
-            VerifyingKey::from_bytes(key)
-                .is_ok_and(|key| key.verify_strict(signed, &signature).is_ok())
-        };
-        if !trust.keys.iter().any(by) {
-            return Err(Reject::WrongSignature);
-        }
-        if header.platform != trust.platform {
-            return Err(Reject::WrongPlatform);
-        }
-        Ok(header)
-    }
-
     /// Reads a header without checking who signed it.
     pub fn parse(block: &Block) -> Option<Self> {
         let field = |at: usize| block.get(at..);
@@ -191,7 +180,134 @@ impl Header {
 
     /// Blocks used by header and payload together.
     fn blocks(&self) -> Option<u32> {
-        self.len.div_ceil(512).checked_add(1)
+        self.len.div_ceil(512).checked_add(HEADER_BLOCKS)
+    }
+
+    /// Bytes that follow the first block: the proof and the payload.
+    pub fn rest(&self) -> u32 {
+        self.len
+            .saturating_add(PROOF_BLOCKS.saturating_mul(BLOCK as u32))
+    }
+}
+
+/// The first block of an image, with a right Ed25519 signature. This is not enough to use
+/// the image: only [`Claim::prove`] tells.
+#[derive(Clone, Copy, Debug)]
+pub struct Claim {
+    header: Header,
+    first: Block,
+}
+
+impl Claim {
+    /// Checks the first block: whether it names one of the trusted keys, which has signed
+    /// it for this platform.
+    pub fn check(first: &Block, trust: &Trust) -> Result<Self, Reject> {
+        let header = Header::parse(first).ok_or(Reject::NotAnImage)?;
+        let field = |at: usize| first.get(at..)?.first_chunk::<32>();
+        let keys = field(ED25519_AT).zip(field(ML_DSA_AT));
+        let (ed25519, ml_dsa) = keys.ok_or(Reject::NotAnImage)?;
+        let id = key_id(ed25519, ml_dsa);
+        if !trust.keys.contains(&id) {
+            return Err(Reject::WrongSignature);
+        }
+        let (signed, signature) = first
+            .split_first_chunk::<SIGNED>()
+            .ok_or(Reject::NotAnImage)?;
+        let key = ed25519_dalek::VerifyingKey::from_bytes(ed25519);
+        let signature = ed25519_dalek::Signature::from_slice(signature);
+        let both = key.ok().zip(signature.ok());
+        if !both.is_some_and(|(key, s)| key.verify_strict(signed, &s).is_ok()) {
+            return Err(Reject::WrongSignature);
+        }
+        if header.platform != trust.platform {
+            return Err(Reject::WrongPlatform);
+        }
+        let first = *first;
+        Ok(Self { header, first })
+    }
+
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Whether the image can go there, instead of the `oldest` version that is acceptable:
+    /// normally the running one.
+    pub fn suits<E>(&self, slot: Region, oldest: Option<Version>) -> Result<(), Error<E>> {
+        if oldest.is_some_and(|oldest| self.header.version < oldest) {
+            return Err(Error::Older);
+        }
+        let blocks = self.header.blocks().ok_or(Reject::WrongPayload)?;
+        slot.at(0, blocks).ok_or(Reject::WrongPayload)?;
+        Ok(())
+    }
+
+    /// Checks the other signature. This needs some 200 KB of stack.
+    pub fn prove(&self, proof: &Proof) -> Result<Proven, Reject> {
+        let wrong = Reject::WrongSignature;
+        let (key, rest) = proof.split_first_chunk::<ML_DSA_KEY>().ok_or(wrong)?;
+        let (signature, zeros) = rest.split_first_chunk::<ML_DSA_SIGNATURE>().ok_or(wrong)?;
+        let hash: [u8; 32] = Sha256::digest(key).into();
+        let expected = self.first.get(ML_DSA_AT..);
+        let same = expected.and_then(|e| e.first_chunk()) == Some(&hash);
+        if !same || zeros.iter().any(|b| *b != 0) {
+            return Err(wrong);
+        }
+        let signed = self.first.first_chunk::<SIGNED>().ok_or(wrong)?;
+        if !ml_dsa_verify(key, signed, CONTEXT, signature) {
+            return Err(wrong);
+        }
+        Ok(Proven {
+            header: self.header,
+            first: self.first,
+            proof: Sha256::digest(proof).into(),
+        })
+    }
+}
+
+/// Never inlined, so that its large frame is only there while it runs.
+#[inline(never)]
+fn ml_dsa_verify(
+    key: &[u8; ML_DSA_KEY],
+    message: &[u8],
+    context: &[u8],
+    signature: &[u8; ML_DSA_SIGNATURE],
+) -> bool {
+    // Fails if the parts of the signature are out of range or not in their only form.
+    let Ok(signature) = ml_dsa::Signature::<MlDsa65>::try_from(&signature[..]) else {
+        return false;
+    };
+    ml_dsa::VerifyingKey::<MlDsa65>::decode(key.into())
+        .verify_with_context(message, context, &signature)
+}
+
+/// The header of an image that both keys have signed.
+#[derive(Clone, Copy, Debug)]
+pub struct Proven {
+    header: Header,
+    first: Block,
+    /// The SHA-256 of the blocks after the first.
+    proof: [u8; 32],
+}
+
+impl Proven {
+    pub fn header(&self) -> &Header {
+        &self.header
+    }
+
+    /// Reads and checks all of the header in a slot.
+    fn read<D: BlockDev>(
+        dev: &mut D,
+        slot: Region,
+        trust: &Trust,
+    ) -> Result<Self, Error<D::Error>> {
+        let mut first = [0; BLOCK];
+        let at = slot.at(0, 1).ok_or(Reject::NotAnImage)?;
+        dev.read(at, &mut first).map_err(Error::Device)?;
+        let claim = Claim::check(&first, trust)?;
+        let mut proof = [0; size_of::<Proof>()];
+        let at = slot.at(1, PROOF_BLOCKS).ok_or(Reject::NotAnImage)?;
+        dev.read(at, &mut proof).map_err(Error::Device)?;
+        Ok(claim.prove(&proof)?)
     }
 }
 
@@ -204,13 +320,9 @@ pub fn load<D: BlockDev>(
     trust: &Trust,
     memory: &mut [u8],
 ) -> Result<Header, Error<D::Error>> {
-    let mut block = [0; BLOCK];
-    let at = slot.at(0, 1).ok_or(Reject::NotAnImage)?;
-    dev.read(at, &mut block).map_err(Error::Device)?;
-    let header = Header::check(&block, trust)?;
-
+    let header = Proven::read(dev, slot, trust)?.header;
     let blocks = header.len.div_ceil(512);
-    let at = slot.at(1, blocks).ok_or(Reject::WrongPayload)?;
+    let at = slot.at(HEADER_BLOCKS, blocks).ok_or(Reject::WrongPayload)?;
     let size = usize::try_from(blocks)
         .ok()
         .and_then(|n| n.checked_mul(BLOCK));

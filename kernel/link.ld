@@ -29,8 +29,12 @@ SECTIONS
     /* What Ethernet controllers may access. Aligned to the size of the packet
        buffers, so that one address window covers those. */
     .dma (NOLOAD) : ALIGN(0x1000000) { *(.dma.pool) *(.dma) . = ALIGN(4096); }
-    /* 22 MiB of blocklists. In front of the buffers, they could cost 16 MiB more. */
-    .lists (NOLOAD) : { *(.lists) . = ALIGN(4096); }
+    /* One byte more in front of the buffers would cost 16 MiB, which the virtual machines
+       of the tests do not have. The stacks in kernel/src/table.rs are the most of it. */
+    ASSERT(ADDR(.dma) == __phys_offset + (LOAD_ADDR & 0xff000000) + 0x1000000, "the memory in front of the packet buffers is full")
+    /* 22 MiB of blocklists, and the queues. In front of the buffers, they could cost 16 MiB
+       more. Not zeroed at boot either. */
+    .lists (NOLOAD) : { *(.lists) *(.late) . = ALIGN(4096); }
     /* Each stack grows down towards an unmapped page. The first is large because
        start-up builds large values on it. */
     .stacks (NOLOAD) : {

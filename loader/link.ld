@@ -18,7 +18,8 @@ SECTIONS
     .stack (NOLOAD) : ALIGN(16) {
         . += 0x4000;
         __exc_stack_top = .;
-        . += 0x20000;
+        /* Checking one ML-DSA signature takes 200 KB. */
+        . += 0x80000;
         __stack_top = .;
     }
     __image_end = .;

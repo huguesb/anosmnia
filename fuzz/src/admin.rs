@@ -137,7 +137,7 @@ impl Bench {
 
     fn restart(&mut self) {
         let router = &mut self.router;
-        *self.server = Server::new(self.now, provider(), secret(ROUTER), false, router);
+        *self.server = Server::new(self.now, provider(), host_keys(ROUTER), false, router);
         self.clients.clear();
     }
 
@@ -289,7 +289,7 @@ pub fn run(data: &[u8]) {
     let mut i = Input(data);
     let mode = i.u8();
     let mut router = Fake::default();
-    let server = Server::new(0, provider(), secret(ROUTER), mode & 1 != 0, &mut router);
+    let server = Server::new(0, provider(), host_keys(ROUTER), mode & 1 != 0, &mut router);
     let mut b = Bench {
         server: Box::new(server),
         router,

@@ -5,12 +5,11 @@ use std::net::SocketAddrV4;
 use std::sync::LazyLock;
 
 use abi::image::{BASE, STACK_TOP};
-use ed25519_dalek::SigningKey;
-use image::{BootState, Header, Started, Trust, Version};
+use image::{BootState, Claim, HEADER, Header, Reject, SigningKey, Started, Trust, Version};
 use layout::Layout;
 use peerlookup::Addresses;
 use storage::keyring::{self, Keyring, Kind, Refused};
-use store::{BLOCK, Block};
+use store::BLOCK;
 
 use crate::input::{Input, random};
 
@@ -18,15 +17,15 @@ use crate::input::{Input, random};
 #[allow(dead_code)]
 mod space;
 
-static SIGNED: LazyLock<(Block, Trust)> = LazyLock::new(|| {
-    let key = SigningKey::from_bytes(&[1; 32]);
+static SIGNED: LazyLock<([u8; HEADER], Trust)> = LazyLock::new(|| {
+    let key = SigningKey::from_seeds(&[1; 32], &[1; 32]);
     let platform = image::platform("test").unwrap();
     let trust = Trust {
         platform,
-        keys: [key.verifying_key().to_bytes(), [0; 32]],
+        keys: [key.id(), [0; 32]],
     };
-    let header = Header::sign(platform, Version::default(), b"payload", &key).unwrap();
-    (header, trust)
+    let header = key.sign(platform, Version::default(), b"payload", &[0; 32]);
+    (header.unwrap(), trust)
 });
 
 /// Changes any number of bytes.
@@ -90,10 +89,18 @@ fn partitions(i: &mut Input) {
 
 fn header(i: &mut Input) {
     let (good, trust) = &*SIGNED;
-    let mut block = *good;
-    change(i, &mut block);
-    let _ = Header::parse(&block);
-    assert_eq!(Header::check(&block, trust).is_ok(), block == *good);
+    let mut head = *good;
+    // Half of the time without the first block, or the rest would hardly ever be reached.
+    let from = if i.u8() & 1 == 0 { 0 } else { BLOCK };
+    change(i, &mut head[from..]);
+    let (first, proof) = head.split_first_chunk().unwrap();
+    let _ = Header::parse(first);
+    let prove = |claim: Claim| claim.prove(proof.try_into().unwrap());
+    let result = Claim::check(first, trust).and_then(prove);
+    assert_eq!(result.is_ok(), head == *good);
+    if from != 0 && head != *good {
+        assert_eq!(result.unwrap_err(), Reject::WrongSignature);
+    }
 }
 
 fn boot_state(i: &mut Input) {

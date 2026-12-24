@@ -3,7 +3,7 @@
 use crate::cache::Cache;
 use crate::health::Health;
 use crate::local::{self, Host, Names};
-use crate::route::{Network, Route, is_below, route};
+use crate::route::{Network, Route, is_below, override_of, route};
 use crate::wire;
 use crate::wire::{
     Answer, Asker, BadQuery, CLASS_IN, MAX_MESSAGE, Query, Question, Response, Writer, flag, qtype,
@@ -64,7 +64,15 @@ pub struct Config<'a> {
     pub private_names: &'a [&'a str],
     /// Suffixes of names that are never blocked.
     pub allowed: &'a [&'a str],
+    /// Suffixes of other names for which clients in the LAN get this address.
+    pub overrides: &'a [(&'a str, Ipv4Addr)],
 }
+
+/// How long clients keep the answer for a blocked name. It ends soon after somebody has
+/// allowed the name.
+const BLOCKED_TTL: u32 = 30;
+/// The same for a name with another address here.
+const OVERRIDE_TTL: u32 = 60;
 
 /// The other site.
 #[derive(Clone, Copy, Debug)]
@@ -294,12 +302,14 @@ impl<'a> Server<'a> {
             local::answer(self.config, &self.names, question, &mut response);
         } else if client.origin == Origin::Peer {
             response.set_empty(question, rcode::REFUSED);
+        } else if let Some(address) = override_of(question.name(), self.config.overrides) {
+            local::refer_to(address, OVERRIDE_TTL, question, &mut response);
         } else if route == Route::Default
             && !is_below(question.name(), self.config.allowed)
             && io.is_blocked(&client, question.name())
         {
             // Before the cache: what was asked before the name was listed does not count.
-            local::refer_to_nobody(question, &mut response);
+            local::refer_to(lists::DEAD_END, BLOCKED_TTL, question, &mut response);
         } else if let Some((len, code)) =
             self.cache.get(now_ms, question, variant, &mut response.buf)
         {
