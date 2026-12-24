@@ -2,7 +2,8 @@
 """Check the whole tree and keep track of the time taken.
 
   tools/check            formatting, lints, host tests, builds, short QEMU tests
-  tools/check --full     also the long QEMU tests: timing, updates, two routers
+  tools/check --full     also the long QEMU tests: timing, updates, two routers, and
+                         whether a release is the same wherever it is built
   tools/check --router a|b   also the kernel tests on a real router
   tools/check --times    show how long each step usually takes
 
@@ -335,7 +336,8 @@ def main():
                   ("two routers with every disturbance", ["tools/soak", "try"]),
                   ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"]),
                   ("loader and updates", ["tools/test-loader", "--no-build"]),
-                  ("the example playbook", ["tools/test-playbook"])]
+                  ("the example playbook", ["tools/test-playbook"]),
+                  ("a release in two places", ["tools/test-release"])]
     if args.router:
         alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))
     start = time.monotonic()

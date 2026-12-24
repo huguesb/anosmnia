@@ -1,0 +1,22 @@
+# Read by tools/build and tools/build-loader for a release: whoever builds the same commit
+# with the same IMAGE_KEYS gets the same files, so one can check what another has built.
+# tools/test-release tries it. What would differ:
+#
+# - The time of the build, which the tunnel needs. It is that of the commit.
+# - Names of folders, which are in the messages of a panic.
+# - What the caller has set for cargo and rustc. rust-toolchain.toml and Cargo.lock say which
+#   compiler and crates are used.
+if [ -z "${BUILD_TIME:-}" ]; then
+  BUILD_TIME=$(git log -1 --format=%ct) || { echo "a release needs a git checkout, or BUILD_TIME" >&2; exit 2; }
+fi
+export BUILD_TIME
+while read -r setting; do unset "$setting"; done < <(compgen -e | grep -E \
+  '^(RUSTFLAGS|RUSTC|RUSTC_WRAPPER|RUSTC_WORKSPACE_WRAPPER|RUSTC_BOOTSTRAP|CARGO_ENCODED_RUSTFLAGS|CARGO_INCREMENTAL|CARGO_(BUILD_RUST|PROFILE_|TARGET_).*)$' || true)
+sysroot=$(rustc --print sysroot)
+# With the component rust-src, the compiler would name its files instead of the usual /rustc.
+rust=$(rustc -vV | sed -n 's/^commit-hash: //p')
+folders=("${CARGO_HOME:-$HOME/.cargo}=/cargo" "$PWD=/anosmnia" "$sysroot/lib/rustlib/src/rust=/rustc/$rust")
+# This form allows spaces in the names.
+CARGO_ENCODED_RUSTFLAGS=$(IFS=$'\x1f'; echo "${folders[*]/#/--remap-path-prefix=}")
+export CARGO_ENCODED_RUSTFLAGS CARGO_INCREMENTAL=0
+unset setting sysroot rust folders

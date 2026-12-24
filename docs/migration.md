@@ -109,15 +109,14 @@ The router tells the hub and the other site only its own names: those under its 
 
 - [ ] `omniactl keygen FILE` twice, on different machines. Each file has an Ed25519 and an ML-DSA-65 key, which sign together. The router trusts both files, so that losing one does not matter. **Owner:** where they are kept.
 - [ ] An SSH key of each administrator, `ssh-mldsa44-ed25519`, Ed25519 or ECDSA P-256: the line from the `.pub` file goes into the config. There should be a second one that is usable if the first one's computer is lost.
-- [ ] Build from a tagged commit after `tools/check`, `tools/test-router` and `tools/test-loader` have passed. Both routers get the same image:
+- [ ] Build from a commit on which `tools/check --full` has passed, on the machine with the signing key. Both routers get the same image:
 
   ```
   export IMAGE_KEYS=SIGNING-KEY-1,SIGNING-KEY-2     # hashes of the public keys, from omniactl pubkey
-  RELEASE=1 DISK_WRITE=1 tools/build-loader omnia
-  RELEASE=1 DISK_WRITE=1 tools/build omnia
-  omniactl image sign --platform omnia --version 1.0.0 --signing-key FILE target/kernel-omnia-write-release.bin IMAGE
-  omniactl image check --platform omnia --public-key SIGNING-KEY-1 IMAGE
+  tools/release 1.0.0 --expect SHA256SUMS --signing-key FILE
   ```
+
+  SHA256SUMS is what `tools/release 1.0.0` has made on another machine, from the same commit. It does not sign if its own files differ, so one compromised machine is not enough to get something into a release unnoticed. The result is in `target/release-1.0.0`. Whoever built the other one needs only `header.txt` from it, for `tools/release 1.0.0 --header header.txt`.
 
 - [ ] From the old router: its private key, in a file for `omniactl` (`umask 077; uci get network.INTERFACE.private_key > FILE`), and the preshared keys of its two tunnels, if there are any. `wg pubkey < FILE` must show the key that the hub has. Bring the files to the provisioning machine in a way that nobody can record, and erase other copies.
 - [ ] A key for administrators for each new router: [install.md](install.md), "Keys from outside".

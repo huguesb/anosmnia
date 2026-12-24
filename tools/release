@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Build a release that every machine builds alike, and sign it.
+
+  tools/release VERSION [--expect SUMS] [--signing-key FILE | --header FILE]
+
+IMAGE_KEYS has the two keys that may sign, as "omniactl pubkey" prints them, with a comma in
+between. Everything must be committed: a release is what a commit says, and two people who
+build the same one get the same files.
+
+  --expect SUMS       what the other one got: his SHA256SUMS. If anything differs, this stops,
+                      and nothing is signed.
+  --signing-key FILE  sign it here. FILE stays where it is.
+  --header FILE       sign nothing, but take the signatures of somebody else. They are all
+                      that he has to send, as the rest of his image is what was built here.
+
+Makes the folder target/release-VERSION:
+  SHA256SUMS   of the two files, with the commit and the keys
+  loader.bin   for host/mkdisk
+  kernel.bin   without signatures
+  omnia.img    signed: for host/mkdisk and "omniactl flash"
+  header.txt   its signatures and what they are for, 8 KB of text. Not secret
+"""
+import argparse
+import base64
+import hashlib
+import os
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+HEADER = 12 * 512  # crates/image
+OMNIACTL = f"{ROOT}/target/release/omniactl"
+
+
+def run(*args, **env):
+    subprocess.run(args, cwd=ROOT, env=os.environ | env, check=True)
+
+
+def git(*args):
+    return subprocess.run(["git", *args], cwd=ROOT, check=True, capture_output=True, text=True).stdout.strip()
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def write(path, data):
+    with open(path, "wb") as f:
+        f.write(data)
+
+
+def is_signed(image, keys):
+    """By one of the keys: omniactl looks at both signatures, and at the kernel."""
+    return any(subprocess.run([OMNIACTL, "image", "check", "--platform", "omnia", "--public-key", key, image],
+                              capture_output=True).returncode == 0 for key in keys)
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("version")
+    p.add_argument("--expect")
+    p.add_argument("--signing-key")
+    p.add_argument("--header")
+    args = p.parse_args()
+    if args.signing_key and args.header:
+        p.error("--signing-key or --header, not both")
+    keys = [k.strip() for k in os.environ.get("IMAGE_KEYS", "").split(",")]
+    if len(keys) != 2 or not all(keys):
+        p.error("IMAGE_KEYS needs two keys")
+    if changes := git("status", "--porcelain"):
+        sys.exit(f"not everything is committed:\n{changes}")
+    expected = args.expect and read(args.expect).decode()
+    header = args.header and base64.b64decode(read(args.header))
+    if header and len(header) != HEADER:
+        sys.exit(f"{args.header} has {len(header)} bytes instead of {HEADER}")
+
+    run("cargo", "build", "--locked", "--release", "-p", "omniactl")
+    if args.signing_key:
+        own = subprocess.run([OMNIACTL, "pubkey", args.signing_key], check=True, capture_output=True, text=True).stdout.strip()
+        if own not in keys:
+            sys.exit(f"{args.signing_key} is not one of IMAGE_KEYS: no router would accept what it signs")
+    release = {"RELEASE": "1", "DISK_WRITE": "1", "IMAGE_KEYS": ",".join(keys)}
+    for tool in ("build-loader", "build"):
+        # Neither a folder nor a time of the caller's own.
+        env = {k: v for k, v in (os.environ | release).items() if k not in ("BUILD_DIR", "BUILD_TIME", "CONFIG", "TUNNEL_KEY", "ADMIN_KEY")}
+        subprocess.run([f"{ROOT}/tools/{tool}", "omnia"], cwd=ROOT, env=env, check=True)
+
+    out = f"{ROOT}/target/release-{args.version}"
+    os.makedirs(out, exist_ok=True)
+    for old in ("omnia.img", "header.txt"):
+        if os.path.exists(f"{out}/{old}"):
+            os.unlink(f"{out}/{old}")
+    sums = f"# commit {git('rev-parse', 'HEAD')}\n# IMAGE_KEYS={','.join(keys)}\n"
+    for name, built in (("loader.bin", "loader-omnia-release.bin"), ("kernel.bin", "kernel-omnia-write-release.bin")):
+        data = read(f"{ROOT}/target/{built}")
+        write(f"{out}/{name}", data)
+        sums += f"{hashlib.sha256(data).hexdigest()}  {name}\n"
+    write(f"{out}/SHA256SUMS", sums.encode())
+    print(sums, end="")
+    if expected is not None:
+        if expected.split() != sums.split():
+            sys.exit(f"NOT THE SAME as {args.expect}, so nothing is signed")
+        print(f"the same as {args.expect}")
+
+    image = f"{out}/omnia.img"
+    if args.signing_key:
+        run(OMNIACTL, "image", "sign", "--platform", "omnia", "--version", args.version,
+            "--signing-key", os.path.abspath(args.signing_key), f"{out}/kernel.bin", f"{image}.new")
+    elif header:
+        write(f"{image}.new", header + read(f"{out}/kernel.bin"))
+    else:
+        return
+    if not is_signed(f"{image}.new", keys):
+        os.unlink(f"{image}.new")
+        sys.exit("the signatures are not right for this kernel and these keys")
+    os.replace(f"{image}.new", image)
+    write(f"{out}/header.txt", base64.b64encode(read(image)[:HEADER]) + b"\n")
+    print(f"signed: {image}, and only the signatures: {out}/header.txt")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

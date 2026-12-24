@@ -6,7 +6,8 @@
 # DISK_WRITE=1 lets an omnia build write to the eMMC. Without it, that code is
 # not compiled at all.
 # RELEASE=1 gives the files names of their own, which no test replaces, and needs
-# IMAGE_KEYS and DISK_WRITE=1.
+# IMAGE_KEYS and DISK_WRITE=1. It makes the same files of the same commit on every machine:
+# see tools/reproducible.
 # RAM_IMAGE is the absolute path of a signed image to put into ramboot.
 # Produces target/{loader,testsystem,ramboot,disktest}-<platform>[-release].{elf,bin}
 set -euo pipefail
@@ -22,13 +23,14 @@ if [ -n "${RELEASE:-}" ]; then
     echo "a release needs IMAGE_KEYS and DISK_WRITE=1" >&2; exit 2
   fi
   name_end+=-release
+  . tools/reproducible
 fi
 [ -n "${IMAGE_KEYS:-}" ] || echo "no IMAGE_KEYS: this loader will not start anything" >&2
 
 host=$(rustc -vV | sed -n 's/^host: //p')
 objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
 # Its own folder, so that other builds do not have to wait.
-export CARGO_TARGET_DIR=target/loader
+export CARGO_TARGET_DIR=target/loader${RELEASE:+-release}
 # Tests build this at the same time. One after the other, and each file appears complete.
 mkdir -p target
 exec 9> target/build-loader.lock

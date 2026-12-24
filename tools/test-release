@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""A release must be the same wherever it is built: tools/release in two copies of this tree.
+They differ in what often differs between two machines: the names of the folders, cargo's
+folder, what the caller has set, and how many programs run at once. Then one signs, and the
+other makes the same image of the signatures alone. Takes about two minutes."""
+import concurrent.futures
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CARGO = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
+
+
+def sh(*args, cwd=ROOT, env=None, ok=True):
+    done = subprocess.run(args, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    if (done.returncode == 0) != ok:
+        sys.exit(f"FAILED: {' '.join(args)}\n{done.stdout[-3000:]}")
+    return done.stdout
+
+
+def copy(to):
+    """This tree as it is, as the only commit of a repository."""
+    listed = sh("git", "ls-files", "-z", "--cached", "--others", "--exclude-standard").split("\0")
+    for name in filter(None, listed):
+        if os.path.lexists(f"{ROOT}/{name}"):
+            os.makedirs(os.path.dirname(f"{to}/{name}"), exist_ok=True)
+            shutil.copy2(f"{ROOT}/{name}", f"{to}/{name}", follow_symlinks=False)
+    env = os.environ | {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER")
+                        for what, value in (("NAME", "test"), ("EMAIL", "test@example.com"), ("DATE", "1790000000 +0000"))}
+    for args in (["init", "-q"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-qm", "test"]):
+        sh("git", *args, cwd=to, env=env)
+
+
+def main():
+    keys = sh(f"{ROOT}/tools/test-keys").strip()
+    secret = f"{ROOT}/target/test-keys"
+    # Everyone's own settings that must not get into a release.
+    plain = {k: v for k, v in os.environ.items() if k not in ("BUILD_TIME", "BUILD_DIR", "RUSTFLAGS")} | {"IMAGE_KEYS": keys}
+    with tempfile.TemporaryDirectory(prefix="test-release-", dir=os.path.realpath(f"{ROOT}/target")) as top:
+        one, two = f"{top}/one", f"{top}/another place"
+        copy(one), copy(two)
+        shutil.copytree(f"{CARGO}/registry", f"{top}/cargo/registry", symlinks=True)
+        other = plain | {"CARGO_HOME": f"{top}/cargo", "CARGO_BUILD_JOBS": "3", "RUSTFLAGS": "-C opt-level=1", "BUILD_TIME": "1",
+                         "CARGO_PROFILE_RELEASE_LTO": "false", "LC_ALL": "C", "TZ": "Asia/Tokyo"}
+        release = lambda where, env, *args, ok=True: sh(f"{where}/tools/release", "1.2.3", *args, cwd=top, env=env, ok=ok)
+        with concurrent.futures.ThreadPoolExecutor() as pool:
+            builds = [pool.submit(release, one, plain | {"CARGO_BUILD_JOBS": "5"}), pool.submit(release, two, other)]
+            [b.result() for b in builds]
+        files = [[open(f"{where}/target/release-1.2.3/{name}", "rb").read() for name in ("SHA256SUMS", "loader.bin", "kernel.bin")]
+                 for where in (one, two)]
+        if files[0] != files[1]:
+            sys.exit(f"FAILED: not the same files:\n{files[0][0].decode()}{files[1][0].decode()}")
+        for folder in (top, CARGO, ROOT, os.path.expanduser("~")):
+            if any(folder.encode() in data for data in files[0][1:]):
+                sys.exit(f"FAILED: {folder} is in a file of the release")
+        print("two different places make the same files")
+
+        sums = f"{one}/target/release-1.2.3/SHA256SUMS"
+        release(two, other, "--expect", sums, "--signing-key", f"{secret}/wrong.key", ok=False)
+        out = release(two, other, "--expect", sums, "--signing-key", f"{secret}/one.key")
+        assert "the same as" in out, out
+        header = f"{two}/target/release-1.2.3/header.txt"
+        release(one, plain, "--header", header)
+        images = [open(f"{where}/target/release-1.2.3/omnia.img", "rb").read() for where in (one, two)]
+        assert images[0] == images[1]
+        print("the signatures alone make the same image elsewhere")
+
+        with open(f"{two}/kernel/src/main.rs", "a") as f:
+            f.write("// changed\n")
+        assert "not everything is committed" in release(two, other, ok=False)
+        with open(f"{two}/kernel/src/table.rs", "a") as f:
+            f.write("#[used]\nstatic CHANGED: u8 = 1;\n")
+        sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qam", "other", cwd=two)
+        out = release(two, other, "--expect", sums, "--signing-key", f"{secret}/one.key", ok=False)
+        assert "NOT THE SAME" in out and not os.path.exists(f"{two}/target/release-1.2.3/omnia.img"), out
+        print("another commit is not taken for the same, and not signed")
+
+
+if __name__ == "__main__":
+    sys.exit(main())

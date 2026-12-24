@@ -1806,7 +1806,7 @@ def brought_keys():
     install("a", image, final)
     ROUTERS["a"] = start("a", info, installed="")
     until("the new router says that it waits for the key", 30, lambda: "STAY DOWN: the tunnel key a-1 is not stored" in console())
-    shown = lambda: re.search(r"public keys: admin (\S+)", console())
+    shown = lambda: re.search(r"public keys: admin (\S+)\s*\n", console())
     until("and shows its own key", 20, shown)
     own = shown()[1]
     until("the administrator gets in with the key from the console", 20, lambda: ask("status", node="a-pc", key=own)[0])
@@ -2101,8 +2101,8 @@ def foreseen():
         os.unlink(log)
         ROUTERS["a"] = start("a", info, installed=installed)
         if not pin:
-            until("it says who it is", 40, lambda: re.search(r"public keys: admin (\S+)", console()))
-        ROUTER_KEYS["a"] = pin or re.search(r"public keys: admin (\S+)", console())[1]
+            until("it says who it is", 40, lambda: re.search(r"public keys: admin (\S+)\s*\n", console()))
+        ROUTER_KEYS["a"] = pin or re.search(r"public keys: admin (\S+)\s*\n", console())[1]
         until(f"a answers{what}", 40, lambda: ask("status")[0])
 
     shutil.rmtree(folder, ignore_errors=True)
@@ -2294,7 +2294,7 @@ def damaged_keys():
         with contextlib.suppress(FileNotFoundError):
             os.unlink(log)
         ROUTERS["a"] = start("a", info, **({} if installed is None else {"installed": installed}))
-        until("a runs", 30, lambda: "public keys: admin" in console())
+        until("a runs", 30, lambda: re.search(r"public keys: admin \S+\s*\n", console()))
 
     key, router = f"{OUT}/damaged-1", f"{OUT}/damaged-router"
     for old in (key, router, f"{router}.pub"):
@@ -2351,7 +2351,7 @@ def damaged_keys():
     first = named("damaged-3", "a-1", (info["sites"]["b"]["key"], public))
     image = common_image()
     restart(lambda: install("a", image, first), installed="")
-    own = re.search(r"public keys: admin (\S+)", console())[1]
+    own = re.search(r"public keys: admin (\S+)\s*\n", console())[1]
     must("a new router with our own key as that of the other site gets the key", "tunnel-key", "add", "a-1", key, key=own)
     until("it says that this tunnel stays down", 20, lambda: "the tunnel to the other site STAYS DOWN: its public key is also ours" in console())
     until("the hub tunnel works", 60, lambda: ping("hub", tunnel))

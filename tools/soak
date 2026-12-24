@@ -555,7 +555,7 @@ class Soak:
         self.down()
 
     def public_keys(self, site):
-        return dict(re.findall(r"public keys: (\w+) (\S+)", self.console(site)))
+        return dict(re.findall(r"public keys: (\w+) (\S+)\s*\n", self.console(site)))
 
     def write_config(self, site):
         keys = {s: self.routers[s]["tunnel"] for s in SITES}

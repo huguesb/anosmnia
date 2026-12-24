@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Build the services and the kernel for one platform:
 #   tools/build omnia|virt [selftest|calls]
-# RELEASE=1 leaves out development aids (restart on console input).
+# RELEASE=1 leaves out development aids (restart on console input), and makes the same file
+# of the same commit on every machine: see tools/reproducible. tools/release uses this.
 # DISK_WRITE=1 lets an omnia kernel write to the eMMC. Without it there is no code
 # for that in the image, which must stay so for a router with a system we keep.
 # IMAGE_KEYS holds the keys that may sign updates; see tools/build-loader. For virt
@@ -15,7 +16,7 @@
 #   ADMIN_KEY=FILE      32 random bytes in base64, the secret of the admin interface
 # TIME_ROOT=FILE makes the time service trust this root and no other, for the lab.
 # NEXT_SCHEMA=1 pretends that there is a newer config schema, to test the way back from one.
-# BUILD_TIME, in seconds since 1970, is now unless set. The tunnel's handshakes
+# BUILD_TIME, in seconds since 1970, is now unless set, or for a release that of the commit. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
 # Produces target/kernel-<platform>[-write][-selftest|-calls][-release].{elf,bin}, or the same in BUILD_DIR.
 # Every variant has a folder of its own there: different ones can be built at the
@@ -62,6 +63,9 @@ esac
 # Another name, or the next tools/check would put its own in the place of the release.
 [ -z "${RELEASE:-}" ] || name+=-release
 
+admin_dir=target/admind
+[ -z "${RELEASE:-}" ] || { . tools/reproducible; admin_dir+=-release; }
+
 host=$(rustc -vV | sed -n 's/^host: //p')
 objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
 
@@ -94,7 +98,7 @@ for package in "${packages[@]}"; do
   case "$package" in admind|timed|telemetryd) ;; *) others+=("$package") ;; esac
 done
 if [ "${packages[-1]}" = timed ]; then
-  (export CARGO_TARGET_DIR=target/admind CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
+  (export CARGO_TARGET_DIR=$admin_dir CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
    cargo build --release -p admind --target "$target"
    cargo build --release -p telemetryd --target "$target"
    cargo build --release -p timed --bin "$timed" "${lab[@]}" --target "$target") & admind=$!
@@ -109,8 +113,8 @@ for package in "${packages[@]}"; do
     [ "$bin" != main ] || bin=$package
     from=$dir/$target/release/$bin
     case "$bin" in
-      admind|telemetryd) from=target/admind/$target/release/$bin ;;
-      timed) from=target/admind/$target/release/$timed ;;
+      admind|telemetryd) from=$admin_dir/$target/release/$bin ;;
+      timed) from=$admin_dir/$target/release/$timed ;;
     esac
     "$objcopy" -O binary "$from" "$new/$bin.bin"
     put "$bin.bin"
