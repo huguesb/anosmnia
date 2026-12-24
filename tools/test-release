@@ -1,14 +1,20 @@
 #!/usr/bin/env python3
-"""A release must be the same wherever it is built: tools/release in two copies of this tree.
-They differ in what often differs between two machines: the names of the folders, cargo's
-folder, what the caller has set, and how many programs run at once. Then one signs, and the
-other makes the same image of the signatures alone. Takes about two minutes."""
-import concurrent.futures
+"""A release must be the same wherever it is built. One copy of this tree makes it with
+tools/release, signs it and publishes it in an artifact store made up here. Another one takes
+it with tools/get-release, which builds it again. They differ in what often differs between
+two machines: the names of the folders, cargo's folder, what the caller has set, and how many
+programs run at once. Nothing that was tampered with may be taken. Takes about four minutes,
+most of it for the two builds, and needs the program "artifacts"."""
+import hashlib
+import http.server
+import json
 import os
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import urllib.parse
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CARGO = os.environ.get("CARGO_HOME") or os.path.expanduser("~/.cargo")
@@ -19,6 +25,45 @@ def sh(*args, cwd=ROOT, env=None, ok=True):
     if (done.returncode == 0) != ok:
         sys.exit(f"FAILED: {' '.join(args)}\n{done.stdout[-3000:]}")
     return done.stdout
+
+
+class Store(http.server.BaseHTTPRequestHandler):
+    """As much of S3 as "artifacts" uses. It believes everybody, as get-release must not rely on it."""
+    def do_GET(self):
+        data = self.server.kept.get(urllib.parse.unquote(self.path))
+        self.send_response(404 if data is None else 200)
+        self.send_header("Content-Length", str(len(data or b"")))
+        self.end_headers()
+        self.wfile.write(data or b"")
+
+    def do_PUT(self):
+        data, path = self.rfile.read(int(self.headers["Content-Length"])), urllib.parse.unquote(self.path)
+        new = self.server.kept.setdefault(path, data) is data
+        self.send_response(200 if new else 412)
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, *_):
+        pass
+
+
+def open_store(kept):
+    """Where it is, for "artifacts"."""
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Store)
+    server.kept = kept
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    return {"ARTIFACTS_URL": f"http://127.0.0.1:{server.server_port}"}
+
+
+def tampered(kept, version, manifest, **files):
+    """The release under another version, with other files in it, as whoever may push could do."""
+    manifest = json.loads(manifest) | {"version": version}
+    for f in manifest["files"]:
+        if f["name"] in files:
+            data = files[f["name"]]
+            f |= {"size": len(data), "sha256": hashlib.sha256(data).hexdigest()}
+            kept[f"/blobs/sha256/{f['sha256']}"] = data
+    kept[f"/releases/anosmnia/{version}.json"] = json.dumps(manifest).encode()
 
 
 def copy(to):
@@ -34,48 +79,88 @@ def copy(to):
         sh("git", *args, cwd=to, env=env)
 
 
+def flip(data):
+    return data[:-1] + bytes([data[-1] ^ 1])
+
+
 def main():
     keys = sh(f"{ROOT}/tools/test-keys").strip()
     secret = f"{ROOT}/target/test-keys"
     # Everyone's own settings that must not get into a release.
     plain = {k: v for k, v in os.environ.items() if k not in ("BUILD_TIME", "BUILD_DIR", "RUSTFLAGS")} | {"IMAGE_KEYS": keys}
     with tempfile.TemporaryDirectory(prefix="test-release-", dir=os.path.realpath(f"{ROOT}/target")) as top:
-        one, two = f"{top}/one", f"{top}/another place"
-        copy(one), copy(two)
+        maker, taker = f"{top}/another place", f"{top}/one"
+        copy(maker), copy(taker)
         shutil.copytree(f"{CARGO}/registry", f"{top}/cargo/registry", symlinks=True)
-        other = plain | {"CARGO_HOME": f"{top}/cargo", "CARGO_BUILD_JOBS": "3", "RUSTFLAGS": "-C opt-level=1", "BUILD_TIME": "1",
+        os.makedirs(f"{top}/home/.config/artifacts")
+        with open(f"{top}/home/.config/artifacts/credentials", "w") as f:
+            f.write("test test")
+        kept = {}
+        plain |= open_store(kept) | {
+            "HOME": f"{top}/home", "CARGO_HOME": CARGO,
+            "RUSTUP_HOME": os.environ.get("RUSTUP_HOME") or os.path.expanduser("~/.rustup")}
+        other = plain | {"CARGO_HOME": f"{top}/cargo", "RUSTFLAGS": "-C opt-level=1", "BUILD_TIME": "1",
                          "CARGO_PROFILE_RELEASE_LTO": "false", "LC_ALL": "C", "TZ": "Asia/Tokyo"}
-        release = lambda where, env, *args, ok=True: sh(f"{where}/tools/release", "1.2.3", *args, cwd=top, env=env, ok=ok)
-        with concurrent.futures.ThreadPoolExecutor() as pool:
-            builds = [pool.submit(release, one, plain | {"CARGO_BUILD_JOBS": "5"}), pool.submit(release, two, other)]
-            [b.result() for b in builds]
-        files = [[open(f"{where}/target/release-1.2.3/{name}", "rb").read() for name in ("SHA256SUMS", "loader.bin", "kernel.bin")]
-                 for where in (one, two)]
-        if files[0] != files[1]:
-            sys.exit(f"FAILED: not the same files:\n{files[0][0].decode()}{files[1][0].decode()}")
+        plain["CARGO_BUILD_JOBS"] = "7"
+        out = f"{maker}/target/release-1.2.3"
+        one, sums, header = f"{secret}/one.key", f"{out}/SHA256SUMS", f"{out}/header.txt"
+
+        def release(*args, ok=True):
+            return sh(f"{maker}/tools/release", "1.2.3", *args, cwd=top, env=other, ok=ok)
+
+        def get(where, env, version="1.2.3", ok=True):
+            return sh(f"{where}/tools/get-release", version, cwd=top, env=env, ok=ok)
+
+        def commit(where):
+            sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false",
+               "commit", "-qam", "other", cwd=where)
+
+        assert "is not on the main branch" in release("--signing-key", one, "--publish", ok=False)
+        for where in (maker, taker):
+            sh("git", "update-ref", "refs/remotes/origin/main", "HEAD", cwd=where)
+        release("--signing-key", f"{secret}/wrong.key", ok=False)
+        assert "published anosmnia 1.2.3" in release("--signing-key", one, "--publish")
+        built = {name: open(f"{out}/{name}", "rb").read() for name in os.listdir(out)}
         for folder in (top, CARGO, ROOT, os.path.expanduser("~")):
-            if any(folder.encode() in data for data in files[0][1:]):
+            if any(folder.encode() in built[name] for name in ("loader.bin", "kernel.bin")):
                 sys.exit(f"FAILED: {folder} is in a file of the release")
-        print("two different places make the same files")
+        assert "already published, with the same files" in release("--expect", sums, "--header", header, "--publish")
+        assert "take a new version" in release("--signing-key", one, "--publish", ok=False)
+        print("a release is made, signed and published once")
 
-        sums = f"{one}/target/release-1.2.3/SHA256SUMS"
-        release(two, other, "--expect", sums, "--signing-key", f"{secret}/wrong.key", ok=False)
-        out = release(two, other, "--expect", sums, "--signing-key", f"{secret}/one.key")
-        assert "the same as" in out, out
-        header = f"{two}/target/release-1.2.3/header.txt"
-        release(one, plain, "--header", header)
-        images = [open(f"{where}/target/release-1.2.3/omnia.img", "rb").read() for where in (one, two)]
-        assert images[0] == images[1]
-        print("the signatures alone make the same image elsewhere")
-
-        with open(f"{two}/kernel/src/main.rs", "a") as f:
+        # The other one has a later commit, so this also tries the folder of its own.
+        with open(f"{taker}/kernel/src/main.rs", "a") as f:
             f.write("// changed\n")
-        assert "not everything is committed" in release(two, other, ok=False)
-        with open(f"{two}/kernel/src/table.rs", "a") as f:
+        commit(taker)
+        assert "good: anosmnia 1.2.3" in get(taker, plain)
+        taken = f"{taker}/target/published-1.2.3"
+        assert {name: open(f"{taken}/{name}", "rb").read() for name in os.listdir(taken)} == built
+        print("a different place makes the same files, and takes the release")
+
+        mine = dict(kept)
+        env = other | open_store(mine)
+        manifest = mine["/releases/anosmnia/1.2.3.json"]
+        assert "good: anosmnia 1.2.3" in get(maker, env)
+        tampered(mine, "1.2.4", manifest)
+        assert "the image is version 1.2.3: NOT TAKEN" in get(maker, env, "1.2.4", ok=False)
+        good, loader = built["loader.bin"], flip(built["loader.bin"])
+        named = built["SHA256SUMS"].decode().replace(hashlib.sha256(good).hexdigest(), hashlib.sha256(loader).hexdigest())
+        for changed, why in (({"loader.bin": loader}, "loader.bin is not what building"),
+                             ({"loader.bin": loader, "SHA256SUMS": named.encode()}, "does not give what was published"),
+                             ({"omnia.img": flip(built["omnia.img"])}, "not signed with one of the keys")):
+            tampered(mine, "1.2.3", manifest, **changed)
+            said = get(maker, env, ok=False)
+            assert why in said and "NOT TAKEN" in said and not os.path.exists(f"{maker}/target/published-1.2.3"), said
+        print("nothing is taken that was tampered with")
+
+        with open(f"{maker}/kernel/src/table.rs", "a") as f:
             f.write("#[used]\nstatic CHANGED: u8 = 1;\n")
-        sh("git", "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", "commit", "-qam", "other", cwd=two)
-        out = release(two, other, "--expect", sums, "--signing-key", f"{secret}/one.key", ok=False)
-        assert "NOT THE SAME" in out and not os.path.exists(f"{two}/target/release-1.2.3/omnia.img"), out
+        assert "not everything is committed" in release(ok=False)
+        commit(maker)
+        before = f"{top}/sums"
+        shutil.copy(sums, before)
+        said = release("--expect", before, "--signing-key", one, ok=False)
+        assert "NOT THE SAME" in said and not os.path.exists(f"{out}/omnia.img"), said
         print("another commit is not taken for the same, and not signed")
 
 

@@ -1,0 +1,4 @@
+# The keys that may sign a release, as "omniactl pubkey" prints them. They are built into the
+# loader and the kernel. A change here only reaches a router with a new loader (docs/install.md).
+YjCSP3tVfkWJexD5CQAvzEvZdDcxdWkxpNyXhuD/DJo=  # main
+B34Tx7CAQ79zmfmAuW6hAmFYppZoUDm8bJ/xJkNA4fI=  # backup

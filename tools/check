@@ -93,8 +93,9 @@ def contents(paths):
 def step(name, command, env=None):
     log = f"{OUT}/{name.replace(' ', '-')}.log"
     start, since = time.monotonic(), time.time()
-    # In QEMU real time counts, so what runs at the same time gives way.
-    polite = [] if command[0] in ("tools/test-kernel", "tools/test-loader") else ["nice"]
+    # In these real time counts, so what runs at the same time gives way.
+    timed = command[0] in ("tools/test-kernel", "tools/test-loader", "tools/test-plug") or "--host-tests" in command
+    polite = [] if timed else ["nice"]
     with open(log, "w") as f:
         done = subprocess.run([*polite, *command], cwd=ROOT, stdout=f, stderr=f, env={**os.environ, **(env or {})})
     seconds = time.monotonic() - start
@@ -121,11 +122,11 @@ def keep(command, log, since):
 
 def host_tests(packages):
     """All host test programs at once. "cargo test" would run one after the other."""
-    listing = subprocess.run(["cargo", "test", *packages, "--no-run", "--message-format=json"],
+    listing = subprocess.run(["nice", "cargo", "test", *packages, "--no-run", "--message-format=json"],
                              cwd=ROOT, stdout=subprocess.PIPE, text=True)
     if listing.returncode:
         return False
-    jobs = [(["cargo", "test", *packages, "--doc"], ROOT)]
+    jobs = [(["nice", "cargo", "test", *packages, "--doc"], ROOT)]
     for line in listing.stdout.splitlines():
         m = json.loads(line)
         if m.get("executable") and m.get("profile", {}).get("test"):
@@ -337,6 +338,7 @@ def main():
                   ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"]),
                   ("loader and updates", ["tools/test-loader", "--no-build"]),
                   ("the example playbook", ["tools/test-playbook"]),
+                  # Beside the others, its builds leave them too little of the CPU.
                   ("a release in two places", ["tools/test-release"])]
     if args.router:
         alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))

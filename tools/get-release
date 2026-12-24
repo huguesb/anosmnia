@@ -1,0 +1,124 @@
+#!/usr/bin/env python3
+"""Get a published release, check all of it, and put it on a router of the bench if wanted.
+
+  tools/get-release VERSION
+  tools/get-release VERSION --install a|b --config FILE [--unit-file FILE] [-- MKDISK-OPTIONS]
+
+The artifact store is not trusted. A release is only taken if
+- one of the keys in tools/release-keys of this checkout signed it, with this version,
+- its commit is on the main branch of a remote, and
+- building that commit here gives the same files. The loader has no signature, so nothing
+  else would tell whether it is the right one.
+
+The files are then in target/published-VERSION. To update a router that has this system:
+"omniactl flash target/published-VERSION/omnia.img".
+
+--install ERASES the router: see tools/install-router. Both slots get the image. FILE of
+--unit-file has the router's serial number; usually ~/.local/state/omnia/test-unit-ROUTER.
+What follows "--" is for host/mkdisk, such as files with secrets.
+"""
+import argparse
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+sys.dont_write_bytecode = True
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+source = importlib.machinery.SourceFileLoader("release", f"{ROOT}/tools/release")
+release = importlib.util.module_from_spec(importlib.util.spec_from_loader("release", source))
+source.exec_module(release)
+
+
+def rebuild(commit, version, keys, new):
+    """Its folder of files, built here from the same commit."""
+    args = [version, "--expect", f"{new}/SHA256SUMS", "--header", f"{new}/header.txt"]
+    env = os.environ | {"IMAGE_KEYS": ",".join(keys)}
+
+    def build(tree):
+        if subprocess.run([f"{tree}/tools/release", *args], cwd=tree, env=env).returncode:
+            sys.exit(f"building {commit} here does not give what was published: NOT TAKEN")
+        return {name: release.read(f"{tree}/target/release-{version}/{name}") for name in release.FILES}
+
+    if release.git("rev-parse", "HEAD") == commit and not release.git("status", "--porcelain"):
+        return build(ROOT)
+    with tempfile.TemporaryDirectory(prefix="rebuild-", dir=f"{ROOT}/target") as tree:
+        release.run("git", "clone", "-q", "--shared", "--no-checkout", ROOT, tree)
+        release.run("git", "-C", tree, "checkout", "-q", "--detach", commit)
+        return build(tree)
+
+
+def get(version):
+    keys = release.image_keys()
+    release.run("cargo", "build", "--locked", "--release", "-p", "omniactl")
+    shown = subprocess.run(["artifacts", "show", release.NAME, version], stdout=subprocess.PIPE)
+    if shown.returncode:
+        sys.exit(1)
+    commit = str(json.loads(shown.stdout)["meta"].get("commit"))
+    if not re.fullmatch("[0-9a-f]{40}", commit):
+        sys.exit("the release does not say its commit")
+    if subprocess.run(["git", "cat-file", "-e", f"{commit}^{{commit}}"], cwd=ROOT, stderr=subprocess.DEVNULL).returncode:
+        sys.exit(f"its commit {commit} is not here: fetch main first")
+    if not release.on_main(commit):
+        sys.exit(f"its commit {commit} is not on the main branch of any remote: NOT TAKEN")
+    out = f"{ROOT}/target/published-{version}"
+    # Under its final name only if all is well.
+    new = f"{out}.new"
+    for old in (out, new):
+        shutil.rmtree(old, ignore_errors=True)
+    try:
+        release.run("artifacts", "get", release.NAME, version, "-o", new, *release.FILES)
+        if (found := release.signed_version(f"{new}/omnia.img", keys)) != version:
+            sys.exit(f"the image is {f'version {found}' if found else 'not signed with one of the keys'}: NOT TAKEN")
+        for name, built in rebuild(commit, version, keys, new).items():
+            if release.read(f"{new}/{name}") != built:
+                sys.exit(f"{name} is not what building {commit} gives: NOT TAKEN")
+        os.rename(new, out)
+    finally:
+        shutil.rmtree(new, ignore_errors=True)
+    print(f"good: {release.NAME} {version} is signed, and the same as commit {commit} built here: {out}")
+    return out
+
+
+def install(files, args):
+    release.run("cargo", "build", "--locked", "--release", "-p", "mkdisk")
+    # The disk may have secrets.
+    with tempfile.TemporaryDirectory(prefix="disk-", dir=f"{ROOT}/target") as folder:
+        disk, image = f"{folder}/disk", f"{files}/omnia.img"
+        release.run(f"{ROOT}/target/release/mkdisk", disk, "--loader", f"{files}/loader.bin", "--slot-a", image,
+                    "--slot-b", image, "--config", os.path.abspath(args.config), *args.mkdisk)
+        release.run(f"{ROOT}/tools/install-router", args.install, disk, "--unit-file", args.unit_file)
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("version")
+    p.add_argument("--install", choices=["a", "b"])
+    p.add_argument("--config")
+    p.add_argument("--unit-file")
+    p.add_argument("mkdisk", nargs="*")
+    args = p.parse_args()
+    if bool(args.install) != bool(args.config):
+        p.error("--install and --config go together")
+    if (args.mkdisk or args.unit_file) and not args.install:
+        p.error("only --install takes these options")
+    if args.install:
+        args.unit_file = os.path.abspath(args.unit_file or os.path.expanduser(f"~/.local/state/omnia/test-unit-{args.install}"))
+        for path in (args.config, args.unit_file):
+            if not os.path.isfile(path):
+                sys.exit(f"no such file: {path}")
+    files = get(args.version)
+    if args.install:
+        install(files, args)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except subprocess.CalledProcessError as e:
+        sys.exit(f"failed: {os.path.basename(str(e.cmd[0]))}")

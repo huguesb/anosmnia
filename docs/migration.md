@@ -109,14 +109,20 @@ The router tells the hub and the other site only its own names: those under its 
 
 - [ ] `omniactl keygen FILE` twice, on different machines. Each file has an Ed25519 and an ML-DSA-65 key, which sign together. The router trusts both files, so that losing one does not matter. **Owner:** where they are kept.
 - [ ] An SSH key of each administrator, `ssh-mldsa44-ed25519`, Ed25519 or ECDSA P-256: the line from the `.pub` file goes into the config. There should be a second one that is usable if the first one's computer is lost.
-- [ ] Build from a commit on which `tools/check --full` has passed, on the machine with the signing key. Both routers get the same image:
+- [ ] Their public halves, from `omniactl pubkey FILE`, are in `tools/release-keys`.
+- [ ] Build, sign and publish from a commit on `main` on which `tools/check --full` has passed, on the machine with the signing key:
 
   ```
-  export IMAGE_KEYS=SIGNING-KEY-1,SIGNING-KEY-2     # hashes of the public keys, from omniactl pubkey
-  tools/release 1.0.0 --expect SHA256SUMS --signing-key FILE
+  tools/release 1.0.0 --signing-key FILE --publish
   ```
 
-  SHA256SUMS is what `tools/release 1.0.0` has made on another machine, from the same commit. It does not sign if its own files differ, so one compromised machine is not enough to get something into a release unnoticed. The result is in `target/release-1.0.0`. Whoever built the other one needs only `header.txt` from it, for `tools/release 1.0.0 --header header.txt`.
+- [ ] Get it on another machine, which builds the same commit and takes the release only if every file is the same. So one compromised machine is not enough to get something into a router unnoticed. Both routers get this image:
+
+  ```
+  tools/get-release 1.0.0
+  ```
+
+  The files are then in `target/published-1.0.0`. Do not use the store's files without this: `omnia.img` is signed, but `loader.bin` is not. Without a store, `--expect` and `--header` of `tools/release` do the same with files that you bring.
 
 - [ ] From the old router: its private key, in a file for `omniactl` (`umask 077; uci get network.INTERFACE.private_key > FILE`), and the preshared keys of its two tunnels, if there are any. `wg pubkey < FILE` must show the key that the hub has. Bring the files to the provisioning machine in a way that nobody can record, and erase other copies.
 - [ ] A key for administrators for each new router: [install.md](install.md), "Keys from outside".
@@ -124,7 +130,7 @@ The router tells the hub and the other site only its own names: those under its 
 ### Each new router, on the bench
 
 - [ ] Write the site's config from the sheet. `crates/config/ingress.toml` has the policy of the present routers with made-up values. `omniactl config check FILE` must say "good", without warnings that nobody understands.
-- [ ] Install as in [install.md](install.md), with the image in **both** slots (`mkdisk ... --slot-a IMAGE --slot-b IMAGE --config FILE`). Make a disk of its own for each router. `mkdisk` can also put the secrets on it, except the tunnel key, which must come last of all ([install.md](install.md), "On the disk from the start").
+- [ ] Install as in [install.md](install.md), with the image in **both** slots (`mkdisk ... --slot-a IMAGE --slot-b IMAGE --config FILE`), or in one step with `tools/get-release 1.0.0 --install a --config FILE`. Make a disk of its own for each router. `mkdisk` can also put the secrets on it, except the tunnel key, which must come last of all ([install.md](install.md), "On the disk from the start").
 - [ ] Copy the public admin key from the serial console. From a LAN port, store everything but the tunnel key: `omniactl psk add`, `login add`, `router-key add`. `omniactl status` then says only of the tunnel key "IS NOT STORED". The router cannot reach the hub so far, whatever it is connected to.
 - [ ] A computer on a LAN port gets an address in the right range, reaches the internet through the bench network and resolves names. Fixed addresses and forwards work, as far as they can be tried.
 - [ ] Pull the plug and start it again. `omniactl status` still shows a good disk and every service running. Its keys are the same.

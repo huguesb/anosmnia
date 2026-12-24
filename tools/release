@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Build a release that every machine builds alike, and sign it.
 
-  tools/release VERSION [--expect SUMS] [--signing-key FILE | --header FILE]
+  tools/release VERSION [--expect SUMS] [--signing-key FILE | --header FILE] [--publish]
 
-IMAGE_KEYS has the two keys that may sign, as "omniactl pubkey" prints them, with a comma in
-between. Everything must be committed: a release is what a commit says, and two people who
+The keys that may sign are in tools/release-keys. IMAGE_KEYS replaces them: two, with a comma
+in between. Everything must be committed: a release is what a commit says, and two people who
 build the same one get the same files.
 
   --expect SUMS       what the other one got: his SHA256SUMS. If anything differs, this stops,
@@ -12,6 +12,9 @@ build the same one get the same files.
   --signing-key FILE  sign it here. FILE stays where it is.
   --header FILE       sign nothing, but take the signatures of somebody else. They are all
                       that he has to send, as the rest of his image is what was built here.
+  --publish           put the signed release into the artifact store, for tools/get-release.
+                      Its commit must be on the main branch of a remote. A published version
+                      never changes: for anything else, take a new one.
 
 Makes the folder target/release-VERSION:
   SHA256SUMS   of the two files, with the commit and the keys
@@ -24,12 +27,15 @@ import argparse
 import base64
 import hashlib
 import os
+import re
 import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 HEADER = 12 * 512  # crates/image
 OMNIACTL = f"{ROOT}/target/release/omniactl"
+NAME = "anosmnia"  # in the artifact store
+FILES = ("SHA256SUMS", "loader.bin", "kernel.bin", "omnia.img", "header.txt")
 
 
 def run(*args, **env):
@@ -50,10 +56,30 @@ def write(path, data):
         f.write(data)
 
 
-def is_signed(image, keys):
-    """By one of the keys: omniactl looks at both signatures, and at the kernel."""
-    return any(subprocess.run([OMNIACTL, "image", "check", "--platform", "omnia", "--public-key", key, image],
-                              capture_output=True).returncode == 0 for key in keys)
+def image_keys():
+    text = os.environ.get("IMAGE_KEYS")
+    if text is None:
+        lines = (line.partition("#")[0] for line in read(f"{ROOT}/tools/release-keys").decode().splitlines())
+        text = ",".join(filter(str.strip, lines))
+    keys = [k.strip() for k in text.split(",")]
+    if len(keys) != 2 or not all(keys):
+        sys.exit("two keys are needed, in IMAGE_KEYS or tools/release-keys")
+    return keys
+
+
+def signed_version(image, keys):
+    """None unless one of the keys signed it: omniactl looks at both signatures, and at the kernel."""
+    for key in keys:
+        done = subprocess.run([OMNIACTL, "image", "check", "--platform", "omnia", "--public-key", key, image],
+                              capture_output=True, text=True)
+        if done.returncode == 0:
+            return re.search(r"^good: omnia (\S+),", done.stdout, re.M)[1]
+    return None
+
+
+def on_main(commit):
+    """Whether it has landed, as far as this checkout knows."""
+    return bool(git("for-each-ref", "--contains", commit, "refs/remotes/*/main"))
 
 
 def main():
@@ -62,14 +88,22 @@ def main():
     p.add_argument("--expect")
     p.add_argument("--signing-key")
     p.add_argument("--header")
+    p.add_argument("--publish", action="store_true")
     args = p.parse_args()
     if args.signing_key and args.header:
         p.error("--signing-key or --header, not both")
-    keys = [k.strip() for k in os.environ.get("IMAGE_KEYS", "").split(",")]
-    if len(keys) != 2 or not all(keys):
-        p.error("IMAGE_KEYS needs two keys")
+    if args.publish and not (args.signing_key or args.header):
+        p.error("--publish needs --signing-key or --header")
+    keys = image_keys()
     if changes := git("status", "--porcelain"):
         sys.exit(f"not everything is committed:\n{changes}")
+    commit = git("rev-parse", "HEAD")
+    if args.publish:
+        if not on_main(commit):
+            sys.exit(f"{commit} is not on the main branch of any remote: land it, and fetch")
+        # Signing again would give other signatures, so another image.
+        if args.signing_key and subprocess.run(["artifacts", "show", NAME, args.version], capture_output=True).returncode == 0:
+            sys.exit(f"{NAME} {args.version} is already published: take a new version")
     expected = args.expect and read(args.expect).decode()
     header = args.header and base64.b64decode(read(args.header))
     if header and len(header) != HEADER:
@@ -79,7 +113,7 @@ def main():
     if args.signing_key:
         own = subprocess.run([OMNIACTL, "pubkey", args.signing_key], check=True, capture_output=True, text=True).stdout.strip()
         if own not in keys:
-            sys.exit(f"{args.signing_key} is not one of IMAGE_KEYS: no router would accept what it signs")
+            sys.exit(f"{args.signing_key} is not one of the keys that may sign: no router would accept what it signs")
     release = {"RELEASE": "1", "DISK_WRITE": "1", "IMAGE_KEYS": ",".join(keys)}
     for tool in ("build-loader", "build"):
         # Neither a folder nor a time of the caller's own.
@@ -91,7 +125,7 @@ def main():
     for old in ("omnia.img", "header.txt"):
         if os.path.exists(f"{out}/{old}"):
             os.unlink(f"{out}/{old}")
-    sums = f"# commit {git('rev-parse', 'HEAD')}\n# IMAGE_KEYS={','.join(keys)}\n"
+    sums = f"# commit {commit}\n# IMAGE_KEYS={','.join(keys)}\n"
     for name, built in (("loader.bin", "loader-omnia-release.bin"), ("kernel.bin", "kernel-omnia-write-release.bin")):
         data = read(f"{ROOT}/target/{built}")
         write(f"{out}/{name}", data)
@@ -111,12 +145,14 @@ def main():
         write(f"{image}.new", header + read(f"{out}/kernel.bin"))
     else:
         return
-    if not is_signed(f"{image}.new", keys):
+    if signed_version(f"{image}.new", keys) != args.version:
         os.unlink(f"{image}.new")
-        sys.exit("the signatures are not right for this kernel and these keys")
+        sys.exit("the signatures are not right for this kernel, version and these keys")
     os.replace(f"{image}.new", image)
     write(f"{out}/header.txt", base64.b64encode(read(image)[:HEADER]) + b"\n")
     print(f"signed: {image}, and only the signatures: {out}/header.txt")
+    if args.publish:
+        run("artifacts", "push", NAME, args.version, "-m", f"commit={commit}", *(f"{out}/{name}" for name in FILES))
 
 
 if __name__ == "__main__":

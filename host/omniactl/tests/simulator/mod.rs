@@ -638,12 +638,18 @@ fn serve(
     trial: bool,
     mut kernel: Kernel,
 ) -> &'static str {
-    let born = kernel.born;
     let shared = kernel.shared.clone();
-    let clock = || (born.elapsed() * RATE + shared.lock().unwrap().skip).as_millis() as u64;
+    let (mut time, mut looked) = (Duration::ZERO, Instant::now());
+    // Only waiting is sped up. While somebody is connected, a slow machine needs all of the
+    // time that the server gives him.
+    let mut clock = |connected: bool| {
+        time += looked.elapsed() * if connected { 1 } else { RATE };
+        looked = Instant::now();
+        (time + shared.lock().unwrap().skip).as_millis() as u64
+    };
     let random: fn(&mut [u8]) = |out| getrandom::fill(out).unwrap();
     let key = HostKeys::derive(&secret);
-    let server = Server::<4>::new(clock(), tls::provider(random), key, trial, &mut kernel);
+    let server = Server::<4>::new(clock(false), tls::provider(random), key, trial, &mut kernel);
     let mut server = Box::new(server);
     let mut clients: Vec<(u32, TcpStream)> = Vec::new();
     loop {
@@ -654,7 +660,7 @@ fn serve(
             }
         }
         std::thread::sleep(Duration::from_millis(1));
-        let now = clock();
+        let now = clock(!clients.is_empty());
         if server.poll(now, &mut kernel) {
             return "not confirmed";
         }
