@@ -10,6 +10,9 @@ and nothing is written to any other. U-Boot writes, from its prompt on the seria
 console. Its own flash chip and settings, and the card's boot partitions and settings,
 stay as they are.
 
+A router that runs a release ignores its console until it restarts. You are then asked to
+restart it, with "omniactl reboot" or its plug, and U-Boot is caught when it starts.
+
 The partition table is cleared first and written last, so an installation that was
 interrupted starts nothing: do it again. The disk is loaded over TFTP, which borrows the
 lab's network interface. At the end all of it is read back and compared, and the router
@@ -129,7 +132,7 @@ def main():
         con = hwboot.Console(args.router)
         con.keys("C-c")
         if not con.expect(hwboot.PROMPT + rb"\s*$", 2):
-            hwboot.reboot(con)
+            hwboot.reboot(con, ask=600)
             hwboot.stop_autoboot(con)
         hwboot.check_unit(con, args.unit_file)
         install(con, disk)

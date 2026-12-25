@@ -16,6 +16,7 @@ another machine can rely on, which gets omniactl or hubd from the store by itsel
 
 --install ERASES the router: see tools/install-router. Both slots get the image. FILE of
 --unit-file has the router's serial number; usually ~/.local/state/omnia/test-unit-ROUTER.
+If it runs a release, you are asked to restart it after the build, which takes minutes.
 What follows "--" is for host/mkdisk, such as files with secrets.
 """
 import argparse
@@ -127,6 +128,7 @@ def main():
         for path in (args.config, args.unit_file):
             if not os.path.isfile(path):
                 sys.exit(f"no such file: {path}")
+        print("Stay near: a router that runs a release has to be restarted by hand, once all is built and checked.", flush=True)
     files = get(args.version)
     if args.install:
         install(files, args)

@@ -469,12 +469,74 @@ def router_configs():
     print("  a LAN for each, which offers nothing to the other ports, and an address for each U-Boot")
 
 
+class DeafConsole:
+    """Of a router that a person restarts after so many seconds, at 250 times the speed."""
+
+    def __init__(self, hwboot, obeys=False, restarts=None):
+        self.hwboot, self.obeys, self.restarts = hwboot, obeys, restarts
+        self.began, self.seen, self.new, self.typed = time.monotonic(), b"", b"", []
+
+    def poll(self):
+        if self.restarts and time.monotonic() - self.began > self.restarts / 250:
+            self.new, self.restarts = self.new + b"\r\nU-Boot SPL 2022.10\r\nHit any key to stop autoboot:  3 ", None
+        new, self.new = self.new, b""
+        self.seen += new
+        return new
+
+    def mark(self):
+        self.poll()
+        self.seen = b""
+
+    def keys(self, *keys):
+        # U-Boot stops at the first key after its message.
+        if b"autoboot" in self.seen and "=>" not in self.seen.decode():
+            self.new += b"\r\n=> "
+        elif not self.seen and keys == ("C-c",) and self.typed[-1:] == ["stopped"]:
+            self.new += b"\r\n=> "
+        if b"=> " in self.new:
+            self.typed.append("stopped")
+
+    def line(self, text):
+        self.typed.append(text)
+        if self.obeys:
+            self.restarts, self.began = 1, time.monotonic()
+
+    def expect(self, pattern, timeout, idle=None, every=0.02):
+        return self.hwboot.Console.expect(self, pattern, timeout / 250, idle, 0.001)
+
+
+def restarts():
+    """tools/install-router has to get a release to U-Boot, which ignores its console."""
+    source = importlib.machinery.SourceFileLoader("hwboot", f"{os.path.dirname(os.path.realpath(__file__))}/hwboot")
+    hwboot = importlib.util.module_from_spec(importlib.util.spec_from_loader("hwboot", source))
+    source.exec_module(hwboot)
+    for what, console, wanted in (
+        ("one that obeys", {"obeys": True}, (False, None)),
+        ("one that is restarted when asked", {"restarts": 200}, (True, None)),
+        ("one that nobody restarts", {}, (True, "was not restarted within 10 minutes")),
+    ):
+        con, said, failed = DeafConsole(hwboot, **console), io.StringIO(), None
+        with contextlib.redirect_stderr(said):
+            try:
+                hwboot.reboot(con, ask=600)
+                hwboot.stop_autoboot(con)
+            except hwboot.Failure as e:
+                failed = str(e)
+        assert ("RESTART IT NOW" in said.getvalue()) == wanted[0], (what, said.getvalue())
+        assert wanted[1] in failed if wanted[1] else failed is None, (what, failed)
+        assert con.typed.count("reboot") == 1, con.typed
+        print(f"  {what}")
+
+
 def main():
     began, cuts = time.monotonic(), int((sys.argv[1:] or [40])[0])
     for name, value in FAST.items():
         setattr(plug, name, value)
     powercuts.random.uniform = lambda a, b, real=powercuts.random.uniform: real(a, b) if b < 1 else real(0, 0.02)
     powercuts.random.seed(1)
+    print("a router that has to restart:")
+    restarts()
+
     print("no lost, late or early cut:")
     test, ended, _ = run(cuts)
     assert (test.count, test.router.starts, test.examined, ended) == (cuts, cuts, cuts, ""), (test.count, test.router.starts, ended)

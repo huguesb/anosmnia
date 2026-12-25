@@ -17,7 +17,7 @@ mkdisk DISK --loader target/loader-omnia-release.bin --slot-a IMAGE --slot-b IMA
 tools/install-router a DISK --unit-file FILE
 ```
 
-FILE holds the router's serial number, as `printenv serial#` shows it in U-Boot. Keep it outside the repository. The tool stops if the router has another one. U-Boot writes the disk, with the workaround for its clock ("What the running system writes"), and then the tool reads all that it wrote back. That takes less than two minutes. Then the router starts by itself.
+FILE holds the router's serial number, as `printenv serial#` shows it in U-Boot. Keep it outside the repository. The tool stops if the router has another one. A router that runs a release ignores what is typed on its console, so the tool then asks you to restart it, with `omniactl reboot` or by its plug, and waits ten minutes for U-Boot. U-Boot writes the disk, with the workaround for its clock ("What the running system writes"), and then the tool reads all that it wrote back. That takes less than two minutes. Then the router starts by itself.
 
 What differs from the way that keeps OpenWrt:
 

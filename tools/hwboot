@@ -172,9 +172,12 @@ def srecords(image, base):
     return b"".join(out) + record(7, base, b"")
 
 
-def reboot(con):
+def reboot(con, ask=0):
     """Get the board to restart, whatever it is running now. It may also do so by itself
-    meanwhile, so no output is skipped from the first key on."""
+    meanwhile, so no output is skipped from the first key on.
+
+    A release of ours ignores what is typed. With `ask`, somebody is asked to restart the
+    router if it does not obey, and has so many seconds for that."""
     con.mark()
     # A hung kernel is reset by the 60 s watchdog; OpenWrt needs about 10 s.
     end = time.monotonic() + 100
@@ -188,6 +191,12 @@ def reboot(con):
         con.line("reset" if at_prompt else "reboot")
         if con.expect(SPL, 20):
             return
+        if ask:
+            say("the router does not restart when told to on its console, as a release ignores that.\n"
+                f"RESTART IT NOW: run \"omniactl reboot\", or pull its plug and put it back. Waiting {ask // 60} minutes for U-Boot")
+            if con.expect(SPL, ask):
+                return
+            raise Failure(5, f"the router was not restarted within {ask // 60} minutes")
     raise Failure(5, "the router did not restart (no 'U-Boot SPL' within 100 s)")
 
 
