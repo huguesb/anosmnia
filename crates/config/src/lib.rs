@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 pub use check::{Invalid, METRIC_LABELS, METRICS_HOSTS, is_label};
 pub use schema::*;
 pub use value::{
-    Certificate, Endpoint, HYBRID_KEY, Key, Mac, Net, Ports, ServerKey, SshKey, public_key,
+    Certificate, Device, Endpoint, HYBRID_KEY, Key, Mac, Net, Ports, ServerKey, SshKey, public_key,
 };
 
 /// The schema of the binary form. Every system reads its own and the older ones.

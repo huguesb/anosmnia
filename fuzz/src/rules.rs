@@ -89,6 +89,36 @@ fn protocol(i: &mut Input) -> Protocol {
     i.pick(&[Any, Any, Tcp, Udp, TcpOrUdp, Icmp, Number(6), Number(47)])
 }
 
+/// Ethernet addresses on the LAN that differ in the first, third, fourth or last byte.
+const MACS: [[u8; 6]; 5] = [
+    [2, 0, 0x5e, 1, 2, 3],
+    [2, 0, 0x5e, 1, 2, 4],
+    [2, 0, 0x5e, 9, 2, 3],
+    [2, 0, 0x5f, 1, 2, 3],
+    [6, 0, 0x5e, 1, 2, 3],
+];
+
+/// The first bytes of the addresses in each set.
+type DeviceSets = Vec<Vec<Vec<u8>>>;
+
+/// Makes some rules be about devices.
+fn devices(i: &mut Input, p: &mut Policy) -> DeviceSets {
+    let mut all = vec![];
+    for _ in 0..i.below(4) {
+        let one = |i: &mut Input| i.pick(&MACS)[..i.pick(&[1, 3, 3, 6])].to_vec();
+        let set: Vec<_> = (0..i.below(4)).map(|_| one(i)).collect();
+        let devices = set.iter().map(|b| Devices::starting_with(b).unwrap());
+        p.device_sets.push(devices.collect()).unwrap();
+        all.push(set);
+    }
+    for r in &mut p.rules {
+        if i.below(3) == 0 {
+            r.device = set(i, all.len());
+        }
+    }
+    all
+}
+
 fn policy(i: &mut Input) -> Policy {
     let mut p = Policy::new();
     let shape = i.u8();
@@ -134,6 +164,7 @@ fn policy(i: &mut Input) -> Policy {
             to: zones(i),
             src: addrs(i, &p),
             dst: addrs(i, &p),
+            device: None,
             proto: protocol(i),
             sport: ports(i, &p),
             dport: ports(i, &p),
@@ -165,6 +196,7 @@ fn policy(i: &mut Input) -> Policy {
 #[derive(Clone, Copy, Debug)]
 struct Flow {
     from: usize,
+    mac: Option<[u8; 6]>,
     proto: u8,
     src: (Ipv4Addr, u16),
     dst: (Ipv4Addr, u16),
@@ -232,7 +264,11 @@ fn own(iface: usize) -> Option<Ipv4Addr> {
 }
 
 /// `None` if it must not get through.
-fn way(p: &Policy, f: Flow) -> Option<Way> {
+fn way(p: &Policy, sets: &DeviceSets, f: Flow) -> Option<Way> {
+    let device = |n: u8| {
+        let mut set = sets[usize::from(n)].iter();
+        f.mac.is_some_and(|m| set.any(|b| m.starts_with(b)))
+    };
     let from = zone(f.from);
     let hidden = |a: Ipv4Addr| {
         let private = NETS[1].0 == [192, 168, 0, 0] && is_in(&net("192.168.0.0/16"), a)
@@ -281,6 +317,7 @@ fn way(p: &Policy, f: Flow) -> Option<Way> {
             && r.to.contains(zone(to))
             && address(p, r.src, f.src.0)
             && address(p, r.dst, dst.0)
+            && r.device.is_none_or(device)
             && kind(r.proto, f.proto)
             && port(p, r.sport, f.proto, f.src.1)
             && port(p, r.dport, f.proto, dst.1)
@@ -307,7 +344,8 @@ fn way(p: &Policy, f: Flow) -> Option<Way> {
 
 pub fn run(data: &[u8]) {
     let mut i = Input(data);
-    let policy = policy(&mut i);
+    let mut policy = policy(&mut i);
+    let sets = devices(&mut i, &mut policy);
     let valid = policy.validate().is_ok();
     while !i.is_empty() {
         let from = i.below(5);
@@ -325,8 +363,11 @@ pub fn run(data: &[u8]) {
         }
         let side = i.below(5);
         let dst = end(&mut i, side);
+        // Only the LAN has such addresses.
+        let mac = (from == 0).then(|| i.pick(&MACS));
         let f = Flow {
             from,
+            mac,
             proto: [proto::UDP, proto::TCP, proto::TCP, proto::ICMP, 47][kind],
             src,
             dst,
@@ -350,6 +391,8 @@ pub fn run(data: &[u8]) {
         buf.resize(200, 0);
         let v = if from == SELF {
             fw.send(&mut buf, packet.len(), 1000)
+        } else if let Some(mac) = mac {
+            fw.receive_from(Iface(from as u8), mac, &mut buf, packet.len(), 1000)
         } else {
             fw.receive(Iface(from as u8), &mut buf, packet.len(), 1000)
         };
@@ -379,7 +422,7 @@ pub fn run(data: &[u8]) {
             (!refusal).then_some((to, (ip.src(), ends.0), (ip.dst(), ends.1), class))
         });
         let forged = from != SELF && home != from;
-        let mut wanted = way(&policy, f).filter(|_| !forged);
+        let mut wanted = way(&policy, &sets, f).filter(|_| !forged);
         if let Some((SELF, .., class)) = &mut wanted {
             *class = 0;
         }

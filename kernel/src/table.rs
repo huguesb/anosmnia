@@ -285,7 +285,7 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         // What the connections need, a document, and the log.
         ram: abi::admin::HEAP + (192 << 10),
-        stack: 1152 << 10,
+        stack: 1216 << 10,
         cpu_us: 15_000,
         reboot: true,
         lease: false,

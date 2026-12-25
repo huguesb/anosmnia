@@ -6,7 +6,7 @@ use heapless::{String, Vec};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::value::{Certificate, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey};
+use crate::value::{Certificate, Device, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey};
 
 /// Most addresses that the DHCP server can hand out: those of a /22.
 pub const MAX_POOL: usize = 1024;
@@ -811,7 +811,13 @@ pub struct Firewall {
 #[serde(deny_unknown_fields)]
 pub struct AddressSet {
     pub name: Name,
+    #[serde(default)]
     pub networks: Vec<Net, 16>,
+    /// Devices on the LAN by their Ethernet address, whatever IP address they use. A set has
+    /// either these or networks. Only a rule with `from = "lan"` can use such a set, as its
+    /// source: behind a tunnel or the WAN nobody sees these addresses.
+    #[serde(default)]
+    pub macs: Vec<Device, 16>,
 }
 
 /// Every condition that is present must hold.
@@ -823,7 +829,7 @@ pub struct Rule {
     pub from: Option<Zone>,
     #[serde(default)]
     pub to: Option<Zone>,
-    /// Name of an address set.
+    /// Name of a set.
     #[serde(default)]
     pub source: Option<Name>,
     #[serde(default)]

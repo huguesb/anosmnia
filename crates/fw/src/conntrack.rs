@@ -182,11 +182,15 @@ pub struct Flow {
     /// Hash of the first key; tells flows apart in the shaper.
     pub hash: u32,
     pub zone: u8,
+    /// The Ethernet address of the device on the LAN that opened it, else zero.
+    pub opener: [u8; 6],
     pub next_free: u32,
     /// The number after the FIN of each direction. Anyone can send a FIN, but only
     /// the real host at the other end knows whether it was one: it acknowledges
     /// exactly this number, and then never another.
     pub ends: [u32; 2],
+    /// The device sets that the opener is in. Only such devices may go on with it.
+    pub groups: u16,
 }
 
 impl Flow {
@@ -479,8 +483,10 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
             rule: 0,
             hash: 0,
             zone: 0,
+            opener: [0; 6],
             next_free: 0,
             ends: [0; 2],
+            groups: 0,
         };
         Self {
             flows: [FLOW; FLOWS],

@@ -175,10 +175,52 @@ enum Approval {
     Suspended(Stop),
 }
 
+/// The device on the LAN that sent a packet.
+#[derive(Clone, Copy)]
+struct Sender {
+    mac: [u8; 6],
+    /// The device sets that it is in, one bit each.
+    groups: u16,
+}
+
+impl Sender {
+    /// Not on the LAN, or not known.
+    const NONE: Self = Self {
+        mac: [0; 6],
+        groups: 0,
+    };
+}
+
+/// The device sets that a few Ethernet addresses are in, since a search takes longer than
+/// all else that is done for a packet.
+struct Groups([(u64, u16); 64]);
+
+impl Groups {
+    const NONE: Self = Self([(0, 0); 64]);
+
+    #[inline]
+    fn of(&mut self, policy: &Policy, mac: [u8; 6]) -> u16 {
+        if policy.device_sets.is_empty() {
+            return 0;
+        }
+        // Never zero, which stands for an empty place.
+        let key = crate::policy::number(mac) | 1;
+        let [.., d, e, f] = mac;
+        let Some(place) = self.0.get_mut(usize::from((d ^ e ^ f) & 63)) else {
+            return policy.groups(key);
+        };
+        if place.0 != key {
+            *place = (key, policy.groups(key));
+        }
+        place.1
+    }
+}
+
 /// What rules look at.
 struct Subject {
     from: Zone,
     to: Zone,
+    groups: u16,
     key: Key,
     state: States,
     forwarded: bool,
@@ -207,6 +249,7 @@ struct Port {
 /// table.
 pub struct Firewall<'a, const FLOWS: usize, const LINES: usize> {
     policy: Policy,
+    groups: Groups,
     ifaces: [Option<Port>; MAX_IFACES],
     routes: Routes<MAX_ROUTES>,
     table: &'a mut Table<FLOWS, LINES>,
@@ -231,6 +274,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         table.reset(key);
         Self {
             policy: Policy::new(),
+            groups: Groups::NONE,
             ifaces: [None; MAX_IFACES],
             routes: Routes::new(),
             table,
@@ -262,6 +306,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     pub fn set_policy(&mut self, policy: &Policy) -> Result<(), Invalid> {
         policy.validate()?;
         self.policy.copy_from(policy);
+        self.groups = Groups::NONE;
         self.rules.fill(RuleState::NEW);
         self.direct.traffic = [Traffic::ZERO; 2];
         self.changed();
@@ -364,13 +409,30 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         if from == SELF {
             return self.drop(Reason::Spoofed);
         }
-        self.run(from, buf, len, now)
+        self.run(from, Sender::NONE, buf, len, now)
+    }
+
+    /// The same for a packet from the LAN, which the device with this Ethernet address has
+    /// sent.
+    pub fn receive_from(
+        &mut self,
+        from: Iface,
+        mac: [u8; 6],
+        buf: &mut [u8],
+        len: usize,
+        now: u64,
+    ) -> Verdict {
+        if from == SELF {
+            return self.drop(Reason::Spoofed);
+        }
+        let groups = self.groups.of(&self.policy, mac);
+        self.run(from, Sender { mac, groups }, buf, len, now)
     }
 
     /// Handles a unicast packet that the router itself sends, ICMP errors from
     /// [`icmp::make_error`] about translated packets included.
     pub fn send(&mut self, buf: &mut [u8], len: usize, now: u64) -> Verdict {
-        self.run(SELF, buf, len, now)
+        self.run(SELF, Sender::NONE, buf, len, now)
     }
 
     /// Ends all flows of a host behind this interface, within some calls of
@@ -426,12 +488,19 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         Verdict::Drop(reason)
     }
 
-    fn run(&mut self, from: Iface, buf: &mut [u8], len: usize, now: u64) -> Verdict {
+    fn run(
+        &mut self,
+        from: Iface,
+        sender: Sender,
+        buf: &mut [u8],
+        len: usize,
+        now: u64,
+    ) -> Verdict {
         let Some(mut ip) = buf.get_mut(..len).and_then(Ipv4Mut::parse) else {
             return self.drop(Reason::Malformed);
         };
         let len = ip.view().total_len();
-        match self.handle(from, &mut ip, now) {
+        match self.handle(from, sender, &mut ip, now) {
             Ok(done) if done.to == SELF => Verdict::Local { len },
             Ok(done) => Verdict::Send(Egress {
                 hop: Hop {
@@ -520,20 +589,28 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     }
 
     #[inline]
-    fn handle(&mut self, from: Iface, ip: &mut Ipv4Mut, now: u64) -> Result<Done, Stop> {
+    fn handle(
+        &mut self,
+        from: Iface,
+        sender: Sender,
+        ip: &mut Ipv4Mut,
+        now: u64,
+    ) -> Result<Done, Stop> {
         let view = ip.view();
         if !view.checksum_ok() {
             return Err(Stop::Drop(Reason::Malformed));
         }
         let (key, kind) = classify(&view).ok_or(Stop::Drop(Reason::Malformed))?;
         match kind {
-            Kind::IcmpError => return self.icmp_error(from, ip, key, now),
-            Kind::LaterFragment => return self.later_fragment(from, ip, key, now),
+            Kind::IcmpError => return self.icmp_error(from, sender, ip, key, now),
+            Kind::LaterFragment => return self.later_fragment(from, sender, ip, key, now),
             _ => {}
         }
         let first_fragment = view.is_fragment().then(|| (view.proto(), view.id()));
+        // Rules can be about a device in a set, and this flow knows none.
         if kind == Kind::Udp
             && first_fragment.is_none()
+            && sender.groups == 0
             && let Some(done) = self.direct_flow(from, ip, &key, now)
         {
             return done;
@@ -541,13 +618,16 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
 
         let found = match self.table.find(&key) {
             Some((i, dir)) if self.usable(i, dir, &kind)? => (i, dir),
-            _ => match self.open(from, ip, &key, &kind, now)? {
+            _ => match self.open(from, sender, ip, &key, &kind, now)? {
                 Opened::Flow(i) => (i, 0),
                 Opened::Untracked(done) => return Ok(done),
             },
         };
         let (i, dir) = found;
         let flow = self.table.get_mut(i).ok_or(Stop::Drop(Reason::Invalid))?;
+        if !continues(flow, dir, sender) {
+            return Err(Stop::Drop(Reason::Spoofed));
+        }
         if !flow.accepts(dir, &kind) {
             return Err(Stop::Drop(Reason::Invalid));
         }
@@ -635,6 +715,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     fn icmp_error(
         &mut self,
         from: Iface,
+        sender: Sender,
         ip: &mut Ipv4Mut,
         outer: Key,
         now: u64,
@@ -672,12 +753,14 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             return Err(INVALID);
         };
         // The router itself may report that a packet could not be delivered.
-        if from != SELF && (from != dir.input() || !self.source_ok(from, &outer)) {
+        let own = from == dir.input() && continues(&flow, i, sender);
+        if from != SELF && !(own && self.source_ok(from, &outer)) {
             return Err(Stop::Drop(Reason::Spoofed));
         }
         let subject = Subject {
             from: self.zone(from).ok_or(INVALID)?,
             to: self.zone(dir.output()).ok_or(INVALID)?,
+            groups: sender.groups,
             key: Key {
                 dst: dir.new_dst,
                 ..outer
@@ -709,6 +792,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     fn later_fragment(
         &mut self,
         from: Iface,
+        sender: Sender,
         ip: &mut Ipv4Mut,
         key: Key,
         now: u64,
@@ -729,6 +813,9 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         if !same || flow.hash != hash || flow.epoch != self.epoch {
             return Err(DROP);
         }
+        if !continues(flow, dir, sender) {
+            return Err(Stop::Drop(Reason::Spoofed));
+        }
         forward(flow, dir, from, ip, &Kind::LaterFragment)
     }
 
@@ -738,6 +825,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     fn open(
         &mut self,
         from: Iface,
+        sender: Sender,
         ip: &mut Ipv4Mut,
         key: &Key,
         kind: &Kind,
@@ -765,7 +853,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             Kind::Echo if key.proto != proto::ICMP => States::INVALID,
             _ => States::NEW,
         };
-        let plan = self.plan(from, key, state, len, Some(now))?;
+        let plan = self.plan(from, sender.groups, key, state, len, Some(now))?;
         let forwarded = from != SELF && plan.to != SELF;
         if forwarded && ttl <= 1 {
             let answer = Answer::Icmp(Error::TimeExceeded);
@@ -821,6 +909,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             dirs: [Dir::new(*key, new, from, plan.to), answer],
             state: State::Opening,
             expires: ticks(now).saturating_add(1),
+            opener: sender.mac,
+            groups: sender.groups,
             ..Flow::default()
         };
         self.approve(&mut flow, &plan);
@@ -889,6 +979,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
     fn plan(
         &mut self,
         from: Iface,
+        groups: u16,
         key: &Key,
         state: States,
         len: usize,
@@ -934,6 +1025,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         let subject = Subject {
             from: zone,
             to,
+            groups,
             key: Key {
                 dst: dst.to_bits(),
                 ports: ports(key.sport(), dport),
@@ -1030,6 +1122,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             let matches = r.states.contains(s.state)
                 && r.from.contains(s.from)
                 && r.to.contains(s.to)
+                && r.device
+                    .is_none_or(|i| u32::from(s.groups).unbounded_shr(i.into()) & 1 != 0)
                 && r.proto.matches(proto)
                 && (!r.forwarded || s.forwarded)
                 && p.port_matches(r.dport, proto, s.key.dport())
@@ -1132,7 +1226,9 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         {
             return Approval::Refused;
         }
-        let plan = match self.plan(from, &key, States::NEW, 0, None) {
+        // The sets may be others now.
+        flow.groups = self.groups.of(&self.policy, flow.opener);
+        let plan = match self.plan(from, flow.groups, &key, States::NEW, 0, None) {
             Ok(plan) => plan,
             Err(
                 stop @ (Stop::Drop(Reason::NoRoute | Reason::NoAddress)
@@ -1220,6 +1316,14 @@ fn fragment(ip: &Ipv4, mtu: u16) -> Result<Option<u16>, Stop> {
         return Err(Stop::Answer(Reason::TooBig, answer));
     }
     Ok(Some(mtu))
+}
+
+/// Whether this device may send in this direction of a flow. The rules have judged the one
+/// that opened it. So nobody that they treat differently may go on with it, although anyone
+/// on the LAN can use its IP address.
+#[inline]
+fn continues(flow: &Flow, dir: usize, sender: Sender) -> bool {
+    dir != 0 || flow.groups == sender.groups
 }
 
 /// Forwards a packet as its flow says.

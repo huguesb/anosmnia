@@ -45,6 +45,7 @@ One for each site, kept outside the repository. **Owner** provides all of it, mo
 | Other site: its name for `hubd`, tunnel address, networks, suffix, DNS address | `[tunnel.site]` |
 | Other site's public address or name and port, if it is fixed; needed without a hub | `tunnel.site.endpoint` |
 | Firewall rules and port forwards | `[[firewall.rule]]`, `[[nat.forward]]` |
+| Devices that must not reach the internet, such as cameras: their Ethernet addresses, or the first three bytes for all of a vendor | `macs` in a `[[firewall.set]]`, as the `source` of a `[[firewall.rule]]` that comes before those that accept |
 | Public names that point to devices in the LAN | `private.names` |
 | The NAS boxes' own tunnel, both ends. Leave it out until both sites have moved | `[nas]` |
 | Names for the preshared keys, such as `hub-1` and `site-1`, for the tunnels that have one now. Not the keys themselves | `tunnel.hub.preshared_key`, `tunnel.site.preshared_key` |

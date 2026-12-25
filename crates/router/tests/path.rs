@@ -293,7 +293,11 @@ impl Site {
 
 /// Both routers with a session between them.
 fn two_sites() -> [Site; 2] {
-    let sites = [site(1), site(2)];
+    two_sites_with(&config(1))
+}
+
+fn two_sites_with(first: &Config) -> [Site; 2] {
+    let sites = [site_with(1, first), site(2)];
     let endpoint = |a| format!("{a}:51900");
     sites[0].install(SITE_PEER, Role::Initiator, [1, 2], &endpoint(WAN_B));
     sites[1].install(SITE_PEER, Role::Responder, [2, 1], &endpoint(WAN_A));
@@ -1102,7 +1106,7 @@ fn an_endpoint_inside_the_tunnel_goes_nowhere() {
 
 #[test]
 fn nas_traffic_takes_the_direct_path() {
-    let [mut a, mut b] = two_sites();
+    let [mut a, mut b] = two_sites_with(&with_cameras(STAY_INSIDE));
     // Any traffic tells the routers where the other one is.
     a.input(LAN, &syn(HOST, REMOTE, 22));
     b.input(WAN, &a.output(WAN));
@@ -1149,6 +1153,9 @@ fn nas_traffic_takes_the_direct_path() {
         "every host in this test sends from one MAC address"
     );
     assert_eq!(b.host("10.2.0.40").down, [0, 0, 0, len]);
+    // It goes past the rules, so it is not for those that the rules are about.
+    a.input_from(CAMERA, &backup);
+    a.silent();
 }
 
 #[test]
@@ -1950,4 +1957,187 @@ fn no_fragment_turns_into_a_packet_for_another_port() {
         };
         assert_eq!(got, whole, "{offset}");
     }
+}
+
+/// A device of the vendor 02:00:5e, one that is named, and one that is neither.
+const CAMERA: Mac = Mac([2, 0, 0x5e, 1, 2, 3]);
+const NAMED: Mac = Mac([2, 0, 0, 0, 1, 0x20]);
+const LAPTOP: Mac = Mac([2, 0, 0x5f, 1, 2, 4]);
+
+/// `rule` comes before all others.
+fn with_cameras(rule: &str) -> Config {
+    with_devices(r#""02:00:5e", "02:00:00:00:01:20""#, rule)
+}
+
+fn with_devices(macs: &str, rule: &str) -> Config {
+    let text = include_str!("../../config/ingress.toml");
+    let set = format!("[[firewall.set]]\nname = \"cameras\"\nmacs = [{macs}]\n");
+    let rule = format!(
+        "{set}[[firewall.rule]]\nname = \"cameras\"\nfrom = \"lan\"\nsource = \"cameras\"\n{rule}\n# The router itself."
+    );
+    let config = toml::from_str::<Config>(&text.replacen("# The router itself.", &rule, 1));
+    let config = config.unwrap();
+    config.check().unwrap();
+    config
+}
+
+const STAY_INSIDE: &str = "verdict = \"drop\"";
+
+#[test]
+fn cameras_stay_inside_whatever_address_they_use() {
+    let mut a = site_with(1, &with_cameras(STAY_INSIDE));
+    a.io.ports.insert((proto::UDP, 53));
+    for camera in [CAMERA, NAMED] {
+        for from in [HOST, NAS, "10.1.0.77", "10.1.0.200"] {
+            a.input_from(camera, &syn(from, INTERNET, 80));
+            a.input_from(camera, &syn(from, REMOTE, 80));
+            a.input_from(camera, &syn(from, HUB_SERVER, 443));
+            a.input_from(
+                camera,
+                &udp(&format!("{from}:5000"), "192.0.2.53:53", b"question"),
+            );
+            a.input_from(
+                camera,
+                &udp(&format!("{from}:5000"), "10.1.0.1:53", b"question"),
+            );
+            a.input_from(camera, &echo(from, INTERNET, icmp::kind::ECHO_REQUEST, 1));
+        }
+    }
+    a.silent();
+    assert_eq!(a.router.firewall().flows(), 0);
+    // Its neighbour of another vendor is not concerned, even with the same IP address.
+    a.input_from(LAPTOP, &syn("10.1.0.77", INTERNET, 80));
+    a.output(WAN);
+    a.input_from(LAPTOP, &udp("10.1.0.77:5000", "10.1.0.1:53", b"question"));
+    assert_eq!(a.io.delivered.len(), 1);
+}
+
+#[test]
+fn cameras_can_be_cut_off_from_one_place_only() {
+    let mut a = site_with(1, &with_cameras("to = \"wan\"\nverdict = \"reject\""));
+    a.io.ports.insert((proto::UDP, 53));
+    a.input_from(CAMERA, &udp("10.1.0.77:5000", "10.1.0.1:53", b"question"));
+    assert_eq!(a.io.delivered.len(), 1);
+    a.input_from(CAMERA, &syn("10.1.0.77", INTERNET, 80));
+    let refused = a.output(LAN);
+    assert_eq!(
+        Tcp::parse(Ipv4::parse(&refused).unwrap().payload())
+            .unwrap()
+            .flags()
+            & flags::RST,
+        flags::RST
+    );
+}
+
+/// The rules judge the first packet of a connection. The later ones must not carry what
+/// another device says under the same address.
+#[test]
+fn a_camera_cannot_go_on_with_the_connection_of_another_device() {
+    let mut a = site_with(1, &with_cameras(STAY_INSIDE));
+    let (from, to) = (format!("{HOST}:4000"), format!("{INTERNET}:80"));
+    let ours = format!("{WAN_A}:4000");
+    a.input_from(LAPTOP, &tcp(&from, &to, flags::SYN));
+    a.output(WAN);
+    a.input(WAN, &tcp(&to, &ours, flags::SYN | flags::ACK));
+    a.output(LAN);
+    a.input_from(LAPTOP, &tcp(&from, &to, flags::ACK));
+    a.output(WAN);
+    // UDP, and the first piece of a packet.
+    a.input_from(LAPTOP, &udp(&from, &to, b"hello"));
+    a.output(WAN);
+    let piece = |word: u16| {
+        let mut b =
+            common::with_header(ip(HOST), ip(INTERNET), 17, &udp(&from, &to, &[0; 72])[20..]);
+        b[4..6].copy_from_slice(&9u16.to_be_bytes());
+        b[6..8].copy_from_slice(&word.to_be_bytes());
+        b[10..12].fill(0);
+        let sum = wire::checksum::checksum(&b[..20]);
+        b[10..12].copy_from_slice(&sum.to_be_bytes());
+        b
+    };
+    a.io.valid = false;
+    a.input_from(LAPTOP, &piece(0x2000));
+    a.output(WAN);
+
+    let mut error = vec![0; 200];
+    let quoted = tcp(&to, &from, flags::ACK);
+    error[..quoted.len()].copy_from_slice(&quoted);
+    let len = icmp::make_error(&mut error, icmp::Error::PortUnreachable, ip(HOST)).unwrap();
+    let theirs: [&[u8]; 6] = [
+        &tcp(&from, &to, flags::ACK),
+        &tcp(&from, &to, flags::RST),
+        &tcp(&from, &to, flags::SYN),
+        &udp(&from, &to, b"stolen"),
+        &piece(10),
+        &error[..len],
+    ];
+    for (i, packet) in theirs.iter().enumerate() {
+        a.input_from(CAMERA, packet);
+        assert!(a.io.sent.is_empty(), "packet {i} of the camera left");
+        // It is the camera that is refused, not the packet.
+        if i != 1 && i != 2 {
+            a.input_from(LAPTOP, packet);
+            assert_eq!(a.io.sent.len(), 1, "packet {i} of the laptop did not leave");
+            a.io.sent.clear();
+        }
+    }
+    // Nor has it done any harm to the other's connection.
+    a.input(WAN, &tcp(&to, &ours, flags::ACK));
+    a.output(LAN);
+}
+
+#[test]
+fn a_new_rule_ends_what_cameras_have_open() {
+    // The set before does not have them, and is in the same place.
+    let mut a = site_with(1, &with_devices("\"02:00:77\"", STAY_INSIDE));
+    let mut answers = vec![];
+    for (device, from) in [(CAMERA, "10.1.0.77"), (LAPTOP, HOST)] {
+        a.input_from(device, &syn(from, INTERNET, 80));
+        let out = a.output(WAN);
+        let ours = describe(&out).split(' ').next().unwrap().to_string();
+        let both = flags::SYN | flags::ACK;
+        answers.push(tcp(&format!("{INTERNET}:80"), &ours, both));
+    }
+    let mut settings = Box::new(Settings::NONE);
+    let tunnels = Some(a.tunnels);
+    settings.translate(&with_cameras(STAY_INSIDE)).unwrap();
+    assert!(a.router.configure(&mut a.io, &settings, tunnels, a.now));
+    a.io.sent.clear();
+    // Nothing more in either direction, but only for the camera.
+    a.input(WAN, &answers[0]);
+    a.input_from(CAMERA, &syn("10.1.0.77", INTERNET, 80));
+    a.input_from(CAMERA, &syn("10.1.0.77", INTERNET, 81));
+    a.silent();
+    a.input(WAN, &answers[1]);
+    a.output(LAN);
+    a.input_from(LAPTOP, &syn(HOST, INTERNET, 80));
+    a.output(WAN);
+    // Without the rule they get out again.
+    settings.translate(&config(1)).unwrap();
+    assert!(a.router.configure(&mut a.io, &settings, tunnels, a.now));
+    a.io.sent.clear();
+    for (device, from) in [(CAMERA, "10.1.0.77"), (LAPTOP, HOST)] {
+        a.input_from(device, &syn(from, INTERNET, 80));
+        a.output(WAN);
+    }
+}
+
+/// Their owners want to see the pictures.
+#[test]
+fn others_can_connect_to_cameras() {
+    let [mut a, mut b] = two_sites_with(&with_cameras(STAY_INSIDE));
+    // The responder may send once it has heard something.
+    a.input(LAN, &syn(HOST, REMOTE, 22));
+    b.input(WAN, &a.output(WAN));
+    b.io.sent.clear();
+    let (viewer, camera) = (format!("{REMOTE}:4000"), "10.1.0.77:554");
+    b.input(LAN, &tcp(&viewer, camera, flags::SYN));
+    a.input(WAN, &b.output(WAN));
+    assert_eq!(describe(&a.output(LAN)), format!("{viewer} > {camera}"));
+    a.input_from(CAMERA, &tcp(camera, &viewer, flags::SYN | flags::ACK));
+    b.input(WAN, &a.output(WAN));
+    assert_eq!(describe(&b.output(LAN)), format!("{camera} > {viewer}"));
+    // It cannot begin anything itself.
+    a.input_from(CAMERA, &tcp("10.1.0.77:4001", &viewer, flags::SYN));
+    a.silent();
 }

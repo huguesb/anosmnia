@@ -126,6 +126,8 @@ const DOMAIN: &str = "not a valid lower-case DNS name";
 const NOT_IN_LAN: &str = "the address is not a usable address in the LAN";
 const DEAD: &str = "198.18.0.0/15 is reserved for blocked names";
 const NO_SET: &str = "there is no address set with this name";
+const DEVICES: &str =
+    "a set with macs can only be the source of a firewall rule with from = \"lan\"";
 
 impl Config {
     pub fn check(&self) -> Check {
@@ -561,14 +563,35 @@ impl Config {
             .is_none_or(|n| self.firewall.set.iter().any(|s| s.name == *n))
     }
 
+    /// Whether this is a set of devices.
+    fn is_devices(&self, name: &Option<Name>) -> bool {
+        name.as_ref().is_some_and(|n| {
+            let mut sets = self.firewall.set.iter();
+            sets.any(|s| s.name == *n && !s.macs.is_empty())
+        })
+    }
+
     fn check_firewall(&self) -> Check {
         let firewall = &self.firewall;
         for (i, set) in firewall.set.iter().enumerate() {
             need_at(is_label(&set.name), "firewall.set", i, LABEL)?;
-            check_networks(&set.networks, "firewall.set").map_err(|e| Invalid {
-                index: Some(i),
-                ..e
-            })?;
+            let need = |ok, problem| need_at(ok, "firewall.set", i, problem);
+            if set.macs.is_empty() {
+                need(!set.networks.is_empty(), "needs networks or macs")?;
+                check_networks(&set.networks, "firewall.set").map_err(|e| Invalid {
+                    index: Some(i),
+                    ..e
+                })?;
+            } else {
+                let only = "has networks and macs: make two sets, and a rule for each";
+                need(set.networks.is_empty(), only)?;
+                let mut macs = set.macs.iter().enumerate();
+                let twice = macs.any(|(i, a)| {
+                    let mut others = set.macs.iter().enumerate();
+                    others.any(|(j, b)| i != j && a.covers(b))
+                });
+                need(!twice, "one of the macs is covered by another")?;
+            }
         }
         let names = firewall.set.iter().map(|s| &s.name);
         unique(names, "firewall.set", "the name is already used")?;
@@ -579,6 +602,11 @@ impl Config {
             need(
                 self.has_set(&rule.source) && self.has_set(&rule.destination),
                 NO_SET,
+            )?;
+            need(!self.is_devices(&rule.destination), DEVICES)?;
+            need(
+                !self.is_devices(&rule.source) || rule.from == Some(Zone::Lan),
+                DEVICES,
             )?;
             let has_ports = matches!(rule.protocol, Some(Protocol::Tcp | Protocol::Udp));
             need(
@@ -605,6 +633,7 @@ impl Config {
             need(is_label(&forward.name), LABEL)?;
             need(self.is_device(forward.to), NOT_IN_LAN)?;
             need(self.has_set(&forward.source), NO_SET)?;
+            need(!self.is_devices(&forward.source), DEVICES)?;
             need(
                 forward.protocol != Protocol::Icmp,
                 "the protocol must be tcp or udp",
@@ -636,6 +665,7 @@ impl Config {
             let need = |ok, problem| need_at(ok, "nat.masquerade", i, problem);
             need(is_label(&m.name), LABEL)?;
             need(self.has_set(&m.source), NO_SET)?;
+            need(!self.is_devices(&m.source), DEVICES)?;
             need(
                 m.to != Zone::Wan || !self.nat.wan_masquerade,
                 "always happens towards the WAN, unless nat.wan_masquerade = false",

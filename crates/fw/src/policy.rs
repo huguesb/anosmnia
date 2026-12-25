@@ -12,6 +12,8 @@ pub const MAX_IFACES: usize = 8;
 pub const MAX_ZONES: usize = 16;
 pub const MAX_SETS: usize = 32;
 pub const MAX_ADDRS_PER_SET: usize = 32;
+pub const MAX_DEVICE_SETS: usize = 16;
+pub const MAX_DEVICES_PER_SET: usize = 16;
 pub const MAX_PORTS_PER_SET: usize = 16;
 /// Those of the config, and two for DNS.
 pub const MAX_NAT_RULES: usize = 34;
@@ -68,6 +70,39 @@ pub enum Addrs {
     Net(Prefix),
     In(u8),
     NotIn(u8),
+}
+
+/// Devices on the LAN, by their Ethernet address or the first bytes of it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Devices {
+    value: u64,
+    mask: u64,
+}
+
+/// An Ethernet address as a number, with the first byte at the top.
+pub(crate) const fn number(mac: [u8; 6]) -> u64 {
+    let [a, b, c, d, e, f] = mac;
+    u64::from_be_bytes([a, b, c, d, e, f, 0, 0])
+}
+
+impl Devices {
+    /// All whose address starts with these bytes. `None` if there are none, or more than six.
+    pub fn starting_with(bytes: &[u8]) -> Option<Self> {
+        let (mut value, mut ones) = ([0; 6], [0; 6]);
+        if bytes.is_empty() {
+            return None;
+        }
+        value.get_mut(..bytes.len())?.copy_from_slice(bytes);
+        ones.get_mut(..bytes.len())?.fill(0xff);
+        Some(Self {
+            value: number(value),
+            mask: number(ones),
+        })
+    }
+
+    fn contains(self, mac: u64) -> bool {
+        mac & self.mask == self.value
+    }
 }
 
 /// Matches a TCP or UDP port. Numbers refer to [`Policy::port_sets`]. Any
@@ -135,6 +170,8 @@ pub struct Rule {
     pub to: Zones,
     pub src: Addrs,
     pub dst: Addrs,
+    /// Match only what a device sends that is in this one of [`Policy::device_sets`].
+    pub device: Option<u8>,
     pub proto: Protocol,
     pub sport: Ports,
     pub dport: Ports,
@@ -156,6 +193,7 @@ impl Rule {
         to: Zones::ANY,
         src: Addrs::Any,
         dst: Addrs::Any,
+        device: None,
         proto: Protocol::Any,
         sport: Ports::Any,
         dport: Ports::Any,
@@ -226,6 +264,7 @@ pub struct Policy {
     /// dropped.
     pub rules: Vec<Rule, MAX_RULES>,
     pub addr_sets: Vec<Vec<Prefix, MAX_ADDRS_PER_SET>, MAX_SETS>,
+    pub device_sets: Vec<Vec<Devices, MAX_DEVICES_PER_SET>, MAX_DEVICE_SETS>,
     pub port_sets: Vec<Vec<(u16, u16), MAX_PORTS_PER_SET>, MAX_SETS>,
     pub masquerades: Vec<Masquerade, MAX_NAT_RULES>,
     pub port_forwards: Vec<PortForward, MAX_NAT_RULES>,
@@ -266,6 +305,7 @@ impl Policy {
         Self {
             rules: Vec::new(),
             addr_sets: Vec::new(),
+            device_sets: Vec::new(),
             port_sets: Vec::new(),
             masquerades: Vec::new(),
             port_forwards: Vec::new(),
@@ -304,6 +344,8 @@ impl Policy {
                 && addrs(r.dst)
                 && ports(r.sport)
                 && ports(r.dport)
+                && r.device
+                    .is_none_or(|i| usize::from(i) < self.device_sets.len())
                 && r.class.is_none_or(class)
         });
         let forwards = self.port_forwards.iter().all(|f| {
@@ -338,6 +380,7 @@ impl Policy {
         }
         copy(&mut self.rules, &from.rules);
         copy(&mut self.addr_sets, &from.addr_sets);
+        copy(&mut self.device_sets, &from.device_sets);
         copy(&mut self.port_sets, &from.port_sets);
         copy(&mut self.masquerades, &from.masquerades);
         copy(&mut self.port_forwards, &from.port_forwards);
@@ -362,6 +405,17 @@ impl Policy {
             Addrs::In(i) => within(i),
             Addrs::NotIn(i) => !within(i),
         }
+    }
+
+    /// The device sets that this Ethernet address is in, one bit each.
+    pub(crate) fn groups(&self, mac: u64) -> u16 {
+        let mut groups = 0;
+        for (i, set) in self.device_sets.iter().enumerate() {
+            if set.iter().any(|d| d.contains(mac)) {
+                groups |= 1u16.checked_shl(i as u32).unwrap_or(0);
+            }
+        }
+        groups
     }
 
     pub(crate) fn port_matches(&self, m: Ports, proto: u8, port: u16) -> bool {

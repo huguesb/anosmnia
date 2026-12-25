@@ -207,6 +207,74 @@ impl FromStr for Mac {
 
 text_and_binary!(Mac, [u8; 6], |m| m.0, |m| Some(Mac(m)));
 
+/// Devices by their Ethernet address: one, or all of a vendor by the first three bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Device {
+    One([u8; 6]),
+    Vendor([u8; 3]),
+}
+
+impl Device {
+    /// The bytes that an address must begin with.
+    pub fn bytes(&self) -> &[u8] {
+        match self {
+            Self::One(b) => b,
+            Self::Vendor(b) => b,
+        }
+    }
+
+    /// Frames never come from a group address, nor from zero.
+    fn valid(self) -> Option<Self> {
+        let group = self.bytes().first().is_none_or(|b| b & 1 != 0);
+        (!group && self != Self::One([0; 6])).then_some(self)
+    }
+
+    /// Whether the other one stands for nothing that this one does not.
+    pub fn covers(&self, other: &Self) -> bool {
+        other.bytes().starts_with(self.bytes())
+    }
+}
+
+impl fmt::Display for Device {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for (i, byte) in self.bytes().iter().enumerate() {
+            let separator = if i == 0 { "" } else { ":" };
+            write!(f, "{separator}{byte:02x}")?;
+        }
+        Ok(())
+    }
+}
+
+impl FromStr for Device {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        const WRONG: &str = "expected the Ethernet address of a device, such as 02:00:00:00:00:01, or its first three bytes, such as 02:00:00";
+        let one = text.parse().map(|Mac(m)| Self::One(m));
+        let vendor = || {
+            let mut out = [0; 3];
+            let mut parts = text.split(':');
+            for byte in &mut out {
+                let part = parts.next().filter(|p| p.len() == 2)?;
+                *byte = u8::from_str_radix(part, 16).ok()?;
+            }
+            parts.next().is_none().then_some(Self::Vendor(out))
+        };
+        let device = one.ok().or_else(vendor).ok_or(WRONG)?;
+        device.valid().ok_or(WRONG)
+    }
+}
+
+text_and_binary!(
+    Device,
+    Result<[u8; 6], [u8; 3]>,
+    |d| match d {
+        Device::One(b) => Ok(*b),
+        Device::Vendor(b) => Err(*b),
+    },
+    |d| d.map_or_else(Device::Vendor, Device::One).valid()
+);
+
 /// A 32-byte public key, written in base64 as WireGuard does.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Key(pub [u8; 32]);

@@ -79,6 +79,21 @@ remote = "10.2.0.10:51821"
 name = "guests"
 networks = ["10.1.0.192/26"]
 
+# Devices by their Ethernet address, whatever IP address they use: all of a vendor by the
+# first three bytes, or a single one.
+[[firewall.set]]
+name = "cameras"
+macs = ["02:00:5e", "02:00:00:00:01:20"]
+
+# They get an address from DHCP, but nothing else from the router or through it. It comes
+# first, since the first rule that matches decides. The other site and the hub can still
+# connect to them, if a rule says so.
+[[firewall.rule]]
+name = "cameras-stay-inside"
+from = "lan"
+source = "cameras"
+verdict = "drop"
+
 # Nothing reaches the router unless a rule says so: DNS, a ping, and the administrators.
 [[firewall.rule]]
 name = "lan-to-router"

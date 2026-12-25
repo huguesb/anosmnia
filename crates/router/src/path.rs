@@ -495,6 +495,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         let Some(f) = Frame::parse(&frame) else {
             return;
         };
+        let device = f.src.0;
         let who = match from {
             LAN => match self.hear(&f, now) {
                 Some(who) => who,
@@ -511,7 +512,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         match f.ethertype {
             ethertype::IPV4 if f.dst == link.mac => {
                 if frame.trim_front(eth::HEADER_LEN).is_some() {
-                    self.packet(io, from, who, frame, now);
+                    self.packet(io, from, who, device, frame, now);
                 }
             }
             ethertype::ARP => {
@@ -548,9 +549,17 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     }
 
     /// Handles a packet from an interface, tunnels included. `who` has sent it, if it is
-    /// from the LAN.
+    /// from the LAN, and `device` is its Ethernet address.
     #[inline]
-    fn packet(&mut self, io: &mut impl Io, from: Iface, who: Heard, mut packet: Buf, now: u64) {
+    fn packet(
+        &mut self,
+        io: &mut impl Io,
+        from: Iface,
+        who: Heard,
+        device: [u8; 6],
+        mut packet: Buf,
+        now: u64,
+    ) {
         let len = packet.len();
         // The firewall may change it. Only accepted packets matter, and they have one.
         let sender = packet
@@ -561,7 +570,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if packet.set_len(packet.capacity()).is_none() {
             return;
         }
-        match self.fw.receive(from, &mut packet, len, now) {
+        let verdict = match from {
+            LAN => self.fw.receive_from(from, device, &mut packet, len, now),
+            _ => self.fw.receive(from, &mut packet, len, now),
+        };
+        match verdict {
             Verdict::Send(e) => {
                 let side = |iface| if e.direct { Side::Site } else { side(iface) };
                 if from == LAN {
@@ -905,7 +918,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             && message.trim_front(opened.packet.start).is_some()
             && message.set_len(len).is_some()
         {
-            self.packet(io, from, Heard::NOBODY, message, now);
+            self.packet(io, from, Heard::NOBODY, [0; 6], message, now);
         }
     }
 

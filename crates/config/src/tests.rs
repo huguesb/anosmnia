@@ -856,24 +856,69 @@ fn each_rule_is_enforced() {
         ),
         ("10.1.0.192/26", "10.1.0.193/26", "firewall.set number 1"),
         (
+            "macs = [\"02:00:5e\"",
+            "networks = [\"10.1.0.8/32\"]\nmacs = [\"02:00:5e\"",
+            "firewall.set number 2: has networks and macs",
+        ),
+        (
+            "macs = [\"02:00:5e\", \"02:00:00:00:01:20\"]",
+            "",
+            "firewall.set number 2: needs networks or macs",
+        ),
+        (
+            "\"02:00:00:00:01:20\"",
+            "\"02:00:5e:00:01:20\"",
+            "firewall.set number 2: one of the macs is covered",
+        ),
+        (
+            "\"02:00:00:00:01:20\"",
+            "\"02:00:5e\"",
+            "firewall.set number 2: one of the macs is covered",
+        ),
+        (
+            "from = \"lan\"\nsource = \"cameras\"",
+            "source = \"cameras\"",
+            "firewall.rule number 1: a set with macs",
+        ),
+        (
+            "from = \"lan\"\nsource = \"cameras\"",
+            "from = \"site\"\nsource = \"cameras\"",
+            "firewall.rule number 1: a set with macs",
+        ),
+        (
+            "source = \"cameras\"",
+            "destination = \"cameras\"",
+            "firewall.rule number 1: a set with macs",
+        ),
+        (
+            "[shaping]",
+            &masquerade("lan", "source = \"cameras\""),
+            "nat.masquerade number 1: a set with macs",
+        ),
+        (
+            "[shaping]",
+            &forward("protocol = \"tcp\"\nports = \"99\"\nsource = \"cameras\""),
+            "nat.forward number 2: a set with macs",
+        ),
+        (
             "source = \"guests\"",
             "source = \"nobody\"",
-            "firewall.rule number 3: there is no address",
+            "firewall.rule number 4: there is no address",
         ),
         (
             "protocol = \"tcp\"\nports = [",
             "ports = [",
-            "firewall.rule number 6: ports need",
+            "firewall.rule number 7: ports need",
         ),
         (
             "[[nat.forward]]",
             &with_rule("per_second = 0"),
-            "firewall.rule number 7: per_second",
+            "firewall.rule number 8: per_second",
         ),
         (
             "class = \"bulk\"",
             "class = \"none\"",
-            "firewall.rule number 6: there is no shaping",
+            "firewall.rule number 7: there is no shaping",
         ),
         (
             "[shaping]",
@@ -953,6 +998,12 @@ fn the_text_form_is_strict() {
         ("8000-8010", "8010-8000"),
         ("8000-8010", "0"),
         ("02:00:00:00:01:10", "02:00:00:00:01"),
+        ("02:00:5e", "02:00"),
+        ("02:00:5e", "02:00:5e:00"),
+        ("02:00:5e", "02:00:5"),
+        ("02:00:5e", "03:00:5e"),
+        ("02:00:00:00:01:20", "ff:ff:ff:ff:ff:ff"),
+        ("02:00:00:00:01:20", "00:00:00:00:00:00"),
         ("AQEB", "AQE"),
         ("\"reject\"", "\"refuse\""),
     ] {
@@ -1001,8 +1052,10 @@ fn sizes_stay_within_their_limits() {
     let mut set = AddressSet {
         name: long(),
         networks: heapless::Vec::new(),
+        macs: heapless::Vec::new(),
     };
-    fill(&mut set.networks, net);
+    // It has either these or networks, which take less.
+    fill(&mut set.macs, Device::One([254; 6]));
     fill(&mut c.firewall.set, set);
     let mut rule = Rule {
         name: long(),
@@ -1096,7 +1149,7 @@ fn sizes_stay_within_their_limits() {
     // can grow by less than 1 KiB.
     println!("largest binary {binary}, in memory {}", size_of::<Config>());
     assert!(binary + 1024 <= 40 * 1024);
-    assert!(size_of::<Config>() <= 46 * 1024);
+    assert!(size_of::<Config>() <= 48 * 1024);
 }
 
 #[test]

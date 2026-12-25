@@ -6,8 +6,8 @@ use crate::{LAN, Lease, SITE, WAN};
 use config::{Config, Rule, State, Verdict};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use fw::policy::{
-    Action, Addrs, Destination, DirectFlow, Masquerade, Policy, PortForward, Ports, Protocol,
-    Rule as FwRule, States, Zones,
+    Action, Addrs, Destination, Devices, DirectFlow, Masquerade, Policy, PortForward, Ports,
+    Protocol, Rule as FwRule, States, Zones,
 };
 use fw::shape::{CLASSES, Shape};
 use fw::{Limit, Zone};
@@ -164,13 +164,23 @@ impl Settings {
         self.policy.rules.push(rule).map_err(|_| Error::TooLarge)
     }
 
-    /// Address sets keep the order of the config, so that their numbers match.
+    /// Both kinds of sets keep the order of the config, so that their numbers match. Each
+    /// has an empty one in the place of one of the other kind.
     fn sets(&mut self, config: &Config) -> Result<(), Error> {
         for set in &config.firewall.set {
             let networks = set.networks.iter().map(|n| prefix(n.address(), n.prefix()));
             let networks = networks.collect::<Option<_>>().ok_or(Error::TooLarge)?;
             let sets = &mut self.policy.addr_sets;
             sets.push(networks).map_err(|_| Error::TooLarge)?;
+        }
+        if config.firewall.set.iter().all(|s| s.macs.is_empty()) {
+            return Ok(());
+        }
+        for set in &config.firewall.set {
+            let devices = set.macs.iter().map(|d| Devices::starting_with(d.bytes()));
+            let devices = devices.collect::<Option<_>>().ok_or(Error::TooLarge)?;
+            let sets = &mut self.policy.device_sets;
+            sets.push(devices).map_err(|_| Error::TooLarge)?;
         }
         Ok(())
     }
@@ -246,10 +256,15 @@ impl Settings {
             Some(State::Established) if r.verdict == Verdict::Accept => return Ok(None),
             Some(State::Established) => return Err(Error::EstablishedRefused),
         };
+        let (src, device) = match devices(config, r.source.as_ref()) {
+            Some(number) => (Addrs::Any, Some(number)),
+            None => (addrs(config, r.source.as_ref())?, None),
+        };
         Ok(Some(FwRule {
             from: zones(r.from),
             to: zones(r.to),
-            src: addrs(config, r.source.as_ref())?,
+            src,
+            device,
             dst: addrs(config, r.destination.as_ref())?,
             proto: r.protocol.map_or(Protocol::Any, protocol),
             dport: self.ports(&r.ports)?,
@@ -380,11 +395,20 @@ fn protocol(p: config::Protocol) -> Protocol {
     }
 }
 
+/// The number of a set of devices, if the name is that of one.
+fn devices(config: &Config, name: Option<&config::Name>) -> Option<u8> {
+    let mut sets = config.firewall.set.iter();
+    let at = sets.position(|s| name == Some(&s.name) && !s.macs.is_empty())?;
+    u8::try_from(at).ok()
+}
+
 fn addrs(config: &Config, name: Option<&config::Name>) -> Result<Addrs, Error> {
     let Some(name) = name else {
         return Ok(Addrs::Any);
     };
-    let at = config.firewall.set.iter().position(|s| s.name == *name);
+    let mut sets = config.firewall.set.iter();
+    // A set of devices has no networks: it would match nobody, so it must not get here.
+    let at = sets.position(|s| s.name == *name && s.macs.is_empty());
     let number = at.and_then(|i| u8::try_from(i).ok());
     number.map(Addrs::In).ok_or(Error::UnknownName)
 }
