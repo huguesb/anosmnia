@@ -19,6 +19,8 @@ const OFFER_TIME: u64 = 60 * SECOND;
 const CONFLICT_TIME: u64 = 600 * SECOND;
 /// Most NTP servers that are named; more are left out.
 pub const MAX_TIME_SERVERS: usize = 4;
+/// Most routes that are named; more are left out.
+pub const MAX_ROUTES: usize = 8;
 
 const SAVED_VERSION: u8 = 1;
 /// Upper limit for one lease in the form written by [`Server::save`], which
@@ -75,6 +77,9 @@ pub struct Config<'a> {
     pub dns_servers: &'a [Ipv4Addr],
     /// The largest packet in the LAN, told to clients (option 26) if it is not 1500.
     pub mtu: u16,
+    /// Other networks that we lead to, with their prefix lengths, for clients that ask
+    /// for routes (option 121). May be empty.
+    pub routes: &'a [(Ipv4Addr, u8)],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +108,8 @@ enum State {
     Probing {
         xid: u32,
         broadcast: bool,
+        /// Whether the client asks for routes.
+        routes: bool,
     },
     Offered,
     Bound,
@@ -346,9 +353,13 @@ impl<'a, const N: usize> Server<'a, N> {
                 }
                 None
             }
-            Kind::Inform if !m.header.ciaddr.is_unspecified() => {
-                self.reply(&m.header, Kind::Ack, Ipv4Addr::UNSPECIFIED, out)
-            }
+            Kind::Inform if !m.header.ciaddr.is_unspecified() => self.reply(
+                &m.header,
+                asks_routes(&m),
+                Kind::Ack,
+                Ipv4Addr::UNSPECIFIED,
+                out,
+            ),
             _ => None,
         }
     }
@@ -373,7 +384,12 @@ impl<'a, const N: usize> Server<'a, N> {
         let i = self.entries.iter().position(ready)?;
         let address = self.address_at(i);
         let entry = self.entries.get_mut(i)?;
-        let State::Probing { xid, broadcast } = entry.state else {
+        let State::Probing {
+            xid,
+            broadcast,
+            routes,
+        } = entry.state
+        else {
             return None;
         };
         entry.state = State::Offered;
@@ -388,7 +404,7 @@ impl<'a, const N: usize> Server<'a, N> {
             giaddr: Ipv4Addr::UNSPECIFIED,
             hwaddr: entry.hwaddr,
         };
-        self.reply(&request, Kind::Offer, address, out)
+        self.reply(&request, routes, Kind::Offer, address, out)
     }
 
     fn discover(
@@ -399,11 +415,12 @@ impl<'a, const N: usize> Server<'a, N> {
     ) -> Option<Action> {
         let hwaddr = m.header.hwaddr;
         if let Some(fixed) = self.fixed(hwaddr) {
-            return self.reply(&m.header, Kind::Offer, fixed.address, out);
+            return self.reply(&m.header, asks_routes(m), Kind::Offer, fixed.address, out);
         }
         let probing = State::Probing {
             xid: m.header.xid,
             broadcast: m.header.broadcast,
+            routes: asks_routes(m),
         };
         if let Some(i) = self.owned(hwaddr) {
             let address = self.address_at(i);
@@ -417,7 +434,7 @@ impl<'a, const N: usize> Server<'a, N> {
                 State::Bound => {}
                 _ => return self.probe(now_ms, hwaddr, Some(address), probing),
             }
-            return self.reply(&m.header, Kind::Offer, address, out);
+            return self.reply(&m.header, asks_routes(m), Kind::Offer, address, out);
         }
         self.probe(now_ms, hwaddr, m.address(msg::REQUESTED_ADDRESS), probing)
     }
@@ -476,7 +493,7 @@ impl<'a, const N: usize> Server<'a, N> {
             (None, None) => self.pool_entry(wanted).is_some_and(|e| e.available()),
         };
         if !allowed {
-            return self.reply(&m.header, Kind::Nak, Ipv4Addr::UNSPECIFIED, out);
+            return self.reply(&m.header, false, Kind::Nak, Ipv4Addr::UNSPECIFIED, out);
         }
         let claimed = m
             .option(msg::HOST_NAME)
@@ -501,7 +518,7 @@ impl<'a, const N: usize> Server<'a, N> {
             };
             self.revision = self.revision.wrapping_add(1);
         }
-        self.reply(&m.header, Kind::Ack, wanted, out)
+        self.reply(&m.header, asks_routes(m), Kind::Ack, wanted, out)
     }
 
     /// The name, or none if the config or another lease has it.
@@ -522,6 +539,7 @@ impl<'a, const N: usize> Server<'a, N> {
     fn reply(
         &self,
         request: &Header,
+        routes: bool,
         kind: Kind,
         address: Ipv4Addr,
         out: &mut [u8; MAX_MESSAGE],
@@ -556,6 +574,9 @@ impl<'a, const N: usize> Server<'a, N> {
             // Like the others, whether the client asks for it or not. Option 4 is for
             // another protocol (RFC 868), which the router does not answer.
             addresses(&mut b, msg::NTP_SERVERS, config.time_servers);
+            if routes && !config.routes.is_empty() {
+                self::routes(&mut b, config.routes, config.address);
+            }
         }
         let (dst, hwaddr) = if kind == Kind::Nak {
             (Ipv4Addr::BROADCAST, HW_BROADCAST)
@@ -646,6 +667,37 @@ fn addresses(b: &mut Builder<'_>, code: u8, all: &[Ipv4Addr]) {
     let bytes = bytes.get(..used.saturating_mul(4));
     if let Some(bytes) = bytes.filter(|s| !s.is_empty()) {
         b.option(code, bytes);
+    }
+}
+
+/// Whether the client asks for classless routes.
+fn asks_routes(m: &Message) -> bool {
+    m.option(msg::PARAMETER_LIST)
+        .is_some_and(|l| l.contains(&msg::ROUTES))
+}
+
+/// Routes through us to these networks and to everywhere else, since whoever takes this
+/// option ignores the one with the router (RFC 3442).
+fn routes(b: &mut Builder<'_>, networks: &[(Ipv4Addr, u8)], router: Ipv4Addr) {
+    let mut bytes = [0; 9 * MAX_ROUTES + 5];
+    let mut len = 0usize;
+    let everywhere = (Ipv4Addr::UNSPECIFIED, 0);
+    let networks = networks.iter().take(MAX_ROUTES).chain([&everywhere]);
+    for &(network, prefix_len) in networks {
+        // Only the bytes of the network that its prefix reaches.
+        let used = usize::from(prefix_len.div_ceil(8));
+        let network = network.octets();
+        let parts = [prefix_len]
+            .into_iter()
+            .chain(network.into_iter().take(used))
+            .chain(router.octets());
+        for (to, byte) in bytes.iter_mut().skip(len).zip(parts) {
+            *to = byte;
+            len = len.saturating_add(1);
+        }
+    }
+    if let Some(bytes) = bytes.get(..len) {
+        b.option(msg::ROUTES, bytes);
     }
 }
 

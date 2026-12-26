@@ -87,6 +87,7 @@ pub fn fuzz_server(data: &[u8]) -> u32 {
         time_servers: &[],
         dns_servers: &[],
         mtu: 1500,
+        routes: &[(Ipv4Addr::new(10, 8, 0, 0), 13)],
     };
     let mut server = Server::<8>::new(&config).unwrap();
     server.restore(0, data);

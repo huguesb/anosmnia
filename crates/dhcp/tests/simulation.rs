@@ -76,6 +76,7 @@ fn run(seed: u64, loss: u32) -> u32 {
         time_servers: &[],
         dns_servers: &[],
         mtu: 1500,
+        routes: &[],
     };
     let mut net = Net {
         rng: Rng(seed),

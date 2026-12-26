@@ -24,7 +24,7 @@ Check that nothing at either site depends on what the new system does not have. 
 - [x] The internet arrives as Ethernet at the WAN port, from the box that ends the fiber ("fiber box" below). True at both sites; there is no modem, and the SFP port is not used.
 - [ ] The WAN address is public. Otherwise the other site cannot connect directly.
 - [ ] Nothing needs IPv6, Wi-Fi, the SFP or USB ports of the router, a second LAN or VLANs, UPnP, or SSH to it. The router can be the time server of the LAN (`[time_server]`, architecture section 8.4.1).
-- [ ] No device needs special DHCP options. The router offers its address, DNS and the local suffix.
+- [ ] No device needs special DHCP options. The router offers its address, DNS, the local suffix, and routes to the other site (option 121).
 - [ ] No other service or package runs on the old router, such as dynamic DNS or a script.
 
 ## 2. Site sheet

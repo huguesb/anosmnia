@@ -289,11 +289,48 @@ def tunnels_up(limit=40):
     until("the site tunnel is up", limit, lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a")))
 
 
+# Asks the DHCP server as a new client would, and prints an option of its answer.
+DHCP_ASK = """
+import json, socket, sys, time
+sys.path.insert(0, sys.argv[1])
+from net import dhcp_build, dhcp_parse, mac_of, udp_frame
+raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
+raw.bind(("eth0", 0))
+raw.settimeout(0.2)
+me = mac_of("eth0")
+packet = dhcp_build(1, 0x7654321, me, [(53, b"\\1"), (55, bytes([1, 3, 6, int(sys.argv[2])]))])
+raw.send(udp_frame(b"\\xff" * 6, me, "0.0.0.0", "255.255.255.255", 68, 67, packet))
+end = time.monotonic() + 2
+while time.monotonic() < end:
+    try:
+        frame = raw.recv(2048)
+    except OSError:
+        continue
+    offer = dhcp_parse(frame[42:]) if frame[23] == 17 and frame[34:36] == b"\\0\\x43" else None
+    if offer and offer["xid"] == 0x7654321:
+        print(json.dumps(offer["options"].get(int(sys.argv[2]), b"").hex()))
+        sys.exit()
+print("null")
+"""
+
+
+def dhcp_option(node, option):
+    """What the DHCP server says to a new client in this option, empty if nothing.
+    None without an answer."""
+    out = json.loads(on(node, sys.executable, "-B", "-c", DHCP_ASK, f"{ROOT}/tools/lab", option, root=True) or "null")
+    return None if out is None else bytes.fromhex(out)
+
+
 def internet():
     for s in SITES:
         check(ping(f"{s}-pc", WEB), f"{s}: a LAN host reaches the internet")
         check(on(f"{s}-pc", "curl", "-sf", "-m", 5, f"http://{WEB}/"), f"{s}: and gets a web page")
         check(ping(f"{s}-pc", WEB, 4000), f"{s}: fragments pass")
+    for s, other in (("a", 2), ("b", 1)):
+        router = bytes([10, 3 - other, 0, 1])
+        routes = bytes([24, 10, other, 0]) + router + bytes([0]) + router
+        said = dhcp_option(f"{s}-pc", 121)
+        check(said == routes, f"{s}: DHCP names the routes to the other site and the internet: {said and said.hex()}")
 
 
 def monitoring():
@@ -3085,32 +3122,6 @@ print(json.dumps({"from": who[0], "length": len(a), "leap": a[0] >> 6, "version"
                   "offset": ((t2 - t1) + (t3 - t4)) / 2, "set_ago": t2 - unix(a[16:24])}))
 """
 
-# Asks the DHCP server as a new client would, and prints the time servers that it names.
-DHCP_TIME = """
-import json, socket, sys, time
-sys.path.insert(0, sys.argv[1])
-from net import dhcp_build, dhcp_parse, mac_of, udp_frame
-raw = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.htons(0x0800))
-raw.bind(("eth0", 0))
-raw.settimeout(0.2)
-me = mac_of("eth0")
-packet = dhcp_build(1, 0x7654321, me, [(53, b"\\1"), (55, bytes([1, 3, 6, 42]))])
-raw.send(udp_frame(b"\\xff" * 6, me, "0.0.0.0", "255.255.255.255", 68, 67, packet))
-end = time.monotonic() + 2
-while time.monotonic() < end:
-    try:
-        frame = raw.recv(2048)
-    except OSError:
-        continue
-    offer = dhcp_parse(frame[42:]) if frame[23] == 17 and frame[34:36] == b"\\0\\x43" else None
-    if offer and offer["xid"] == 0x7654321:
-        servers = offer["options"].get(42, b"")
-        print(json.dumps([socket.inet_ntoa(servers[i:i + 4]) for i in range(0, len(servers), 4)]))
-        sys.exit()
-print("null")
-"""
-
-
 def ntp_ask(node, server):
     """What the server answers, or None."""
     return json.loads(on(node, sys.executable, "-B", "-c", NTP_ASK, server, 0) or "null")
@@ -3130,15 +3141,15 @@ def time_server():
         return {(name, labels): float(value) for name, labels, value in found}
 
     def advertised():
-        out = on("a-pc", sys.executable, "-B", "-c", DHCP_TIME, f"{ROOT}/tools/lab", root=True)
-        return json.loads(out or "null")
+        servers = dhcp_option("a-pc", 42)
+        return servers and [socket.inet_ntoa(servers[i:i + 4]) for i in range(0, len(servers), 4)]
 
     def client(server):
         """busybox ntpd, which only asks and sets nothing."""
         done = sh(*LAB, "exec", "a-pc", "timeout", 5, "busybox", "ntpd", "-n", "-w", "-d", "-p", server)
         return done.stdout + done.stderr
 
-    check(ntp_ask("a-pc", lan) is None and advertised() == [], "without the section, no answer, and DHCP names nobody")
+    check(ntp_ask("a-pc", lan) is None and advertised() == b"", "without the section, no answer, and DHCP names nobody")
     has = changed("serving", ("[tunnel]", "[time_server]\nenabled = true\n\n[tunnel]"))
     ok, text = admin("a-pc", lan, "config", "apply", has)
     check(ok, f"a config that serves the time{'' if ok else ': ' + text}")

@@ -3,7 +3,8 @@
 //!
 //! ```text
 //! dhcp_server INTERFACE --address A/LEN --pool FIRST-LAST [--lease SECONDS]
-//!     [--domain NAME] [--fixed MAC=ADDRESS=NAME]... [--state FILE] [--names FILE]
+//!     [--domain NAME] [--fixed MAC=ADDRESS=NAME]... [--route NETWORK/LEN]...
+//!     [--state FILE] [--names FILE]
 //! ```
 //!
 //! `--state` keeps leases across restarts. `--names` writes the names of
@@ -43,6 +44,16 @@ fn main() -> io::Result<()> {
             }
         })
         .collect();
+    let routes: Vec<_> = options("--route")
+        .iter()
+        .map(|r| {
+            let (network, prefix_len) = r.split_once('/').expect("ADDRESS/LENGTH");
+            (
+                network.parse().expect("address"),
+                prefix_len.parse().expect("prefix length"),
+            )
+        })
+        .collect();
     let config = Config {
         address: address.parse().expect("address"),
         prefix_len: prefix_len.parse().expect("prefix length"),
@@ -55,6 +66,7 @@ fn main() -> io::Result<()> {
         time_servers: &[],
         dns_servers: &[],
         mtu: 1500,
+        routes: &routes,
     };
 
     let link = Link::open(interface, SERVER_PORT, CLIENT_PORT)?;

@@ -30,6 +30,7 @@ pub(crate) const PARAMETER_LIST: u8 = 55;
 pub(crate) const RENEWAL_TIME: u8 = 58;
 pub(crate) const REBINDING_TIME: u8 = 59;
 pub(crate) const CLIENT_FQDN: u8 = 81;
+pub(crate) const ROUTES: u8 = 121;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Kind {

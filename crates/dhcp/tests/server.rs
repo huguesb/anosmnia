@@ -40,6 +40,7 @@ fn config() -> &'static Config<'static> {
         time_servers: &[Ipv4Addr::new(192, 168, 7, 1), Ipv4Addr::new(192, 168, 7, 5)],
         dns_servers: &[],
         mtu: 1500,
+        routes: &[],
     };
     &CONFIG
 }
@@ -207,6 +208,104 @@ fn dns_servers_and_mtu() {
     assert_eq!(ack.option(26), Some(&1400u16.to_be_bytes()[..]));
 }
 
+/// Option 121 leads to the other networks and, since it replaces option 3, to the
+/// internet. Only those who ask for it get it, in every answer but a refusal.
+#[test]
+fn routes() {
+    const ROUTER: [u8; 4] = [192, 168, 7, 1];
+    fn bench(routes: &[(Ipv4Addr, u8)]) -> Bench {
+        let config = Box::leak(Box::new(Config {
+            routes: Box::leak(routes.to_vec().into_boxed_slice()),
+            ..*config()
+        }));
+        Bench {
+            server: Server::new(config).unwrap(),
+            now: 0,
+            out: [0; MAX_MESSAGE],
+        }
+    }
+    /// All answers that a client gets: offers after a probe and at once, two
+    /// acknowledgements, and a refusal.
+    fn answers(b: &mut Bench, n: u8, asked: &[u8]) -> [Msg; 5] {
+        let msg = |kind| Msg::new(1, kind, 9, mac(n)).with(55, asked);
+        assert!(matches!(b.receive(msg(DISCOVER)), Some(Action::Probe(_))));
+        let first = b.offer_after_probe();
+        let address = first.yiaddr;
+        let mut inform = msg(INFORM);
+        inform.ciaddr = address;
+        let rest = [
+            msg(DISCOVER),
+            msg(REQUEST).with(50, address.octets()),
+            inform,
+            msg(REQUEST).with_ip(50, "192.168.7.77"),
+        ];
+        let [again, ack, informed, nak] = rest.map(|m| {
+            let action = b.receive(m);
+            b.sent(action).1
+        });
+        assert_eq!((again.kind, ack.kind, nak.kind), (OFFER, ACK, NAK));
+        [first, again, ack, informed, nak]
+    }
+
+    let networks = [
+        (ip("10.0.0.0"), 8),
+        (ip("172.16.0.0"), 13),
+        (ip("192.168.128.0"), 17),
+        (ip("10.1.2.128"), 25),
+    ];
+    let expected = [
+        &[8, 10][..],
+        &ROUTER,
+        &[13, 172, 16],
+        &ROUTER,
+        &[17, 192, 168, 128],
+        &ROUTER,
+        &[25, 10, 1, 2, 128],
+        &ROUTER,
+        &[0],
+        &ROUTER,
+    ]
+    .concat();
+    let mut b = bench(&networks);
+    let [answered @ .., nak] = answers(&mut b, 1, &[1, 3, 121, 6]);
+    for m in answered {
+        assert_eq!(m.option(121), Some(&expected[..]));
+        assert_eq!(m.option(3), Some(&ROUTER[..]));
+    }
+    assert_eq!(nak.option(121), None);
+    for m in answers(&mut b, 2, &[1, 3, 6]) {
+        assert_eq!(m.option(121), None);
+    }
+    // Nothing to add to option 3.
+    for m in answers(&mut bench(&[]), 1, &[1, 3, 121, 6]) {
+        assert_eq!(m.option(121), None);
+    }
+}
+
+/// The longest answer that a config can lead to still fits the message.
+#[test]
+fn the_longest_answer_fits() {
+    static SERVERS: [Ipv4Addr; 4] = [Ipv4Addr::new(192, 168, 7, 1); 4];
+    let network = |n: u8| (Ipv4Addr::new(10, 0, n, 128), 32);
+    let config = Box::leak(Box::new(Config {
+        domain: Box::leak("a".repeat(128).into_boxed_str()),
+        time_servers: &SERVERS,
+        dns_servers: &SERVERS,
+        mtu: 1400,
+        routes: Box::leak((0..8).map(network).collect::<Vec<_>>().into_boxed_slice()),
+        ..*config()
+    }));
+    let mut b = Bench {
+        server: Server::new(config).unwrap(),
+        now: 0,
+        out: [0; MAX_MESSAGE],
+    };
+    let ask = Msg::new(1, DISCOVER, 9, mac(200)).with(55, [121]);
+    let action = b.receive(ask);
+    let offer = b.sent(action).1;
+    assert_eq!(offer.option(121).map(<[u8]>::len), Some(8 * 9 + 5));
+}
+
 #[test]
 fn reply_addressing() {
     let mut b = Bench::new();
@@ -271,6 +370,7 @@ fn a_pool_of_a_fixed_address_offers_nothing_to_others() {
         time_servers: &[],
         dns_servers: &[],
         mtu: 1500,
+        routes: &[],
     };
     let mut b = Bench {
         server: Server::new(&ONLY_FIXED).unwrap(),

@@ -9,7 +9,7 @@ use common::lease::{self, Lease, Owner};
 use config::MAX_POOL;
 use core::net::Ipv4Addr;
 use core::ops::RangeInclusive;
-use dhcp::server::{Action, Config, Fixed, MAX_TIME_SERVERS, Server};
+use dhcp::server::{Action, Config, Fixed, MAX_ROUTES, MAX_TIME_SERVERS, Server};
 use dhcp::{CLIENT_PORT, HwAddr, MAX_MESSAGE, SERVER_PORT};
 use heapless::Vec;
 
@@ -50,6 +50,9 @@ fn main(mut env: Env) -> ! {
         .collect();
     let time_servers: Vec<Ipv4Addr, MAX_TIME_SERVERS> =
         c.time_servers().take(MAX_TIME_SERVERS).collect();
+    let site = c.tunnel.as_ref().map_or(&[][..], |t| t.site_networks());
+    let routes: Vec<(Ipv4Addr, u8), MAX_ROUTES> =
+        (site.iter()).map(|n| (n.address(), n.prefix())).collect();
     let config = Config {
         address: c.lan.address.address(),
         prefix_len: c.lan.address.prefix(),
@@ -62,6 +65,7 @@ fn main(mut env: Env) -> ! {
         time_servers: &time_servers,
         dns_servers: &c.dhcp.dns,
         mtu: c.lan.mtu,
+        routes: &routes,
     };
     let Some(mut server) = Leases::new(&config) else {
         common::idle("the pool does not fit the LAN");
