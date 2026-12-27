@@ -111,7 +111,7 @@ The router tells the hub and the other site only its own names: those under its 
 - [ ] `omniactl keygen FILE` twice, on different machines. Each file has an Ed25519 and an ML-DSA-65 key, which sign together. The router trusts both files, so that losing one does not matter. **Owner:** where they are kept.
 - [ ] An SSH key of each administrator, `ssh-mldsa44-ed25519`, Ed25519 or ECDSA P-256: the line from the `.pub` file goes into the config. There should be a second one that is usable if the first one's computer is lost.
 - [ ] Their public halves, from `omniactl pubkey FILE`, are in `tools/release-keys`.
-- [ ] Build, sign and publish from a commit on `main` on which `tools/check --full` has passed, on the machine with the signing key:
+- [ ] Build, sign and publish from a commit on `main` on which `tools/check --release` has passed, on the machine with the signing key:
 
   ```
   tools/release 1.0.0 --signing-key FILE --publish

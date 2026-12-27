@@ -2,13 +2,15 @@
 """Check the whole tree and keep track of the time taken.
 
   tools/check            formatting, lints, host tests, builds, short QEMU tests
-  tools/check --full     also the long QEMU tests: timing, updates, two routers, and
-                         whether a release is the same wherever it is built
+  tools/check --full     also the long QEMU tests: timing, updates, two routers
+  tools/check --release  all of these, whatever has changed, and whether a release is the same
+                         wherever it is built. For the commit that becomes a release
   tools/check --router a|b   also the kernel tests on a real router
   tools/check --times    show how long each step usually takes
 
-A step that depends on a few files only is left out if it passed with the same ones
-before. "--full" leaves out nothing.
+A step is left out if it passed before and nothing that it depends on has changed since
+(tools/inputs.py). For the long ones that is what goes into a router, and the tools that they
+use. "two routers" decides this for each group of its cases. "--release" leaves out nothing.
 
 "--full" runs docs/playbook.yml with Ansible, but does not install it. Name the program if it is
 not in PATH:  ANSIBLE_PLAYBOOK=/path/to/ansible-playbook tools/check --full
@@ -25,7 +27,6 @@ longer than usual is pointed out: the edit and test cycle must stay fast.
 import argparse
 import concurrent.futures
 import glob
-import hashlib
 import json
 import os
 import re
@@ -37,6 +38,7 @@ import threading
 import time
 
 sys.dont_write_bytecode = True
+import inputs
 import limit
 import space
 
@@ -72,22 +74,6 @@ def history():
                 if result == "ok":
                     times.setdefault(step, []).append(float(seconds))
     return times
-
-
-def contents(paths):
-    """Stands for all files there, for the tools, and for how the steps are run."""
-    files = subprocess.run(["git", "ls-files", "-coz", "--exclude-standard", "--", "tools/check", *paths],
-                           cwd=ROOT, check=True, capture_output=True, text=True).stdout.split("\0")
-    compiler = subprocess.run(["rustc", "-vV"], cwd=ROOT, check=True, capture_output=True, text=True).stdout
-    whole = hashlib.sha256(f"{compiler}{sys.version}".encode())
-    for name in sorted(set(filter(None, files))):
-        path = f"{ROOT}/{name}"
-        data = b"none"
-        if os.path.exists(path):
-            with open(path, "rb") as f:
-                data = b"%d " % os.stat(path).st_mode + hashlib.sha256(f.read()).digest()
-        whole.update(name.encode() + b"\0" + data)
-    return whole.hexdigest()
 
 
 def step(name, command, env=None):
@@ -188,7 +174,7 @@ class Run:
             return
         passed = f"{OUT}/passed-{name.replace(' ', '-')}"
         # Before the step, in case somebody changes a file meanwhile.
-        now = needs and contents(needs)
+        now = needs and inputs.digest(["tools/inputs.py", *needs], repr((command, env)))
         if needs and not self.everything and os.path.exists(passed):
             with open(passed) as f:
                 if f.read() == now:
@@ -243,6 +229,7 @@ class Run:
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     parser.add_argument("--full", action="store_true")
+    parser.add_argument("--release", action="store_true")
     parser.add_argument("--router", choices=["a", "b"])
     parser.add_argument("--times", action="store_true")
     parser.add_argument("--host-tests", action="store_true", help=argparse.SUPPRESS)
@@ -270,7 +257,8 @@ def main():
     # The same as in the builds, for the same reason.
     keys = {"IMAGE_KEYS": subprocess.run([f"{ROOT}/tools/test-keys"], check=True, capture_output=True, text=True).stdout.strip()}
 
-    common = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", ".cargo"]
+    common = inputs.COMMON
+    system = inputs.router()
 
     def build(name, **env):
         return f"build {name}{', writing' if env else ''}", ["tools/build", *name.split()], {"BUILD_TIME": built, **env}
@@ -330,20 +318,28 @@ def main():
     ]
     # Alone, because they measure time and speed.
     alone = []
-    if args.full:
+    if args.full or args.release:
+        routers = ["tools/test-router"] if args.release else ["tools/test-router", "--changed"]
         alone += [orders("owner_and_two_workers"),
-                  ("kernel tests, long", ["tools/test-kernel", "--long"]),
-                  ("two routers", ["tools/test-router"]),
-                  ("two routers with every disturbance", ["tools/soak", "try"]),
-                  ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"]),
-                  ("loader and updates", ["tools/test-loader", "--no-build"]),
-                  ("the example playbook", ["tools/test-playbook"]),
-                  # Beside the others, its builds leave them too little of the CPU.
-                  ("a release in two places", ["tools/test-release"])]
+                  ("kernel tests, long", ["tools/test-kernel", "--long"], None,
+                   inputs.files(system, *inputs.tools("test-kernel"))),
+                  ("two routers", routers),
+                  ("two routers with every disturbance", ["tools/soak", "try"], None,
+                   inputs.files(system | inputs.built_from("hubd"), *inputs.tools("soak"))),
+                  ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"], None,
+                   inputs.files(system, *inputs.tools("test-tunnel"))),
+                  ("loader and updates", ["tools/test-loader", "--no-build"], None,
+                   inputs.files(system | inputs.built_from("mkdisk"), *inputs.tools("test-loader"))),
+                  # With stand-ins for all of our programs.
+                  ("the example playbook", ["tools/test-playbook"], None,
+                   ["docs/playbook.yml", "docs/playbook-find-router.yml", "tools/test-playbook"])]
+    if args.release:
+        # Beside the others, its builds leave them too little of the CPU.
+        alone.append(("a release in two places", ["tools/test-release"]))
     if args.router:
         alone.append((f"kernel tests, router {args.router}", ["tools/test-kernel", "--hardware", args.router]))
     start = time.monotonic()
-    run = Run(usual, commit, args.full)
+    run = Run(usual, commit, args.release)
     run.lane([lanes, *alone])
     good = run.good
     missing = f", but NOT RUN: {', '.join(run.not_run)}" if run.not_run else ""

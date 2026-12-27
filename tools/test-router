@@ -4,8 +4,10 @@ packets between LAN, internet, the hub and the other site, the firewall, both
 tunnels, DHCP and DNS, and what happens when links, servers or services fail.
 
   tools/test-router [--keep] [CASE ...]
+  tools/test-router --changed
 
-Without CASE, all are run, on several networks at once. Those of
+Without CASE, all are run, on several networks at once; with --changed, only the groups for
+which something has changed since they passed (tools/inputs.py). Those of
 "tools/lab/lab test --list" are cases too. --keep leaves the network and the routers running.
 Consoles are logged in target/test-router/.
 """
@@ -34,6 +36,7 @@ import zlib
 
 sys.dont_write_bytecode = True
 import identity
+import inputs
 import limit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -41,7 +44,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 NAME = os.environ.get("TEST_ROUTER") or f"t{zlib.crc32(ROOT.encode()) % 10000}"
 OUT = f"{ROOT}/target/test-router/{NAME}"
 LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
-BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
+DOCUMENT = 16384  # bytes of every config in an image
 KIND = 0xDA  # of our partition, as in crates/layout
 SECRETS = (262144 + 2048, 262144 + 3072)  # both copies
 PRESHARED = (262144 + 1024, 262144 + 1536)
@@ -162,6 +165,50 @@ def config(site, info):
         'hostname = "ingress"', f'hostname = "{site}-ingress"')
 
 
+def packed(file):
+    """The config in the form that routers read. A comment at its end first gives all of them
+    the same length."""
+    out = f"{file}.packed"
+    for _ in range(2):
+        done = sh(f"{ROOT}/target/release/examples/pack", file, out)
+        if done.returncode:
+            sys.exit(f"{file}: {done.stderr}")
+        missing = DOCUMENT - os.path.getsize(out)
+        if missing:
+            assert missing >= 2, f"{file} is too long: make DOCUMENT larger"
+            with open(file, "a") as f:
+                f.write("#" + "." * (missing - 2) + "\n")
+    return open(out, "rb").read()
+
+
+def template():
+    """An image with a config and keys that no router has, and these three. Others take their
+    place in it: with a build for each router, the last of all groups would wait for minutes."""
+    folder = f"{ROOT}/target/with-config"  # apart from those of tools/check
+    parts = [f"{folder}/template.{name}" for name in ("toml", "tunnel", "admin")]
+    kernel = f"{folder}/kernel-virt.bin"
+    if "TEST_ROUTER_READY" not in os.environ:
+        os.makedirs(folder, exist_ok=True)
+        with open(f"{ROOT}/target/test-router/lock", "w") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            shutil.copy(f"{ROOT}/crates/config/ingress.toml", parts[0])
+            for part in parts[1:]:
+                with open(part, "wb") as f:
+                    f.write(base64.b64encode(hashlib.sha256(part.rsplit(".")[-1].encode()).digest()))
+            document = packed(parts[0])
+            env = os.environ | {"BUILD_DIR": folder, "CONFIG": parts[0], "TUNNEL_KEY": parts[1], "ADMIN_KEY": parts[2]}
+            done = sh(f"{ROOT}/tools/build", "virt", env=env)
+            if done.returncode:
+                sys.exit(done.stderr)
+            # Whole files, as another run may be reading them.
+            shutil.copy(kernel, f"{folder}/template.new")
+            os.replace(f"{folder}/template.new", f"{folder}/template.bin")
+    else:
+        document = open(f"{parts[0]}.packed", "rb").read()
+    image = open(f"{folder}/template.bin", "rb").read()
+    return image, [document, *(base64.b64decode(open(part, "rb").read()) for part in parts[1:])]
+
+
 def build(site, info):
     file = f"{OUT}/{site}.toml"
     with open(file, "w") as f:
@@ -171,16 +218,16 @@ def build(site, info):
         f.write(secret)
     ROUTER_KEYS[site], curl_key = identity.pins(secret)
     CURL_KEYS[ROUTER_KEYS[site]] = curl_key
-    key = f"{OUT}/{site}.key"
-    with open(os.open(key, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
-        f.write(sh("sudo", "cat", f"/run/omnia-lab/{NAME}/{site}.key").stdout)
-    env = os.environ | {"BUILD_DIR": BUILD, "CONFIG": file, "TUNNEL_KEY": key, "ADMIN_KEY": f"{OUT}/{site}.identity"}
-    with open(f"{ROOT}/target/test-router/lock", "w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)  # they share the build directory
-        done = sh(f"{ROOT}/tools/build", "virt", env=env)
-        if done.returncode:
-            sys.exit(done.stderr)
-        shutil.copy(f"{BUILD}/kernel-virt.bin", f"{OUT}/{site}.bin")
+    tunnel = sh("sudo", "cat", f"/run/omnia-lab/{NAME}/{site}.key").stdout
+    with open(os.open(f"{OUT}/{site}.key", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write(tunnel)
+    image, old = template()
+    for was, now in zip(old, (packed(file), base64.b64decode(tunnel), base64.b64decode(secret))):
+        if len(was) != len(now) or image.count(was) != 1:
+            sys.exit(f"the image has its config or a key {image.count(was)} times, or in another length")
+        image = image.replace(was, now)
+    with open(f"{OUT}/{site}.bin", "wb") as f:
+        f.write(image)
 
 
 def empty_disk(path, sectors=2097152):
@@ -3810,23 +3857,67 @@ GROUPS = (
 )
 
 
-def run_all():
-    """Run all groups at the same time."""
+# omniactl is a tool for nearly all cases, but these are about what it does. A change of it alone
+# does not need the others.
+ABOUT_OMNIACTL = {"administration", "from_hub", "admin_port", "updates", "hosts", "blocklists", "preshared_keys",
+                  "brought_keys", "playbook", "telemetry_https"}
+
+
+def depends_on(group):
+    """Stands for all that the result of a group depends on."""
+    source = inputs.cases_of(open(os.path.abspath(__file__)).read(), group, CASES)
+    folders = inputs.router() | inputs.built_from("hubd", "mkdisk")
+    if ABOUT_OMNIACTL & set(group):
+        folders |= inputs.built_from("omniactl")
+    # Of this program only what the group uses, as above.
+    tools = [t for t in inputs.tools("test-router") if t != "tools/test-router"]
+    playbook = ["docs/playbook.yml"] if "playbook" in group else []
+    return inputs.digest(inputs.files(folders, *tools, *playbook), f"{source}{group}")
+
+
+def run_all(changed):
+    """Run all groups at the same time. With `changed`, only those for which something has
+    changed since they passed."""
     assert {c for g in GROUPS for c in g} == set(CASES)
+
+    records = f"{ROOT}/target/test-router/passed"
+    os.makedirs(records, exist_ok=True)
+    states = [depends_on(group) for group in GROUPS]
+    record = lambda i: f"{records}/{GROUPS[i][0]}"
+    is_same = lambda i: os.path.exists(record(i)) and open(record(i)).read() == states[i]
+    chosen = [i for i in range(len(GROUPS)) if not (changed and is_same(i))]
+    if left_out := [c for i, g in enumerate(GROUPS) if i not in chosen for c in g]:
+        print(f"nothing has changed for {', '.join(left_out)}", flush=True)
+    if not chosen:
+        return 0
+    # The same for all, so that what one of them builds is there for the others.
+    os.environ.setdefault("BUILD_TIME", str(int(time.time())))
+    template()
+    os.environ["TEST_ROUTER_READY"] = "1"
 
     def run(i):
         begin = time.monotonic()
         done = sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{chr(ord('a') + i)}"})
         return done, time.monotonic() - begin
 
+    # The longest first, so that the others fit beside them. With more at once on 16 CPUs, a
+    # router waits so long for one that it takes its services for hung.
+    history = f"{ROOT}/target/test-router/seconds.json"
+    took = json.load(open(history)) if os.path.exists(history) else {}
+    chosen.sort(key=lambda i: -took.get(GROUPS[i][0], 1000))
     failed, times = 0, []
-    with concurrent.futures.ThreadPoolExecutor(len(GROUPS)) as pool:
-        for i, (done, seconds) in enumerate(pool.map(run, range(len(GROUPS)))):
+    with concurrent.futures.ThreadPoolExecutor(max(2, os.cpu_count() * 3 // 4)) as pool:
+        for i, (done, seconds) in zip(chosen, pool.map(run, chosen)):
             print(done.stdout, done.stderr if done.returncode else "", sep="", flush=True)
             failed += done.returncode != 0
+            if done.returncode == 0 and "NOT RUN:" not in done.stdout:
+                with open(record(i), "w") as f:
+                    f.write(states[i])
             cases = re.findall(r"^(\w+):\n(?:.*\n)*?  took ([\d.]+) s$", done.stdout, re.M)
+            took[GROUPS[i][0]] = seconds
             times.append((seconds, ", ".join(f"{name} {took}" for name, took in cases)))
-    # All of them start at the same time, so the first of these is how long everything takes.
+    with open(history, "w") as f:
+        json.dump(took, f)
     print("the slowest groups, in seconds:")
     for seconds, cases in sorted(times, reverse=True)[:8]:
         print(f"{seconds:6.1f}  {cases}")
@@ -3843,6 +3934,7 @@ def violations():
 def main():
     p = argparse.ArgumentParser(usage=__doc__)
     p.add_argument("--keep", action="store_true")
+    p.add_argument("--changed", action="store_true")
     p.add_argument("--cores", type=int, default=2)
     p.add_argument("case", nargs="*", choices=[[], *CASES])
     args = p.parse_args()
@@ -3850,9 +3942,11 @@ def main():
     sys.stdout.reconfigure(line_buffering=True)
     if sh("cargo", "build", "--release", "-p", "hubd", "-p", "omniactl", cwd=ROOT).returncode:
         sys.exit("hubd or omniactl does not build")
+    if sh("cargo", "build", "--release", "-p", "config", "--example", "pack", cwd=ROOT).returncode:
+        sys.exit("the example pack does not build")
     time_servers()
     if not args.case and not args.keep:
-        return run_all()
+        return run_all(args.changed)
     lab("down")
     lab("up", "--no-standin", "a", "--no-standin", "b")
     failed = []

@@ -30,6 +30,7 @@ import identity
 import limit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
 OUT = f"{ROOT}/target/measure-router"
 DEV = "bench0"
 FAR = "203.0.113.80"
@@ -79,13 +80,13 @@ def build(platform="omnia", more="", write=False):
                         'verdict = "accept"\n\n[[firewall.rule]]\nname = "wan-drop"')
     with open(f"{OUT}/a.toml", "w") as f:
         f.write(text + more)
-    env = os.environ | {"BUILD_DIR": test.BUILD, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "ADMIN_KEY": f"{OUT}/identity.key"}
+    env = os.environ | {"BUILD_DIR": BUILD, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key", "ADMIN_KEY": f"{OUT}/identity.key"}
     env.pop("DISK_WRITE", None)  # this may run on a router whose eMMC must not change
     if write:
         env |= {"DISK_WRITE": "1", "IMAGE_KEYS": sh(f"{ROOT}/tools/test-keys").stdout.strip()}
     subprocess.run([f"{ROOT}/tools/build", platform], env=env, check=True)
     kind = "-write" if write and platform == "omnia" else ""
-    os.replace(f"{test.BUILD}/kernel-{platform}{kind}.bin", f"{OUT}/router.bin")
+    os.replace(f"{BUILD}/kernel-{platform}{kind}.bin", f"{OUT}/router.bin")
 
 
 def root(*args, ns=None):

@@ -83,7 +83,11 @@ matters most: it carries the backups between two NAS.
 
 - `tools/check`: everything short, 10 to 40 s. Times go to
   `~/.local/state/omnia/devloop.tsv`; `tools/check --times` shows them.
-- `tools/check --full`: about 21 to 24 min. It needs, from outside the repository:
+- `tools/check --full`: about 18 min after a change of what goes into a router. It leaves out
+  what has passed with the same inputs (`tools/inputs.py`), so a change of `omniactl` alone
+  takes some 6 min, and one of the docs hardly longer than `tools/check`. `tools/check
+  --release` leaves out nothing and also builds a release in two places: for the commit that
+  becomes a release. Both need, from outside the repository:
   - `ANSIBLE_PLAYBOOK=`: an ansible-core 2.22 in a venv
     (`python -m venv V && V/bin/pip install ansible-core`);
   - `TELEMETRY_SERVER=`: a folder made by `tools/get-telemetry-server FOLDER`. A copy is in
@@ -106,8 +110,7 @@ matters most: it carries the backups between two NAS.
 
 - Waiting for the user: which site migrates first, and when the bench is free for it
   ([migration.md](migration.md)).
-- Proposed, not decided: split the group "two routers" of `--full` into 3 or 4 parallel
-  parts (about 23 min down to about 10); poll the MCU every 0.1 s (2.7 s to 2.0 s from
+- Proposed, not decided: poll the MCU every 0.1 s (2.7 s to 2.0 s from
   cold); find why the first DHCP message after link-up is sometimes lost; change the
   kernel's memory layout before the next service, since the services fill their area;
   a command that only rewrites `boot.scr` and `loader.bin` on an installed router.
