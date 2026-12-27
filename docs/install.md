@@ -124,6 +124,22 @@ If it says `preshared keys: DAMAGED`, the same holds for those: restart first. I
 
 Do not copy our area from one router to another after the first start, and treat a backup of it as secret: it contains the private keys.
 
+### Routers that `omniactl` knows
+
+So that nobody has to type addresses and keys, `omniactl` reads `~/.config/omniactl/routers.toml` (or `$XDG_CONFIG_HOME/omniactl/routers.toml`):
+
+```toml
+[router.a]
+address = "10.1.0.1"           # with a port if it is not 443
+router_key = "sha256//..."     # as on the console after "admin"
+```
+
+Then `omniactl --router a status` is enough. The file is like `known_hosts` of ssh, with one difference: `omniactl` never adds a router by itself, since the key is known from the console or from `omniactl router-key show`. A router that is neither in the file nor given with its key is refused, and so is one that has another key than the file says. There is no default router, so that no config goes to the wrong site.
+
+Without `--key`, `omniactl` tries your SSH keys in `~/.ssh` that have the usual names, `id_mldsa44_ed25519`, `id_ed25519` and `id_ecdsa`, until the router takes one. Those with a passphrase come last, so that it only asks if none of the others will do. A line `key = "~/.ssh/NAME"` at the top of the file names the only one to use, for all routers. The first key that the router knows is used even if it has only the role `read`; name another one then. Keys that are only in an agent cannot be used.
+
+Options on the command line count more than the environment (`OMNIA_ROUTER`, `OMNIA_ROUTER_KEY`, `OMNIA_KEY`), and that more than the file. Only one case is special: if `--router` names a router of the file, `OMNIA_ROUTER_KEY` is ignored, as it belongs to `OMNIA_ROUTER`. After `config apply --new-router-key`, change the key in the file as well; `omniactl` says so.
+
 ## Keys from outside
 
 Make them on the provisioning machine, one of each for every router, and keep them there:

@@ -6,7 +6,9 @@ mod client;
 mod failure;
 mod hosts;
 mod lists;
+mod routers;
 mod show;
+mod ssh_keys;
 mod time;
 
 use std::io::Write;
@@ -15,7 +17,8 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 use admin::{Changed, Health, Lease};
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
+use clap::parser::ValueSource;
+use clap::{ArgGroup, Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 use config::Key;
 use image::Version;
 use keys::files;
@@ -24,6 +27,7 @@ use serde::Serialize;
 use change::{Options, Proof, say};
 use client::{Client, Refused, Target};
 use failure::OrUsage;
+use routers::Routers;
 
 type Error = Box<dyn std::error::Error>;
 type Result<T> = std::result::Result<T, Error>;
@@ -46,43 +50,98 @@ struct Cli {
 
 #[derive(Args)]
 struct TargetArgs {
-    /// Address of the router, with a port if it is not 443 or the one the config names.
+    /// The router: its name in ~/.config/omniactl/routers.toml (docs/install.md), or its
+    /// address, with a port if it is not 443 or the one the config names.
     /// "config apply" follows a change of admin.port, and so do "config confirm" and
     /// "config revert FILE" if no port is given here.
     #[arg(long, global = true, env = "OMNIA_ROUTER")]
     router: Option<String>,
-    /// The router's key, as on its console after "admin": sha256//...
+    /// The router's key, as on its console after "admin": sha256//... Not needed for a
+    /// router in routers.toml.
     #[arg(long, global = true, env = "OMNIA_ROUTER_KEY")]
     router_key: Option<String>,
-    /// Your private SSH key: ssh-mldsa44-ed25519, Ed25519 or ECDSA P-256.
+    /// Your private SSH key: ssh-mldsa44-ed25519, Ed25519 or ECDSA P-256. Without this, the
+    /// one that routers.toml names, else those in ~/.ssh with the usual names, one after the
+    /// other.
     #[arg(long, global = true, env = "OMNIA_KEY")]
     key: Option<PathBuf>,
+    /// --router is on the command line, but the router's key is from the environment, so it
+    /// may be that of another router.
+    #[arg(skip)]
+    key_of_another: bool,
+}
+
+/// Which router is meant.
+struct Found {
+    address: String,
+    router_key: tls::Pin,
+    /// Its name in the file, if its key is from there.
+    name: Option<String>,
 }
 
 impl TargetArgs {
+    fn find(&self) -> Result<Found> {
+        let wanted = self.router.as_deref().ok_or("say which router: --router");
+        let wanted = wanted.or_usage()?;
+        let routers = Routers::read()?;
+        let known = routers.find(wanted)?;
+        let address = known.map_or(wanted, |(_, r)| &r.address).to_string();
+        let given = self.router_key.as_deref();
+        match (
+            given.filter(|_| known.is_none() || !self.key_of_another),
+            known,
+        ) {
+            (Some(key), _) => Ok(Found {
+                address,
+                router_key: key.parse().or_usage()?,
+                name: None,
+            }),
+            (None, Some((name, router))) => Ok(Found {
+                address,
+                router_key: router.router_key,
+                name: Some(name.into()),
+            }),
+            (None, None) => {
+                let file = routers::path().unwrap_or_default();
+                let file = file.display();
+                Err(format!(
+                    "missing --router-key, and {wanted} is not in {file}"
+                ))
+                .or_usage()
+            }
+        }
+    }
+
     fn target(&self) -> Result<Target> {
-        let router = self.router.as_deref().ok_or("say which router: --router");
-        let router_key = self.router_key.as_deref().ok_or("missing --router-key");
-        let (router, router_key) = (router.or_usage()?, router_key.or_usage()?);
-        Ok(Target {
-            address: with_port(router),
-            router_key: router_key.parse().or_usage()?,
-            key: identity(self.ssh_key()?)?,
-        })
+        let found = self.find()?;
+        self.at(with_port(&found.address), found.router_key)
+    }
+
+    fn at(&self, address: String, router_key: tls::Pin) -> Result<Target> {
+        let with = |key| Target {
+            address: address.clone(),
+            router_key,
+            key,
+        };
+        match self.named_key()? {
+            Some(path) => Ok(with(identity(&path)?)),
+            None => ssh_keys::first_welcome(with),
+        }
     }
 
     /// Where a router is while this config is on trial: at its admin port, unless the
     /// address says another.
     fn during(&self, config: &config::Config) -> Result<Target> {
-        let router = self.router.as_deref().unwrap_or_default();
-        Ok(Target {
-            address: on_port(router, config.admin.port),
-            ..self.target()?
-        })
+        let found = self.find()?;
+        let address = on_port(&found.address, config.admin.port);
+        self.at(address, found.router_key)
     }
 
-    fn ssh_key(&self) -> Result<&Path> {
-        self.key.as_deref().ok_or("missing --key").or_usage()
+    fn named_key(&self) -> Result<Option<PathBuf>> {
+        match &self.key {
+            Some(key) => Ok(Some(key.clone())),
+            None => Ok(Routers::read()?.key()),
+        }
     }
 
     fn connect(&self) -> Result<Client> {
@@ -538,8 +597,11 @@ fn get_config(mut client: Client) -> Result<()> {
 
 /// Makes a key and a certificate for curl, and says how to use them.
 fn curl_key(target: &TargetArgs, folder: &Path) -> Result<()> {
-    let (certificate, key) = keys::for_curl(target.ssh_key()?, folder).or_usage()?;
-    let router = with_port(target.router.as_deref().unwrap_or("ROUTER"));
+    let key = target.named_key()?.ok_or("missing --key").or_usage()?;
+    let (certificate, key) = keys::for_curl(&key, folder).or_usage()?;
+    let router = target.router.as_deref().unwrap_or("ROUTER");
+    let routers = Routers::read()?;
+    let router = with_port(routers.find(router)?.map_or(router, |(_, r)| &r.address));
     let pin = "sha256//ROUTER-KEY-FOR-CURL";
     println!(
         "curl -k --pinnedpubkey '{pin}' --cert '{}' --key '{}' https://{router}/status",
@@ -621,6 +683,7 @@ fn run(cli: Cli) -> Result<()> {
             output: Output { json, check },
         }) => {
             let config = change::read_config(&file).or_usage()?;
+            let name = target.find()?.name;
             let target = target.target()?;
             // Whoever comes later finds the router there.
             let then = Target {
@@ -642,6 +705,14 @@ fn run(cli: Cli) -> Result<()> {
                 json,
             };
             let done = change::apply(&target, &then, &config, &options, proof.proof())?;
+            if let Some(name) = name.filter(|_| !check && then.router_key != target.router_key) {
+                let file = routers::path().unwrap_or_default();
+                let (file, key) = (file.display(), then.router_key);
+                say(
+                    json,
+                    &format!("now change the router_key of {name} in {file} to {key}"),
+                );
+            }
             print_json(json, &done)?;
         }
         Command::Config(ConfigCommand::Try {
@@ -762,7 +833,7 @@ fn run(cli: Cli) -> Result<()> {
         Command::Keys { json } => {
             let keys = target.connect()?.status()?.keys;
             // The connection is the proof that the router has this one.
-            let admin = target.router_key.as_deref().unwrap_or_default();
+            let admin = target.find()?.router_key.to_string();
             if json {
                 let (tunnel, in_image) = (keys.tunnel, keys.in_image);
                 let all = serde_json::json!({
@@ -841,7 +912,12 @@ fn run(cli: Cli) -> Result<()> {
 }
 
 fn main() -> ExitCode {
-    match run(Cli::parse()) {
+    let matches = Cli::command().get_matches();
+    let mut cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let from = |name| matches.value_source(name);
+    cli.target.key_of_another = from("router") == Some(ValueSource::CommandLine)
+        && from("router_key") == Some(ValueSource::EnvVariable);
+    match run(cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("omniactl: {e}");

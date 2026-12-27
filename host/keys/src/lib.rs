@@ -176,6 +176,13 @@ impl Identity {
         Self::open(path, true)
     }
 
+    /// Whether `read` would ask for a passphrase.
+    pub fn is_locked(path: &Path) -> Result<bool> {
+        let text = read_secret(path, 64 << 10)?;
+        let key = ssh_key::PrivateKey::from_openssh(text.as_bytes());
+        Ok(key.is_ok_and(|key| key.is_encrypted()))
+    }
+
     fn open(path: &Path, may_ask: bool) -> Result<Self> {
         let at = |what: &str| format!("{}: {what}", path.display());
         let text = read_secret(path, 64 << 10)?;

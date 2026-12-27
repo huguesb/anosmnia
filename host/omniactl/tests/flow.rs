@@ -23,6 +23,9 @@ struct Bench {
 
 fn run(arguments: &[&str], environment: &[(&str, String)]) -> std::process::Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_omniactl"));
+    // Not the files of whoever runs the test.
+    command.env("XDG_CONFIG_HOME", "/nonexistent");
+    command.env("HOME", "/nonexistent");
     command.args(arguments).envs(environment.iter().cloned());
     command.output().unwrap()
 }
@@ -493,6 +496,160 @@ fn a_trial_that_has_not_proven_itself_is_not_confirmed() {
     assert_eq!(b.code(&["config", "confirm", "--needs", "hub", &bare]), 6);
     returns_to(&b, "generation 2\n");
     assert_eq!(b.code(&["config", "confirm", &bare]), 5);
+}
+
+/// Routers in the user's file need only their names, and no other key is ever taken.
+#[test]
+fn known_routers() {
+    let b = Bench::new();
+    let folder = b.dir.path().join("omniactl");
+    std::fs::create_dir(&folder).unwrap();
+    let from = |name: &str| {
+        let found = b.environment.iter().find(|(n, _)| *n == name);
+        found.unwrap().1.clone()
+    };
+    let (address, pin, key) = (
+        from("OMNIA_ROUTER"),
+        from("OMNIA_ROUTER_KEY"),
+        from("OMNIA_KEY"),
+    );
+    let wrong = tls::HostKeys::derive(&[5; 32]).pins().hybrid.to_string();
+    let entry = |name: &str, address: &str, pin: &str| {
+        format!("[router.{name}]\naddress = \"{address}\"\nrouter_key = \"{pin}\"\n")
+    };
+    let write = |text: String| std::fs::write(folder.join("routers.toml"), text).unwrap();
+    // "imposter" is a router with another key than the one in the file.
+    let list = [
+        format!("key = \"{key}\"\n"),
+        entry("alx", &address, &pin),
+        entry(
+            "imposter",
+            &address.replace("127.0.0.1", "localhost"),
+            &wrong,
+        ),
+    ];
+    write(list.concat());
+
+    let home = (
+        "XDG_CONFIG_HOME",
+        b.dir.path().to_str().unwrap().to_string(),
+    );
+    let code = |arguments: &[&str], more: &[(&'static str, &str)]| {
+        let more = more.iter().map(|(n, v)| (*n, v.to_string()));
+        let environment: Vec<_> = [home.clone()].into_iter().chain(more).collect();
+        run(arguments, &environment).status.code().unwrap()
+    };
+    // By name, before or after the command, by address, or from the environment.
+    assert_eq!(code(&["--router", "alx", "status"], &[]), 0);
+    assert_eq!(code(&["status", "--router", "alx"], &[]), 0);
+    assert_eq!(code(&["status", "--router", &address], &[]), 0);
+    assert_eq!(code(&["status"], &[("OMNIA_ROUTER", "alx")]), 0);
+    assert_eq!(code(&["status"], &[]), 2);
+    assert_eq!(code(&["status", "--router", "imposter"], &[]), 3);
+    assert_eq!(code(&["status", "--router", "stranger"], &[]), 2);
+    assert_eq!(code(&["status", "--router", "127.0.0.1:9"], &[]), 2);
+
+    // What is said on the command line counts most. A key in the environment belongs to
+    // the router there, not to another one that the command line names.
+    let with_key = ["status", "--router", "alx", "--router-key", &wrong];
+    assert_eq!(code(&with_key, &[]), 3);
+    let other = [
+        ("OMNIA_ROUTER", "127.0.0.1:9"),
+        ("OMNIA_ROUTER_KEY", &wrong),
+    ];
+    assert_eq!(code(&["status", "--router", "alx"], &other), 0);
+    assert_eq!(code(&["--router", "alx", "status"], &other), 0);
+    let pair = [("OMNIA_ROUTER", &*address), ("OMNIA_ROUTER_KEY", &wrong)];
+    assert_eq!(code(&["status"], &pair), 3);
+
+    // After a change of the router's key, the old one no longer does.
+    let (_, keys) = tool(&["keys", "--router", "alx"], std::slice::from_ref(&home));
+    assert!(keys.contains(&pin), "{keys}");
+    let file = b.dir.path().join("router").to_str().unwrap().to_string();
+    ssh_key("ed25519", &file);
+    let new_pin = good(&["router-key", "show", &file]);
+    b.good(&["router-key", "add", "b-1", &file]);
+    let new = b.config("\"a-router-1\"", "\"b-1\"");
+    let apply = [
+        "config",
+        "apply",
+        "--router",
+        "alx",
+        "--new-router-key",
+        &new_pin,
+        &new,
+    ];
+    let (ok, text) = tool(&apply, std::slice::from_ref(&home));
+    assert!(ok && text.contains(&format!("to {new_pin}")), "{text}");
+    assert_eq!(code(&["status", "--router", "alx"], &[]), 3);
+    write([list[0].clone(), entry("alx", &address, &new_pin)].concat());
+    assert_eq!(code(&["status", "--router", "alx"], &[]), 0);
+
+    // A file with a mistake is not taken for an empty one.
+    write("router = 1".into());
+    assert_eq!(code(&["status", "--router", "alx"], &[]), 2);
+}
+
+/// Without --key, those in ~/.ssh are tried, like ssh does.
+#[test]
+fn the_usual_ssh_keys() {
+    let b = Bench::new();
+    let folder = b.dir.path().join(".ssh");
+    std::fs::create_dir(&folder).unwrap();
+    let path = |name: &str| folder.join(name).to_str().unwrap().to_string();
+    let mut environment = b.environment.clone();
+    let admin = environment.iter().position(|(n, _)| *n == "OMNIA_KEY");
+    let admin = environment.remove(admin.unwrap()).1;
+    environment.push(("HOME", b.dir.path().to_str().unwrap().to_string()));
+    let status = |environment: &[(&str, String)]| {
+        let output = run(&["status"], environment);
+        let text = String::from_utf8(output.stderr).unwrap();
+        (output.status.code().unwrap(), text)
+    };
+    let (code, text) = status(&environment);
+    assert!(code == 2 && text.contains("missing --key"), "{text}");
+
+    // The router knows none of these.
+    ssh_key("ed25519", &path("id_ed25519"));
+    assert_eq!(status(&environment).0, 4);
+    ssh_key("ecdsa", &path("id_ecdsa"));
+    let (code, text) = status(&environment);
+    assert!(
+        code == 4 && text.contains("id_ed25519") && text.contains("id_ecdsa"),
+        "{text}"
+    );
+    // The name says nothing about the kind.
+    std::fs::copy(&admin, path("id_ecdsa")).unwrap();
+    allow(&path("id_ecdsa"), 0o600);
+    assert_eq!(status(&environment).0, 0);
+
+    // One with a passphrase comes last, so nobody is asked without need. One that others
+    // may read is left out, and that is said.
+    std::fs::remove_file(path("id_ed25519")).unwrap();
+    let locked = path("id_ed25519");
+    let command = ["-q", "-N", "secret", "-t", "ed25519", "-f", &locked];
+    std::fs::remove_file(path("id_ed25519.pub")).unwrap();
+    assert!(
+        Command::new("ssh-keygen")
+            .args(command)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let (code, text) = status(&environment);
+    assert!(code == 0 && text.is_empty(), "{text}");
+    allow(&path("id_ed25519"), 0o644);
+    let (code, text) = status(&environment);
+    assert!(code == 0 && text.contains("others may read"), "{text}");
+
+    // A key that somebody names is the only one.
+    let stranger = path("stranger");
+    ssh_key("ed25519", &stranger);
+    environment.push(("OMNIA_KEY", stranger));
+    assert_eq!(status(&environment).0, 4);
+    environment.pop();
+    environment[0].1 = "127.0.0.1:9".into();
+    assert_eq!(status(&environment).0, 3);
 }
 
 #[test]

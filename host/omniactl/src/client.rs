@@ -101,6 +101,18 @@ impl Client {
         Self::connect_to(target, HostKey::Hybrid)
     }
 
+    /// Whether the router lets this key in. Only an answer shows it: the router has the last
+    /// word in the handshake.
+    pub fn is_welcome(target: &Target) -> Result<bool> {
+        let answer = Self::connect(target).and_then(|mut client| client.status());
+        match answer {
+            Err(e) if e.is::<Refused>() => Ok(true),
+            Err(e) if crate::failure::kind(&e) == Kind::Refused => Ok(false),
+            Err(e) => Err(e),
+            Ok(_) => Ok(true),
+        }
+    }
+
     /// The router's certificate for curl, whose key is not the one that we use.
     pub fn curl_certificate(target: &Target) -> Result<Vec<u8>> {
         // Whoever has the key that we know says which one is for curl.

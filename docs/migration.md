@@ -139,11 +139,7 @@ The router tells the hub and the other site only its own names: those under its 
 - [ ] Label the router: site, WAN port, LAN ports, and "not on the internet while the old one is".
 - [ ] **Last of all, with the WAN cable unplugged:** `omniactl tunnel-key add NAME FILE`. It must print the public key that the hub has. If a playbook like [playbook.yml](playbook.yml) prepares the router, `old_router_runs: true` in its inventory keeps it from doing this too early, and from making a new key if the file is missing. Take that out after the move. From now on the WAN cable stays out until the move. If the router got onto the internet, it would take the hub's tunnel from the old one, which gets it back when it sends its next packet.
 
-Set these in the shell for each router:
-
-```
-export OMNIA_ROUTER=ADDRESS OMNIA_ROUTER_KEY=ROUTER-ADMIN-KEY OMNIA_KEY=ADMIN-KEY-FILE
-```
+Put each router into `~/.config/omniactl/routers.toml` ([install.md](install.md), "Routers that `omniactl` knows"), and say with `--router NAME` which one you mean.
 
 ## 5. Moving a site
 
