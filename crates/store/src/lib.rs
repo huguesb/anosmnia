@@ -257,6 +257,27 @@ impl Record {
         record
     }
 
+    /// Opens a record and reads what it has into `memory`. Returns its length, or `None` if
+    /// there is nothing valid. One failure of the disk must not look like that: it tries all
+    /// of it again.
+    pub fn load<D: BlockDev>(
+        dev: &mut D,
+        region: Region,
+        memory: &mut [u8],
+    ) -> (Self, Option<usize>) {
+        let mut attempt = 1;
+        loop {
+            // If one copy has become unreadable, there may be the other one.
+            let record = Self::open(dev, region, memory.len());
+            let read = record.read(dev, memory).map(|data| data.map(<[u8]>::len));
+            let lost = record.current.is_none() && record.last != 0;
+            if attempt >= ATTEMPTS || read.is_ok() && !lost {
+                return (record, read.ok().flatten());
+            }
+            attempt = attempt.saturating_add(1);
+        }
+    }
+
     /// Whether a newer copy than the one in use may have been lost when the record
     /// was opened.
     pub fn is_outdated(&self) -> bool {

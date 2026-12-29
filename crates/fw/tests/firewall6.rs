@@ -98,6 +98,11 @@ fn policy() -> Policy6 {
 fn router_with(policy: &Policy6) -> Fw {
     let table = Box::leak(Box::<Table6<256, 128>>::default());
     let mut fw = Fw::new(table, [1, 2]);
+    configure(&mut fw, policy);
+    fw
+}
+
+fn configure<const F: usize, const L: usize>(fw: &mut Firewall6<F, L>, policy: &Policy6) {
     fw.set_policy(policy).unwrap();
     let link = Some(ip(OWN_LINK));
     for (iface, zone, mtu, link_local) in [
@@ -128,7 +133,6 @@ fn router_with(policy: &Policy6) -> Fw {
         r.insert(net("fd00::/64"), via(HUB)).unwrap();
         r.insert(net("fd00:0:0:b::/64"), via(SITE)).unwrap();
     });
-    fw
 }
 
 fn router() -> Fw {
@@ -739,4 +743,40 @@ fn an_empty_table_is_all_zeros() {
         // SAFETY: inside of the table. Volatile, since some of it could be padding.
         assert_eq!(unsafe { start.add(i).read_volatile() }, 0, "byte {i}");
     }
+}
+
+/// Whoever has a small network of addresses pings the router from each of them.
+#[test]
+fn pings_from_the_internet_do_not_fill_the_table() {
+    let table = Box::leak(Box::<Table6<8192, 4096>>::default());
+    let mut fw = Firewall6::new(table, [1, 2]);
+    configure(&mut fw, &policy());
+    let mut opened = [0; 2];
+    for n in 0..20 * 60 * 15_u32 {
+        let now = u64::from(n) * 50;
+        let from = format!("2001:db8:{:x}:{:x}::1", 0x100 + (n >> 16), n & 0xffff);
+        let mut buf = echo(&from, OWN_PUBLIC, 128);
+        let len = buf.len();
+        buf.resize(len + 48, 0);
+        if matches!(
+            fw.receive(WAN, None, &mut buf, len, now),
+            Verdict6::Local { .. }
+        ) {
+            let mut buf = echo(OWN_PUBLIC, &from, 129);
+            let len = buf.len();
+            fw.send(None, &mut buf, len, now);
+        }
+        if n % 2 == 0 {
+            fw.poll(now);
+        }
+        if n % 20 == 0 && n > 20 * 60 * 10 {
+            let syn = segment(PC_PUBLIC, SERVER, (2000 + (n / 20) as u16, 443), 2, 1, 0);
+            let mut buf = syn.clone();
+            buf.resize(syn.len() + 48, 0);
+            let ok = matches!(fw.receive(LAN, Some(MAC), &mut buf, syn.len(), now), Verdict6::Send(e) if e.hop.iface == WAN);
+            opened[usize::from(ok)] += 1;
+        }
+    }
+    println!("{} flows, failed and opened: {opened:?}", fw.flows());
+    assert_eq!(opened[0], 0);
 }

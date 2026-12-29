@@ -265,7 +265,13 @@ pub fn boot(stored: Option<BootState>, loader: &mut impl Loader) -> Start {
 
     let mut unreadable = false;
     for slot in [first, first.other()] {
-        match loader.check(slot) {
+        // One wrong bit on the way from the disk must not cost a slot its place, nor confirm
+        // the other one. So it takes two looks to find an image bad.
+        let mut check = loader.check(slot);
+        if check == Check::Bad {
+            check = loader.check(slot);
+        }
+        match check {
             Check::Good => {
                 let other = state.get(slot.other());
                 let alone = !unreadable && matches!(other, SlotState::Bad | SlotState::Empty);

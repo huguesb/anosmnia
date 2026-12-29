@@ -14,7 +14,7 @@ const FLOWS: usize = 16 << 10;
 const LINES: usize = FLOWS / 2;
 /// Most packet buffers that the router keeps: in the shaper, for tunnels, and
 /// one for each neighbour of either family, and on their way through the cipher.
-pub const MAX_HELD: usize = 1024 + 2 * 16 + 4 * 256 + JOBS;
+pub const MAX_HELD: usize = 1024 + 2 * 16 + 4 * (256 + route::MORE_WAITING) + JOBS;
 
 pub type Tunnels = router::Tunnels<Neon>;
 pub type Path = Router<'static, Neon, FLOWS, LINES>;

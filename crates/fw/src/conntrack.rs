@@ -59,6 +59,7 @@ pub trait Side: Copy + Default + core::fmt::Debug {
     fn ports(&self) -> u32;
     /// The interface that the packets come from, or `SELF`.
     fn from(&self) -> u8;
+    fn to(&self) -> u8;
 }
 
 impl Side for Dir {
@@ -107,6 +108,9 @@ impl Side for Dir {
     #[inline]
     fn from(&self) -> u8 {
         self.from
+    }
+    fn to(&self) -> u8 {
+        self.to
     }
 }
 
@@ -206,7 +210,7 @@ fn timeout(proto: u8, state: State) -> u32 {
         (proto::UDP, State::Opening) => seconds(30),
         // RFC 4787 asks for at least 2 minutes.
         (proto::UDP, _) => seconds(180),
-        (proto::ICMP | ECHO_REPLY, _) => seconds(30),
+        (proto::ICMP | proto::ICMPV6 | ECHO_REPLY, _) => seconds(30),
         _ => seconds(600),
     }
 }
@@ -461,22 +465,24 @@ impl<D: Side> Flow<D> {
     fn is_over(&self, now: u32) -> bool {
         matches!(self.state, State::Closed | State::Refused)
             || self.expires < now
-            || self.dirs[0].proto() == proto::UDP && self.is_past_question(now)
+            || match self.dirs[0].proto() {
+                proto::UDP => self.is_past_question(now),
+                // The router has answered a ping. The next one needs no flow either.
+                proto::ICMP | proto::ICMPV6 => self.dirs[0].to() == SELF.0 && self.assured(),
+                _ => false,
+            }
     }
 
-    /// UDP has no end of a connection, but a question to a DNS server is over with its
-    /// answer. The router uses each port for one question. Others may ask more with the
-    /// same one, or have a tunnel there.
+    /// UDP has no end of a connection, but a question to a DNS server or to the router is
+    /// over with its answer. The router uses each port for one question. Others may ask
+    /// more with the same one, or have a tunnel there.
     fn is_past_question(&self, now: u32) -> bool {
         let [first, _] = &self.dirs;
-        let (sport, dport, own) = (
-            first.ports() >> 16,
-            first.ports() as u16,
-            first.from() == SELF.0,
-        );
+        let (sport, dport) = (first.ports() >> 16, first.ports() as u16);
+        let (own, for_us) = (first.from() == SELF.0, first.to() == SELF.0);
         let wait = if own { 0 } else { PATIENCE };
         let few = self.acks.iter().all(|n| *n <= QUESTION);
-        dport == 53 && few && self.assured() && self.silent(now) >= wait
+        (dport == 53 || for_us) && few && self.assured() && self.silent(now) >= wait
             // An answer of the router to a question that had to go before.
             || own && sport == 53
     }
@@ -487,9 +493,15 @@ impl<D: Side> Flow<D> {
         timeout(self.dirs[0].proto(), self.state).saturating_sub(left)
     }
 
-    /// Worth keeping when the table is full.
     fn assured(&self) -> bool {
         matches!(self.state, State::Established | State::HalfClosed)
+    }
+
+    /// Worth keeping when its zone has no more room. Without TCP nobody has to show that he is
+    /// at his address, and nothing tells the end. What is in use is seldom silent for long:
+    /// tunnels, for one, send something every 25 s.
+    fn in_use(&self, now: u32) -> bool {
+        self.assured() && (self.dirs[0].proto() == proto::TCP || self.silent(now) < seconds(30))
     }
 }
 
@@ -545,6 +557,9 @@ impl<const FLOWS: usize, const LINES: usize, D: Side> Table<FLOWS, LINES, D> {
     pub(crate) const KEPT: usize = FLOWS / 64;
     /// A source with more flows than this can lose some when the table is full.
     const MANY: u32 = (FLOWS / 64) as u32;
+    /// The router itself needs no more than this. Strangers can make it send, and it takes
+    /// places from others.
+    pub(crate) const OWN: u32 = (FLOWS / 8) as u32;
 
     pub const fn new() -> Self {
         assert!(FLOWS > 0 && FLOWS < (1 << (ID_BITS - 1)) - 1);
@@ -783,8 +798,12 @@ impl<const FLOWS: usize, const LINES: usize, D: Side> Table<FLOWS, LINES, D> {
             let (over, silent) = (f.is_over(now), f.silent(now));
             // Everybody needs the answers to the router's own questions, and strangers cannot
             // end what somebody inside has begun.
-            let spared = zone == Zone::SELF || new.zone == Zone::WAN && zone != Zone::WAN;
-            let assured = f.assured();
+            let own = among == Among::Zone(Zone::SELF);
+            let spared = zone == Zone::SELF && !own || new.zone == Zone::WAN && zone != Zone::WAN;
+            let assured = match among {
+                Among::Zone(_) => f.in_use(now),
+                _ => f.assured(),
+            };
             if over || !assured && !spared && silent >= PATIENCE {
                 self.remove(i);
                 return true;
@@ -796,7 +815,7 @@ impl<const FLOWS: usize, const LINES: usize, D: Side> Table<FLOWS, LINES, D> {
                 unanswered = unanswered.max(Some((silent, i)));
             } else if unanswered.is_none() {
                 let flows = self.source_flows(src);
-                if flows > Self::MANY && flows / 2 >= few || new.vital {
+                if !own && (flows > Self::MANY && flows / 2 >= few || new.vital) {
                     answered = answered.max(Some((flows, silent, i)));
                 }
             }

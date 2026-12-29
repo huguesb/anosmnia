@@ -720,7 +720,8 @@ fn questions_to_dns_servers_do_not_fill_the_table() {
         receive(&mut f, HUB, &answer, now).local();
         send(&mut f, &udp("192.168.1.1:53", &client, b"a"), now).on(LAN);
     }
-    assert!(f.flows() > 900);
+    // Those of the client, and what the router may have for itself.
+    assert!(f.flows() > 600);
     let syn = tcp("192.168.1.21:5000", "9.9.9.9:443", SYN);
     receive(&mut f, LAN, &syn, 60_000).on(WAN);
 }

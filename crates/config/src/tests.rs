@@ -911,7 +911,7 @@ fn each_rule_is_enforced() {
         (
             "[[nat.forward]]",
             &with_rule("per_second = 0"),
-            "firewall.rule number 8: per_second",
+            "firewall.rule number 11: per_second",
         ),
         (
             "class = \"bulk\"",

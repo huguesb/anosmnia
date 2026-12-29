@@ -293,6 +293,19 @@ pub struct Policy {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Invalid;
 
+/// Limits for a table with so many places. Nobody on the internet, at the other site or
+/// behind the hub can take those that the LAN needs, under however many addresses.
+const fn limits(places: u32) -> [u32; MAX_ZONES] {
+    let mut limits = [places; MAX_ZONES];
+    #[expect(clippy::indexing_slicing)] // numbers below MAX_ZONES
+    {
+        limits[Zone::WAN.0 as usize] = places / 4;
+        limits[Zone::HUB.0 as usize] = places / 4;
+        limits[Zone::SITE.0 as usize] = places / 4;
+    }
+    limits
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self::new()
@@ -315,15 +328,7 @@ impl Policy {
             listed_except: Vec::new(),
             reserved_ports: Vec::new(),
             source_limit: 4096,
-            // Whoever is on the internet cannot take all places.
-            zone_limits: {
-                let mut limits = [16384; MAX_ZONES];
-                #[expect(clippy::indexing_slicing)] // a number below MAX_ZONES
-                {
-                    limits[Zone::WAN.0 as usize] = 8192;
-                }
-                limits
-            },
+            zone_limits: limits(16384),
         }
     }
 
@@ -420,7 +425,7 @@ impl Policy6 {
     /// Drops everything.
     pub const fn new() -> Self {
         let base = Policy::new();
-        let (source_limit, zone_limits) = (base.source_limit, base.zone_limits);
+        let source_limit = base.source_limit;
         core::mem::forget(base);
         Self {
             rules: Vec::new(),
@@ -430,7 +435,7 @@ impl Policy6 {
             public: Zones::of(&[]),
             public_except: Vec::new(),
             source_limit,
-            zone_limits,
+            zone_limits: limits(8192),
         }
     }
 

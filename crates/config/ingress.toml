@@ -142,6 +142,29 @@ from = "site"
 to = "wan"
 verdict = "accept"
 
+# After a restart the router knows nothing of open connections. Without an answer, programs
+# would wait for minutes, so tell them. Not towards the internet.
+[[firewall.rule]]
+name = "lan-lost"
+from = "lan"
+protocol = "tcp"
+state = "invalid"
+verdict = "reject"
+
+[[firewall.rule]]
+name = "hub-lost"
+from = "hub"
+protocol = "tcp"
+state = "invalid"
+verdict = "reject"
+
+[[firewall.rule]]
+name = "site-lost"
+from = "site"
+protocol = "tcp"
+state = "invalid"
+verdict = "reject"
+
 # Everything else: silence towards the internet, a quick answer for ourselves.
 [[firewall.rule]]
 name = "wan-drop"

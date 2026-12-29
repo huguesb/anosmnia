@@ -28,8 +28,9 @@ use crate::keys::{HYBRID, HostKeys, Known, SCHEMES, public_of, verify};
 use crate::provider::Provider;
 
 /// Memory for what a stranger sends. The largest message before he has proven who he
-/// is, a hybrid key with two signatures, has less than half of this.
-pub const FIRST_INPUT: usize = 14 << 10;
+/// is, a hybrid key with two signatures, has less than this. One certificate needs few bytes
+/// here and many in the memory of rustls, so more would let a few strangers fill it.
+pub const FIRST_INPUT: usize = 8 << 10;
 /// The same afterwards: the largest record that TLS allows.
 pub const MAX_INPUT: usize = 5 + 16384 + 256;
 /// Data in one record from us. More would need more memory.

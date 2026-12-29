@@ -1318,8 +1318,12 @@ def ipv6():
     check(ok, f"a config with IPv6 inside only{'' if ok else ': ' + out}")
     until("nobody tries IPv6 for the internet", 20, lambda: not route("a-pc") and not public("a-pc", old_net))
     check(ping("a-pc", own["b-pc"]) and own["a-pc"] in addresses6("a-pc"), "the other site is there")
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/six-a.toml")
+    check(ok, f"the internet again{'' if ok else ': ' + out}")
+    until("devices use it", 40, lambda: route("a-pc") and public("a-pc", old_net))
     ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
     check(ok and not ping("a-pc", own["b-pc"]), "and without IPv6 in the config, nothing is")
+    until("devices are told so", 20, lambda: not route("a-pc") and not public("a-pc", old_net))
     check(ping("a-pc", pc("b")) and ping("a-pc", WEB), "but IPv4")
 
 

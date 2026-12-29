@@ -837,6 +837,10 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             {
                 return Err(Stop::Drop(Reason::ZoneLimit));
             }
+        } else if self.table.zone_flows(zone) >= Table::<FLOWS, LINES>::OWN {
+            // If it finds none, there is one more.
+            self.table
+                .make_room(&newcomer, Among::Zone(zone), ticks(now));
         }
         let new = self
             .free_key(key, &plan, from)

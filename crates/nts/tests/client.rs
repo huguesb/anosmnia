@@ -573,3 +573,23 @@ fn many_tiny_things() {
     let limit = if size_of::<usize>() == 4 { 140 } else { 240 };
     assert!(most < limit << 10);
 }
+
+/// Many certificates and the names of many authorities, each in as many bytes as one message
+/// may have: the time service has to hold both. Built for ARM, the most is 129 KB.
+#[test]
+fn certificates_and_authorities_together_fit() {
+    for (certificates, authorities) in [(1250, 1800), (900, 2200), (1100, 2200), (1250, 2200)] {
+        USED.set(0);
+        PEAK.set(0);
+        let mut net = Net::new();
+        net.attacker = attacker(Manners {
+            more: vec![vec![7]; certificates],
+            authorities,
+            ..Manners::default()
+        });
+        net.run(4 * S, 0, |who| if who == 0 { Attacked } else { Ahead(0) });
+        println!("{certificates}, {authorities}: {}", PEAK.get());
+        // The service demands 180 KB, and pointers may be larger here.
+        assert!(PEAK.get() < (45 * size_of::<usize>()) << 10);
+    }
+}

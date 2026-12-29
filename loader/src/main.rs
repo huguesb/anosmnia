@@ -61,19 +61,11 @@ struct Machine {
     disk: Watched,
     layout: Layout,
     state: Record,
+    /// What the record had at the start, if anything.
+    stored: Option<BootState>,
     trust: Trust,
     /// Where the system will run.
     memory: &'static mut [u8],
-}
-
-impl Machine {
-    fn stored(&mut self) -> Option<BootState> {
-        let mut buffer = [0; BootState::SIZE];
-        match self.state.read(&mut self.disk, &mut buffer) {
-            Ok(data) => BootState::decode(data?),
-            Err(_) => None,
-        }
-    }
 }
 
 impl image::Loader for Machine {
@@ -116,7 +108,9 @@ fn prepare(start: u64) -> Result<Machine, &'static str> {
     disk.read(0, &mut first)
         .map_err(|_| "the partition table cannot be read")?;
     let layout = Layout::find(&first).ok_or("the disk has no partition for us")?;
-    let state = Record::open(&mut disk, layout.boot_state, BootState::SIZE);
+    let mut buffer = [0; BootState::SIZE];
+    let (state, len) = Record::load(&mut disk, layout.boot_state, &mut buffer);
+    let stored = len.and_then(|n| BootState::decode(buffer.get(..n)?));
     // SAFETY: free memory on both platforms, by their memory maps: the loader has
     // moved out of it, and `main` checked that the device tree is elsewhere.
     // Called once, so this is the only reference.
@@ -127,6 +121,7 @@ fn prepare(start: u64) -> Result<Machine, &'static str> {
         disk,
         layout,
         state,
+        stored,
         trust: trust(),
         memory,
     })
@@ -147,7 +142,7 @@ fn main(_: u32, dtb: usize) -> ! {
         Ok(machine) => machine,
         Err(reason) => restart(reason),
     };
-    let stored = machine.stored();
+    let stored = machine.stored;
     println!("state: {stored:?}");
     match image::boot(stored, &mut machine) {
         Start::Image { slot, trial } => {

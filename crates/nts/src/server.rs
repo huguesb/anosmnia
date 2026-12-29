@@ -113,6 +113,10 @@ impl Server {
         };
         let mut config = builder.with_cert_resolver(Arc::new(SingleCertAndKey::from(own)));
         config.alpn_protocols = vec![PROTOCOL.to_vec()];
+        if manners.authorities > 0 {
+            // Each message in records of its own, so that no limit for one covers all.
+            config.max_fragment_size = Some(1000);
+        }
         Self {
             config: Arc::new(config),
             random,

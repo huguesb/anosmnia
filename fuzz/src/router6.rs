@@ -120,8 +120,9 @@ impl World {
         if self.is_public_lan(src) || inside(src, "fd00:0:0:a::", 64) {
             return assert!(self.from == LAN, "{src} got in from outside");
         }
-        // The router refuses a connection from the LAN in the name of the other side.
-        let reset = next == proto::TCP && ip.payload()[13] == 0x14;
+        // The router refuses a connection from the LAN in the name of the other side, and ends
+        // one that it does not know, as after a restart.
+        let reset = next == proto::TCP && matches!(ip.payload()[13], 0x14 | 0x04);
         if reset && self.from == LAN {
             return;
         }

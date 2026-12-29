@@ -385,8 +385,12 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if let Some(reply) = received.reply {
             self.tell(io, from, &reply);
         }
-        if let Some((mac, held)) = received.release {
+        let mut release = received.release;
+        while let Some((mac, held)) = release {
             self.frame(io, from, mac, held, now);
+            let v6 = self.v6.as_deref_mut();
+            let neighbours = v6.and_then(|v6| v6.neighbours.get_mut(usize::from(from.0)));
+            release = neighbours.and_then(|n| n.next_waiting());
         }
     }
 

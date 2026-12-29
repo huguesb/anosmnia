@@ -135,7 +135,9 @@ impl Bench {
 }
 
 fn is_probe(up: &Up) -> bool {
-    up.msg.name.is_empty() && up.msg.kind == NS
+    // The second kind is for when it could not answer something.
+    let unknown = up.msg.name.len() == 13 && up.msg.name.starts_with('x');
+    up.msg.name.is_empty() && up.msg.kind == NS || unknown && up.msg.name.ends_with(".com")
 }
 
 fn a(name: &str, ttl: u32) -> Record {
@@ -357,7 +359,11 @@ fn negative_answers() {
     let huge = |q: &Msg| q.answer(OK, &[a("huge.example", 0x8000_0000)]);
     for _ in 0..2 {
         ask(&mut b, "no.example", &nosoa);
-        assert_eq!(ask(&mut b, "fail.example", &failed).rcode(), SERVFAIL);
+        // One of the hub's own, which raises no doubt about it.
+        assert_eq!(
+            ask(&mut b, "fail.vpn.example.net", &failed).rcode(),
+            SERVFAIL
+        );
         ask(&mut b, "zero.example", &zero);
         ask(&mut b, "huge.example", &huge);
     }
@@ -769,7 +775,7 @@ fn one_client_cannot_take_all_slots() {
             .filter(|r| r.1.rcode() == REFUSED)
             .count();
     }
-    assert_eq!((b.upstream().len(), refused), (32, 68));
+    assert_eq!((b.upstream().len(), refused), (64, 36));
     b.query(lan(3, 1), &Msg::query(1, "other.example", A));
     b.only_upstream();
     // Local names still work for the busy client.
@@ -1155,4 +1161,55 @@ fn overrides_win_over_the_internet() {
     };
     b.query(peer, &Msg::query(1, "play.example", A));
     assert_eq!(b.only_reply().rcode(), REFUSED);
+}
+
+/// It answers from its cache, but resolves nothing.
+#[test]
+fn hub_that_cannot_resolve() {
+    for says_so in [true, false] {
+        let mut b = Bench::new();
+        let ask = |b: &mut Bench, n: u16| {
+            b.query(lan(2, 1), &Msg::query(n, &format!("www{n}.example.com"), A));
+        };
+        // Returns whether a public resolver was asked.
+        let run = |b: &mut Bench, ms: u64, works: bool| {
+            let mut public = false;
+            for _ in 0..ms / 100 {
+                for up in b.upstream() {
+                    let known = up.msg.kind == NS || up.msg.name == "cached.example";
+                    if up.server != HUB || works || known {
+                        public |= up.server != HUB;
+                        b.answer(&up, &up.msg.answer(OK, &[]));
+                    } else if says_so {
+                        b.answer(&up, &up.msg.answer(SERVFAIL, &[]));
+                    }
+                }
+                b.wait(100);
+            }
+            public
+        };
+        ask(&mut b, 1);
+        // Answers from its cache do not hide it.
+        b.query(lan(3, 1), &Msg::query(1, "cached.example", A));
+        run(&mut b, 7000, false);
+        assert!(!b.server.hub_is_up(), "{says_so}");
+        ask(&mut b, 2);
+        assert!(run(&mut b, 60_000, false));
+        assert!(!b.server.hub_is_up(), "the root is no proof");
+        run(&mut b, 15_000, true);
+        assert!(b.server.hub_is_up());
+        b.replies();
+
+        // One name that nobody can resolve is not an outage.
+        for n in 3..13 {
+            ask(&mut b, n);
+            for up in b.upstream() {
+                assert_eq!(up.server, HUB);
+                let failed = up.msg.name.ends_with(".example.com");
+                let code = if failed { SERVFAIL } else { NXDOMAIN };
+                b.answer(&up, &up.msg.answer(code, &[]));
+            }
+            assert!(!run(&mut b, 1000, true) && b.server.hub_is_up());
+        }
+    }
 }

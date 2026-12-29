@@ -25,7 +25,7 @@ redirect = true
 # Questions for names of the internet go to the hub's resolver ("hub", the default with a
 # tunnel) or to the public ones ("public"). The public ones find the hub in either case.
 # upstream = "hub"
-# public_fallback = true     # ask the public ones while the hub is down
+# public_fallback = true     # ask the public ones while the hub is down or resolves nothing
 # from_hub = true            # answer the hub's resolver, which asks for our names for
 #                            # clients behind the hub
 
@@ -133,6 +133,29 @@ protocol = "tcp"
 ports = ["22", "8000-8010"]
 verdict = "accept"
 class = "bulk"
+
+# After a restart the router knows nothing of open connections. Without an answer, programs
+# would wait for minutes, so tell them. Not towards the internet.
+[[firewall.rule]]
+name = "lan-lost"
+from = "lan"
+protocol = "tcp"
+state = "invalid"
+verdict = "reject"
+
+[[firewall.rule]]
+name = "hub-lost"
+from = "hub"
+protocol = "tcp"
+state = "invalid"
+verdict = "reject"
+
+[[firewall.rule]]
+name = "site-lost"
+from = "site"
+protocol = "tcp"
+state = "invalid"
+verdict = "reject"
 
 [[nat.forward]]
 name = "web"

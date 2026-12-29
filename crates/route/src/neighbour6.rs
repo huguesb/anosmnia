@@ -22,6 +22,8 @@ use wire::Mac;
 use wire::icmpv6::Neighbour;
 use wire::ipv6::solicited_node;
 
+use crate::waiting::Waiting;
+
 const WAYS: usize = 4;
 const MAX_PENDING_PER_SET: usize = 2;
 /// Addresses besides the link-local one: a private one, a public one, and old public ones
@@ -144,6 +146,7 @@ pub struct Neighbours6<P, const SETS: usize> {
     /// Our other addresses and their subnets. Empty subnets are those of one address.
     addrs: Vec<(Ipv6Addr, Prefix6), MAX_ADDRS>,
     sets: [[Entry<P>; WAYS]; SETS],
+    more: Waiting<Ipv6Addr, P>,
     cursor: usize,
     /// Question allowance in thousandths, and when it was last topped up.
     allowance: u64,
@@ -159,6 +162,7 @@ impl<P, const SETS: usize> Neighbours6<P, SETS> {
             link_local: mac.link_local(),
             addrs: Vec::new(),
             sets: [const { [const { Entry::FREE }; WAYS] }; SETS],
+            more: Waiting::NONE,
             cursor: 0,
             allowance: REQUEST_BURST * 1000,
             topped_up: 0,
@@ -287,16 +291,29 @@ impl<P, const SETS: usize> Neighbours6<P, SETS> {
     }
 
     /// Finds the address for `packet`, whose next hop is `addr`, or keeps the
-    /// packet until the answer arrives. One packet waits per neighbour.
+    /// packet until the answer arrives. A few packets wait per neighbour.
     pub fn resolve(&mut self, addr: Ipv6Addr, now: u64, packet: P) -> Outcome<P, Message6> {
         if let Some(mac) = self.lookup(addr) {
             return Outcome::Send(mac, packet);
         }
         let waiting = |e: &&mut Entry<P>| e.addr == addr && e.state == State::Pending;
-        if let Some(e) = self.set(addr).iter_mut().find(waiting) {
-            return Outcome::Wait {
-                request: None,
-                replaced: e.held.replace(packet),
+        if self.set(addr).iter_mut().any(|e| waiting(&e)) {
+            let packet = match self.more.put(addr, packet) {
+                Ok(()) => {
+                    return Outcome::Wait {
+                        request: None,
+                        replaced: None,
+                    };
+                }
+                Err(packet) => packet,
+            };
+            let entry = self.set(addr).iter_mut().find(waiting);
+            return match entry {
+                Some(e) => Outcome::Wait {
+                    request: None,
+                    replaced: e.held.replace(packet),
+                },
+                None => Outcome::Refused(packet),
             };
         }
         if !self.on_link(addr) || !self.may_ask(now) {
@@ -462,9 +479,30 @@ impl<P, const SETS: usize> Neighbours6<P, SETS> {
         })
     }
 
+    /// The next packet besides `release` that can now be sent. Call it after `receive` has
+    /// released one, until it returns `None`.
+    pub fn next_waiting(&mut self) -> Option<(Mac, P)> {
+        let sets = &self.sets;
+        let mac = |addr| {
+            let mut all = sets.as_flattened().iter();
+            let e = all.find(|e| e.addr == addr && e.state == State::Valid)?;
+            Some(e.mac)
+        };
+        let (addr, packet) = self.more.take(|addr| mac(addr).is_some())?;
+        Some((mac(addr)?, packet))
+    }
+
     /// Retries and expires entries. Call every 100 ms or so, and each time
     /// until it returns `None`.
     pub fn poll(&mut self, now: u64) -> Option<Timer6<P>> {
+        let sets = &self.sets;
+        let known = |addr| {
+            let mut all = sets.as_flattened().iter();
+            all.any(|e| e.addr == addr && e.state != State::Free)
+        };
+        if let Some((_, packet)) = self.more.take(|addr| !known(addr)) {
+            return Some(Timer6::Unreachable(packet));
+        }
         if let Some(message) = self.announcement(now) {
             return Some(Timer6::Send(message));
         }
@@ -504,6 +542,7 @@ impl<P, const SETS: usize> Neighbours6<P, SETS> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::waiting::PLACES;
 
     const US: Mac = Mac([2, 0, 0, 0, 0, 1]);
     const OWN: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0xa, 0, 0, 0, 1);
@@ -562,7 +601,7 @@ mod tests {
     }
 
     #[test]
-    fn resolves_and_releases_the_latest_packet() {
+    fn resolves_and_releases_the_packets() {
         let mut c = cache();
         let Outcome::Wait {
             request: Some(r),
@@ -587,15 +626,24 @@ mod tests {
         let mut b = [0; 100];
         let len = r.message.write(&mut b, r.src, r.dst).unwrap();
         assert_eq!(Neighbour::parse(&b[..len]), Some(r.message));
-        assert_eq!(
-            c.resolve(ip(9), 1, 2),
-            Outcome::Wait {
-                request: None,
-                replaced: Some(1)
-            }
-        );
+        // Three more wait. After that, a new one takes the place of the first.
+        for (n, replaced) in [(2, None), (3, None), (4, None), (5, Some(1))] {
+            let request = None;
+            let wait = Outcome::Wait { request, replaced };
+            assert_eq!(c.resolve(ip(9), 1, n), wait);
+        }
+        // Those for others do not count, but there are places for few.
+        for n in 20..30 {
+            c.resolve(ip(n), 1, 100);
+            c.resolve(ip(n), 1, 101);
+        }
+        assert_eq!(c.more.count(), PLACES);
         assert_eq!(c.lookup(ip(9)), None);
-        assert_eq!(reply(&mut c, 9, 2).release, Some((mac(9), 2)));
+        assert_eq!(reply(&mut c, 9, 2).release, Some((mac(9), 5)));
+        for n in 2..5 {
+            assert_eq!(c.next_waiting(), Some((mac(9), n)));
+        }
+        assert_eq!(c.next_waiting(), None);
         assert_eq!(c.resolve(ip(9), 3, 3), Outcome::Send(mac(9), 3));
     }
 
@@ -902,11 +950,12 @@ mod tests {
                     _ => None,
                 },
             };
-            if let Some(p) = returned {
+            let more = std::iter::from_fn(|| c.next_waiting().map(|r| r.1));
+            for p in returned.into_iter().chain(more) {
                 assert!(back.insert(p));
             }
         }
         let held = c.sets.as_flattened().iter().filter(|e| e.held.is_some());
-        assert_eq!(back.len() + held.count(), given as usize);
+        assert_eq!(back.len() + held.count() + c.more.count(), given as usize);
     }
 }

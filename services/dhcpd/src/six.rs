@@ -52,7 +52,7 @@ pub struct Six<'c> {
 }
 
 impl<'c> Six<'c> {
-    /// `None` if the config has no IPv6.
+    /// `None` if the config has no IPv6. Then there may be something for [`Goodbye`].
     pub fn new(config: &'c Config, own: HwAddr, saved: &[u8], now: u64) -> Option<Self> {
         let v6 = config.ipv6.as_ref()?;
         let networks = v6.site_networks.iter().chain(&v6.hub_networks);
@@ -203,16 +203,7 @@ impl<'c> Six<'c> {
             routes: &self.routes,
             routes_for: ROUTER_SECS.into(),
         };
-        let (mut message, mut frame) = ([0; MAX_MESSAGE], [0; frame::MAX_FRAME]);
-        let len = advert
-            .write(&mut message)
-            .and_then(|len| frame::icmp(&mut frame, to, message.get(..len)?));
-        match len {
-            Some(len) => {
-                let _ = abi::send(FRAMES_OUT, &frame[..len]);
-            }
-            None => abi::log!("too many networks for an advertisement"),
-        }
+        send(&advert, to);
     }
 
     /// Takes what has arrived. `wan` is our own port there, which somebody may have
@@ -285,6 +276,77 @@ impl<'c> Six<'c> {
         };
         let address = self.lan.with(address);
         (secs > 0).then_some(Grant { address, secs })
+    }
+}
+
+/// The config before had IPv6 for the internet, and this one has none, as when a trial ends.
+/// Devices would go on trying it for half an hour.
+pub struct Goodbye {
+    own: HwAddr,
+    mtu: u16,
+    network: (Ipv6Addr, u8),
+    until: u64,
+    schedule: Schedule,
+    link: bool,
+}
+
+impl Goodbye {
+    /// `None` if there is nothing to take back.
+    pub fn new(own: HwAddr, mtu: u16, saved: &[u8], now: u64) -> Option<Self> {
+        let mut extras = dhcp::server::extras(saved);
+        let network = extras.find_map(|(kind, data)| (kind == NETWORK).then(|| network_of(data)));
+        Some(Self {
+            own,
+            mtu,
+            network: network??,
+            until: now + GONE_MS,
+            schedule: Schedule::new(now),
+            link: false,
+        })
+    }
+
+    /// As in [`Six::save`]: after a restart, it goes on.
+    pub fn save(&self, out: &mut [u8], len: usize) -> usize {
+        dhcp::server::append(out, len, NETWORK, &bytes_of(self.network)).unwrap_or(len)
+    }
+
+    /// When to call [`Self::poll`] next.
+    pub fn deadline(&self, now: u64) -> u64 {
+        self.schedule.deadline().min(now + CHECK_MS)
+    }
+
+    /// Returns whether there is more to say.
+    pub fn poll(&mut self, now: u64) -> bool {
+        let link = abi::network().lan_link;
+        if link && !self.link {
+            self.schedule.hurry(now);
+        }
+        self.link = link;
+        if link && self.schedule.is_due(now, common::random_u32()) {
+            let advert = Advert {
+                mac: self.own,
+                mtu: self.mtu,
+                internet: 0,
+                networks: &[old(self.network.0)],
+                routes: &[],
+                routes_for: 0,
+            };
+            send(&advert, &Ends::to_group(self.own, ALL_NODES));
+        }
+        now < self.until
+    }
+}
+
+fn send(advert: &Advert, to: &Ends) {
+    let (mut message, mut frame) = ([0; MAX_MESSAGE], [0; frame::MAX_FRAME]);
+    let len = advert
+        .write(&mut message)
+        .and_then(|len| frame::icmp(&mut frame, to, message.get(..len)?));
+    match len {
+        Some(len) => {
+            let _ = abi::send(FRAMES_OUT, &frame[..len]);
+        }
+        None => abi::log!("too many networks for an advertisement"),
     }
 }
 

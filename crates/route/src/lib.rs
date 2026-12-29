@@ -15,7 +15,9 @@
 mod neighbour;
 mod neighbour6;
 mod table;
+mod waiting;
 
 pub use neighbour::{Neighbours, Outcome, Received, Timer};
 pub use neighbour6::{Message6, Neighbours6, Received6, Timer6};
 pub use table::{Full, Hop, Iface, Network, Prefix, Prefix6, Routes, Routes6, Target};
+pub use waiting::PLACES as MORE_WAITING;

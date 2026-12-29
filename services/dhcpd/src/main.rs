@@ -14,7 +14,7 @@ use core::ops::Range;
 use dhcp::server::{Action, Config, Fixed, MAX_ROUTES, MAX_TIME_SERVERS, Server};
 use dhcp::{CLIENT_PORT, HwAddr, MAX_MESSAGE, SERVER_PORT};
 use heapless::Vec;
-use six::Six;
+use six::{Goodbye, Six};
 
 abi::entry!(main);
 
@@ -82,6 +82,10 @@ fn main(mut env: Env) -> ! {
     let stored = abi::saved(saved);
     server.restore(abi::now_ms(), stored);
     let mut six = Six::new(c, own, stored, abi::now_ms());
+    let mut goodbye = match six {
+        Some(_) => None,
+        None => Goodbye::new(own, c.lan.mtu, stored, abi::now_ms()),
+    };
     abi::publish(server.leases().count() as u32);
 
     let pool = config.pool_last.to_bits() - config.pool_first.to_bits() + 1;
@@ -99,11 +103,17 @@ fn main(mut env: Env) -> ! {
             six.poll(now);
             current.1 = six.revision;
         }
+        if goodbye.as_mut().is_some_and(|g| !g.poll(now)) {
+            goodbye = None;
+        }
         if current != revision {
             revision = current;
             if let Some(mut len) = server.save(now, saved) {
                 if let Some(six) = &six {
                     len = six.save(now, saved, len);
+                }
+                if let Some(goodbye) = &goodbye {
+                    len = goodbye.save(saved, len);
                 }
                 abi::save(&saved[..len]);
             }
@@ -117,7 +127,9 @@ fn main(mut env: Env) -> ! {
                 ports |= to.mask();
             }
         }
-        let next = six.as_ref().map_or(u64::MAX, |s| s.deadline(now));
+        let next = six.as_ref().map(|s| s.deadline(now));
+        let next = next.or(goodbye.as_ref().map(|g| g.deadline(now)));
+        let next = next.unwrap_or(u64::MAX);
         abi::wait(ports, server.deadline().min(next));
         for ((wanted, _), left) in FOLLOWERS.into_iter().zip(&mut left) {
             if abi::recv(wanted, &mut [0]).is_ok() {

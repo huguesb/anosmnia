@@ -30,7 +30,7 @@ const RESERVED: usize = 1 + 2 * MAX_PUBLIC;
 const MAX_PUBLIC: usize = 4;
 /// Clients waiting for answers, and how many of those one address can be.
 const MAX_WAITERS: usize = 256;
-const MAX_WAITERS_PER_CLIENT: usize = 32;
+const MAX_WAITERS_PER_CLIENT: usize = 64;
 
 /// Source ports of queries to other servers.
 pub const UPSTREAM_PORTS: RangeInclusive<u16> = FIRST_PORT..=FIRST_PORT + PORT_MASK;
@@ -184,6 +184,9 @@ pub struct Server<'a> {
     names: Names,
     health: Health,
     pending: [Option<Pending>; MAX_PENDING],
+    /// The hub could not answer a question about the internet. Until it has found a name
+    /// that it cannot know, its other answers do not count.
+    doubt: bool,
     waiters: [Option<Waiter>; MAX_WAITERS],
     /// Clients that have waited so far.
     arrivals: u64,
@@ -201,6 +204,7 @@ impl<'a> Server<'a> {
             names: Names::new(),
             health: Health::new(now_ms, config.hub.is_some()),
             pending: [const { None }; MAX_PENDING],
+            doubt: false,
             waiters: [const { None }; MAX_WAITERS],
             arrivals: 0,
             public: 0,
@@ -477,20 +481,29 @@ impl<'a> Server<'a> {
             return;
         }
         let from_hub = Some(server) == self.config.hub;
-        if from_hub && p.purpose != Purpose::Probe {
+        let (purpose, sent_ms) = (p.purpose, p.sent_ms);
+        let looked_up = p.question.qtype() != qtype::NS;
+        // While in doubt, an answer may be from its cache.
+        let unresolved = from_hub && answer.rcode == rcode::SERVER_FAILURE;
+        if from_hub && purpose != Purpose::Probe && !unresolved && !self.doubt {
             self.health.answered(now_ms);
         }
-        let route = match p.purpose {
+        let route = match purpose {
             Purpose::Clients(route) => route,
             Purpose::Probe => {
-                let sent_ms = p.sent_ms;
                 self.release(i);
                 // A refusal still shows a working server, which may just not
                 // like this question.
                 if answer.rcode == rcode::SERVER_FAILURE {
                     self.hub_failed(sent_ms, now_ms);
-                } else if self.health.probe_answered(now_ms) {
-                    self.cache.discard_public();
+                } else if self.doubt && !looked_up {
+                    // Sent before the doubt, and says nothing about it.
+                    self.health.delay_probe(now_ms);
+                } else {
+                    if self.health.probe_answered(now_ms) {
+                        self.cache.discard_public();
+                    }
+                    self.doubt &= !self.health.is_up();
                 }
                 return;
             }
@@ -553,6 +566,10 @@ impl<'a> Server<'a> {
         }
         self.respond(i, &mut response, io, |_| true);
         self.release(i);
+        if unresolved && route == Route::Default && self.health.is_up() {
+            self.doubt = true;
+            self.hub_failed(sent_ms, now_ms);
+        }
     }
 
     /// Does everything that is due.
@@ -568,8 +585,13 @@ impl<'a> Server<'a> {
             && self.health.next_probe_ms() <= now_ms
             && !self.is_pending(Purpose::Probe)
         {
-            // Any server can answer this from its cache, if not by itself.
-            match Question::new("", qtype::NS) {
+            // Any server can answer the first from its cache, if not by itself. For the
+            // second, it has to ask others.
+            let question = match self.doubt {
+                false => Question::new("", qtype::NS),
+                true => unknown_name(io.random()),
+            };
+            match question {
                 Some(q) => self.start_internal(now_ms, q, Purpose::Probe, hub, io),
                 None => self.health.delay_probe(now_ms),
             }
@@ -584,6 +606,7 @@ impl<'a> Server<'a> {
         let from_hub = Some(p.server) == self.config.hub;
         // A server without TCP is not down.
         if from_hub && !p.tcp && (purpose == Purpose::Probe || self.health.is_up()) {
+            self.doubt |= purpose == Purpose::Clients(Route::Default);
             self.hub_failed(sent_ms, now_ms);
         }
         let allowed = match purpose {
@@ -798,4 +821,14 @@ impl<'a> Server<'a> {
             *slot = None;
         }
     }
+}
+
+/// A question whose answer, most likely that there is no such name, is in no cache.
+fn unknown_name(random: u32) -> Option<Question> {
+    let mut name = *b"x00000000.com";
+    for (i, c) in name.iter_mut().skip(1).take(8).enumerate() {
+        let digit = random.wrapping_shr((i as u32).wrapping_mul(4)) & 15;
+        *c = *b"0123456789abcdef".get(digit as usize)?;
+    }
+    Question::new(core::str::from_utf8(&name).ok()?, qtype::A)
 }

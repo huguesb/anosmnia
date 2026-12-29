@@ -551,8 +551,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if let Some(reply) = received.reply {
             send_arp(io, from, &reply, reply.target_mac);
         }
-        if let Some((mac, held)) = received.release {
+        let mut release = received.release;
+        while let Some((mac, held)) = release {
             self.frame(io, from, mac, held, now);
+            let link = self.links.get_mut(usize::from(from.0));
+            release = link.and_then(|l| l.neighbours.next_waiting());
         }
     }
 

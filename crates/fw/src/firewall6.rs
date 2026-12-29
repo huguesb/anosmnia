@@ -134,6 +134,9 @@ impl Side for Dir6 {
     fn from(&self) -> u8 {
         self.from
     }
+    fn to(&self) -> u8 {
+        self.to
+    }
 }
 
 type Flow6 = Flow<Dir6>;
@@ -870,6 +873,9 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall6<'a, FLOWS, LINES> {
             {
                 return Err(Stop::Drop(Reason::ZoneLimit));
             }
+        } else if self.table.zone_flows(zone) >= Table6::<FLOWS, LINES>::OWN {
+            // If it finds none, there is one more.
+            self.table.make_room(&newcomer, Among::Zone(zone), time);
         }
         let back = key.reversed();
         if self.table.find(&back).is_some() || back == *key {
