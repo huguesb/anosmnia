@@ -16,7 +16,8 @@ use crate::storage::{Keeper, Key};
 use abi::image::STACK_TOP;
 use abi::time::Clock;
 use abi::{
-    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, REASON_LEN, ServiceState, ServiceStatus, sys,
+    ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, REASON_LEN, ServiceState, ServiceStatus,
+    Uplink, sys,
 };
 use arch_armv7::{cpu, mmu};
 use core::fmt::Write;
@@ -593,7 +594,7 @@ impl Kernel {
         event = event.min(self.net.poll(now, &mut self.queues));
         if self.net.wan_link_changed() {
             // The DHCP client would otherwise notice only at its next look.
-            self.wake(|s| s.lease);
+            self.wake(|s| s.lease || s.uplink);
         }
 
         let mut cleared = false;
@@ -657,7 +658,8 @@ impl Kernel {
             // for another.
             let lost = self.net.status().lease.is_none();
             for p in &mut self.processes {
-                let affected = p.service.configured || p.service.lease && lost;
+                // The one for IPv6 may have to begin or to stop.
+                let affected = p.service.configured || p.service.lease && lost || p.service.uplink;
                 if affected && !matches!(p.state, State::Unusable) {
                     p.published = 0;
                     p.state = State::Starting(0);
@@ -973,6 +975,11 @@ fn system_call(
                 }
             };
             done(net.set_lease(lease))
+        }
+        sys::SET_UPLINK if p.service.uplink => {
+            let bytes = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            let uplink = Uplink::decode(bytes.try_into().map_err(|_| "length")?);
+            done(net.set_uplink(uplink))
         }
         sys::SET_CLOCK if p.service.clock => {
             let bytes = space.readable(a0, a1).ok_or(BAD_POINTER)?;

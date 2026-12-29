@@ -1,0 +1,18 @@
+[package]
+name = "wan6"
+version.workspace = true
+edition.workspace = true
+build = "../link.rs"
+
+[dependencies]
+abi = { path = "../../crates/abi", features = ["runtime"] }
+common = { path = "../common" }
+dhcp6 = { path = "../../crates/dhcp6" }
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "wan6"
+test = false
+bench = false

@@ -160,7 +160,7 @@ impl Kernel {
                 continue;
             }
             let to: [u8; 4] = packet[16..20].try_into().unwrap();
-            let Some(peer) = self.data.route(Ipv4Addr::from(to)) else {
+            let Some(peer) = self.data.route(Ipv4Addr::from(to).into()) else {
                 continue;
             };
             let copy = packet.to_vec();
@@ -284,6 +284,7 @@ fn run(args: &[String]) {
         .iter()
         .map(|p| PeerRoutes {
             allowed: &p.allowed,
+            allowed6: &[],
             endpoint: p.endpoint,
             persistent_keepalive: p.keepalive,
         })

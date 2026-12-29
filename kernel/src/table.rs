@@ -46,6 +46,10 @@ const TIME_NAMES: usize = 35;
 const TIME_ADDRESSES: usize = 36;
 const NTP_IN: usize = 37;
 const NTP_OUT: usize = 38;
+const WAN_SETUP6_IN: usize = 39;
+const WAN_SETUP6_OUT: usize = 40;
+const LAN_SETUP6_IN: usize = 41;
+const LAST_NETWORK: usize = 42;
 
 /// In seconds since 1970.
 const BUILD_TIME: u32 = match u32::from_str_radix(env!("BUILD_TIME"), 10) {
@@ -71,9 +75,12 @@ const SMALL: usize = 256;
 /// Room for the longest packet, received or sent.
 const PACKET: usize = abi::PACKET_HEADER + 1500;
 /// Room for what the DHCP service says about a lease.
-const LEASE: usize = 14 + 63;
-/// Room for the longest DHCP message we send.
-const DHCP_FRAME: usize = 14 + 20 + 8 + dhcp::MAX_MESSAGE;
+const LEASE: usize = 15 + 63;
+/// Room for the longest message we send about addresses.
+const DHCP_FRAME: usize = {
+    let (v4, v6) = (14 + 20 + 8 + dhcp::MAX_MESSAGE, dhcp6::frame::MAX_FRAME);
+    if v4 > v6 { v4 } else { v6 }
+};
 
 const fn queue(slots: usize, size: usize, net: Net) -> QueueSpec {
     let net = Some(net);
@@ -96,6 +103,12 @@ const fn send(slots: usize, size: usize, from: Endpoint, per_second: u32) -> Que
 
 const fn frames_from(dev: usize, port: u16) -> QueueSpec {
     let filter = Filter::UdpPort(port);
+    queue(16, 1514, Net::From { dev, filter })
+}
+
+/// To this port, and ICMPv6 messages of this kind.
+const fn setup6_from(dev: usize, port: u16, message: u8) -> QueueSpec {
+    let filter = Filter::Setup6(port, message);
     queue(16, 1514, Net::From { dev, filter })
 }
 
@@ -156,6 +169,11 @@ pub const QUEUES: &[QueueSpec] = &[
     // Never from the WAN. The service answers only where the config says.
     receive(32, 600, Endpoint::Udp(abi::time::TIME_PORT), FROM_INSIDE),
     send(32, SMALL, Endpoint::Udp(abi::time::TIME_PORT), 1_000),
+    setup6_from(WAN, dhcp6::CLIENT_PORT, dhcp6::advert::ADVERTISEMENT),
+    frames_to(WAN),
+    setup6_from(LAN, dhcp6::SERVER_PORT, dhcp6::advert::SOLICITATION),
+    // What the provider had given us before the start, and its length.
+    between(1, 17),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -165,9 +183,10 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         ram: 16 << 10,
         stack: 16 << 10,
-        cpu_us: 5_000,
+        cpu_us: 3_000,
         reboot: false,
         lease: true,
+        uplink: false,
         tunnel: false,
         admin: false,
         watch: false,
@@ -186,6 +205,32 @@ pub const SERVICES: &[Service] = &[
         ],
     },
     Service {
+        name: "wan6",
+        image: service_image!("wan6"),
+        arg: 0,
+        ram: 16 << 10,
+        stack: 16 << 10,
+        cpu_us: 2_000,
+        reboot: false,
+        lease: false,
+        uplink: true,
+        tunnel: false,
+        admin: false,
+        watch: false,
+        clock: false,
+        names: false,
+        login: false,
+        key: None,
+        configured: false,
+        saved: dhcp6::client::Delegation::LEN,
+        stored: None,
+        ports: &[
+            Port::Recv(WAN_SETUP6_IN),
+            Port::Send(WAN_SETUP6_OUT),
+            Port::Recv(LAST_NETWORK),
+        ],
+    },
+    Service {
         name: "dhcpd",
         image: service_image!("dhcpd"),
         arg: 0,
@@ -194,6 +239,7 @@ pub const SERVICES: &[Service] = &[
         cpu_us: 10_000,
         reboot: false,
         lease: false,
+        uplink: false,
         tunnel: false,
         admin: false,
         watch: false,
@@ -213,6 +259,8 @@ pub const SERVICES: &[Service] = &[
             Port::Recv(LEASES_WANTED),
             Port::Send(LEASES),
             Port::Recv(BLOCKED),
+            Port::Recv(LAN_SETUP6_IN),
+            Port::Send(LAST_NETWORK),
         ],
     },
     Service {
@@ -225,6 +273,7 @@ pub const SERVICES: &[Service] = &[
         cpu_us: 25_000,
         reboot: false,
         lease: false,
+        uplink: false,
         tunnel: false,
         admin: false,
         watch: false,
@@ -259,6 +308,7 @@ pub const SERVICES: &[Service] = &[
         cpu_us: 30_000,
         reboot: false,
         lease: false,
+        uplink: false,
         tunnel: true,
         admin: false,
         watch: false,
@@ -289,6 +339,7 @@ pub const SERVICES: &[Service] = &[
         cpu_us: 15_000,
         reboot: true,
         lease: false,
+        uplink: false,
         tunnel: false,
         admin: true,
         watch: false,
@@ -320,6 +371,7 @@ pub const SERVICES: &[Service] = &[
         cpu_us: 2_000,
         reboot: false,
         lease: false,
+        uplink: false,
         tunnel: false,
         admin: false,
         watch: true,
@@ -342,6 +394,7 @@ pub const SERVICES: &[Service] = &[
         cpu_us: 2_000,
         reboot: false,
         lease: false,
+        uplink: false,
         tunnel: false,
         admin: false,
         watch: false,
@@ -373,6 +426,7 @@ pub const SERVICES: &[Service] = &[
         cpu_us: 1_000,
         reboot: false,
         lease: false,
+        uplink: false,
         tunnel: false,
         admin: false,
         watch: false,
@@ -387,6 +441,10 @@ pub const SERVICES: &[Service] = &[
     },
 ];
 
-const SAVED_LEASES: usize = 1 + config::MAX_POOL * dhcp::server::SAVED_LEASE_MAX;
+/// With who has an IPv6 address, 24 of them at a time, and the provider's network.
+const SAVED_LEASES: usize = 1
+    + config::MAX_POOL * dhcp::server::SAVED_LEASE_MAX
+    + (config::MAX_POOL + 64).div_ceil(24) * (15 + 240)
+    + 31;
 const _: () = assert!(SAVED_LEASES <= storage::LEASES_SIZE);
 const _: () = assert!(config::MAX_POOL <= hosts::LEASES);

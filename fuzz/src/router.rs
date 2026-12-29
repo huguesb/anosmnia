@@ -375,6 +375,7 @@ fn lease(own: usize) -> Lease {
 fn peer(number: u8, address: SocketAddrV4, networks: &'static [Cidr]) -> Peer {
     let everything = PeerRoutes {
         allowed: &[Cidr::new(Ipv4Addr::UNSPECIFIED, 0)],
+        allowed6: &[],
         endpoint: None,
         persistent_keepalive: 0,
     };
@@ -395,6 +396,7 @@ pub fn run(data: &[u8]) {
     let t = settings.tunnel.as_ref().unwrap();
     let route = |allowed| PeerRoutes {
         allowed,
+        allowed6: &[],
         endpoint: None,
         persistent_keepalive: if mode & 2 != 0 { 25 } else { 0 },
     };

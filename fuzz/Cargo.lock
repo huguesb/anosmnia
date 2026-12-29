@@ -342,6 +342,14 @@ name = "dhcp"
 version = "0.1.0"
 
 [[package]]
+name = "dhcp6"
+version = "0.1.0"
+dependencies = [
+ "heapless",
+ "wire",
+]
+
+[[package]]
 name = "digest"
 version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -816,6 +824,7 @@ dependencies = [
  "blake2",
  "config",
  "dhcp",
+ "dhcp6",
  "dns",
  "fdt",
  "fw",

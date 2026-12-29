@@ -148,6 +148,7 @@ impl Net {
                 let endpoint = setup.knows_endpoint[i].then_some(addresses[other]);
                 let routes = PeerRoutes {
                     allowed: &allowed,
+                    allowed6: &[],
                     endpoint,
                     persistent_keepalive: setup.keepalive,
                 };
@@ -295,7 +296,7 @@ impl Net {
         let node = &self.nodes[i];
         let peer = node
             .data
-            .route(Ipv4Addr::new(10, 1 - i as u8, 0, 1))
+            .route(Ipv4Addr::new(10, 1 - i as u8, 0, 1).into())
             .unwrap();
         let mut buf = vec![0xee; node.data.sealed_len(p.len())];
         buf[HEADER_LEN..HEADER_LEN + p.len()].copy_from_slice(&p);

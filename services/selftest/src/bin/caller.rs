@@ -108,12 +108,12 @@ impl Caller<'_> {
     fn step(&mut self) {
         let any = self.random.next();
         let small = self.random.below(9);
-        let number = self.random.below(sys::CHANGE_ROUTER_KEY + 1);
+        let number = self.random.below(sys::SET_UPLINK + 1);
         let len = self.len();
         let args = match number {
             sys::EXIT | sys::REBOOT => return,
             // Only the wild one may, since a lost address restarts who may.
-            sys::SET_LEASE if !self.wild => return,
+            sys::SET_LEASE | sys::SET_UPLINK if !self.wild => return,
             // It has fewer rights. Those that it lacks would end it at once.
             sys::STAGE_CONFIG
             | sys::CHANGE_CONFIG
@@ -158,6 +158,10 @@ impl Caller<'_> {
             sys::SET_LEASE if any & 3 == 0 => [0, any, any, any],
             sys::SET_LEASE => {
                 let len = abi::Lease::LEN as u32;
+                [self.input(len), len, any, any]
+            }
+            sys::SET_UPLINK => {
+                let len = abi::Uplink::LEN as u32;
                 [self.input(len), len, any, any]
             }
             sys::NETWORK => [

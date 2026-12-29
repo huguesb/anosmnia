@@ -2,8 +2,8 @@
 //! server sends.
 #![allow(dead_code)]
 
-use dns::{Client, Config, Destination, Host, Io, Network, Origin, Peer};
-use std::net::Ipv4Addr;
+use dns::{Client, Config, Destination, Host, Io, Network, Network6, Origin, Peer};
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 pub const A: u16 = 1;
 pub const NS: u16 = 2;
@@ -31,11 +31,20 @@ pub fn ip(s: &str) -> Ipv4Addr {
     s.parse().unwrap()
 }
 
+/// That of one of the sites.
+const fn network6(site: u16) -> Network6 {
+    Network6 {
+        address: Ipv6Addr::new(0xfd00, 0, 0, site, 0, 0, 0, 0),
+        prefix_len: 64,
+    }
+}
+
 pub fn config() -> &'static Config<'static> {
     const fn host(name: &'static str, last: u8) -> Host<'static> {
         Host {
             name,
             address: Ipv4Addr::new(192, 168, 10, last),
+            ipv6: last == 7,
         }
     }
     static HOSTS: [Host; 4] = [
@@ -47,10 +56,12 @@ pub fn config() -> &'static Config<'static> {
     static CONFIG: Config = Config {
         suffix: "a.example.net",
         network: Network::new(Ipv4Addr::new(192, 168, 10, 0), 24),
+        network6: Some(network6(0xa)),
         hosts: &HOSTS,
         peer: Some(Peer {
             suffix: "b.example.net",
             network: Network::new(Ipv4Addr::new(192, 168, 20, 0), 24),
+            networks6: &[network6(0xb)],
             server: PEER,
         }),
         hub: Some(HUB),

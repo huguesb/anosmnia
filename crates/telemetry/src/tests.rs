@@ -92,6 +92,16 @@ fn with<R>(hosts: usize, f: impl FnOnce(&Numbers) -> R) -> R {
             wan_mac: [0; 6],
             lan_mac: [0; 6],
             speeds: [1000, 0, 1, 100, Network::NO_SOCKET, Network::NO_SOCKET],
+            wants_uplink: true,
+            uplink: abi::Uplink {
+                network: Some(abi::Delegated {
+                    network: "2001:db8:a::".parse().unwrap(),
+                    len: 56,
+                    preferred_until: 4000,
+                    valid_until: 6000,
+                }),
+                gateway: None,
+            },
         },
         kernel: core::array::from_fn(|i| 1_000_000 + i as u64),
         services: &services,
@@ -317,6 +327,8 @@ fn the_text_has_the_right_form_and_values() {
         512.0 * kernel("disk: blocks written")
     );
     assert_eq!(of("omnia_wan_lease_seconds{}"), 5000.0 - 1234.0);
+    assert_eq!(of("omnia_wan_ipv6_network_seconds{}"), 6000.0 - 1234.0);
+    assert_eq!(of("omnia_wan_ipv6_up{}"), 0.0);
     assert_eq!(
         of("omnia_tunnel_session_age_seconds{tunnel=\"hub\"}"),
         61.005
@@ -366,7 +378,7 @@ fn the_text_has_the_right_form_and_values() {
 #[test]
 fn there_are_not_many_series() {
     let few = read(&text(0, 1 << 17)).len();
-    assert!(few <= 135, "{few}");
+    assert!(few <= 137, "{few}");
     assert_eq!(read(&text(64, 1 << 17)).len(), few + 64 * 4);
 }
 

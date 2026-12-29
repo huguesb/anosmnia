@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Network tests of bringup on router b, from this host.
+"""Network tests of bringup on a router, from this host.
 
-  sudo tools/lab/lab hw run --root --timeout 600 -- bringup/netbench TEST...
+  sudo tools/lab/lab hw run --root --timeout 600 -- bringup/netbench a|b TEST...
 
 The router must be running bringup, past its cache mode question. The host is
 10.77.0.1; a second host, 10.77.1.1, lives in a namespace of its own, so that
@@ -14,6 +14,8 @@ traffic between the two must be routed by the board.
   tcp:SECONDS        iperf3 between the two hosts, routed, each way in turn
   both:SECONDS       the same in both directions at once
   file:MIB           random data between the two hosts, compared by SHA-256
+  groups             which multicast frames get in: 1024 addresses, with different ones
+                     wanted. LAN needs a port on the same network as WAN
   con:COMMAND        any console command of bringup (spaces as +)
 """
 
@@ -31,7 +33,8 @@ DEV = "bench0"
 PEER_NS = "omdrv-peer"
 ROUTER, PEER = "10.77.0.2", "10.77.1.1"
 USER = os.environ.get("SUDO_USER", "")
-LOG = os.path.expanduser(f"~{USER}/.local/state/omnia/console/b.log")
+BOARD = sys.argv[1] if sys.argv[1:2] in (["a"], ["b"]) else ""
+LOG = os.path.expanduser(f"~{USER}/.local/state/omnia/console/{BOARD}.log")
 UDP_SEGMENT, UDP_GRO = 103, 104
 
 
@@ -42,7 +45,7 @@ def sh(*args, check=True, **kw):
 def console(command, timeout=300):
     at = os.path.getsize(LOG)
     for keys in (["-l", command], ["Enter"]):
-        sh("runuser", "-u", USER, "--", "tmux", "send-keys", "-t", "=omnia:b", *keys)
+        sh("runuser", "-u", USER, "--", "tmux", "send-keys", "-t", f"=omnia:{BOARD}", *keys)
     end = time.monotonic() + timeout
     while time.monotonic() < end:
         with open(LOG, "rb") as log:
@@ -169,6 +172,45 @@ def file(mib):
     print(f"file {mib} MiB: {'identical' if same else 'DAMAGED: ' + str(got)} at {rate:.0f} Mbps")
 
 
+def crc8(data):
+    crc = 0
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = crc << 1 ^ (0x107 if crc & 0x80 else 0)
+    return crc
+
+
+def groups():
+    """All frames whose address has the same checksum as a wanted one must arrive, and no others."""
+    everyone, random = bytes.fromhex("333300000001"), __import__("random").Random(1)
+    real = [everyone, bytes.fromhex("333300000002"), bytes.fromhex("333300010002"), bytes.fromhex("3333ff100028")]
+    others = [b"\x33\x33" + random.randbytes(4) for _ in range(1020)]
+    sock = socket.socket(socket.AF_PACKET, socket.SOCK_RAW)
+    sock.bind((DEV, 0))
+    source = sock.getsockname()[4]
+    bad = False
+    for name, wanted in (("none", []), ("one", [everyone]), ("a router's", real), ("16", real + others[:12]), ("none again", [])):
+        console("nogroups")
+        for g in wanted:
+            console("group " + g.hex(":"))
+        console("groups")
+        for n, to in enumerate(real + others):
+            sock.send(to + source + b"\x88\xb5" + n.to_bytes(2, "big") + bytes(44))
+            if n % 64 == 63:
+                time.sleep(0.002)
+        time.sleep(0.1)
+        hashes = {crc8(g) for g in wanted}
+        expected = {n for n, to in enumerate(real + others) if crc8(to) in hashes}
+        for line in console("groups").strip().splitlines():
+            port, words = line.split()
+            heard = {i * 32 + b for i in range(32) for b in range(32) if int(words[i * 8 : i * 8 + 8], 16) >> b & 1}
+            bad |= heard != expected
+            print(f"groups, {name}, {port}: {len(heard)} of 1024 heard, expected {len(expected)}, "
+                  f"{len(expected - heard)} missing, {len(heard - expected)} too many")
+    print("groups:", "FAILED" if bad else "ok")
+
+
 def setup():
     sh("ip", "netns", "del", PEER_NS, check=False)
     sh("ip", "netns", "add", PEER_NS)
@@ -190,14 +232,14 @@ def setup():
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
+    if len(sys.argv) < 3 or not BOARD:
         sys.exit(__doc__)
     if os.stat("/proc/self/ns/net").st_ino == os.stat("/proc/1/ns/net").st_ino:
         sys.exit("run this through tools/lab/lab hw run --root")
-    tests = {f.__name__: f for f in (ping, rx, tx, tcp, both, file)}
+    tests = {f.__name__: f for f in (ping, rx, tx, tcp, both, file, groups)}
     setup()
     try:
-        for test in sys.argv[1:]:
+        for test in sys.argv[2:]:
             name, *args = test.split(":")
             if name == "con":
                 print(console(args[0].replace("+", " ")).strip())

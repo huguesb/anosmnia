@@ -1,15 +1,17 @@
 //! Answers for the local suffix and the local reverse zone.
 
-use crate::route::Reverse;
+use crate::route::{Reverse, Reverse6};
 use crate::server::Config;
 use crate::wire::{
     CLASS_IN, HEADER_LEN, Question, Response, Writer, first_label, is_name, parent, qtype, rcode,
 };
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 
 /// Short, because clients come and go.
 const TTL: u32 = 60;
 pub(crate) const MAX_NAMES: usize = 1024;
+/// Devices with an address from the pool, or a fixed one.
+const MAX_IPV6: usize = MAX_NAMES + 64;
 
 /// A name from the config. It wins over the same name claimed through DHCP.
 #[derive(Clone, Copy, Debug)]
@@ -18,6 +20,8 @@ pub struct Host<'a> {
     /// addresses is listed several times.
     pub name: &'a str,
     pub address: Ipv4Addr,
+    /// Whether it has the IPv6 address that belongs to this one, as the config says.
+    pub ipv6: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -28,15 +32,27 @@ struct Dynamic {
 }
 
 /// Names of DHCP clients.
-pub(crate) struct Names([Option<Dynamic>; MAX_NAMES]);
+pub(crate) struct Names([Option<Dynamic>; MAX_NAMES], [Option<Ipv4Addr>; MAX_IPV6]);
 
 impl Names {
     pub const fn new() -> Self {
-        Self([None; MAX_NAMES])
+        Self([None; MAX_NAMES], [None; MAX_IPV6])
     }
 
     pub fn clear(&mut self) {
         self.0 = [None; MAX_NAMES];
+        self.1 = [None; MAX_IPV6];
+    }
+
+    /// Whether the device with this address has the IPv6 address that belongs to it.
+    pub fn set_ipv6(&mut self, address: Ipv4Addr, has_it: bool) -> bool {
+        let at = self.1.iter().position(|a| *a == Some(address));
+        let slot = match (at, has_it) {
+            (Some(_), true) | (None, false) => return true,
+            (Some(at), false) => self.1.get_mut(at),
+            (None, true) => self.1.iter_mut().find(|a| a.is_none()),
+        };
+        slot.map(|slot| *slot = has_it.then_some(address)).is_some()
     }
 
     pub fn set(&mut self, address: Ipv4Addr, name: &str) -> bool {
@@ -114,7 +130,18 @@ pub(crate) fn refer_to(address: Ipv4Addr, ttl: u32, q: &Question, out: &mut Resp
 
 fn fill(config: &Config, names: &Names, q: &Question, out: &mut Response) -> Option<()> {
     let reverse = Reverse::parse(q.name());
+    let reverse6 = Reverse6::parse(q.name()).zip(config.network6);
     let apex = match &reverse {
+        _ if let Some((r, network)) = &reverse6 => {
+            let mut zone = q.name();
+            while Reverse6::parse(zone).is_none_or(|z| z.extra) {
+                zone = parent(zone)?;
+            }
+            for _ in network.zone_digits()..r.digits {
+                zone = parent(zone)?;
+            }
+            zone
+        }
         Some(r) => {
             let mut zone = q.name();
             while Reverse::parse(zone).is_none_or(|z| z.extra) {
@@ -156,6 +183,17 @@ fn fill(config: &Config, names: &Names, q: &Question, out: &mut Response) -> Opt
     }
 
     let found = match &reverse {
+        _ if let Some((r, _)) = &reverse6 => {
+            let name = (r.digits == 32 && !r.extra)
+                .then(|| name_of6(config, names, r.address))
+                .flatten();
+            if let Some(name) = name
+                && wants(qtype::PTR)
+            {
+                zone.pointer(config, name)?;
+            }
+            name.is_some() || (r.digits < 32 && !r.extra)
+        }
         Some(r) => {
             let name = (r.octets == 4 && !r.extra)
                 .then(|| name_of(config, names, r.address))
@@ -163,12 +201,7 @@ fn fill(config: &Config, names: &Names, q: &Question, out: &mut Response) -> Opt
             if let Some(name) = name
                 && wants(qtype::PTR)
             {
-                zone.record(QUESTION_NAME, qtype::PTR, |w| {
-                    if !name.is_empty() {
-                        w.label(name)?;
-                    }
-                    suffix(w, config)
-                })?;
+                zone.pointer(config, name)?;
             }
             // A partial address is the parent of names that may exist.
             name.is_some() || (r.octets < 4 && !r.extra)
@@ -189,6 +222,14 @@ fn fill(config: &Config, names: &Names, q: &Question, out: &mut Response) -> Opt
                     // Stop when full: some addresses are better than none.
                     let sent = zone.record(QUESTION_NAME, qtype::A, |w| w.put(&address.octets()));
                     if sent.is_none() {
+                        break;
+                    }
+                }
+                if wants(qtype::AAAA)
+                    && let Some(address) = address6(config, names, address)
+                {
+                    let put = |w: &mut Writer| w.put(&address.octets());
+                    if zone.record(QUESTION_NAME, qtype::AAAA, put).is_none() {
                         break;
                     }
                 }
@@ -241,6 +282,22 @@ fn name_of<'n>(config: &'n Config, names: &'n Names, address: Ipv4Addr) -> Optio
         .then_some(name)
 }
 
+/// The IPv6 address that belongs to an IPv4 address, if the device has it.
+fn address6(config: &Config, names: &Names, address: Ipv4Addr) -> Option<Ipv6Addr> {
+    let network = config.network6?;
+    let mut fixed = config.hosts.iter();
+    let has_it = names.1.contains(&Some(address)) || fixed.any(|h| h.ipv6 && h.address == address);
+    let bits = network.address.to_bits() | u128::from(address.to_bits());
+    (has_it && config.network.contains(address)).then_some(Ipv6Addr::from_bits(bits))
+}
+
+/// The same as [`name_of`] for an IPv6 address.
+fn name_of6<'n>(config: &'n Config, names: &'n Names, address: Ipv6Addr) -> Option<&'n [u8]> {
+    let ipv4 = Ipv4Addr::from_bits(address.to_bits() as u32);
+    let same = address6(config, names, ipv4) == Some(address);
+    same.then(|| name_of(config, names, ipv4)).flatten()
+}
+
 fn suffix(w: &mut Writer, config: &Config) -> Option<()> {
     w.name(config.suffix)?;
     w.u8(0)
@@ -257,6 +314,16 @@ struct Zone<'b> {
 }
 
 impl Zone<'_> {
+    /// Says that the address in question has this name.
+    fn pointer(&mut self, config: &Config, name: &[u8]) -> Option<()> {
+        self.record(QUESTION_NAME, qtype::PTR, |w| {
+            if !name.is_empty() {
+                w.label(name)?;
+            }
+            suffix(w, config)
+        })
+    }
+
     fn record(
         &mut self,
         owner: u16,

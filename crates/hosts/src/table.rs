@@ -452,6 +452,13 @@ impl<'a> Watch<'a> {
     pub fn sent(&self, who: Heard, to: Side, address: Ipv4Addr, len: usize) {
         let Some(place) = self.place(who) else { return };
         place.address.store(address.to_bits(), Relaxed);
+        self.counts(who, to, len);
+    }
+
+    /// The same for a packet that does not have an IPv4 address.
+    #[inline]
+    pub fn counts(&self, who: Heard, to: Side, len: usize) {
+        let Some(place) = self.place(who) else { return };
         if let Some(counter) = place.up.get(to as usize) {
             add(counter, len32(len));
         }

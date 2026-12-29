@@ -181,6 +181,60 @@ fn local_reverse_zone() {
     assert_eq!(m.sections[1][0].name, "10.168.192.in-addr.arpa");
 }
 
+/// Only devices that have the IPv6 address have it here, too.
+#[test]
+fn local_names_for_ipv6() {
+    let mut b = Bench::new();
+    let v6 = |last: u8| {
+        let bytes = [0xfd, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 192, 168, 10, last];
+        (std::net::Ipv6Addr::from(bytes), bytes.to_vec())
+    };
+    let data = |m: &Msg| {
+        m.sections[0]
+            .iter()
+            .map(|r| r.data.clone())
+            .collect::<Vec<_>>()
+    };
+    let reverse = |last: u8| {
+        let digits = format!("{:032x}", v6(last).0.to_bits());
+        let labels = digits.chars().rev().map(|d| format!("{d}."));
+        labels.collect::<String>() + "ip6.arpa"
+    };
+    // One of its two addresses, says the config.
+    let m = b.ask("multi.a.example.net", AAAA);
+    assert_eq!((m.rcode(), data(&m)), (OK, vec![v6(7).1]));
+    let name = |m: &Msg| String::from_utf8(m.sections[0][0].data.clone()).unwrap();
+    let m = b.ask(&reverse(7), PTR);
+    assert_eq!(
+        (m.authoritative(), name(&m)),
+        (true, "multi.a.example.net".into())
+    );
+    // A device that has asked for it, as long as it has it.
+    assert_eq!(
+        data(&b.ask("nas.a.example.net", AAAA)),
+        Vec::<Vec<u8>>::new()
+    );
+    assert_eq!(b.ask(&reverse(5), PTR).rcode(), NXDOMAIN);
+    assert!(b.server.set_ipv6(ip("192.168.10.5"), true));
+    assert_eq!(data(&b.ask("nas.a.example.net", AAAA)), [v6(5).1]);
+    assert_eq!(name(&b.ask(&reverse(5), PTR)), "nas.a.example.net");
+    assert_eq!(b.ask("nas.a.example.net", 255).sections[0].len(), 2);
+    assert!(b.server.set_ipv6(ip("192.168.10.5"), false));
+    assert_eq!(b.ask(&reverse(5), PTR).rcode(), NXDOMAIN);
+    let address = ip("192.168.10.77");
+    assert!(b.server.set_name(address, "phone") && b.server.set_ipv6(address, true));
+    assert_eq!(data(&b.ask("phone.a.example.net", AAAA)), [v6(77).1]);
+    b.server.clear_names();
+    assert_eq!(b.ask("phone.a.example.net", AAAA).rcode(), NXDOMAIN);
+    // The zone itself, and what is between it and an address.
+    let zone = "a.0.0.0.0.0.0.0.0.0.0.0.0.0.d.f.ip6.arpa";
+    let m = b.ask(&format!("0.0.{zone}"), PTR);
+    assert_eq!((m.rcode(), &m.sections[1][0].name[..]), (OK, zone));
+    let m = b.ask(&format!("lb._udp.{zone}"), PTR);
+    assert_eq!((m.rcode(), &m.sections[1][0].name[..]), (NXDOMAIN, zone));
+    assert!(!b.server.set_ipv6(ip("192.168.11.1"), true));
+}
+
 #[test]
 fn names_from_dhcp() {
     let mut b = Bench::new();
@@ -1000,6 +1054,22 @@ fn which_addresses_a_public_name_can_have() {
     let hint = [&[0, 6, 0, 16][..], &v6("fd00::1")].concat();
     check(HTTPS, &service(&hint), false);
     check(HTTPS, &service(&[]), true);
+}
+
+/// A web page must not lead to a device here by its public address either.
+#[test]
+fn the_public_network_of_the_lan_counts_as_private() {
+    let mut b = Bench::new();
+    let ours = |last| [0x20, 1, 0xd, 0xb8, 0, 1, 2, 0, 1, 2, 3, 4, 5, 6, 7, last];
+    let mut other = ours(1);
+    other[7] = 1;
+    assert!(passes(&mut b, "x1.example", AAAA, &ours(1)));
+    b.server.set_public6(Some(dns::Network6 {
+        address: "2001:db8:1:200::".parse().unwrap(),
+        prefix_len: 64,
+    }));
+    assert!(!passes(&mut b, "x2.example", AAAA, &ours(2)));
+    assert!(passes(&mut b, "x3.example", AAAA, &other));
 }
 
 #[test]

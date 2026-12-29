@@ -361,6 +361,10 @@ impl NetDev for NetDevice {
         wan.chain(lan.iter().copied())
     }
 
+    fn set_groups(&mut self, groups: impl IntoIterator<Item = [u8; 6]>) {
+        self.port.set_groups(groups);
+    }
+
     fn traffic(&mut self) -> [Traffic; 2] {
         let traffic = self.port.traffic();
         #[cfg(feature = "dev")]

@@ -172,9 +172,9 @@ fn keys_have_defaults() {
 /// older system, which is then the same.
 #[cfg(not(next_schema))]
 #[test]
-fn there_is_one_schema() {
+fn a_config_without_ipv6_is_in_the_first_schema() {
     let bytes = document(&example());
-    assert_eq!((SCHEMA, u16::from_le_bytes([bytes[4], bytes[5]])), (1, 1));
+    assert_eq!((SCHEMA, u16::from_le_bytes([bytes[4], bytes[5]])), (2, 1));
     let mut out = vec![0; MAX_DOCUMENT];
     let len = Document::parse(&bytes)
         .unwrap()
@@ -199,8 +199,8 @@ fn the_binary_form_is_the_fields_in_their_order() {
     assert_eq!(first, config.hostname);
 }
 
-/// The test build with `NEXT_SCHEMA=1` has a schema 2 with one more field. It shows how a
-/// new schema has to be written: the copy for a system with schema 1 does without the field,
+/// The test build with `NEXT_SCHEMA=1` has a schema 3 with one more field. It shows how a
+/// new schema has to be written: the copy for a system with schema 2 does without the field,
 /// and is at least as strict as the config.
 #[cfg(next_schema)]
 mod next_schema {
@@ -221,17 +221,16 @@ mod next_schema {
     fn a_config_is_in_the_oldest_schema_with_room_for_it() {
         let schema = |b: &[u8]| u16::from_le_bytes([b[4], b[5]]);
         let (plain, copy_of_plain) = copy(&example());
-        assert_eq!((SCHEMA, schema(&plain)), (2, 1));
+        assert_eq!((SCHEMA, schema(&plain)), (3, 1));
         assert!(copy_of_plain == plain);
         assert_eq!(Document::parse(&plain).unwrap().config.next, None);
 
         let mut quiet = example();
         quiet.next = Some(Next { quiet_hub: true });
         let (new, old) = copy(&quiet);
-        assert_eq!((schema(&new), schema(&old)), (2, 1));
+        assert_eq!((schema(&new), schema(&old)), (3, 2));
         assert_eq!(Document::parse(&new).unwrap().config, quiet);
-        // The copy is what this build writes in schema 1 for the stricter config, which is
-        // what a system with schema 1 writes.
+        // The copy has the stricter config.
         let stricter = Config {
             tunnel: None,
             nas: None,
@@ -241,12 +240,11 @@ mod next_schema {
         let old_doc = Document::parse(&old).unwrap();
         assert_eq!((old_doc.generation, old_doc.text), (7, EXAMPLE));
         assert_eq!(old_doc.config, stricter);
-        assert!(old == document(&stricter));
         assert!(quiet.lost_in_previous().count() == 1);
         // Without the field, nothing is lost.
         quiet.next = Some(Next::default());
         let (new, old) = copy(&quiet);
-        assert_eq!((schema(&new), schema(&old)), (2, 1));
+        assert_eq!((schema(&new), schema(&old)), (3, 2));
         assert_eq!(
             Document::parse(&old).unwrap().config.tunnel,
             example().tunnel
@@ -1016,11 +1014,14 @@ fn the_text_form_is_strict() {
 /// The largest config that the schema can hold must fit the promised limit.
 #[test]
 fn sizes_stay_within_their_limits() {
-    fn fill<T: Clone, const N: usize>(list: &mut heapless::Vec<T, N>, item: T) {
+    fn fill<T: Clone, L: heapless::LenType, const N: usize>(
+        list: &mut heapless::Vec<T, N, L>,
+        item: T,
+    ) {
         list.clear();
         while list.push(item.clone()).is_ok() {}
     }
-    fn long<const N: usize>() -> heapless::String<N> {
+    fn long<L: heapless::LenType, const N: usize>() -> heapless::String<N, L> {
         "x".repeat(N).as_str().try_into().unwrap()
     }
     let mut c = example();
@@ -1144,11 +1145,34 @@ fn sizes_stay_within_their_limits() {
     assert!(postcard::to_slice(&c.time_server, &mut room).is_ok());
     assert!(postcard::to_slice(&c.keys, &mut room).is_ok());
 
+    let net6: Net6 = "fd00::1/128".parse().unwrap();
+    let mut v6 = Ipv6 {
+        internet: true,
+        lan: net6,
+        tunnel: Some(net6.network()),
+        hub_networks: heapless::Vec::new(),
+        site_address: Some(net6.network()),
+        site_networks: heapless::Vec::new(),
+        names: heapless::Vec::new(),
+        set: heapless::Vec::new(),
+    };
+    fill(&mut v6.hub_networks, net6);
+    fill(&mut v6.site_networks, net6);
+    fill(&mut v6.names, long());
+    let mut set = AddressSet6 {
+        name: long(),
+        networks: heapless::Vec::new(),
+    };
+    fill(&mut set.networks, net6);
+    fill(&mut v6.set, set);
+    println!("ipv6: {}", size_of::<Ipv6>());
+    c.ipv6 = Some(v6);
+
     let binary = postcard::to_stdvec(&c).unwrap().len();
     // The tunnel and shaping parts of the example are not at their limit; they
     // can grow by less than 1 KiB.
     println!("largest binary {binary}, in memory {}", size_of::<Config>());
-    assert!(binary + 1024 <= 40 * 1024);
+    assert!(binary + 1024 <= 44 * 1024);
     assert!(size_of::<Config>() <= 48 * 1024);
 }
 
@@ -1476,4 +1500,102 @@ fn a_config_that_shuts_the_lan_out_is_noticed() {
     (first.source, first.verdict) = (Some("guests".try_into().unwrap()), Verdict::Reject);
     c.firewall.rule.insert(at, first).unwrap();
     assert!(!shut_out(&c));
+}
+
+/// The section for IPv6 that goes with the example.
+const IPV6: &str = r#"
+[ipv6]
+internet = true
+lan = "fd00:0:0:a::/64"
+tunnel = "fd00::10.99.0.2"
+hub_networks = ["fd00::/64"]
+site_address = "fd00::10.99.0.3"
+site_networks = ["fd00:0:0:b::/64"]
+names = ["printer"]
+
+[[ipv6.set]]
+name = "guests"
+networks = ["fd00:0:0:a::10.1.0.192/122"]
+"#;
+
+fn with_ipv6(change: impl Fn(&str) -> String) -> Result<Config, String> {
+    let text = format!("{EXAMPLE}\n{}", change(IPV6));
+    let config: Config = toml::from_str(&text).map_err(|e| e.message().to_string())?;
+    config.check().map_err(|e| e.to_string())?;
+    Ok(config)
+}
+
+#[test]
+fn ipv6_is_checked() {
+    let good = with_ipv6(str::to_string).unwrap();
+    let v6 = good.ipv6.as_ref().unwrap();
+    assert_eq!(v6.own(&good.lan).to_string(), "fd00::a:0:0:a01:1");
+    assert_eq!(v6.networks_of(&"guests".try_into().unwrap()).len(), 1);
+    for (from, to, problem) in [
+        ("lan = \"fd00:0:0:a::/64\"", "", "missing field"),
+        ("a::/64", "a::/60", "beyond its prefix"),
+        ("0:a::/64", "0::/60", "/64"),
+        ("\"fd00:0:0:a::/64", "\"2001:db8::/64", "private"),
+        ("\"fd00:0:0:a::/64", "\"fc00::/64", "private"),
+        ("tunnel = \"fd00::10.99.0.2\"", "", "needed with"),
+        ("::10.99.0.2", ":0:0:a::2", "inside the LAN"),
+        ("::10.99.0.2", ":0:0:b::2", "contains ipv6.tunnel"),
+        ("::10.99.0.2", "::", "address of a network"),
+        ("::10.99.0.2", "::10.99.0.3", "same as ipv6.tunnel"),
+        ("[\"fd00::/64\"]", "[\"::/0\"]", "private"),
+        ("[\"fd00::/64\"]", "[\"fd00:0:0:a::1/128\"]", "of the LAN"),
+        ("[\"fd00::/64\"]", "[\"fd00:0:0:b::/64\"]", "hub also"),
+        ("0:b::/64", "0:8::/61", "overlaps"),
+        ("\"printer\"", "\"fax\"", "ipv6.names number 1"),
+        ("\"printer\"", "\"printer\", \"printer\"", "twice"),
+        ("\"guests\"", "\"others\"", "no firewall.set"),
+        ("\"guests\"", "\"cameras\"", "as it is"),
+        ("[\"fd00:0:0:a::10.1.0.192/122\"]", "[]", "at least one"),
+    ] {
+        assert!(IPV6.contains(from), "{from}");
+        let found = with_ipv6(|t| t.replacen(from, to, 1)).unwrap_err();
+        assert!(found.contains(problem), "{from} -> {to}: {found}");
+    }
+    // Wider is fine for the hub, as with IPv4: the most specific route wins.
+    with_ipv6(|t| t.replace("[\"fd00::/64\"]", "[\"fd00::/48\"]")).unwrap();
+    // Neither tunnel is needed.
+    let alone = "[ipv6]\nlan = \"fd00:0:0:a::/64\"\n";
+    let alone = with_ipv6(|_| alone.to_string()).unwrap();
+    assert!(!alone.ipv6.unwrap().internet);
+    let mut c = good.clone();
+    c.nas = None;
+    c.tunnel.as_mut().unwrap().site = None;
+    assert_eq!(c.check().unwrap_err().field, "ipv6.site_networks");
+    c.tunnel = None;
+    assert_eq!(c.check().unwrap_err().field, "ipv6.hub_networks");
+}
+
+/// A system that does not know IPv6 gets the config without it, and passes on none.
+#[cfg(not(next_schema))]
+#[test]
+fn an_older_system_gets_no_ipv6() {
+    let c = with_ipv6(str::to_string).unwrap();
+    let bytes = document(&c);
+    let read = Document::parse(&bytes).unwrap();
+    assert_eq!((bytes[4], &read.config), (2, &c));
+    assert_eq!(c.lost_in_previous().count(), 1);
+    let mut out = vec![0; MAX_DOCUMENT];
+    let len = read.write_previous(&mut out).unwrap();
+    // To the byte what the first version writes for the config without the section.
+    assert!(out[..len] == document(&example())[..]);
+}
+
+/// A rule that keeps somebody out must do so for IPv6 too, or the admin hears of it.
+#[test]
+fn rules_that_do_not_hold_for_ipv6_are_named() {
+    let open = |c: &Config| c.open_to_ipv6().map(|n| n.to_string()).collect::<Vec<_>>();
+    assert!(open(&example()).is_empty(), "there is no IPv6");
+    let c = with_ipv6(str::to_string).unwrap();
+    assert!(open(&c).is_empty(), "{:?}", open(&c));
+    let at = IPV6.find("[[ipv6.set]]").unwrap();
+    let mut c = with_ipv6(|t| t[..at].to_string()).unwrap();
+    assert_eq!(open(&c), ["guests-stay-out"]);
+    // What nothing later allows stays closed, and so does what is refused as a whole.
+    c.firewall.rule.retain(|r| r.name != "lan-to-site");
+    assert!(open(&c).is_empty());
 }

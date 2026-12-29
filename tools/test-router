@@ -20,6 +20,7 @@ import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -27,6 +28,7 @@ import shutil
 import signal
 import socket
 import struct
+import string
 import subprocess
 import sys
 import textwrap
@@ -51,11 +53,12 @@ PRESHARED = (262144 + 1024, 262144 + 1536)
 ADDRESSES = (262144 + 22528, 262144 + 23040)
 WEB = "192.0.2.80"
 HUB = "10.99.0.1"
+HUB6 = "fd00::a63:1"
 OMNIACTL = f"{ROOT}/target/release/omniactl"
 ROUTER_KEYS = {}
 CURL_KEYS = {}  # what curl wants for the router that omniactl knows by this key
 ROUTERS = {}
-SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "ntp", "telemetry", "time", "tunnel")
+SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "ntp", "telemetry", "time", "tunnel", "wan6")
 SITES = {
     "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
     "b": {"lan": "10.2.0", "wan": "203.0.113", "tunnel": "10.99.0.3"},
@@ -1173,6 +1176,153 @@ def reboot():
     until("the LAN has the internet", 10, lambda: ping("a-pc", WEB))
 
 
+def with_ipv6(site, internet=True):
+    """The part of a config that adds IPv6, with the networks of tools/lab."""
+    n, other, m = (1, "b", 2) if site == "a" else (2, "a", 1)
+    return f"""
+[ipv6]
+internet = {str(internet).lower()}
+lan = "fd00:0:0:{site}::/64"
+tunnel = "fd00::10.99.0.{n + 1}"
+hub_networks = ["fd00::/64"]
+site_address = "fd00::10.99.0.{m + 1}"
+site_networks = ["fd00:0:0:{other}::/64"]
+
+[[ipv6.set]]
+name = "nas"
+networks = ["fd00:0:0:{site}::{SITES[site]['lan']}.10/128"]
+
+[[ipv6.set]]
+name = "hub-server"
+networks = ["{HUB6}/128"]
+"""
+
+
+def private6(site, address):
+    """The IPv6 address that belongs to a private IPv4 address."""
+    return str(ipaddress.ip_address(f"fd00:0:0:{site}::{address}"))
+
+
+def addresses6(node):
+    """What a host has made of the advertisements: address to the seconds that it is preferred."""
+    out = json.loads(on(node, "ip", "-j", "-6", "addr", "show", "eth0", "scope", "global") or "[]")
+    found = {a["local"]: a["preferred_life_time"] for i in out for a in i.get("addr_info", []) if "local" in a}
+    return {str(ipaddress.ip_address(a)): left for a, left in found.items()}
+
+
+def ipv6():
+    """Both sites get IPv6 from the ISP, in the LAN and through both tunnels. Then the ISP
+    changes the network, takes it away, and says nothing."""
+    lan, log = "10.1.0.1", f"{OUT}/a.log"
+    web6, old_net, new_net = "2001:db8:c::80", "2001:db8:a00:", "2001:db8:a80:"
+    public = lambda node, net: next((a for a, left in addresses6(node).items() if a.startswith(net) and left > 0), None)
+    ask = lambda *what, node="a-pc", server=lan: (on(node, "dig", f"@{server}", "+short", "+time=1", "+tries=1", *what) or "").split()
+    route = lambda node, to="default": on(node, "ip", "-6", "route", "show", to) or ""
+    seen = lambda: (on("a-pc", "curl", "-sf", "-m", 2, f"http://[{web6}]/") or "")
+    check(not ask("AAAA", "nas.a.home.arpa"), "without IPv6 in the config, no name has such an address")
+    lab("ipv6")
+    lab("fault", "ipv6", "a", "times", "66", "72")
+    for s in SITES:
+        address = SITES[s]["lan"] + ".1"
+        with open(f"{OUT}/six-{s}.toml", "w") as f:
+            f.write(open(f"{OUT}/{s}.toml").read() + with_ipv6(s))
+        ok, out = admin(f"{s}-pc", address, "config", "apply", f"{OUT}/six-{s}.toml", site=s)
+        check(ok, f"{s}: a config with IPv6 is confirmed{'' if ok else ': ' + out}")
+
+    # Addresses, and who is where.
+    own = {f"{s}-{n}": private6(s, pc(s) if n == "pc" else SITES[s]["lan"] + ".10") for s in SITES for n in ("pc", "nas")}
+    for node, address in own.items():
+        net = old_net if node[0] == "a" else "2001:db8:b00:"
+        until(f"{node} has the private address for its IPv4 address, and a public one", 30,
+              lambda: address in addresses6(node) and public(node, net))
+    for s in SITES:
+        check(ping(f"{s}-pc", web6), f"{s}: a LAN host reaches the internet")
+        check(ping(f"{s}-pc", private6(s, SITES[s]["lan"] + ".1")), f"{s}: and its router")
+    check(seen() == public("a-pc", old_net), "a server sees the address of the host itself")
+    check(ping("a-pc", web6, 3000), "fragments pass")
+    check(not ping("inet", public("a-pc", old_net)), "nobody on the internet can connect to it")
+    check(ping("inet", f"{old_net}:1"), "the router answers a ping there, as its config says")
+    check(tcp("inet", f"{old_net}:1", 443) == "silent" and tcp("a-pc", f"{old_net}:1", 443) != "open", "but has no service there")
+    check(not ping("inet", "2001:db8:a00:77::1"), "nor to a network that is not in use")
+
+    # Through the tunnels, as with IPv4.
+    until("the sites reach each other", 30, lambda: ping("a-pc", own["b-pc"]) and ping("b-pc", own["a-nas"]))
+    check(speed("a-pc", own["b-nas"], seconds=2) > 5, "and a transfer works")
+    check(ping("hub", own["a-pc"]) and ping("hub", own["b-nas"]), "the hub reaches both")
+    check(tcp("a-pc", HUB6, 443) == "refused", "a LAN host does not reach the hub")
+    on("hub", "sh", "-c", f"nohup python3 -m http.server --bind {HUB6} 443 >/dev/null 2>&1 &", root=True)
+    until("but the one that may does", 5, lambda: tcp("a-nas", HUB6, 443) == "open")
+    check(tcp("a-pc", HUB6, 443) != "open", "still nobody else does")
+
+    # Names.
+    until("DNS has the address of a DHCP client", 5, lambda: ask("AAAA", "pc.a.home.arpa") == [own["a-pc"]])
+    check(ask("-x", own["a-pc"]) == ["pc.a.home.arpa."], "and the name for it")
+    check(ask("AAAA", "nas.a.home.arpa") == [own["a-nas"]], "the same for a fixed one")
+    check(ask("AAAA", "nas.b.home.arpa") == [own["b-nas"]] and ask("-x", own["b-nas"]) == ["nas.b.home.arpa."], "and at the other site")
+    check(ask("AAAA", "www.example.net") == [web6], "names of the internet have theirs")
+
+    # Services come and go, and nobody notices.
+    for name in ("wan6", "dhcpd"):
+        stop_service("a", name)
+        check(ping("a-pc", web6) and ping("a-pc", own["b-pc"]), f"it all works while {name} starts again")
+    until("DNS still knows who has an address", 10, lambda: ask("AAAA", "pc.a.home.arpa") == [own["a-pc"]])
+    left = lambda: addresses6("a-pc").get(seen(), 0)
+    until("much of its time has passed", 40, lambda: 0 < left() < 38)
+    until("the router gets more, and hosts hear of it", 15, lambda: left() > 55)
+
+    # Another network. Hosts are told that the old one is not to be used.
+    lab("fault", "ipv6", "a", "network", "2001:db8:a80::/60")
+    until("the LAN uses the ISP's new network", 50, lambda: (seen() or "-").startswith(new_net))
+    check(not public("a-pc", old_net) and not public("a-nas", old_net), "and nobody the old one")
+
+    # It changes while the router is off: the router remembers what the LAN had.
+    boots = lambda: open(log, errors="replace").read().count("packets are handled by core")
+    solicits = lambda: [m for m in map(json.loads, open(f"/run/omnia-lab/{NAME}/isp6-a.jsonl")) if m["type"] == 1]
+    before, count = boots(), len(solicits())
+    ok, out = admin("a-pc", lan, "reboot")
+    check(ok, f"a restart{'' if ok else ': ' + out}")
+    lab("fault", "ipv6", "a", "network", "2001:db8:a00::/56")
+    until("it starts again", 10, lambda: boots() > before)
+    until("the LAN uses the network that the ISP has now", 30, lambda: (seen() or "-").startswith(old_net))
+    check(solicits()[count]["wants"] == ["2001:db8:a80::/60"], "it asks for the network that it had before")
+    check(not public("a-pc", new_net), "and not the one from before")
+    until("DNS still knows who has an address", 10, lambda: ask("AAAA", "pc.a.home.arpa") == [own["a-pc"]])
+    until("the other site is there", 30, lambda: ping("a-pc", own["b-pc"]))
+
+    # The ISP has no router, then no network.
+    lab("fault", "ipv6", "a", "router", "0")
+    until("without a router at the ISP, nobody tries IPv6 for the internet", 20, lambda: not route("a-pc"))
+    check(ping("a-pc", own["b-pc"]) and ping("a-pc", WEB), "the other site and IPv4 work")
+    lab("fault", "ipv6", "a", "router", "1800")
+    until("it is back", 20, lambda: route("a-pc") and ping("a-pc", web6))
+    lab("fault", "ipv6", "a", "mode", "silent")
+    until("without a server at the ISP, the network ends", 90, lambda: not route("a-pc") and not public("a-pc", old_net))
+    check(ping("a-pc", own["b-pc"]) and ping("a-pc", WEB), "the other site and IPv4 work")
+    lab("fault", "ipv6", "a", "mode", "ok")
+    lab("fault", "link", "wan-a", "down")
+    lab("fault", "link", "wan-a", "up")
+    until("it is back, soon after the link", 40, lambda: route("a-pc") and ping("a-pc", web6))
+
+    # A blocked device is blocked.
+    mac = json.loads(on("a-pc", "ip", "-j", "link", "show", "eth0"))[0]["address"]
+    ok, out = admin("hub", "10.99.0.2", "block", mac, "--yes")
+    check(ok and not ping("a-pc", web6) and not ping("a-pc", own["b-pc"]), "a blocked device gets nowhere")
+    ok, out = admin("hub", "10.99.0.2", "unblock", mac, "--yes")
+    check(ok, f"it is unblocked{'' if ok else ': ' + out}")
+    until("until it no longer is", 5, lambda: ping("a-pc", web6))
+
+    # Without the internet, only what is ours.
+    with open(f"{OUT}/inside.toml", "w") as f:
+        f.write(open(f"{OUT}/a.toml").read() + with_ipv6("a", internet=False))
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/inside.toml")
+    check(ok, f"a config with IPv6 inside only{'' if ok else ': ' + out}")
+    until("nobody tries IPv6 for the internet", 20, lambda: not route("a-pc") and not public("a-pc", old_net))
+    check(ping("a-pc", own["b-pc"]) and own["a-pc"] in addresses6("a-pc"), "the other site is there")
+    ok, out = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+    check(ok and not ping("a-pc", own["b-pc"]), "and without IPv6 in the config, nothing is")
+    check(ping("a-pc", pc("b")) and ping("a-pc", WEB), "but IPv4")
+
+
 def cut_power(site):
     """End QEMU at once. What it has not written is lost."""
     for pid in sh("pgrep", "-f", f"path={OUT}/{site}.sock").stdout.split():
@@ -1351,7 +1501,7 @@ def older_system():
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\2", b"\2"], f"both copies are in the new schema: {found}")
+    check(found == [b"\3", b"\3"], f"both copies are in the new schema: {found}")
     sh("cp", "--sparse=always", f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
@@ -3779,9 +3929,10 @@ def blocklists():
     with open(f"{OUT}/damaged", "wb") as f:
         f.write(damaged)
     curl_key("curl-nightly", "nightly")
-    _, code, _ = curl("a-pc", lan, "-T", f"{OUT}/damaged", "/lists", name="curl-nightly")
+    ended, code, out = curl("a-pc", lan, "-T", f"{OUT}/damaged", "/lists", name="curl-nightly")
+    check(code == 200, "curl brings damaged ones" if code == 200 else f"curl ends with {ended}, HTTP {code}: {out}")
     until("the router finds the damage itself", 60, lambda: "damaged" in admin("a-pc", lan, "lists", "status")[1])
-    check(code == 200 and asked("host-77.tracker-77.com") == "198.18.0.1", "those before stay in use")
+    check(asked("host-77.tracker-77.com") == "198.18.0.1", "those before stay in use")
 
     # From its disk, after a power cut.
     cut_power("a")
@@ -3823,7 +3974,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -3834,6 +3985,7 @@ GROUPS = (
     ("tunnel_load", "shaping"),
     ("hub_moves", "forged_dns", "administration", "from_hub", "admin_port"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "cables", "reboot", "updates"),
+    ("ipv6",),
     ("first_start",),
     ("attack", "trial_and_lease"),
     ("older_system",),
@@ -3897,7 +4049,7 @@ def run_all(changed):
 
     def run(i):
         begin = time.monotonic()
-        done = sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{chr(ord('a') + i)}"})
+        done = sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{(string.ascii_lowercase + string.digits)[i]}"})
         return done, time.monotonic() - begin
 
     # The longest first, so that the others fit beside them. With more at once on 16 CPUs, a

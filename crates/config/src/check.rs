@@ -2,12 +2,12 @@
 //! the admin's machine and again on the router.
 
 use core::fmt;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 
 use lists::{DEAD_ENDS, is_dead_end};
 
 use crate::schema::*;
-use crate::value::{Key, Net, Ports};
+use crate::value::{Key, Net, Net6, Ports};
 
 /// The first problem found, and where.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,6 +97,12 @@ fn is_private(address: Ipv4Addr) -> bool {
     address.is_private() || address.is_link_local() || (a == 100 && b & 0xc0 == 64)
 }
 
+/// Whether all of it is for private use, as RFC 4193 has it: `fd00::/8`.
+fn is_private6(network: &Net6) -> bool {
+    const ALL: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0);
+    network.prefix() >= 8 && Net6::new(ALL, 8).is_some_and(|n| n.contains(network.network()))
+}
+
 /// So many hosts can have numbers of their own.
 pub const METRICS_HOSTS: usize = 64;
 
@@ -172,6 +178,9 @@ impl Config {
             // This also refuses most keys that somebody puts here by mistake.
             need(name.is_none_or(|n| is_label(n)), field, LABEL)?;
         }
+        if let Some(ipv6) = &self.ipv6 {
+            self.check_ipv6(ipv6)?;
+        }
         self.check_admin()
     }
 
@@ -238,6 +247,139 @@ impl Config {
         let mut rules = self.firewall.rule.iter().filter(applies);
         let first = rules.find(|r| r.verdict == Verdict::Accept || certain(r));
         first.is_some_and(|r| r.verdict == Verdict::Accept)
+    }
+
+    /// Rules that refuse something, but not over IPv6, because the addresses that they name
+    /// are IPv4 only, while a later rule lets it through there.
+    pub fn open_to_ipv6(&self) -> impl Iterator<Item = &Name> {
+        let rules = &self.firewall.rule;
+        // Whether a rule can match an IPv6 packet.
+        let applies = move |r: &Rule| {
+            let sets = [&r.source, &r.destination].into_iter().flatten();
+            let mut names = sets.filter(|n| !self.is_devices(&Some((*n).clone())));
+            let ipv6 = self.ipv6.as_ref();
+            names.all(|n| ipv6.is_some_and(|v6| !v6.networks_of(n).is_empty()))
+        };
+        let both = |a: Option<Zone>, b: Option<Zone>| a.is_none() || b.is_none() || a == b;
+        let meet = move |a: &Rule, b: &Rule| {
+            let ports = a.ports.is_empty()
+                || b.ports.is_empty()
+                || a.ports
+                    .iter()
+                    .any(|p| b.ports.iter().any(|q| p.overlaps(q)));
+            let protocol = a.protocol.is_none() || b.protocol.is_none() || a.protocol == b.protocol;
+            both(a.from, b.from) && both(a.to, b.to) && protocol && ports
+        };
+        let refuses = |r: &Rule| r.verdict != Verdict::Accept;
+        let on = self.ipv6.is_some();
+        rules.iter().enumerate().filter_map(move |(i, r)| {
+            let mut later = rules.iter().skip(i);
+            let open = on
+                && refuses(r)
+                && !applies(r)
+                && later.any(|l| !refuses(l) && applies(l) && meet(r, l));
+            open.then_some(&r.name)
+        })
+    }
+
+    fn check_ipv6(&self, ipv6: &Ipv6) -> Check {
+        let lan = &ipv6.lan;
+        need(lan.prefix() == 64, "ipv6.lan", "must be a /64")?;
+        let private = is_private6(lan);
+        need(
+            private,
+            "ipv6.lan",
+            "must be a private network, in fd00::/8",
+        )?;
+
+        let tunnel = self.tunnel.as_ref();
+        let hub = tunnel.is_some_and(|t| t.hub.is_some());
+        let site = tunnel.is_some_and(|t| t.site.is_some());
+        let some = |n: &[Net6]| !n.is_empty();
+        need(
+            hub || !some(&ipv6.hub_networks),
+            "ipv6.hub_networks",
+            "there is no tunnel to the hub",
+        )?;
+        let to_site = some(&ipv6.site_networks) || ipv6.site_address.is_some();
+        need(
+            site || !to_site,
+            "ipv6.site_networks",
+            "there is no tunnel to the other site",
+        )?;
+        let inside = some(&ipv6.hub_networks) || to_site;
+        need(
+            ipv6.tunnel.is_some() == inside,
+            "ipv6.tunnel",
+            "needed with hub_networks, site_address or site_networks, and only then",
+        )?;
+        let addresses = [
+            (ipv6.tunnel, "ipv6.tunnel"),
+            (ipv6.site_address, "ipv6.site_address"),
+        ];
+        for (address, field) in addresses {
+            let Some(address) = address else { continue };
+            let private = Net6::new(address, 128).is_some_and(|n| is_private6(&n));
+            need(private, field, "must be a private address, in fd00::/8")?;
+            need(!lan.contains(address), field, "must not be inside the LAN")?;
+            // A network's first address belongs to all its routers.
+            let host = address.to_bits() as u64 != 0;
+            need(host, field, "is the address of a network")?;
+        }
+        need(
+            ipv6.site_address.is_none() || ipv6.site_address != ipv6.tunnel,
+            "ipv6.site_address",
+            "is the same as ipv6.tunnel",
+        )?;
+        let networks = [
+            (&ipv6.hub_networks, "ipv6.hub_networks"),
+            (&ipv6.site_networks, "ipv6.site_networks"),
+        ];
+        for (networks, field) in networks {
+            for (i, network) in networks.iter().enumerate() {
+                let private = is_private6(network);
+                need_at(private, field, i, "is not a private network, in fd00::/8")?;
+            }
+            unique(networks.iter(), field, "is there twice")?;
+        }
+        // As for IPv4: a wider network of the hub is fine.
+        let takes = |own: &Net6| {
+            let inside = |n: &Net6| n.prefix() >= own.prefix() && own.contains(n.network());
+            ipv6.hub_networks.iter().position(inside)
+        };
+        let field = "ipv6.hub_networks";
+        let index = takes(lan);
+        need_at(index.is_none(), field, index, "takes addresses of the LAN")?;
+        for (i, network) in ipv6.site_networks.iter().enumerate() {
+            let field = "ipv6.site_networks";
+            need_at(!network.overlaps(lan), field, i, "overlaps the LAN")?;
+            let taken = takes(network).is_some();
+            need_at(!taken, field, i, "the hub also claims these addresses")?;
+            let ours = ipv6.tunnel.is_some_and(|a| network.contains(a));
+            need_at(!ours, field, i, "contains ipv6.tunnel")?;
+        }
+
+        for (i, name) in ipv6.names.iter().enumerate() {
+            let fixed = self.dhcp.fixed.iter().map(|l| (&l.name, l.address));
+            let records = self.dns.record.iter().map(|r| (&r.name, r.address));
+            let known = fixed.chain(records).find(|(n, _)| *n == name);
+            let problem = "no device in the LAN has this name in dhcp.fixed or dns.record";
+            let here = known.is_some_and(|(_, a)| self.is_device(a));
+            need_at(here, "ipv6.names", i, problem)?;
+        }
+        unique(ipv6.names.iter(), "ipv6.names", "is there twice")?;
+
+        for (i, set) in ipv6.set.iter().enumerate() {
+            let need = |ok, problem| need_at(ok, "ipv6.set", i, problem);
+            let mut sets = self.firewall.set.iter();
+            let known = sets.find(|s| s.name == set.name);
+            need(known.is_some(), "there is no firewall.set with this name")?;
+            let devices = known.is_some_and(|s| !s.macs.is_empty());
+            need(!devices, "a set with macs applies to IPv6 as it is")?;
+            need(!set.networks.is_empty(), "needs at least one network")?;
+        }
+        let names = ipv6.set.iter().map(|s| &s.name);
+        unique(names, "ipv6.set", "the name is already used")
     }
 
     /// A LAN address that a device other than the router can have.

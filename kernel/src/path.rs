@@ -6,15 +6,15 @@ use aead::Neon;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use fw::Firewall;
-use router::{JOBS, Jobs, PEERS, Queues, Router, Settings, Tunnel};
+use router::{Flows6, JOBS, Jobs, PEERS, Path6, Queues, Router, Settings, Tunnel};
 use wg::PeerRoutes;
 
 /// Connections at a time, 144 bytes each.
 const FLOWS: usize = 16 << 10;
 const LINES: usize = FLOWS / 2;
 /// Most packet buffers that the router keeps: in the shaper, for tunnels, and
-/// one for each neighbour, and on their way through the cipher.
-pub const MAX_HELD: usize = 1024 + 2 * 16 + 2 * 256 + JOBS;
+/// one for each neighbour of either family, and on their way through the cipher.
+pub const MAX_HELD: usize = 1024 + 2 * 16 + 4 * 256 + JOBS;
 
 pub type Tunnels = router::Tunnels<Neon>;
 pub type Path = Router<'static, Neon, FLOWS, LINES>;
@@ -26,6 +26,10 @@ static TUNNELS: [Place; 2] = [const { Place(UnsafeCell::new(MaybeUninit::uninit(
 static CREW: Once<Jobs<Neon>> = Once::new(Jobs::new());
 static QUEUES: Once<Queues> = Once::new(Queues::new());
 static PATH: Once<MaybeUninit<Path>> = Once::new(MaybeUninit::uninit());
+/// Not zeroed at boot: there is no more room in front of the packet buffers.
+#[unsafe(link_section = ".late")]
+static TABLE6: Once<MaybeUninit<Flows6>> = Once::new(MaybeUninit::uninit());
+static PATH6: Once<MaybeUninit<Path6>> = Once::new(MaybeUninit::uninit());
 
 struct Place(UnsafeCell<MaybeUninit<Tunnels>>);
 // SAFETY: `make_tunnels` leaves it to its caller that nobody else uses it.
@@ -37,12 +41,16 @@ unsafe impl Sync for Place {}
 /// No reference to what was there may be used any more.
 pub unsafe fn make_tunnels(tunnel: &Tunnel, place: usize) -> Option<&'static Tunnels> {
     // The tunnel service supplies the endpoints.
-    let peer = |allowed| PeerRoutes {
+    let peer = |allowed, allowed6| PeerRoutes {
         allowed,
+        allowed6,
         endpoint: None,
         persistent_keepalive: KEEPALIVE_S,
     };
-    let peers: [_; PEERS] = [peer(&tunnel.hub), peer(&tunnel.site)];
+    let peers: [_; PEERS] = [
+        peer(&tunnel.hub, &tunnel.hub6),
+        peer(&tunnel.site, &tunnel.site6),
+    ];
     // SAFETY: boot.s has switched NEON on for the kernel alone, the MMU is on,
     // alignment checks are off, and the kernel is never interrupted or
     // preempted. Its stacks are large.
@@ -81,11 +89,19 @@ pub unsafe fn make(
     // SAFETY: called once.
     let (table, crew, queues, path) =
         unsafe { (TABLE.take(), CREW.take(), QUEUES.take(), PATH.take()) };
+    // SAFETY: as above.
+    let (table6, path6) = unsafe { (TABLE6.take(), PATH6.take()) };
+    // SAFETY: an empty table is all zeros, which a test of the firewall checks. It is
+    // too large to be built on the stack.
+    let table6 = unsafe {
+        table6.as_mut_ptr().write_bytes(0, 1);
+        table6.assume_init_mut()
+    };
     // Without random numbers the router still works, but others could guess
     // ports and slow it down with chosen addresses. It gets a new key when there
     // are some.
     let key = firewall_key().unwrap_or([crate::platform::now_us() as u32, 0]);
-    let Some(router) = Router::new(
+    let Some(mut router) = Router::new(
         Firewall::new(table, key),
         macs,
         settings,
@@ -97,6 +113,9 @@ pub unsafe fn make(
         log!("config: the router cannot use it");
         return None;
     };
+    if !router.set_path6(path6.write(Path6::new(table6, key, macs)), settings) {
+        log!("config: the router cannot use its part for IPv6");
+    }
     Some(path.write(router))
 }
 

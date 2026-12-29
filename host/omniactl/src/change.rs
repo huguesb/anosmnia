@@ -23,6 +23,10 @@ pub fn read_config(path: &std::path::Path) -> Result<(Config, String)> {
     for warning in config.warnings() {
         eprintln!("{}: warning: {warning}", path.display());
     }
+    for rule in config.open_to_ipv6() {
+        let warning = usable::not_for_ipv6(rule);
+        eprintln!("{}: warning: {warning}", path.display());
+    }
     Ok((config, text))
 }
 

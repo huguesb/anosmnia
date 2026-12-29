@@ -323,6 +323,11 @@ impl Router for Kernel {
                 router: "198.51.100.1".parse().unwrap(),
                 seconds_left: 1000,
             }),
+            wan6: Some(admin::Uplink6 {
+                network: "2001:db8:a00::/56".parse().ok(),
+                seconds_left: 7200,
+                router: "fe80::1".parse().ok(),
+            }),
             links: heapless::Vec::new(),
             lan_leases: 3,
             blocked_hosts: self.blocks().list().len() as u16,

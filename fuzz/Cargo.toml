@@ -23,6 +23,7 @@ blake2 = "0.11"
 config = { path = "../crates/config" }
 base64ct = { version = "1", features = ["alloc"] }
 dhcp = { path = "../crates/dhcp" }
+dhcp6 = { path = "../crates/dhcp6" }
 dns = { path = "../crates/dns" }
 fdt = { path = "../crates/fdt" }
 fw = { path = "../crates/fw", features = ["inspect"] }
@@ -89,6 +90,20 @@ doc = false
 [[bin]]
 name = "router"
 path = "fuzz_targets/router.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "router6"
+path = "fuzz_targets/router6.rs"
+required-features = ["fuzz"]
+test = false
+doc = false
+
+[[bin]]
+name = "dhcp6"
+path = "fuzz_targets/dhcp6.rs"
 required-features = ["fuzz"]
 test = false
 doc = false

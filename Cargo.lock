@@ -573,6 +573,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "dhcp6"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.4",
+ "wire",
+]
+
+[[package]]
 name = "dhcpc"
 version = "0.1.0"
 dependencies = [
@@ -589,6 +597,7 @@ dependencies = [
  "common",
  "config",
  "dhcp",
+ "dhcp6",
  "heapless 0.9.4",
  "hosts",
 ]
@@ -1007,6 +1016,7 @@ dependencies = [
  "base64ct",
  "config",
  "dhcp",
+ "dhcp6",
  "dns",
  "fdt",
  "fw",
@@ -2338,6 +2348,15 @@ name = "valuable"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
+
+[[package]]
+name = "wan6"
+version = "0.1.0"
+dependencies = [
+ "abi",
+ "common",
+ "dhcp6",
+]
 
 [[package]]
 name = "wasi"

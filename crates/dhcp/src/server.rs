@@ -48,6 +48,35 @@ pub fn saved_leases(saved: &[u8]) -> impl Iterator<Item = HwAddr> {
     })
 }
 
+/// Adds something else to what [`Server::save`] wrote, of which there are `len` bytes in
+/// `out`: up to 255 bytes that [`extras`] finds by their `kind`. In this form a server that
+/// knows nothing of it takes it for an old lease outside its pool, and passes over it.
+/// Returns the new length.
+pub fn append(out: &mut [u8], len: usize, kind: u8, data: &[u8]) -> Option<usize> {
+    let end = len.checked_add(15)?.checked_add(data.len())?;
+    let (head, rest) = out.get_mut(len..end)?.split_first_chunk_mut::<15>()?;
+    *head = [0; 15];
+    (head[4], head[14]) = (kind, u8::try_from(data.len()).ok()?);
+    rest.copy_from_slice(data);
+    Some(end)
+}
+
+/// What [`append`] added: the kind and the data of each.
+pub fn extras(saved: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+    let mut rest = saved.strip_prefix(&[SAVED_VERSION]).unwrap_or_default();
+    core::iter::from_fn(move || {
+        loop {
+            // Each round takes at least 15 bytes.
+            let (head, after) = rest.split_first_chunk::<15>()?;
+            let (data, after) = after.split_at_checked(head[14].into())?;
+            rest = after;
+            if head.first_chunk() == Some(&[0; 4]) {
+                return Some((head[4], data));
+            }
+        }
+    })
+}
+
 /// An address, and optionally a name, reserved for one client.
 #[derive(Clone, Copy, Debug)]
 pub struct Fixed<'a> {

@@ -18,6 +18,14 @@ pub fn check(config: &Config) -> Result<(), String> {
     Ok(())
 }
 
+/// The warning about a rule from [`Config::open_to_ipv6`].
+pub fn not_for_ipv6(rule: &str) -> String {
+    format!(
+        "the firewall rule \"{rule}\" does not hold for IPv6, where a later rule lets the same \
+         through: its set needs IPv6 networks, in [[ipv6.set]]"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

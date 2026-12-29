@@ -3,7 +3,7 @@
 use crate::cache::Cache;
 use crate::health::Health;
 use crate::local::{self, Host, Names};
-use crate::route::{Network, Route, is_below, override_of, route};
+use crate::route::{Network, Network6, Route, is_below, override_of, route};
 use crate::wire;
 use crate::wire::{
     Answer, Asker, BadQuery, CLASS_IN, MAX_MESSAGE, Query, Question, Response, Writer, flag, qtype,
@@ -46,6 +46,9 @@ pub struct Config<'a> {
     pub suffix: &'a str,
     /// The LAN, for the reverse zone.
     pub network: Network,
+    /// The private IPv6 network of the LAN, with 64 bits. A device there has its IPv4 address
+    /// in the last 32 bits.
+    pub network6: Option<Network6>,
     pub hosts: &'a [Host<'a>],
     pub peer: Option<Peer<'a>>,
     /// DNS server of the hub, inside its tunnel. Without one, it counts as down.
@@ -79,6 +82,8 @@ const OVERRIDE_TTL: u32 = 60;
 pub struct Peer<'a> {
     pub suffix: &'a str,
     pub network: Network,
+    /// Its IPv6 networks, for reverse names.
+    pub networks6: &'a [Network6],
     pub server: Ipv4Addr,
 }
 
@@ -184,6 +189,7 @@ pub struct Server<'a> {
     arrivals: u64,
     /// Which public resolver to use.
     public: usize,
+    public6: Option<Network6>,
 }
 
 impl<'a> Server<'a> {
@@ -198,6 +204,7 @@ impl<'a> Server<'a> {
             waiters: [const { None }; MAX_WAITERS],
             arrivals: 0,
             public: 0,
+            public6: None,
         }
     }
 
@@ -212,7 +219,19 @@ impl<'a> Server<'a> {
         self.config.network.contains(address) && self.names.set(address, name)
     }
 
-    /// Removes all names set with [`Self::set_name`].
+    /// The network of public addresses that devices in the LAN have now. No name of the
+    /// internet may lead there, as with private addresses.
+    pub fn set_public6(&mut self, network: Option<Network6>) {
+        self.public6 = network;
+    }
+
+    /// Says whether the device with this address also has the IPv6 address that belongs to
+    /// it. Only then is there one for its names. False if there is no more room.
+    pub fn set_ipv6(&mut self, address: Ipv4Addr, has_it: bool) -> bool {
+        self.config.network.contains(address) && self.names.set_ipv6(address, has_it)
+    }
+
+    /// Removes all that was set with [`Self::set_name`] and [`Self::set_ipv6`].
     pub fn clear_names(&mut self) {
         self.names.clear();
     }
@@ -451,7 +470,7 @@ impl<'a> Server<'a> {
             return;
         };
         buf.copy_from_slice(message);
-        let Some(answer) = Answer::parse(buf, p.id, &p.question) else {
+        let Some(answer) = Answer::parse(buf, p.id, &p.question, self.public6) else {
             return;
         };
         if answer.len > MAX_MESSAGE {

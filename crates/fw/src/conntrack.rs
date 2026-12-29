@@ -40,6 +40,76 @@ pub struct Dir {
     pub to: u8,
 }
 
+/// What the table needs to know about one direction of a flow, which is all that differs
+/// between IPv4 and IPv6.
+pub trait Side: Copy + Default + core::fmt::Debug {
+    type Key: Copy + Eq + core::fmt::Debug;
+    type Hop: Copy + Default + core::fmt::Debug;
+    /// Whom the flows count for that have this first direction.
+    type Source: Copy + Eq + core::fmt::Debug;
+    /// All zeros, like `NO_HOP`.
+    const NONE: Self;
+    const NO_HOP: Self::Hop;
+
+    fn key(&self) -> Self::Key;
+    fn hash(h: Hasher, key: &Self::Key) -> u32;
+    fn hash_source(h: Hasher, source: Self::Source) -> u32;
+    fn source(&self) -> Self::Source;
+    fn proto(&self) -> u8;
+    fn ports(&self) -> u32;
+    /// The interface that the packets come from, or `SELF`.
+    fn from(&self) -> u8;
+}
+
+impl Side for Dir {
+    type Key = Key;
+    type Hop = u32;
+    type Source = u32;
+    const NO_HOP: u32 = 0;
+    const NONE: Self = Self {
+        src: 0,
+        dst: 0,
+        ports: 0,
+        new_src: 0,
+        new_dst: 0,
+        new_ports: 0,
+        ip_delta: Delta::NONE,
+        l4_delta: Delta::NONE,
+        proto: 0,
+        from: 0,
+        to: 0,
+    };
+
+    #[inline]
+    fn key(&self) -> Key {
+        Self::key(self)
+    }
+    #[inline]
+    fn hash(h: Hasher, k: &Key) -> u32 {
+        h.hash([k.src, k.dst, k.ports], k.proto)
+    }
+    #[inline]
+    fn hash_source(h: Hasher, source: u32) -> u32 {
+        h.hash([source, 0, 0], 0)
+    }
+    #[inline]
+    fn source(&self) -> u32 {
+        self.src
+    }
+    #[inline]
+    fn proto(&self) -> u8 {
+        self.proto
+    }
+    #[inline]
+    fn ports(&self) -> u32 {
+        self.ports
+    }
+    #[inline]
+    fn from(&self) -> u8 {
+        self.from
+    }
+}
+
 /// Interface number of the router itself.
 pub const SELF: Iface = Iface(u8::MAX);
 
@@ -160,13 +230,13 @@ pub const NO_RULE: u8 = u8::MAX;
 
 #[derive(Clone, Copy, Default, Debug)]
 #[repr(C)]
-pub struct Flow {
-    pub dirs: [Dir; 2],
+pub struct Flow<D: Side = Dir> {
+    pub dirs: [D; 2],
     pub expires: u32,
     /// The policy epoch that approved this flow.
     pub epoch: u32,
     /// Next hop address of each direction.
-    pub hops: [u32; 2],
+    pub hops: [D::Hop; 2],
     /// Latest TCP acknowledgement number of each direction: what the other side
     /// sends next, as far as we know. UDP: how many packets each has sent, up to one more
     /// than `QUESTION`.
@@ -193,7 +263,27 @@ pub struct Flow {
     pub groups: u16,
 }
 
-impl Flow {
+impl<D: Side> Flow<D> {
+    /// All zeros.
+    const NONE: Self = Self {
+        dirs: [D::NONE; 2],
+        expires: 0,
+        epoch: 0,
+        hops: [D::NO_HOP; 2],
+        acks: [0; 2],
+        mtu: [0; 2],
+        state: State::Free,
+        fins: 0,
+        class: 0,
+        rule: 0,
+        hash: 0,
+        zone: 0,
+        opener: [0; 6],
+        next_free: 0,
+        ends: [0; 2],
+        groups: 0,
+    };
+
     /// False for a TCP segment that cannot belong to a connection in this state.
     /// An opening connection must be answered before it carries anything, and
     /// only its initiator may open it again.
@@ -256,7 +346,7 @@ impl Flow {
                 *sent = sent.wrapping_add(1);
             }
         }
-        let p = self.dirs[0].proto;
+        let p = self.dirs[0].proto();
         self.expires = now.saturating_add(timeout(p, self.state));
     }
 
@@ -371,7 +461,7 @@ impl Flow {
     fn is_over(&self, now: u32) -> bool {
         matches!(self.state, State::Closed | State::Refused)
             || self.expires < now
-            || self.dirs[0].proto == proto::UDP && self.is_past_question(now)
+            || self.dirs[0].proto() == proto::UDP && self.is_past_question(now)
     }
 
     /// UDP has no end of a connection, but a question to a DNS server is over with its
@@ -379,7 +469,11 @@ impl Flow {
     /// same one, or have a tunnel there.
     fn is_past_question(&self, now: u32) -> bool {
         let [first, _] = &self.dirs;
-        let (sport, dport, own) = (first.ports >> 16, first.ports as u16, first.from == SELF.0);
+        let (sport, dport, own) = (
+            first.ports() >> 16,
+            first.ports() as u16,
+            first.from() == SELF.0,
+        );
         let wait = if own { 0 } else { PATIENCE };
         let few = self.acks.iter().all(|n| *n <= QUESTION);
         dport == 53 && few && self.assured() && self.silent(now) >= wait
@@ -390,7 +484,7 @@ impl Flow {
     /// For how long nothing has come.
     fn silent(&self, now: u32) -> u32 {
         let left = self.expires.saturating_sub(now);
-        timeout(self.dirs[0].proto, self.state).saturating_sub(left)
+        timeout(self.dirs[0].proto(), self.state).saturating_sub(left)
     }
 
     /// Worth keeping when the table is full.
@@ -420,8 +514,8 @@ pub struct Full;
 /// as many lines as flows gives an index that is at most half full.
 /// It is large: 144 bytes per flow. Its initial value is all zeros, so it takes
 /// no space in the image as a static.
-pub struct Table<const FLOWS: usize, const LINES: usize> {
-    flows: [Flow; FLOWS],
+pub struct Table<const FLOWS: usize, const LINES: usize, D: Side = Dir> {
+    flows: [Flow<D>; FLOWS],
     index: [IndexLine; LINES],
     /// A source's flows are counted in one slot of each row. The lower of the
     /// two is never less than the true number, and more only if other sources
@@ -439,13 +533,13 @@ pub struct Table<const FLOWS: usize, const LINES: usize> {
     look: u32,
 }
 
-impl<const FLOWS: usize, const LINES: usize> Default for Table<FLOWS, LINES> {
+impl<const FLOWS: usize, const LINES: usize, D: Side> Default for Table<FLOWS, LINES, D> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
+impl<const FLOWS: usize, const LINES: usize, D: Side> Table<FLOWS, LINES, D> {
     /// Places that only flows from and to the router itself may take, such as those of
     /// the DNS and admin services.
     pub(crate) const KEPT: usize = FLOWS / 64;
@@ -455,41 +549,9 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
     pub const fn new() -> Self {
         assert!(FLOWS > 0 && FLOWS < (1 << (ID_BITS - 1)) - 1);
         assert!(LINES > 0 && LINES <= u32::MAX as usize);
-        const DELTA: Delta = Delta::NONE;
-        const DIR: Dir = Dir {
-            src: 0,
-            dst: 0,
-            ports: 0,
-            new_src: 0,
-            new_dst: 0,
-            new_ports: 0,
-            ip_delta: DELTA,
-            l4_delta: DELTA,
-            proto: 0,
-            from: 0,
-            to: 0,
-        };
         // All zeros, so that a static table takes no space in the image.
-        const FLOW: Flow = Flow {
-            dirs: [DIR; 2],
-            expires: 0,
-            epoch: 0,
-            hops: [0; 2],
-            acks: [0; 2],
-            mtu: [0; 2],
-            state: State::Free,
-            fins: 0,
-            class: 0,
-            rule: 0,
-            hash: 0,
-            zone: 0,
-            opener: [0; 6],
-            next_free: 0,
-            ends: [0; 2],
-            groups: 0,
-        };
         Self {
-            flows: [FLOW; FLOWS],
+            flows: [const { Flow::NONE }; FLOWS],
             index: [IndexLine([0; WAYS]); LINES],
             sources: [[0; SOURCE_SLOTS]; 2],
             zones: [0; MAX_ZONES],
@@ -522,17 +584,17 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
         self.hasher
     }
 
-    pub(crate) fn get(&self, flow: usize) -> Option<&Flow> {
+    pub(crate) fn get(&self, flow: usize) -> Option<&Flow<D>> {
         self.flows.get(flow).filter(|f| f.state != State::Free)
     }
 
-    pub(crate) fn get_mut(&mut self, flow: usize) -> Option<&mut Flow> {
+    pub(crate) fn get_mut(&mut self, flow: usize) -> Option<&mut Flow<D>> {
         self.flows.get_mut(flow).filter(|f| f.state != State::Free)
     }
 
     #[inline]
-    fn hash(&self, k: &Key) -> u32 {
-        self.hasher.hash([k.src, k.dst, k.ports], k.proto)
+    fn hash(&self, k: &D::Key) -> u32 {
+        D::hash(self.hasher, k)
     }
 
     /// The two lines that may hold a key.
@@ -545,7 +607,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
     /// Finds the flow and direction that a key belongs to. Reads one index
     /// line, or two for a minority of keys, and the matching flow.
     #[inline]
-    pub(crate) fn find(&self, key: &Key) -> Option<(usize, usize)> {
+    pub(crate) fn find(&self, key: &D::Key) -> Option<(usize, usize)> {
         let hash = self.hash(key);
         for line in Self::lines(hash) {
             for &slot in &self.index.get(line)?.0 {
@@ -563,7 +625,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
         None
     }
 
-    fn index_insert(&mut self, key: &Key, id: usize) -> Result<(), Full> {
+    fn index_insert(&mut self, key: &D::Key, id: usize) -> Result<(), Full> {
         let hash = self.hash(key);
         let free = |t: &Self, line: usize| {
             let line = t.index.get(line);
@@ -581,7 +643,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
         Ok(())
     }
 
-    fn index_remove(&mut self, key: &Key, id: usize) {
+    fn index_remove(&mut self, key: &D::Key, id: usize) {
         let hash = self.hash(key);
         let slot = hash << ID_BITS | (id as u32).wrapping_add(1) & ID_MASK;
         for line in Self::lines(hash) {
@@ -596,8 +658,8 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
         }
     }
 
-    fn source_slots(&mut self, src: u32) -> [&mut u32; 2] {
-        let h = self.hasher.hash([src, 0, 0], 0) as usize;
+    fn source_slots(&mut self, src: D::Source) -> [&mut u32; 2] {
+        let h = D::hash_source(self.hasher, src) as usize;
         let [a, b] = &mut self.sources;
         // Both positions are below SOURCE_SLOTS.
         #[expect(clippy::indexing_slicing)]
@@ -608,7 +670,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
     }
 
     /// Flows opened by this address; see `sources`.
-    pub(crate) fn source_flows(&mut self, src: u32) -> u32 {
+    pub(crate) fn source_flows(&mut self, src: D::Source) -> u32 {
         let [a, b] = self.source_slots(src);
         (*a).min(*b)
     }
@@ -618,13 +680,13 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
     }
 
     /// Adds a flow that was opened from `zone`. Its keys must be new.
-    pub(crate) fn insert(&mut self, mut flow: Flow, zone: Zone) -> Result<usize, Full> {
+    pub(crate) fn insert(&mut self, mut flow: Flow<D>, zone: Zone) -> Result<usize, Full> {
         let i = match self.free.checked_sub(1) {
             Some(i) => i as usize,
             None if (self.fresh as usize) < FLOWS => self.fresh as usize,
             None => return Err(Full),
         };
-        let keys = flow.dirs.map(|d| d.key());
+        let (keys, source) = (flow.dirs.map(|d| d.key()), flow.dirs[0].source());
         let id = i.wrapping_mul(2);
         self.index_insert(&keys[0], id)?;
         if self.index_insert(&keys[1], id | 1).is_err() {
@@ -633,7 +695,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
         }
         flow.hash = self.hash(&keys[0]);
         flow.zone = zone.0;
-        for n in self.source_slots(keys[0].src) {
+        for n in self.source_slots(source) {
             *n = n.saturating_add(1);
         }
         if let Some(n) = self.zones.get_mut(usize::from(zone.0)) {
@@ -652,11 +714,11 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
 
     pub(crate) fn remove(&mut self, i: usize) {
         let Some(f) = self.get(i) else { return };
-        let (keys, zone) = (f.dirs.map(|d| d.key()), f.zone);
+        let (keys, source, zone) = (f.dirs.map(|d| d.key()), f.dirs[0].source(), f.zone);
         let id = i.wrapping_mul(2);
         self.index_remove(&keys[0], id);
         self.index_remove(&keys[1], id | 1);
-        for n in self.source_slots(keys[0].src) {
+        for n in self.source_slots(source) {
             *n = n.saturating_sub(1);
         }
         if let Some(n) = self.zones.get_mut(usize::from(zone)) {
@@ -698,7 +760,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
     /// connection that is in use, except to the router itself: it has to work even if
     /// somebody fills the table under many addresses. (Hosts can share both of their counters by chance, so
     /// that one with few seems to have many. With ten such hosts, that is one in 40,000.)
-    pub(crate) fn make_room(&mut self, new: &Newcomer, among: Among, now: u32) -> bool {
+    pub(crate) fn make_room(&mut self, new: &Newcomer<D::Source>, among: Among, now: u32) -> bool {
         /// So many are enough if one of them was not answered. In a flood most are not.
         const ENOUGH: u32 = 8;
         // Whoever is at his limit gets there again with the next packet of a flood.
@@ -709,7 +771,7 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
         for n in 1..=look_at {
             let i = self.any();
             let Some(f) = self.get(i) else { continue };
-            let (src, zone) = (f.dirs[0].src, Zone(f.zone));
+            let (src, zone) = (f.dirs[0].source(), Zone(f.zone));
             let counts = match among {
                 Among::All => true,
                 Among::Zone(z) => z == zone,
@@ -749,8 +811,8 @@ impl<const FLOWS: usize, const LINES: usize> Table<FLOWS, LINES> {
 
 /// Who wants a place in the table.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Newcomer {
-    pub src: u32,
+pub(crate) struct Newcomer<S = u32> {
+    pub src: S,
     pub zone: Zone,
     /// The router itself needs it, so any other flow may go for it.
     pub vital: bool,

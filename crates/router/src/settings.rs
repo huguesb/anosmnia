@@ -4,16 +4,16 @@
 
 use crate::{LAN, Lease, SITE, WAN};
 use config::{Config, Rule, State, Verdict};
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use fw::policy::{
-    Action, Addrs, Destination, Devices, DirectFlow, Masquerade, Policy, PortForward, Ports,
-    Protocol, Rule as FwRule, States, Zones,
+    Action, Addrs, Destination, Devices, DirectFlow, Masquerade, Policy, Policy6, PortForward,
+    Ports, Protocol, Rule as FwRule, States, Zones,
 };
 use fw::shape::{CLASSES, Shape};
 use fw::{Limit, Zone};
 use heapless::Vec;
-use route::Prefix;
-use wg::Cidr;
+use route::{Prefix, Prefix6};
+use wg::{Cidr, Cidr6};
 
 /// Most networks behind one tunnel: those in the config, and the peer itself.
 const NETWORKS: usize = 9;
@@ -58,12 +58,28 @@ pub struct Tunnel {
     pub mtu: u16,
     pub hub: Vec<Cidr, NETWORKS>,
     pub site: Vec<Cidr, NETWORKS>,
+    /// The same for IPv6, if there is any inside.
+    pub address6: Option<Ipv6Addr>,
+    pub hub6: Vec<Cidr6, NETWORKS>,
+    pub site6: Vec<Cidr6, NETWORKS>,
+}
+
+/// What the configuration says about IPv6.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ipv6 {
+    /// Our private address on the LAN and its prefix length.
+    pub lan: (Ipv6Addr, u8),
+    /// Whether to use what the provider offers.
+    pub internet: bool,
 }
 
 /// Everything the packet path gets from the configuration. It is large.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Settings {
     pub policy: Policy,
+    /// The same rules for IPv6. Those whose set has only IPv4 addresses match nothing there.
+    pub policy6: Policy6,
+    pub ipv6: Option<Ipv6>,
     pub wan_mtu: u16,
     pub lan_mtu: u16,
     /// Our LAN address and its prefix length.
@@ -85,6 +101,8 @@ impl Settings {
     /// Accepts nothing and routes nothing.
     pub const NONE: Self = Self {
         policy: Policy::new(),
+        policy6: Policy6::new(),
+        ipv6: None,
         wan_mtu: 1500,
         lan_mtu: 1500,
         lan: (Ipv4Addr::UNSPECIFIED, 32),
@@ -115,7 +133,13 @@ impl Settings {
         self.wan_mtu = config.wan.mtu;
         self.lan_mtu = config.lan.mtu;
         self.lan = (config.lan.address.address(), config.lan.address.prefix());
-        self.tunnel = config.tunnel.as_ref().map(tunnel).transpose()?;
+        let v6 = config.ipv6.as_ref();
+        let tunnel = config.tunnel.as_ref().map(|t| tunnel(t, v6));
+        self.tunnel = tunnel.transpose()?;
+        self.ipv6 = v6.map(|v6| Ipv6 {
+            lan: (v6.own(&config.lan), v6.lan.prefix()),
+            internet: v6.internet,
+        });
         self.shape = config.shaping.as_ref().map(shape);
         self.fixed_hosts = config.dhcp.fixed.iter().map(|f| f.mac.0).collect();
         self.telemetry = config.telemetry.as_ref().map(|t| t.server);
@@ -157,7 +181,48 @@ impl Settings {
                 .push(m)
                 .map_err(|_| Error::TooLarge)?;
         }
-        self.forwards(config)
+        self.forwards(config)?;
+        self.rules6(config)
+    }
+
+    /// The rules for IPv6. They and the sets have the same numbers as for IPv4.
+    fn rules6(&mut self, config: &Config) -> Result<(), Error> {
+        let (p, to) = (&self.policy, &mut self.policy6);
+        for r in &p.rules {
+            let rule = FwRule {
+                from: r.from,
+                to: r.to,
+                src: addrs6(r.src)?,
+                dst: addrs6(r.dst)?,
+                device: r.device,
+                proto: r.proto,
+                sport: r.sport,
+                dport: r.dport,
+                states: r.states,
+                forwarded: r.forwarded,
+                limit: r.limit,
+                class: r.class,
+                action: r.action,
+            };
+            to.rules.push(rule).map_err(|_| Error::TooLarge)?;
+        }
+        if let Some(v6) = &config.ipv6 {
+            for set in &config.firewall.set {
+                // An empty one contains nobody.
+                let networks = v6.networks_of(&set.name).iter();
+                let networks = networks.map(|n| Prefix6::new(n.network(), n.prefix()));
+                let networks = networks.collect::<Option<_>>().ok_or(Error::TooLarge)?;
+                to.addr_sets.push(networks).map_err(|_| Error::TooLarge)?;
+            }
+        }
+        // Without IPv6 the rules are never used, but they must fit the sets.
+        while to.addr_sets.len() < p.addr_sets.len() {
+            to.addr_sets.push(Vec::new()).map_err(|_| Error::TooLarge)?;
+        }
+        to.device_sets.clone_from(&p.device_sets);
+        to.port_sets.clone_from(&p.port_sets);
+        to.public = p.public;
+        Ok(())
     }
 
     fn push(&mut self, rule: FwRule) -> Result<(), Error> {
@@ -413,6 +478,16 @@ fn addrs(config: &Config, name: Option<&config::Name>) -> Result<Addrs, Error> {
     number.map(Addrs::In).ok_or(Error::UnknownName)
 }
 
+/// The set with the same number.
+fn addrs6(addrs: Addrs) -> Result<Addrs<Prefix6>, Error> {
+    match addrs {
+        Addrs::Any => Ok(Addrs::Any),
+        Addrs::In(number) => Ok(Addrs::In(number)),
+        // Not from a config.
+        Addrs::Net(_) | Addrs::NotIn(_) => Err(Error::UnknownName),
+    }
+}
+
 /// Classes keep the order of the config, which is that of their priority.
 fn class(config: &Config, name: Option<&config::Name>) -> Result<Option<u8>, Error> {
     let Some(name) = name else {
@@ -441,7 +516,7 @@ fn shape(s: &config::Shaping) -> Shape {
     }
 }
 
-fn tunnel(t: &config::Tunnel) -> Result<Tunnel, Error> {
+fn tunnel(t: &config::Tunnel, v6: Option<&config::Ipv6>) -> Result<Tunnel, Error> {
     let networks = |own: Option<Ipv4Addr>, nets: &[config::Net]| {
         let own = own.map(|a| Cidr::new(a, 32));
         let nets = nets.iter().map(|n| Cidr::new(n.network(), n.prefix()));
@@ -453,7 +528,23 @@ fn tunnel(t: &config::Tunnel) -> Result<Tunnel, Error> {
         }
         Ok(all)
     };
+    let networks6 = |own: Option<Ipv6Addr>, nets: &[config::Net6]| {
+        let own = own.map(|a| Cidr6::new(a, 128));
+        let nets = nets.iter().map(|n| Cidr6::new(n.network(), n.prefix()));
+        let nets = nets.filter(|n| Some(*n) != own);
+        let mut all = Vec::new();
+        for n in own.into_iter().chain(nets) {
+            all.push(n).map_err(|_| Error::TooLarge)?;
+        }
+        Ok(all)
+    };
     Ok(Tunnel {
+        address6: v6.and_then(|v6| v6.tunnel),
+        hub6: networks6(None, v6.map_or(&[], |v6| &v6.hub_networks))?,
+        site6: networks6(
+            v6.and_then(|v6| v6.site_address),
+            v6.map_or(&[], |v6| &v6.site_networks),
+        )?,
         address: t.address,
         port: t.port,
         mtu: t.mtu,

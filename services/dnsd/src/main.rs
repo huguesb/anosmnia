@@ -12,7 +12,7 @@ use common::Datagram;
 use common::lease::Lease;
 use config::Config;
 use core::net::Ipv4Addr;
-use dns::{Client, Host, Network, Origin, Peer, Server, own};
+use dns::{Client, Host, Network, Network6, Origin, Peer, Server, own};
 use heapless::Vec;
 use net::Net;
 
@@ -76,11 +76,15 @@ fn main(mut env: Env) -> ! {
     let site_name = site
         .filter(|e| e.address().is_none())
         .map(|e| e.host.as_str());
+    let v6 = c.ipv6.as_ref();
+    let site6 = v6.map_or(&[][..], |v6| &v6.site_networks);
+    let site6: Vec<Network6, 8> = site6.iter().map(network6).collect();
     let config = dns::Config {
         suffix: &c.dns.suffix,
         network: network(&c.lan.address),
+        network6: v6.map(|v6| network6(&v6.lan)),
         hosts: &hosts,
-        peer: tunnel.and_then(peer),
+        peer: tunnel.and_then(|t| peer(t, &site6)),
         hub: hub.map(|h| *h.dns.ip()),
         public: &c.dns.public,
         upstream_public: c.upstream() == config::Upstream::Public,
@@ -98,6 +102,10 @@ fn main(mut env: Env) -> ! {
     let mut was_up = None;
     loop {
         let now = abi::now_ms();
+        server.set_public6(abi::network().uplink.network.map(|d| Network6 {
+            address: d.lan(),
+            prefix_len: 64,
+        }));
         server.poll(now, &mut net);
         net.poll(now);
         let up = server.hub_is_up();
@@ -115,26 +123,41 @@ fn network(net: &config::Net) -> Network {
     Network::new(net.address(), net.prefix())
 }
 
+fn network6(net: &config::Net6) -> Network6 {
+    Network6 {
+        address: net.network(),
+        prefix_len: net.prefix(),
+    }
+}
+
 /// All names from the config: the router, fixed leases and other records.
 fn hosts(c: &Config) -> Vec<Host<'_>, 129> {
     let own = Host {
         name: &c.hostname,
         address: c.lan.address.address(),
+        // Its services are at the IPv4 address alone.
+        ipv6: false,
     };
+    let by_hand = |name| c.ipv6.as_ref().is_some_and(|v6| v6.names.contains(name));
     let fixed = c.dhcp.fixed.iter().map(|f| (&f.name, f.address));
     let records = c.dns.record.iter().map(|r| (&r.name, r.address));
     let others = fixed.chain(records);
-    let others = others.map(|(name, address)| Host { name, address });
+    let others = others.map(|(name, address)| Host {
+        name,
+        address,
+        ipv6: by_hand(name),
+    });
     core::iter::once(own).chain(others).collect()
 }
 
 /// The other site, if its DNS server is in one of its networks.
-fn peer(tunnel: &config::Tunnel) -> Option<Peer<'_>> {
+fn peer<'a>(tunnel: &'a config::Tunnel, networks6: &'a [Network6]) -> Option<Peer<'a>> {
     let site = tunnel.site.as_ref()?;
     let mut networks = site.networks.iter().map(network);
     Some(Peer {
         suffix: &site.suffix,
         network: networks.find(|n| n.contains(site.dns))?,
+        networks6,
         server: site.dns,
     })
 }
@@ -190,6 +213,7 @@ fn receive(server: &mut Server, net: &mut Net, site_name: Option<&str>) {
         };
         if let Some(lease) = Lease::decode(message) {
             server.set_name(lease.address, lease.owner.map_or("", |o| o.name));
+            server.set_ipv6(lease.address, lease.ipv6);
         }
     }
     let mut wanted = [0];

@@ -3,7 +3,7 @@
 
 use core::fmt;
 use core::marker::PhantomData;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 use core::str::FromStr;
 
 use base64ct::{Base64, Encoding};
@@ -119,6 +119,68 @@ impl FromStr for Net {
 
 text_and_binary!(Net, (Ipv4Addr, u8), |n| (n.address, n.prefix), |(a, p)| {
     Net::new(a, p)
+});
+
+/// An IPv6 network. No bits are set behind its prefix.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Net6 {
+    network: Ipv6Addr,
+    prefix: u8,
+}
+
+impl Net6 {
+    pub fn new(network: Ipv6Addr, prefix: u8) -> Option<Self> {
+        let net = Self { network, prefix };
+        (prefix <= 128 && net.host_bits() & network.to_bits() == 0).then_some(net)
+    }
+
+    fn host_bits(&self) -> u128 {
+        u128::MAX.checked_shr(self.prefix.into()).unwrap_or(0)
+    }
+
+    pub fn network(&self) -> Ipv6Addr {
+        self.network
+    }
+
+    pub fn prefix(&self) -> u8 {
+        self.prefix
+    }
+
+    pub fn contains(&self, address: Ipv6Addr) -> bool {
+        address.to_bits() & !self.host_bits() == self.network.to_bits()
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other.network) || other.contains(self.network)
+    }
+
+    /// The address here that belongs to an IPv4 address: it has that one in its last 32
+    /// bits, so `fd00:0:0:a::/64` and 10.1.0.20 give `fd00:0:0:a::10.1.0.20`.
+    pub fn with(&self, address: Ipv4Addr) -> Ipv6Addr {
+        Ipv6Addr::from_bits(self.network.to_bits() | u128::from(address.to_bits()))
+    }
+}
+
+impl fmt::Display for Net6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network, self.prefix)
+    }
+}
+
+impl FromStr for Net6 {
+    type Err = &'static str;
+
+    fn from_str(text: &str) -> Result<Self, Self::Err> {
+        let (address, prefix) = text
+            .split_once('/')
+            .and_then(|(a, p)| Some((a.parse().ok()?, p.parse().ok()?)))
+            .ok_or("expected an IPv6 network such as fd00:0:0:a::/64")?;
+        Self::new(address, prefix).ok_or("the network has bits set beyond its prefix")
+    }
+}
+
+text_and_binary!(Net6, (Ipv6Addr, u8), |n| (n.network, n.prefix), |(a, p)| {
+    Net6::new(a, p)
 });
 
 /// One port or an inclusive range, never including port 0.

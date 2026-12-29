@@ -39,7 +39,7 @@ mod stream;
 mod wire;
 
 pub use local::Host;
-pub use route::Network;
+pub use route::{Network, Network6};
 pub use server::{
     Client, Config, Destination, Io, MAX_PENDING, Origin, Peer, Server, UPSTREAM_PORTS,
 };

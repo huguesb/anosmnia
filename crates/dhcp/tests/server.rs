@@ -3,7 +3,7 @@
 mod common;
 
 use common::*;
-use dhcp::server::{Action, Config, Fixed, SAVED_LEASE_MAX, Server};
+use dhcp::server::{self, Action, Config, Fixed, SAVED_LEASE_MAX, Server};
 use dhcp::{HwAddr, MAX_MESSAGE, Transmit};
 use std::net::Ipv4Addr;
 
@@ -519,6 +519,32 @@ fn a_blocked_client_loses_its_lease_and_nobody_gets_the_address() {
 
     b.server.set_blocked(b.now, &[]);
     assert_eq!(b.request(1, address, "tv").kind, ACK);
+}
+
+/// The release before has no notion of what is stored beside the leases, and may read it
+/// after an update that failed.
+#[test]
+fn other_things_beside_the_leases_do_no_harm() {
+    let mut b = Bench::new();
+    b.join(1, "one");
+    b.join(2, "");
+    let mut saved = [0; 1 + N * SAVED_LEASE_MAX + 600];
+    let leases = b.server.save(b.now, &mut saved).unwrap();
+    assert_eq!(server::extras(&saved[..leases]).count(), 0);
+    let len = server::append(&mut saved, leases, 1, &[7; 17]).unwrap();
+    let len = server::append(&mut saved, len, 2, &[9; 255]).unwrap();
+    let found: Vec<_> = server::extras(&saved[..len]).collect();
+    assert_eq!(found, [(1, &[7; 17][..]), (2, &[9; 255][..])]);
+    // Too much, or cut off.
+    assert_eq!(server::append(&mut saved, len, 3, &[0; 256]), None);
+    assert_eq!(server::append(&mut saved[..len + 14], len, 3, &[]), None);
+    assert_eq!(server::extras(&saved[..len - 1]).count(), 1);
+
+    assert_eq!(server::saved_leases(&saved[..len]).count(), 2);
+    let before = b.names();
+    let mut other = Bench::new();
+    other.server.restore(0, &saved[..len]);
+    assert_eq!(other.names(), before);
 }
 
 #[test]

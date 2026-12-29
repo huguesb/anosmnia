@@ -76,6 +76,7 @@ fn make(rate: Option<u32>) -> (Box<Site>, Ports) {
     let t = settings.tunnel.as_ref().unwrap();
     let peer = |allowed| PeerRoutes {
         allowed,
+        allowed6: &[],
         endpoint: None,
         persistent_keepalive: 0,
     };

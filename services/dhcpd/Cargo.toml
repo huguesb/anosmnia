@@ -9,6 +9,7 @@ abi = { path = "../../crates/abi", features = ["runtime"] }
 common = { path = "../common" }
 config = { path = "../../crates/config" }
 dhcp = { path = "../../crates/dhcp" }
+dhcp6 = { path = "../../crates/dhcp6" }
 hosts = { path = "../../crates/hosts" }
 heapless = { version = "0.9", default-features = false }
 

@@ -1,12 +1,12 @@
 use core::fmt;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use core::str::FromStr;
 
 use heapless::{String, Vec};
 use image::{Reject, Slot, Version};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use config::{Hash, Key, Label, Mac, Name, Net, OwnKeys, Role};
+use config::{Hash, Key, Label, Mac, Name, Net, Net6, OwnKeys, Role};
 
 use crate::lan::BlockRefusal;
 use crate::lists::{Lists, ListsRefusal};
@@ -422,6 +422,10 @@ pub struct Status {
     pub clients: Vec<Connected, 8>,
     pub health: Health,
     pub wan: Option<WanLease>,
+    /// `None` if the config does not ask the provider for IPv6. Routers did not always have
+    /// this.
+    #[serde(default)]
+    pub wan6: Option<Uplink6>,
     pub links: Vec<Link, 8>,
     pub lan_leases: u16,
     pub blocked_hosts: u16,
@@ -501,6 +505,15 @@ pub struct WanLease {
     pub address: Net,
     pub router: Ipv4Addr,
     pub seconds_left: u32,
+}
+
+/// What the provider has given us for IPv6.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+pub struct Uplink6 {
+    /// The network, of which the LAN has the first 64 bits.
+    pub network: Option<Net6>,
+    pub seconds_left: u32,
+    pub router: Option<Ipv6Addr>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

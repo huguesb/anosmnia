@@ -142,7 +142,7 @@ fn attack(i: &mut Input) {
                 if let Ok(s) = n.data.seal(a.net.time, 0, &mut buf, inner.len()) {
                     let (from, message) = (n.address, buf[..s.len].to_vec());
                     a.net.deliver(1 - node, from, message);
-                    let own = Cidr::new([10, node as u8, 0, 0].into(), 16);
+                    let own = Cidr::new(std::net::Ipv4Addr::new(10, node as u8, 0, 0), 16);
                     for p in a.net.nodes[1 - node]
                         .got
                         .extract_if(.., |p| *p != inner || !a.under_way.contains(p))

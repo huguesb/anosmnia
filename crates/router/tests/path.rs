@@ -137,6 +137,7 @@ fn build(n: u8, config: &Config) -> Site {
     let t = settings.tunnel.as_ref().unwrap();
     let peer = |allowed| PeerRoutes {
         allowed,
+        allowed6: &[],
         endpoint: None,
         persistent_keepalive: 0,
     };
@@ -745,27 +746,35 @@ fn helpers_change_neither_order_nor_content() {
         }
     }
     let helpers = [a.router.helper(), b.router.helper()];
-    let helped = std::thread::scope(|s| {
-        let threads = helpers.each_ref().map(|h| {
+    let helped = [const { std::sync::atomic::AtomicU32::new(0) }; 2];
+    let enough = || {
+        let least = ROUNDS * BATCH / 100;
+        helped.iter().all(|n| n.load(ordering) > least)
+    };
+    std::thread::scope(|s| {
+        for (h, count) in helpers.iter().zip(&helped) {
             let stop = &stop;
             s.spawn(move || {
-                let mut count = 0u32;
                 while !stop.load(ordering) {
-                    match h.help() {
-                        true => count += 1,
-                        false => std::hint::spin_loop(),
+                    if h.help() {
+                        count.fetch_add(1, ordering);
+                    } else {
+                        std::hint::spin_loop();
                     }
                 }
-                count
-            })
-        });
+            });
+        }
         let done = Stop(&stop);
         let mut random = 1u32;
         let mut chance = |percent: u32| {
             random = random.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             (random >> 16) % 100 < percent
         };
-        for round in 0..ROUNDS {
+        // On a busy machine the threads may get little time, so give them more rounds.
+        for round in 0..5 * ROUNDS {
+            if round >= ROUNDS && enough() {
+                break;
+            }
             let ids = round * BATCH + 1..(round + 1) * BATCH + 1;
             let renewed = round % 64 == 63;
             for id in ids.clone() {
@@ -844,10 +853,8 @@ fn helpers_change_neither_order_nor_content() {
             assert_eq!(sent_ids(&mut b, LAN), wanted);
         }
         drop(done);
-        threads.map(|t| t.join().unwrap())
     });
-    let least = ROUNDS * BATCH / 100;
-    assert!(helped.iter().all(|n| *n > least), "{helped:?}");
+    assert!(enough(), "{helped:?}");
 }
 
 /// Passes a packet from the far end of a tunnel to the router, and returns
@@ -880,6 +887,7 @@ fn answers_pings_and_dns_from_both_tunnels() {
         let everything = [Cidr::new(ip("0.0.0.0"), 0)];
         let far_peer = |allowed| PeerRoutes {
             allowed,
+            allowed6: &[],
             endpoint: None,
             persistent_keepalive: 0,
         };
@@ -1766,6 +1774,7 @@ fn the_hub_interface_has_the_tunnel_address() {
     let allowed = [Cidr::new(ip("10.99.0.0"), 24)];
     let peer = PeerRoutes {
         allowed: &allowed,
+        allowed6: &[],
         endpoint: None,
         persistent_keepalive: 0,
     };
@@ -1900,6 +1909,7 @@ fn no_fragment_turns_into_a_packet_for_another_port() {
         let everything = [Cidr::new(ip("0.0.0.0"), 0)];
         let peer = |allowed| PeerRoutes {
             allowed,
+            allowed6: &[],
             endpoint: None,
             persistent_keepalive: 0,
         };

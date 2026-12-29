@@ -1,7 +1,7 @@
-//! Stateful firewall, NAT and traffic shaping for IPv4.
+//! Stateful firewalls for IPv4, with NAT, and IPv6, and traffic shaping.
 //!
 //! [`Firewall`] decides about every packet that enters or leaves the router and
-//! edits it in place. [`Shaper`] orders the packets that go out. Neither reads
+//! edits it in place. [`Firewall6`] does so for IPv6. [`Shaper`] orders the packets that go out. Neither reads
 //! a clock, does IO or allocates.
 //!
 //! ```text
@@ -31,12 +31,14 @@
 mod conntrack;
 mod direct;
 mod firewall;
+mod firewall6;
 mod fragment;
 mod hash;
 mod limit;
 mod nat;
 mod packet;
 pub mod policy;
+mod rules;
 pub mod shape;
 
 pub use conntrack::Table;
@@ -44,6 +46,7 @@ pub use conntrack::Table;
 pub use conntrack::{State, inspect::Place};
 pub use direct::Traffic;
 pub use firewall::{Egress, Firewall, Interface, Reason, Verdict};
+pub use firewall6::{Egress6, Firewall6, MAX_ADDRS6, Table6, Verdict6};
 pub use limit::Limit;
-pub use policy::{Policy, Zone};
+pub use policy::{Policy, Policy6, Zone};
 pub use shape::Shaper;

@@ -196,18 +196,21 @@ fn main() -> io::Result<()> {
             Host {
                 name,
                 address: address.parse().expect("address"),
+                ipv6: false,
             }
         })
         .collect();
     let config = Config {
         suffix: needed("--suffix"),
         network: network(needed("--network")),
+        network6: None,
         hosts: &hosts,
         peer: option("--peer").map(|p| {
             let parts: Vec<_> = p.split(',').collect();
             Peer {
                 suffix: parts[0],
                 network: network(parts[1]),
+                networks6: &[],
                 server: parts[2].parse().expect("address"),
             }
         }),

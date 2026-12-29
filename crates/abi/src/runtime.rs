@@ -5,7 +5,7 @@ use crate::{
     COUNTERS, COUNTS, ConfigChange, Error, LISTS_LEN, LOGIN_LEN, Lease, Listed, Lists,
     ListsArrival, ListsStep, MAX_LOG, MAX_RANDOM, NETWORK_LEN, Network, SECRET_NAMES_LEN,
     SERVICE_LEN, SYSTEM_LEN, SecretAnswer, SecretChange, SecretNames, ServiceStatus, System,
-    UpdateAnswer, UpdateStep, sys,
+    UpdateAnswer, UpdateStep, Uplink, sys,
 };
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
@@ -205,6 +205,14 @@ pub fn set_lease(lease: Option<&Lease>) -> Result<(), Error> {
     };
     // SAFETY: the kernel only reads the bytes.
     result(unsafe { call(sys::SET_LEASE, args) }.0).map(|_| ())
+}
+
+/// Say what the provider has given us for IPv6. Only for the service with that permission.
+pub fn set_uplink(uplink: &Uplink) -> Result<(), Error> {
+    let bytes = uplink.encode();
+    let args = [bytes.as_ptr() as u32, bytes.len() as u32, 0, 0];
+    // SAFETY: the kernel only reads the bytes.
+    result(unsafe { call(sys::SET_UPLINK, args) }.0).map(|_| ())
 }
 
 /// Tell everyone the time of day. Only for the service with that permission.

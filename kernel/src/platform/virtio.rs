@@ -307,6 +307,9 @@ impl NetDev for NetDevice {
         })
     }
 
+    /// It lets all of them through.
+    fn set_groups(&mut self, _: impl IntoIterator<Item = [u8; 6]>) {}
+
     fn traffic(&mut self) -> [Traffic; 2] {
         self.traffic
     }

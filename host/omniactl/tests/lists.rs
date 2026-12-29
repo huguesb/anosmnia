@@ -2,7 +2,6 @@
 //! curl: it gives out files from a folder.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::time::{Duration, SystemTime};
@@ -31,8 +30,14 @@ impl Bench {
         let curl = "#!/bin/sh\n[ \"$1\" = -q ] || exit 9\nwhile [ $# -gt 1 ]; do\n\
             case \"$1\" in --output) to=\"$2\";; --url) url=\"$2\";; esac; shift\ndone\n\
             cp \"${0%/*}/web/${url##*/}\" \"$to\" 2>/dev/null || { echo no such page >&2; exit 22; }\n";
-        bench.write("curl", curl);
-        fs::set_permissions(bench.path("curl"), fs::Permissions::from_mode(0o755)).unwrap();
+        // Another process makes the file that runs. Had we written it, a child that another
+        // test starts just then could still hold it open, and Linux would not run it.
+        bench.write("curl.sh", curl);
+        let made = Command::new("install")
+            .args(["-m", "755"])
+            .args([bench.path("curl.sh"), bench.path("curl")])
+            .status();
+        assert!(made.unwrap().success());
         bench.write("sources.toml", PLAN);
         bench.write("suffixes", "com\nuk\nco.uk\ngithub.io\n");
         bench.write(

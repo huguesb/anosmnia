@@ -1,11 +1,13 @@
 //! Mutation fuzzing on stable Rust. Runs briefly with the other tests; set
 //! `FUZZ_ITERS` for a longer run and `FUZZ_SEED` for a different one.
 
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use wire::arp::{Arp, Op};
 use wire::checksum::Delta;
 use wire::icmp::{Error, Icmp};
+use wire::icmpv6::{self, Icmpv6, Neighbour};
 use wire::ipv4::{Fragments, Ipv4, Ipv4Mut};
+use wire::ipv6::{self, Ipv6};
 use wire::tcp::Tcp;
 use wire::udp::Udp;
 use wire::{Mac, eth, icmp, proto, tcp, udp};
@@ -29,6 +31,45 @@ fn env(name: &str, default: u64) -> u64 {
     std::env::var(name).map_or(default, |v| v.parse().unwrap())
 }
 
+/// What must hold for any bytes taken as IPv6.
+fn exercise_v6(data: &[u8]) {
+    let _ = Ipv6::parse_quoted(data).map(|p| p.upper());
+    let Some(ip) = Ipv6::parse(data) else {
+        assert!(Neighbour::parse(data).is_none());
+        return;
+    };
+    let whole = &data[..ip.total_len()];
+    if let Some(upper) = ip.upper() {
+        assert_eq!(&whole[upper.at..], upper.payload);
+    }
+    let mut passed = data.to_vec();
+    ipv6::decrement_hop_limit(&mut passed).unwrap();
+    let left = Ipv6::parse(&passed).unwrap();
+    assert_eq!(left.hop_limit(), ip.hop_limit().saturating_sub(1));
+    assert_eq!((left.src(), left.dst()), (ip.src(), ip.dst()));
+
+    if let Some(n) = Neighbour::parse(data) {
+        // Written again and read again it is the same, whatever options it had.
+        let mut buf = [0; icmpv6::NEIGHBOUR_PACKET_LEN];
+        let len = n.write(&mut buf, ip.src(), ip.dst()).unwrap();
+        assert_eq!(Neighbour::parse(&buf[..len]), Some(n));
+        // No router lets it through.
+        assert!(Neighbour::parse(&passed).is_none());
+    }
+    let mut buf = data.to_vec();
+    buf.resize(data.len() + 48, 0);
+    let router = Ipv6Addr::LOCALHOST;
+    if let Some(len) = icmpv6::make_error(&mut buf, icmpv6::Error::TooBig(1400), router) {
+        assert!(len <= ipv6::MIN_MTU);
+        let p = Ipv6::parse(&buf[..len]).unwrap();
+        let m = Icmpv6::parse(p.payload()).unwrap();
+        assert!(m.checksum_ok(p.src(), p.dst()) && p.dst() == ip.src());
+        assert!(whole.starts_with(m.payload()));
+        let error = icmpv6::Error::NoRoute;
+        assert!(icmpv6::make_error(&mut buf, error, router).is_none());
+    }
+}
+
 /// Runs every parser and editor over one input, checking what must hold for
 /// any bytes at all.
 pub fn exercise(data: &[u8]) {
@@ -36,6 +77,7 @@ pub fn exercise(data: &[u8]) {
         assert!(f.payload.len() < data.len());
     }
     let _ = Arp::parse(data);
+    exercise_v6(data);
     let mut buf = data.to_vec();
     let _ = eth::tag(&mut buf, 5);
     if let Some((frame, _)) = eth::untag(&mut buf) {
@@ -131,7 +173,36 @@ pub fn corpus() -> Vec<Vec<u8>> {
     let mut tagged = vec![0u8; 4];
     tagged.extend(&frame);
     eth::tag(&mut tagged, 100).unwrap();
+
+    let (c, d): (Ipv6Addr, _) = ("fd00::a:0:0:1".parse().unwrap(), Ipv6Addr::UNSPECIFIED);
+    let target = "fd00::a:0:ac10:28".parse().unwrap();
+    let group = ipv6::solicited_node(target);
+    let mac = Some(Mac([2, 0, 0, 0, 0, 7]));
+    let advertisement = Neighbour::Advertisement {
+        target,
+        mac,
+        router: true,
+        solicited: true,
+        replaces: true,
+    };
+    let neighbour = |n: Neighbour, src, dst| {
+        let mut buf = vec![0; icmpv6::NEIGHBOUR_PACKET_LEN];
+        let len = n.write(&mut buf, src, dst).unwrap();
+        buf.truncate(len);
+        buf
+    };
+    // Options, routing, a first fragment, then an echo request.
+    let mut extended = vec![0; ipv6::HEADER_LEN];
+    extended.extend([43, 0, 1, 4, 0, 0, 0, 0, 44, 0, 4, 0, 0, 0, 0, 0]);
+    extended.extend([58, 0, 0, 1, 0, 0, 0, 9, 128, 0, 0, 0, 0, 1, 0, 1]);
+    ipv6::Header::new(c, target, 0)
+        .write(&mut extended, 32)
+        .unwrap();
     vec![
+        neighbour(Neighbour::Solicitation { target, mac }, c, group),
+        neighbour(Neighbour::Solicitation { target, mac: None }, d, group),
+        neighbour(advertisement, target, c),
+        extended,
         datagram,
         error,
         segment,

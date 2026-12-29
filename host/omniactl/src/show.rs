@@ -78,6 +78,17 @@ pub fn status(s: &Status) -> String {
             None => "no lease".into(),
         },
     );
+    if let Some(v6) = &s.wan6 {
+        let network = match &v6.network {
+            Some(n) => format!("{n}, {} left", time(v6.seconds_left)),
+            None => "no network".into(),
+        };
+        let router = match v6.router {
+            Some(r) => format!("via {r}"),
+            None => "no router".into(),
+        };
+        line("WAN, IPv6", format!("{network}, {router}"));
+    }
     for link in &s.links {
         let speed = match link.speed {
             None => "down".into(),

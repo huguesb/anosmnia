@@ -5,6 +5,8 @@
   services.py dhcpc DIR DEV NAME [HOSTNAME]   a DHCP client that configures DEV
   services.py dns DIR ROLE IP...              a DNS server: hub, public or isp
   services.py forge DIR DEV                   answers or spoofs DNS on the path
+  services.py isp6 DIR DEV SITE               the ISP's router and DHCPv6 server for one site:
+                                              it delegates a network, and no address
   services.py web IP                          HTTP: / tells who asks, /N sends N bytes
 
 DIR is the lab's state directory. Services read DIR/state.json for every
@@ -15,6 +17,7 @@ import http.server
 import json
 import os
 import secrets
+import select
 import socket
 import socketserver
 import struct
@@ -63,6 +66,83 @@ def dhcpd(lab, dev, site, server):
             2, msg["xid"], msg["mac"], options, msg["ciaddr"], address if kind != NAK else "0.0.0.0"
         )
         sock.sendto(reply, (msg["ciaddr"] if renewing else "255.255.255.255", 68))
+
+
+def isp6(lab, dev, site):
+    """RFC 8415 and RFC 4861, as far as a router that wants a network needs them. The
+    link's own address must be there already."""
+    index = socket.if_nametoindex(dev)
+    group = lambda a: socket.inet_pton(socket.AF_INET6, a) + struct.pack("@I", index)
+    icmp = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+    icmp.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+    icmp.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_HOPS, 255)
+    icmp.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_MULTICAST_IF, index)
+    icmp.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, group("ff02::2"))
+    server = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    server.setsockopt(socket.SOL_SOCKET, socket.SO_BINDTODEVICE, dev.encode())
+    server.bind(("::", 547))
+    server.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_JOIN_GROUP, group("ff02::1:2"))
+    me = b"\0\3\0\1" + mac_of(dev)
+    log = open(f"{lab}/isp6-{site}.jsonl", "a", buffering=1)
+    given = None
+
+    def advertise():
+        life = load(f"{lab}/state.json")["six"][site]["router"]
+        if life is not None:
+            mac = b"\1\1" + mac_of(dev)
+            icmp.sendto(struct.pack("!BBHBBHII", 134, 0, 0, 64, 0xC0, life, 0, 0) + mac, ("ff02::1", 0, 0, index))
+
+    def options(data):
+        off = 0
+        while off + 4 <= len(data):
+            code, size = struct.unpack_from("!HH", data, off)
+            yield code, data[off + 4 : off + 4 + size]
+            off += 4 + size
+
+    opt = lambda code, value: struct.pack("!HH", code, len(value)) + value
+
+    def serve():
+        nonlocal given
+        msg, (address, *_) = server.recvfrom(2048)
+        six = load(f"{lab}/state.json")["six"][site]
+        asked = list(options(msg[4:]))
+        log.write(json.dumps({"t": time.time(), "type": msg[0], "options": [c for c, _ in asked], "wants": [f"{socket.inet_ntop(socket.AF_INET6, o[9:25])}/{o[8]}" for c, v in asked if c == 25 for d, o in options(v[12:]) if d == 26]}) + "\n")
+        client = next((v for c, v in asked if c == 1), None)
+        chosen = next((v for c, v in asked if c == 2), None)
+        pd = next((v for c, v in asked if c == 25), None)
+        # Solicit, Request, Renew and Rebind.
+        if six["mode"] == "silent" or client is None or pd is None or msg[0] not in (1, 3, 5, 6):
+            return
+        if (msg[0] in (3, 5)) != (chosen is not None) or chosen not in (None, me):
+            return
+        network, _, bits = six["network"].partition("/")
+        whole = lambda net, n, preferred, valid: opt(26, struct.pack("!IIB", preferred, valid, int(n)) + socket.inet_pton(socket.AF_INET6, net))
+        preferred, valid = six["preferred"], six["valid"]
+        if six["mode"] == "none":
+            inside = opt(13, struct.pack("!H", 6) + b"nothing to give")
+        else:
+            inside = whole(network, bits, preferred, valid)
+            for _, old in (o for o in options(pd[12:]) if o[0] == 26):
+                if msg[0] in (5, 6) and old[8:] != bytes([int(bits)]) + socket.inet_pton(socket.AF_INET6, network):
+                    inside += opt(26, bytes(8) + old[8:])
+            if msg[0] != 1 and given != (address, six["network"]):
+                given = address, six["network"]
+                run("ip", "-6", "route", "replace", six["network"], "via", address.partition("%")[0], "dev", dev)
+        body = opt(1, client) + opt(2, me)
+        body += opt(25, pd[:4] + struct.pack("!II", preferred // 2, preferred * 4 // 5) + inside)
+        body += opt(23, socket.inet_pton(socket.AF_INET6, "2001:db8:c::53"))
+        server.sendto(bytes([2 if msg[0] == 1 else 7]) + msg[1:4] + body, (address, 546, 0, index))
+
+    due = 0
+    while True:
+        if time.monotonic() >= due:
+            advertise()
+            due = time.monotonic() + 10
+        for ready in select.select([icmp, server], [], [], 1)[0]:
+            if ready is server:
+                serve()
+            elif ready.recv(2048)[:1] == b"\x85":
+                advertise()
 
 
 def dhcpc(lab, dev, name, hostname=None):
@@ -156,6 +236,8 @@ def dns(lab, role, *addresses):
         address = names.get(name) or names.get(name.partition(".")[2])
         if not address:
             return dns_reply(msg, NXDOMAIN)
+        if kind == AAAA and name in state["names6"]:
+            return dns_reply(msg, NOERROR, [(AAAA, socket.inet_pton(socket.AF_INET6, state["names6"][name]))])
         return dns_reply(msg, NOERROR, [(A, socket.inet_aton(address))] if kind == A else [])
 
     class Udp(socketserver.BaseRequestHandler):
@@ -224,12 +306,15 @@ def web(address):
         def log_message(self, *args):
             pass
 
-    http.server.ThreadingHTTPServer((address, 80), Handler).serve_forever()
+    class Server(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6 if ":" in address else socket.AF_INET
+
+    Server((address, 80), Handler).serve_forever()
 
 
 if __name__ == "__main__":
     require_namespace()
-    services = {f.__name__: f for f in (dhcpd, dhcpc, dns, forge, web)}
+    services = {f.__name__: f for f in (dhcpd, dhcpc, isp6, dns, forge, web)}
     if len(sys.argv) < 3 or sys.argv[1] not in services:
         sys.exit(__doc__)
     services[sys.argv[1]](*sys.argv[2:])

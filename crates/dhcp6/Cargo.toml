@@ -1,0 +1,12 @@
+[package]
+name = "dhcp6"
+version.workspace = true
+edition.workspace = true
+description = "Addresses for IPv6: router advertisements and DHCPv6, for the LAN and the WAN"
+
+[dependencies]
+heapless = { version = "0.9", default-features = false }
+wire = { path = "../wire" }
+
+[lints]
+workspace = true

@@ -8,6 +8,7 @@
 //!
 //! ```text
 //! frame -> ARP: neighbour table
+//!       -> IPv6: neighbour table, or the same as IPv4 with a firewall of its own
 //!       -> IPv4: firewall -> next hop on Ethernet: neighbour, shaper -> frame
 //!                         -> next hop in a tunnel: seal -> firewall -> frame
 //!                         -> for us: WireGuard data: open -> firewall -> ...
@@ -35,8 +36,11 @@
 mod path;
 mod settings;
 
-pub use path::{Helper, Io, JOBS, Job, Jobs, Lease, Queues, Router, Tunnels};
-pub use settings::{Error, Settings, Tunnel};
+pub use path::{
+    FLOWS6, Flows6, GROUPS, Helper, Io, JOBS, Job, Jobs, Lease, Path6, Queues, Router, Tunnels,
+    Uplink6,
+};
+pub use settings::{Error, Ipv6, Settings, Tunnel};
 
 use route::Iface;
 

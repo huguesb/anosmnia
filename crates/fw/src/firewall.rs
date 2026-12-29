@@ -7,8 +7,9 @@ use crate::limit::{Bucket, Limit};
 use crate::nat;
 use crate::packet::{Key, Kind, classify, ports, quoted_key};
 use crate::policy::{
-    Action, Destination, Invalid, MAX_IFACES, MAX_RULES, Policy, PortForward, States, Zone,
+    Action, Destination, Invalid, MAX_IFACES, MAX_RULES, Policy, PortForward, Sets, States, Zone,
 };
+use crate::rules::{self, Groups, RuleState, Sender, Subject};
 use core::net::{Ipv4Addr, SocketAddrV4};
 use heapless::Vec;
 use lists::{Lists, is_dead_end};
@@ -17,10 +18,10 @@ use wire::icmp::{self, Error, Icmp};
 use wire::ipv4::{Ipv4, Ipv4Mut};
 use wire::{proto, tcp, udp};
 
-const MAX_ROUTES: usize = 64;
+pub(crate) const MAX_ROUTES: usize = 64;
 
 /// ICMP errors and TCP resets that the router sends.
-const ANSWER_LIMIT: Limit = Limit {
+pub(crate) const ANSWER_LIMIT: Limit = Limit {
     per_minute: 6000,
     burst: 100,
 };
@@ -173,70 +174,6 @@ enum Approval {
     /// A route or an address is missing, perhaps because a link or tunnel is
     /// down for a moment. The flow may go on when it is back.
     Suspended(Stop),
-}
-
-/// The device on the LAN that sent a packet.
-#[derive(Clone, Copy)]
-struct Sender {
-    mac: [u8; 6],
-    /// The device sets that it is in, one bit each.
-    groups: u16,
-}
-
-impl Sender {
-    /// Not on the LAN, or not known.
-    const NONE: Self = Self {
-        mac: [0; 6],
-        groups: 0,
-    };
-}
-
-/// The device sets that a few Ethernet addresses are in, since a search takes longer than
-/// all else that is done for a packet.
-struct Groups([(u64, u16); 64]);
-
-impl Groups {
-    const NONE: Self = Self([(0, 0); 64]);
-
-    #[inline]
-    fn of(&mut self, policy: &Policy, mac: [u8; 6]) -> u16 {
-        if policy.device_sets.is_empty() {
-            return 0;
-        }
-        // Never zero, which stands for an empty place.
-        let key = crate::policy::number(mac) | 1;
-        let [.., d, e, f] = mac;
-        let Some(place) = self.0.get_mut(usize::from((d ^ e ^ f) & 63)) else {
-            return policy.groups(key);
-        };
-        if place.0 != key {
-            *place = (key, policy.groups(key));
-        }
-        place.1
-    }
-}
-
-/// What rules look at.
-struct Subject {
-    from: Zone,
-    to: Zone,
-    groups: u16,
-    key: Key,
-    state: States,
-    forwarded: bool,
-}
-
-#[derive(Clone, Copy)]
-struct RuleState {
-    traffic: Traffic,
-    bucket: Bucket,
-}
-
-impl RuleState {
-    const NEW: Self = Self {
-        traffic: Traffic::ZERO,
-        bucket: Bucket::NEW,
-    };
 }
 
 #[derive(Clone, Copy)]
@@ -425,7 +362,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         if from == SELF {
             return self.drop(Reason::Spoofed);
         }
-        let groups = self.groups.of(&self.policy, mac);
+        let groups = self.groups.of(&self.policy.device_sets, mac);
         self.run(from, Sender { mac, groups }, buf, len, now)
     }
 
@@ -761,10 +698,10 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             from: self.zone(from).ok_or(INVALID)?,
             to: self.zone(dir.output()).ok_or(INVALID)?,
             groups: sender.groups,
-            key: Key {
-                dst: dir.new_dst,
-                ..outer
-            },
+            src: Ipv4Addr::from_bits(outer.src),
+            dst: Ipv4Addr::from_bits(dir.new_dst),
+            ports: (outer.sport(), outer.dport()),
+            proto: outer.proto,
             state: States::RELATED,
             forwarded: false,
         };
@@ -1026,11 +963,10 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             from: zone,
             to,
             groups,
-            key: Key {
-                dst: dst.to_bits(),
-                ports: ports(key.sport(), dport),
-                ..*key
-            },
+            src,
+            dst,
+            ports: (key.sport(), dport),
+            proto: key.proto,
             state,
             forwarded: redirect.is_some(),
         };
@@ -1109,45 +1045,20 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         Some((f.to, port))
     }
 
-    /// Runs the rules. Returns the action, the rule that decided and the class.
-    fn judge(&mut self, s: &Subject, len: usize, now: Option<u64>) -> (Option<Action>, u8, u8) {
-        let mut class = 0;
+    /// Runs the rules. See [`rules::judge`].
+    fn judge(
+        &mut self,
+        s: &Subject<Ipv4Addr>,
+        len: usize,
+        now: Option<u64>,
+    ) -> (Option<Action>, u8, u8) {
         let p = &self.policy;
-        let (src, dst) = (
-            Ipv4Addr::from_bits(s.key.src),
-            Ipv4Addr::from_bits(s.key.dst),
-        );
-        let proto = s.key.proto;
-        for (i, (r, state)) in p.rules.iter().zip(&mut self.rules).enumerate() {
-            let matches = r.states.contains(s.state)
-                && r.from.contains(s.from)
-                && r.to.contains(s.to)
-                && r.device
-                    .is_none_or(|i| u32::from(s.groups).unbounded_shr(i.into()) & 1 != 0)
-                && r.proto.matches(proto)
-                && (!r.forwarded || s.forwarded)
-                && p.port_matches(r.dport, proto, s.key.dport())
-                && p.port_matches(r.sport, proto, s.key.sport())
-                && p.addr_matches(r.src, src)
-                && p.addr_matches(r.dst, dst);
-            if !matches {
-                continue;
-            }
-            if let Some(now) = now {
-                if r.limit.is_some_and(|l| !state.bucket.take(l, now)) {
-                    continue;
-                }
-                // Accepted flows are counted as their packets pass.
-                if r.action != Some(Action::Accept) || s.state != States::NEW {
-                    state.traffic.add(len);
-                }
-            }
-            class = r.class.unwrap_or(class);
-            if r.action.is_some() {
-                return (r.action, i as u8, class);
-            }
-        }
-        (None, NO_RULE, class)
+        let sets = Sets {
+            addrs: &p.addr_sets,
+            devices: &p.device_sets,
+            ports: &p.port_sets,
+        };
+        rules::judge(&p.rules, &mut self.rules, &sets, s, len, now)
     }
 
     /// Chooses the addresses and ports that a new flow leaves with, so that its
@@ -1227,7 +1138,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             return Approval::Refused;
         }
         // The sets may be others now.
-        flow.groups = self.groups.of(&self.policy, flow.opener);
+        flow.groups = self.groups.of(&self.policy.device_sets, flow.opener);
         let plan = match self.plan(from, flow.groups, &key, States::NEW, 0, None) {
             Ok(plan) => plan,
             Err(

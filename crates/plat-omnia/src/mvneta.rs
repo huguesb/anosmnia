@@ -591,6 +591,19 @@ impl<const N: usize> Mvneta<N> {
         }
     }
 
+    /// Receive frames for these IPv6 multicast addresses too, and for no others from before.
+    /// The controller goes by a checksum of eight bits, so that some more come along.
+    pub fn set_groups(&mut self, groups: impl IntoIterator<Item = [u8; 6]>) {
+        let mut table = [0u32; 64];
+        for group in groups {
+            let entry = usize::from(group_hash(group));
+            table[entry / 4] |= 1 << (entry % 4 * 8);
+        }
+        for (i, entries) in table.into_iter().enumerate() {
+            self.regs.write(FILTER_OTHER_MULTICAST + i * 4, entries);
+        }
+    }
+
     /// Receive frames for any address, or only our own and broadcasts.
     pub fn set_promiscuous(&mut self, on: bool) {
         if !on {
@@ -715,6 +728,10 @@ impl<const N: usize> NetDev for Mvneta<N> {
         core::iter::once(self.link.mbit())
     }
 
+    fn set_groups(&mut self, groups: impl IntoIterator<Item = [u8; 6]>) {
+        Self::set_groups(self, groups);
+    }
+
     fn traffic(&mut self) -> [Traffic; 2] {
         let s = self.update_stats();
         [
@@ -833,6 +850,19 @@ impl<const N: usize> NetDev for Mvneta<N> {
     }
 }
 
+/// The entry for an address in the table of multicast addresses: the usual CRC-8.
+fn group_hash(address: [u8; 6]) -> u8 {
+    crc8(&address)
+}
+
+fn crc8(data: &[u8]) -> u8 {
+    data.iter().fold(0, |crc, byte| {
+        (0..8).fold(crc ^ byte, |c: u8, _| {
+            c << 1 ^ if c & 0x80 != 0 { 7 } else { 0 }
+        })
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::alloc::{Layout, alloc_zeroed};
@@ -907,6 +937,12 @@ mod tests {
         buf.set_len(data.len()).unwrap();
         buf.copy_from_slice(&data);
         b.port.as_mut().unwrap().transmit(buf).is_ok()
+    }
+
+    #[test]
+    fn hash_of_multicast_addresses() {
+        assert_eq!(crc8(b"123456789"), 0xf4); // the check value of CRC-8
+        assert_eq!(group_hash([0; 6]), 0);
     }
 
     /// Both rings go round more than once while the device works at the same time.

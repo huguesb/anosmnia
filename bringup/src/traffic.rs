@@ -109,9 +109,35 @@ pub struct App {
     pub sink: Sink,
     /// Send routed packets through the LAN loop on their way.
     pub via_lan: bool,
+    groups: Groups,
     busy: Busy,
     router: Router,
     pool: &'static Pool<BUFFERS>,
+}
+
+/// Multicast addresses that we listen to, and which numbered frames arrived.
+#[derive(Default)]
+struct Groups {
+    members: [[u8; 6]; 16],
+    count: usize,
+    heard: [[u32; 32]; 2],
+}
+
+struct Words([u32; 32]);
+
+impl core::fmt::Display for Words {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        self.0.iter().try_for_each(|word| write!(f, "{word:08x}"))
+    }
+}
+
+impl Groups {
+    fn note(&mut self, port: usize, frame: &[u8]) {
+        if frame.len() >= 16 && frame[0] & 1 != 0 && frame[12..14] == LOOP_TYPE {
+            let n = usize::from(u16::from_be_bytes([frame[14], frame[15]])) % 1024;
+            self.heard[port][n / 32] |= 1 << (n % 32);
+        }
+    }
 }
 
 /// Everything but the devices, so that these can be borrowed separately.
@@ -138,6 +164,7 @@ impl App {
             lan,
             sink: Sink::default(),
             via_lan: false,
+            groups: Groups::default(),
             busy: Busy::default(),
             router: Router {
                 hosts: [None; 2],
@@ -158,6 +185,7 @@ impl App {
             sink,
             via_lan,
             router,
+            groups,
             busy,
             ..
         } = self;
@@ -171,6 +199,7 @@ impl App {
             n += 1;
         });
         for buf in batch[..n].iter_mut().filter_map(Option::take) {
+            groups.note(0, &buf);
             match router.handle_wan(buf, *via_lan) {
                 Out::Wan(b) => router.dropped += u64::from(wan.transmit(b).is_err()),
                 Out::Lan(b) => router.dropped += u64::from(lan.transmit(b).is_err()),
@@ -179,6 +208,7 @@ impl App {
             }
         }
         n += lan.receive(BUDGET, |buf| {
+            groups.note(1, &buf);
             if let Some(b) = router.handle_looped(buf) {
                 router.dropped += u64::from(wan.transmit(b).is_err());
             }
@@ -188,6 +218,36 @@ impl App {
         if n > 0 {
             busy.cycles += u64::from(cpu::cycles().wrapping_sub(begin));
             busy.frames += n as u64;
+        }
+    }
+
+    /// Receive frames to one more multicast address, on both ports.
+    pub fn add_group(&mut self, mac: [u8; 6]) {
+        let g = &mut self.groups;
+        if g.count == g.members.len() {
+            return println!("too many");
+        }
+        g.members[g.count] = mac;
+        g.count += 1;
+        self.set_groups();
+    }
+
+    pub fn no_groups(&mut self) {
+        self.groups.count = 0;
+        self.set_groups();
+    }
+
+    fn set_groups(&mut self) {
+        let g = &self.groups;
+        for port in [&mut self.wan, &mut self.lan] {
+            port.set_groups(g.members[..g.count].iter().copied());
+        }
+    }
+
+    /// Print which numbered multicast frames came in at each port, and start again.
+    pub fn report_groups(&mut self) {
+        for (name, heard) in ["wan", "lan"].iter().zip(&mut self.groups.heard) {
+            println!("{name} {}", Words(core::mem::take(heard)));
         }
     }
 

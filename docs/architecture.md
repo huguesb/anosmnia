@@ -22,7 +22,7 @@ Claims about hardware and U-Boot link to source or documentation, or come from t
 | Config | TOML on the admin host, typed binary on the router, trial apply held in RAM until confirmed |
 | Updates | Signed A/B slots, chosen by a small Rust loader started by U-Boot; trial boot until confirmed |
 
-Not in v1: IPv6 forwarding, Wi-Fi, USB, SFP, SSH, a shell, a web interface.
+Not in v1: Wi-Fi, USB, SFP, SSH, a shell, a web interface.
 
 ## 2. Threat model and hardening
 
@@ -54,7 +54,8 @@ Owner requirement: trouble in one service must not take down another. A panic, a
 |---|---|---|
 | Kernel | Scheduler, memory, IPC, drivers, packet path (filter, NAT, routing, WireGuard data path) | Watchdog or panic reset, then slot fallback |
 | `dhcpc` | WAN lease | Current lease stays programmed until expiry; restarted |
-| `dhcpd` | LAN leases | Clients keep their leases; restarted |
+| `wan6` | IPv6 from the provider (section 6.5) | The network and the route stay; restarted |
+| `dhcpd` | LAN leases, and IPv6 for the LAN | Clients keep their leases; restarted |
 | `dns` | LAN resolver | Names fail briefly; restarted |
 | `tunnel` | WireGuard handshakes, peer lookup | Established sessions keep passing traffic until they expire; restarted |
 | `admin` | Status, config, updates | Routing unaffected; restarted |
@@ -100,7 +101,7 @@ Overflow checks stay on in release builds, as in the current `Cargo.toml`.
 
 ### 2.6 Default deny
 
-Without a valid config the router does nothing for the network: it forwards no packets, gives out no addresses and has no admin port. That is why a disk gets a first config when it is made (section 7). With one, WAN accepts only replies to our own traffic, DHCP client packets, the WireGuard port and what the config's rules allow. All IPv6 is dropped, so that it cannot bypass IPv4 rules.
+Without a valid config the router does nothing for the network: it forwards no packets, gives out no addresses and has no admin port. That is why a disk gets a first config when it is made (section 7). With one, WAN accepts only replies to our own traffic, DHCP client packets, the WireGuard port and what the config's rules allow. Without `[ipv6]` in the config, all IPv6 is dropped. With it, the same rules apply (section 6.5).
 
 ### 2.7 Secrets and randomness
 
@@ -166,8 +167,8 @@ The kernel and loader each choose one platform crate at build time, as the curre
 
 | Crate | Contents | `unsafe` |
 |---|---|---|
-| `wire` | Ethernet, ARP, IPv4, UDP, TCP header and ICMP views | forbidden |
-| `dhcp`, `dns`, `peerlookup`, `admin` | Protocol state machines | forbidden |
+| `wire` | Ethernet, ARP, IPv4, IPv6, UDP, TCP header and ICMP views | forbidden |
+| `dhcp`, `dhcp6`, `dns`, `peerlookup`, `admin` | Protocol state machines | forbidden |
 | `noise`, `wg` | WireGuard's handshake; its sessions and timers | forbidden |
 | `tcp`, `tls` | TCP for the router itself; rustls with our one set of algorithms | forbidden |
 | `fw`, `route` | Rules, connection tracking, NAT, shaping, route lookup | forbidden |
@@ -489,11 +490,60 @@ This gives strangers nothing: only the hub, inside its tunnel, can name an addre
 
 Because routers report their own address, `hubd` does not read WireGuard's state and needs no privileges. Requests and replies have fixed, equal sizes. A lying hub can break the site tunnel but cannot impersonate a site, because the peer's key is in the router config.
 
+### 6.5 IPv6
+
+IPv6 is off without `[ipv6]` in the config. With it, devices have two kinds of address:
+
+| | Private | Public |
+|---|---|---|
+| Network | `ipv6.lan`, 64 bits, made up once and never changed | The first 64 bits of what the provider delegates, only with `internet = true` |
+| Address | The network, and the device's IPv4 address in the last 32 bits: 10.1.0.20 is `fd00:0:0:a::10.1.0.20` | The device makes it up |
+| How | DHCPv6 | Router advertisements |
+| For | The LAN, the other site and the hub | The internet |
+| Names in DNS | Yes, both ways | No |
+
+```mermaid
+flowchart LR
+    isp["Provider"] -->|"network, route"| wan6["wan6"]
+    wan6 -->|"what we have"| kernel["Kernel: routes, firewall"]
+    kernel --> dhcpd["dhcpd"]
+    dhcpd -->|"advertisements, DHCPv6"| lan["Devices in the LAN"]
+    dhcpd -->|"who has an address"| dns["dns"]
+    dhcpd -->|"network before the restart"| wan6
+```
+
+**From the provider.** `wan6` asks by DHCPv6 for a network (prefix delegation, [RFC 8415](https://www.rfc-editor.org/rfc/rfc8415)) and takes the default route from the provider's router advertisements. It asks for no address: the router needs none on the WAN, since the tunnels run over IPv4. The provider's DNS servers are ignored. `wan6` never gives the network back, as some providers then hand out another. After a restart it asks for the one it had, which `dhcpd` keeps on the disk. The part of the network that the LAN does not use leads nowhere, so packets for it do not go back and forth with the provider.
+
+**In the LAN.** `dhcpd` announces the private network, the public one while there is one, and routes to the networks of the other site and the hub. It says that it leads to the internet only while the provider has given both a network and a route, so that devices do not try IPv6 in vain. A device gets its private address by its Ethernet address, from the IPv4 lease or fixed address that it has at that moment. One without gets no answer until it has. The server therefore has no leases of its own, only a list of who has asked.
+
+- **Android** has no DHCPv6 client for addresses, as far as we know. Such devices have IPv6 for the internet, and use IPv4 for the other site.
+- **When the network changes**, devices are told that the old one is not for new connections any more ([RFC 9096](https://www.rfc-editor.org/rfc/rfc9096)), also if it changed while the router was off. They are told of every renewal at once, and keep a network for 90 minutes at most without hearing from us.
+- **No DNS server** is announced over IPv6. Every device has IPv4, and asks there.
+
+**Through the tunnels.** The packets inside are IPv6, those outside stay IPv4. The same checks apply as for IPv4: the longest network wins, and what comes out of a tunnel must have a source that belongs to it. A packet for a private address that no route covers never leaves on the WAN.
+
+**The firewall** uses the same rules in the same order, with connections in a table of their own. There is no NAT, and port forwards are for IPv4 only.
+
+- A rule without address sets applies to both. So do device sets.
+- An address set has its IPv6 networks in `[[ipv6.set]]`. A rule with a set that has none there does not match IPv6. If that rule refuses something, IPv6 may get past it, and `omniactl` names it in a warning.
+- Without a rule that lets it in, nothing from the internet reaches a device, as with IPv4. Here only the firewall sees to that.
+- Neighbour discovery and the errors that IPv6 needs, such as "packet too big", do not depend on rules.
+
+**The router itself** answers pings over IPv6, if a rule allows it, and nothing else. DNS, administration and the time are at its IPv4 address, so its name has no IPv6 address.
+
+**DNS** answers AAAA questions for a name of the LAN if the device has taken its address from us, and the reverse question for that address. A device whose private address was set by hand can be named in `ipv6.names`. Reverse questions for the other site's networks go there.
+
+**Devices that send everything through the hub** need `::/0` in their tunnel, beside `0.0.0.0/0`, before a site turns `internet` on. Otherwise their IPv6 traffic goes straight to the provider. The router cannot tell that this is not wanted.
+
+**Going back to an older system** that knows only schema 1 leaves the LAN without IPv6, and everything else as it was.
+
+Tests: `tools/test-router ipv6` has two sites, a provider that changes, withdraws and forgets the network, and ordinary Linux clients. `tools/measure-router a --ipv6` does the main parts on a real router.
+
 ## 7. Configuration
 
 **Format.** The admin edits TOML. `omniactl` validates it and sends a typed binary form (`postcard`, the fields of `Config` in their order, with no names) together with the original text. The router repeats all validation and stores both, so `config get` returns the file as written, comments included. There is no text parser on the router. If text and binary ever disagree, the binary is what runs. `omniactl` compares them when it reads the config, and warns.
 
-**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. There is one schema so far, 1. A new field only ever goes at the very end of `Config`, as one `Option`, and makes a new schema; firmware reads its own schema and the older ones, where the newer fields are absent. `omniactl` refuses a document of a schema that it does not know, and says so.
+**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. There are two schemas so far. The second adds `ipv6`. A new field only ever goes at the very end of `Config`, as one `Option`, and makes a new schema; firmware reads its own schema and the older ones, where the newer fields are absent. `omniactl` refuses a document of a schema that it does not know, and says so.
 
 **Apply, then confirm or revert:**
 
@@ -537,7 +587,7 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 - Soon after a config is stored, it is written over the older record of its area too, so it is there twice. The next start makes up for a second record that is missing or damaged.
 - Only if both records are damaged, a copy with a higher generation is used: that config was confirmed, or may have been. Then, and when a system cannot read the config, both stay as they are until an administrator applies a new one.
 - An older system that starts right after such a power cut may use a config whose confirmation was not answered. The administrator had asked for it, and it had passed its trial.
-- The tests use a build (`NEXT_SCHEMA=1`) that pretends to have schema 2, with one more field, `next.quiet_hub`, which closes DNS and administration to the hub. Its copy for schema 1 has no tunnels. `tools/test-router older_system` goes back to a system with schema 1 that way, and crate `config` tests both builds.
+- The tests use a build (`NEXT_SCHEMA=1`) that pretends to have schema 3, with one more field, `next.quiet_hub`, which closes DNS and administration to the hub. Its copy for the schema before has no tunnels. `tools/test-router older_system` goes back to a system with the schema before that way, and crate `config` tests both builds.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The disk can also have the secrets that the config names, and is secret itself then ([install.md](install.md), "On the disk from the start"). The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 
@@ -549,14 +599,16 @@ The WAN client requests address, mask, router and lease time. It does not reques
 
 Clients that ask for routes (option 121, [RFC 3442](https://www.rfc-editor.org/rfc/rfc3442)) are told that the networks of the other site, `tunnel.site.networks`, are behind the router. For most this says nothing new, as their default route leads there too. But a laptop that has a tunnel of its own to the hub may have a route to the other site through it, and that would be preferred to the default route. If both routes are for the same network, the client takes the one with the lower metric, so its own tunnel must have the higher one. The default route is in the option too, since clients that take it ignore the router in option 3. Without another site the option is not sent. The networks behind the hub are not in it.
 
+IPv6 addresses for the LAN come from the same service; see section 6.5.
+
 ### 8.2 DNS
 
 Queries are routed by the most specific matching suffix:
 
 | Name | Goes to | If unavailable |
 |---|---|---|
-| Local suffix and local reverse zone | Answered here, authoritatively | Not applicable |
-| Peer suffix and its reverse zone | Peer router, over the site tunnel | Server failure, never forwarded elsewhere |
+| Local suffix and local reverse zones | Answered here, authoritatively | Not applicable |
+| Peer suffix and its reverse zones | Peer router, over the site tunnel | Server failure, never forwarded elsewhere |
 | Suffixes marked hub-only | Hub DNS, over the hub tunnel | Server failure, never forwarded elsewhere |
 | Names in `dns.override`, and all below them | Answered here, for the LAN only | Not applicable |
 | Everything else | Hub DNS, over the hub tunnel | Public resolvers, only while the hub is down, unless `dns.public_fallback = false` |
@@ -567,7 +619,7 @@ With `dns.upstream = "public"` the last row goes to the public resolvers instead
 
 The peer answers forwarded queries only for its own names, which prevents forwarding loops. The server listens on LAN and both tunnels, never on WAN. The hub's own resolver may forward each site's suffix to that site's router, so that clients behind the hub (on its VPN) find the names of DHCP clients there; `dns.from_hub = false` stops the router from answering through the hub tunnel. Without public resolvers (`dns.public = []`, allowed with a public `tunnel.hub.fallback`), the hub is found by that address. The hub, like the other site, is only told our own names. It supports TCP as well as UDP, which [RFC 7766](https://www.rfc-editor.org/rfc/rfc7766) requires. The cache has a fixed size, and queries use random ports and IDs. The number of queries that wait for another server is limited too, in all and for each client address. When all places are taken, the address with the most waiting loses its oldest one, so that a client which asks for names that nobody answers does not stop the others. A host can forge its address on the LAN, and its Ethernet address just as well, so it can still push out the queries of others by sending more than about 120 queries in the time that a server needs to answer: a few thousand per second for most names. DNSSEC data is passed through but not validated in v1.
 
-**Private addresses in answers.** A web page can let a name of its own point to a device in the LAN and then read from that device as if it were its own server (DNS rebinding). An answer for a name of the last row is therefore replaced by an empty one if any record has an address that no internet host can have: private, shared, loopback, link-local or unspecified, also as IPv6 and in the hints of HTTPS records. The config can name exceptions in `private.names`. Zones that the hub itself answers for belong in `dns.hub_only`, which also keeps them from the public resolvers.
+**Private addresses in answers.** A web page can let a name of its own point to a device in the LAN and then read from that device as if it were its own server (DNS rebinding). An answer for a name of the last row is therefore replaced by an empty one if any record has an address that no internet host can have: private, shared, loopback, link-local or unspecified, also as IPv6 and in the hints of HTTPS records. The LAN's own public IPv6 network (section 6.5) counts as private here, since its devices can be reached from inside. The config can name exceptions in `private.names`. Zones that the hub itself answers for belong in `dns.hub_only`, which also keeps them from the public resolvers.
 
 **Handshakes from strangers.** With more than 16 handshake messages a second, a sender must first prove its address with a cookie, as WireGuard has it. That does not stop somebody with many addresses, so all strangers together get 16 a second from then on. The hub and the other site do not share that: each has an allowance of its own, for its answers to our handshakes, and for its own handshakes from the address where it was last. Only a peer that has moved while we do not call it counts as a stranger.
 

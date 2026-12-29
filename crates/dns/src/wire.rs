@@ -4,7 +4,7 @@
 //! not followed at all. The one name we interpret is that of the question,
 //! which is first in the message and has nothing to point to.
 
-use crate::route::is_private;
+use crate::route::{Network6, is_private};
 
 /// Largest message handled, without our own OPT record. Longer answers, which
 /// can only arrive over TCP, are treated as a failure of the server.
@@ -359,16 +359,16 @@ pub(crate) struct Answer {
     pub lifetime: u32,
     /// The first address in the answer section.
     pub address: Option<[u8; 4]>,
-    /// Whether any record has an address that is not one of the internet.
+    /// Whether any record has an address that is not one of the internet, or of the LAN.
     pub private: bool,
 }
 
-/// Whether the data of a record has a private address.
-fn has_private(kind: u16, data: &[u8]) -> bool {
+/// Whether the data of a record has a private address, or one of the LAN's public ones.
+fn has_private(kind: u16, data: &[u8], own: Option<Network6>) -> bool {
     match kind {
         qtype::A => data.try_into().is_ok_and(is_private_v4),
-        qtype::AAAA => data.try_into().is_ok_and(is_private_v6),
-        qtype::SVCB | qtype::HTTPS => has_private_hint(data).unwrap_or(false),
+        qtype::AAAA => data.try_into().is_ok_and(|a| is_private_v6(a, own)),
+        qtype::SVCB | qtype::HTTPS => has_private_hint(data, own).unwrap_or(false),
         _ => false,
     }
 }
@@ -377,7 +377,10 @@ fn is_private_v4(address: [u8; 4]) -> bool {
     is_private(address.into())
 }
 
-fn is_private_v6(address: [u8; 16]) -> bool {
+fn is_private_v6(address: [u8; 16], own: Option<Network6>) -> bool {
+    if own.is_some_and(|n| n.contains(address.into())) {
+        return true;
+    }
     let (net, v4) = address.split_at(12);
     // Mapped (RFC 4291) and translated (RFC 6052) addresses; the first also
     // stands for "::" and "::1", which are 0.0.0.0 and 0.0.0.1 here.
@@ -394,7 +397,7 @@ fn is_private_v6(address: [u8; 16]) -> bool {
 }
 
 /// Looks at the address hints of a service record (RFC 9460 section 2.2).
-fn has_private_hint(data: &[u8]) -> Option<bool> {
+fn has_private_hint(data: &[u8], own: Option<Network6>) -> Option<bool> {
     const IPV4: u16 = 4;
     const IPV6: u16 = 6;
     // After the priority comes the name of the target, never compressed.
@@ -408,7 +411,7 @@ fn has_private_hint(data: &[u8]) -> Option<bool> {
         let (value, next) = rest.get(4..)?.split_at_checked(len.into())?;
         let found = match key {
             IPV4 => value.as_chunks().0.iter().any(|&a| is_private_v4(a)),
-            IPV6 => value.as_chunks().0.iter().any(|&a| is_private_v6(a)),
+            IPV6 => value.as_chunks().0.iter().any(|&a| is_private_v6(a, own)),
             _ => false,
         };
         if found {
@@ -426,8 +429,13 @@ const MAX_NEGATIVE_LIFETIME: u32 = 3600;
 impl Answer {
     /// Checks that `msg` answers this query, and brings it into the form we
     /// store: without OPT, and with a lower-case question. `None` if it is not
-    /// an answer to it or is malformed.
-    pub fn parse(msg: &mut [u8], id: u16, question: &Question) -> Option<Self> {
+    /// an answer to it or is malformed. `own` is the LAN's public network.
+    pub fn parse(
+        msg: &mut [u8],
+        id: u16,
+        question: &Question,
+        own: Option<Network6>,
+    ) -> Option<Self> {
         let flags = u16_at(msg, 2)?;
         let matches = u16_at(msg, 0)? == id
             && flags & flag::RESPONSE != 0
@@ -472,7 +480,7 @@ impl Answer {
                     let data = msg.get(r.data..r.end)?;
                     answer.address = answer.address.or(data.try_into().ok());
                 }
-                answer.private |= has_private(r.kind, msg.get(r.data..r.end)?);
+                answer.private |= has_private(r.kind, msg.get(r.data..r.end)?, own);
                 if section == 1 && r.kind == qtype::SOA {
                     negative = u32_at(msg, r.end.checked_sub(4)?);
                 }

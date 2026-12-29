@@ -1,5 +1,9 @@
 //! The path of a packet through the router.
 
+mod v6;
+
+pub use v6::{FLOWS6, Flows6, GROUPS, Path6, Uplink6};
+
 use crate::settings::Settings;
 use crate::{HUB, HUB_PEER, LAN, PEERS, SITE, SITE_PEER, WAN};
 use aead::Aead;
@@ -225,6 +229,7 @@ pub struct Router<'a, A, const FLOWS: usize, const LINES: usize> {
     tunnel_port: u16,
     pending: [Deque<(u64, Buf), PENDING>; PEERS],
     lease: Option<Lease>,
+    v6: Option<&'a mut Path6<'a>>,
     /// Identifies fragments of tunnel packets.
     id: u16,
     next_housekeeping: u64,
@@ -264,6 +269,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             tunnel_port: 0,
             pending: [const { Deque::new() }; PEERS],
             lease: None,
+            v6: None,
             id: 0,
             next_housekeeping: 0,
         };
@@ -411,13 +417,14 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         self.tunnels = tunnels;
         self.tunnel_port = settings.tunnel.as_ref().map_or(0, |t| t.port);
         self.pending.iter_mut().for_each(Deque::clear);
-        Some(())
+        self.change6(settings)
     }
 
     /// Tells the LAN a few times where our address is, for when a cable was plugged in
     /// there. The devices may have known another router with it. The WAN hears nothing.
     pub fn announce(&mut self) {
         self.links[1].neighbours.announce();
+        self.announce6();
     }
 
     /// Changes the WAN address.
@@ -515,6 +522,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                     self.packet(io, from, who, device, frame, now);
                 }
             }
+            ethertype::IPV6 => self.receive6(io, from, who, frame, now),
             ethertype::ARP => {
                 if let Some(arp) = Arp::parse(f.payload) {
                     let to_us = f.dst == link.mac || f.dst == Mac::BROADCAST;
@@ -738,7 +746,8 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                 let len = len.saturating_add(ipv4::HEADER_LEN + udp::HEADER_LEN);
                 // The host is the one in our networks.
                 let inside = match held.from {
-                    Side::Internet => Ipv4::parse(&held.packet).map(|ip| ip.dst().to_bits()),
+                    Side::Internet => v6::receiver6(&held.packet)
+                        .or_else(|| Some(Ipv4::parse(&held.packet)?.dst().to_bits())),
                     _ => None,
                 };
                 let payer = Payer {
@@ -770,8 +779,13 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             return;
         }
         let len = packet.len();
+        // The version is the first thing in a packet.
+        let kind = match packet.first() {
+            Some(b) if b >> 4 == 6 => ethertype::IPV6,
+            _ => ethertype::IPV4,
+        };
         if packet.grow_front(eth::HEADER_LEN).is_none()
-            || eth::write(&mut packet, mac, link.mac, ethertype::IPV4).is_none()
+            || eth::write(&mut packet, mac, link.mac, kind).is_none()
         {
             return;
         }
@@ -918,7 +932,12 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             && message.trim_front(opened.packet.start).is_some()
             && message.set_len(len).is_some()
         {
-            self.packet(io, from, Heard::NOBODY, [0; 6], message, now);
+            match message.first() {
+                Some(b) if b >> 4 == 6 => {
+                    self.packet6(io, from, Heard::NOBODY, [0; 6], message, now);
+                }
+                _ => self.packet(io, from, Heard::NOBODY, [0; 6], message, now),
+            }
         }
     }
 
@@ -1071,6 +1090,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
                 }
             }
         }
+        self.housekeeping6(io, now);
         if let Some(tunnels) = self.tunnels {
             // Authenticated packets tell where the other site is. An address that is only
             // a guess may belong to somebody else by now.

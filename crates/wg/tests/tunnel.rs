@@ -331,6 +331,7 @@ fn recovers_from_a_reboot() {
             1420,
             &[PeerRoutes {
                 allowed: &allowed,
+                allowed6: &[],
                 endpoint: Some(net.nodes[1 - i].address),
                 persistent_keepalive: 0,
             }],
@@ -399,6 +400,7 @@ fn a_flood_does_not_keep_the_real_peer_out() {
         1420,
         &[PeerRoutes {
             allowed: &allowed,
+            allowed6: &[],
             endpoint: None,
             persistent_keepalive: 0,
         }],

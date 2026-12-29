@@ -1,6 +1,7 @@
 //! Ethernet II frames, with at most one 802.1Q tag.
 
 use core::fmt;
+use core::net::Ipv6Addr;
 
 /// Length of an untagged header.
 pub const HEADER_LEN: usize = 14;
@@ -11,6 +12,7 @@ pub mod ethertype {
     pub const IPV4: u16 = 0x0800;
     pub const ARP: u16 = 0x0806;
     pub const VLAN: u16 = 0x8100;
+    pub const IPV6: u16 = 0x86dd;
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -22,6 +24,35 @@ impl Mac {
     /// True for a group address, which includes broadcast.
     pub const fn is_multicast(self) -> bool {
         self.0[0] & 1 != 0
+    }
+
+    /// Where packets to an IPv6 multicast address go (RFC 2464, section 7).
+    pub const fn group(to: Ipv6Addr) -> Self {
+        let [.., a, b, c, d] = to.octets();
+        Self([0x33, 0x33, a, b, c, d])
+    }
+
+    /// The link-local address that follows from this one (RFC 4291, appendix A).
+    pub const fn link_local(self) -> Ipv6Addr {
+        let [a, b, c, d, e, f] = self.0;
+        Ipv6Addr::from_octets([
+            0xfe,
+            0x80,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            a ^ 2,
+            b,
+            c,
+            0xff,
+            0xfe,
+            d,
+            e,
+            f,
+        ])
     }
 
     /// True for an address that one station can have.

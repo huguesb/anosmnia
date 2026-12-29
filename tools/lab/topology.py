@@ -46,7 +46,11 @@ HUB = {
 QEMU_PORTS = {"wan-a": "02:00:00:00:0a:01", "lan-a": "02:00:00:00:0a:02", "wan-b": "02:00:00:00:0b:01", "lan-b": "02:00:00:00:0b:02"}
 CAPTURE_MB = 16
 PRIVATE_NETS = [ipaddress.ip_network(n) for n in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "198.18.0.0/15")]
-PRIVATE_SUFFIXES = ("home.arpa", "vpn.example", "10.in-addr.arpa", "168.192.in-addr.arpa")
+# What the ISP delegates to each site, and our private networks with it.
+NETWORK6 = {"a": "2001:db8:a00::/56", "b": "2001:db8:b00::/56"}
+CORE6, ISP6 = ipaddress.ip_network("2001:db8:c::/64"), ipaddress.ip_address("fe80::ffff")
+PRIVATE6 = ipaddress.ip_network("fc00::/7")
+PRIVATE_SUFFIXES = ("c.f.ip6.arpa", "d.f.ip6.arpa", "home.arpa", "vpn.example", "10.in-addr.arpa", "168.192.in-addr.arpa")
 
 
 def site_info(site):
@@ -69,6 +73,8 @@ def default_state():
         "hub_dns": True,
         "names": {"hub.example.net": HUB["address"], "www.example.net": "192.0.2.80"} | TIME,
         "time": {name: "good" for name in TIME},
+        "names6": {"www.example.net": "2001:db8:c::80"},
+        "six": {s: {"mode": "ok", "network": NETWORK6[s], "preferred": 40, "valid": 80, "router": 1800} for s in SITES},
         "hub_names": {"status.vpn.example": "10.99.0.1"},
     }
 
@@ -302,6 +308,58 @@ class Lab:
                 }}""")
         self.spawn(nas, f"nas-{site}", "iperf3", "-s")
 
+    def ipv6(self):
+        """Gives the whole network IPv6, but for the routers, whose config has to say it.
+        Without this, there is none anywhere."""
+        on = lambda node, dev, *more: self.exec(node, "sysctl", "-qw", *(
+            f"net.ipv6.conf.{dev}.{s}" for s in ("disable_ipv6=0", *more)))
+        self.exec("isp", "sysctl", "-qw", "net.ipv6.conf.all.forwarding=1")
+        self.ip("isp", "-6", "route", "add", "blackhole", "default")
+        for node, last in (("isp", "1"), ("hub", "10"), ("pub", "8"), ("inet", "80")):
+            on(node, "core", "accept_dad=0", "accept_ra=0")
+            self.ip(node, "addr", "add", f"2001:db8:c::{last}/64", "dev", "core", "nodad")
+            if node != "isp":
+                self.ip(node, "-6", "route", "add", "default", "via", "2001:db8:c::1")
+        self.service("inet", "inet-web6", "web", "2001:db8:c::80")
+        self.exec("isp", "nft", "-f", "-", input="""
+            table ip6 isp {
+              chain forward {
+                type filter hook forward priority filter;
+                iifname "wan-*" ip6 saddr fc00::/7 drop
+              }
+            }""")
+        on("hub", "wg0")
+        self.ip("hub", "addr", "add", f"{self.private6('hub', HUB['tunnel'])}/64", "dev", "wg0", "nodad")
+        keys = {n: line.split()[0] for line in self.exec("hub", "wg", "show", "wg0", "allowed-ips").splitlines()
+                for n in SITES if f"{site_info(n)['tunnel']}/32" in line}
+        for s in SITES:
+            tunnel = site_info(s)["tunnel"]
+            nets = f"{tunnel}/32,{self.private6('hub', tunnel)}/128,{self.private6(s, '0.0.0.0')}/64"
+            self.exec("hub", "wg", "set", "wg0", "peer", keys[s], "allowed-ips", nets)
+            self.ip("hub", "-6", "route", "add", f"{self.private6(s, '0.0.0.0')}/64", "dev", "wg0")
+            on("isp", f"wan-{s}", "accept_dad=0", "accept_ra=0", "addr_gen_mode=1")
+            self.ip("isp", "addr", "add", "fe80::ffff/64", "dev", f"wan-{s}", "nodad")
+            self.service("isp", f"isp6-{s}", "isp6", self.dir, f"wan-{s}", s)
+            for node in ("pc", "nas"):
+                node = f"{s}-{node}"
+                on(node, "eth0", "accept_ra_rt_info_max_plen=64", "optimistic_dad=1")
+                # The kernel takes the advertisements, and this one asks for the address.
+                with open(f"{self.dir}/dhcp6-{node}.conf", "w") as f:
+                    f.write("ipv6only\nnoipv6rs\nduid\nnohook resolv.conf, hostname, timesyncd\ninterface eth0\nia_na 1\n")
+                self.spawn(node, f"dhcp6-{node}", "sh", "-c", "mkdir -p /run/dhcpcd /var/lib/dhcpcd && "
+                           "mount -t tmpfs none /run/dhcpcd && mount -t tmpfs none /var/lib/dhcpcd && "
+                           f"exec dhcpcd -d -B -f {self.dir}/dhcp6-{node}.conf eth0")
+
+    def private6(self, where, address):
+        """The private address that belongs to an IPv4 address."""
+        network = {"hub": 0, "a": 0xA, "b": 0xB}[where]
+        return ipaddress.IPv6Address(0xFD00 << 112 | network << 64 | int(ipaddress.ip_address(address)))
+
+    def isp6(self, site, **changes):
+        """What the ISP has for a site: see default_state."""
+        six = load(f"{self.dir}/state.json")["six"]
+        self.state(six=six | {site: six[site] | changes})
+
     def down(self):
         """Stop what runs inside our namespaces, then remove them."""
         for sig in (signal.SIGTERM, signal.SIGKILL):
@@ -447,8 +505,15 @@ class Lab:
             files = sorted(glob.glob(f"{self.dir}/wan-{s}.pcap*"), key=lambda f: (len(f), f))
             for _, src, dst, proto, sport, dport, payload in (p for f in files for p in pcap(f)):
                 packets += 1
-                if any(a in n for a in (src, dst) for n in PRIVATE_NETS):
+                if any(a in n for a in (src, dst) for n in (*PRIVATE_NETS, PRIVATE6)):
                     found.add(f"site {s}: private address on the WAN: {src} to {dst}")
+                if src.version == 6:
+                    # The router's own, but for the ISP.
+                    if dport in (53, 853) and str(dst) != "2001:db8:c::8" and src not in CORE6:
+                        found.add(f"site {s}: DNS query sent to {dst}")
+                    if proto == 17 and sport == 547 and src != ISP6:
+                        found.add(f"site {s}: DHCPv6 server answers on the WAN")
+                    continue
                 if src not in ours or src == isp:
                     continue
                 if dport in (53, 853) and str(dst) not in PUBLIC:

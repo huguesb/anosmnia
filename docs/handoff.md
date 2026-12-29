@@ -43,12 +43,12 @@ matters most: it carries the backups between two NAS.
   blocklists, the LAN time server (DHCP option 42), no hub at all, a fixed address for the
   other site, a CA or a key for time servers, the admin port (default 443). The playbook
   works without the site key, the metrics login, or with another WireGuard interface.
-- One config schema, numbered 1. The two-record copy for an older system after a rollback
-  stays, and is tested with a build that pretends to have schema 2 (`NEXT_SCHEMA=1`).
+- Two config schemas; the second adds IPv6. The two-record copy for an older system after a rollback
+  stays, and is tested with a build that pretends to have schema 3 (`NEXT_SCHEMA=1`).
 
 ## Decisions that are not in the code
 
-- No SSH, no IPv6, no Wi-Fi or SFP in version 1. Preshared keys are required on every
+- No SSH, no Wi-Fi or SFP in version 1. Preshared keys are required on every
   tunnel. Admin is HTTPS with mutual TLS and the administrators' SSH keys, from the LAN or
   through the hub, never from the WAN.
 - DNS: the hub's resolver first, public resolvers only as a fallback, the ISP's never. The

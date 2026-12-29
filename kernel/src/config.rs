@@ -380,7 +380,11 @@ impl Store {
         );
         let running = read(self.running).ok()?;
         // With another key of ours, no session may go on either.
-        let [old, new] = [&running, &document].map(|d| (&d.config.tunnel, d.config.own_keys()[0]));
+        let [old, new] = [&running, &document].map(|d| {
+            let v6 = d.config.ipv6.as_ref();
+            let inside = v6.map(|v6| (&v6.hub_networks, v6.site_address, &v6.site_networks));
+            (&d.config.tunnel, inside, d.config.own_keys()[0])
+        });
         Some(old == new)
     }
 }

@@ -75,7 +75,7 @@ mod replay;
 mod session;
 mod timestamp;
 
-pub use allowed::Cidr;
+pub use allowed::{Cidr, Cidr6};
 pub use boundary::{COMMAND_LEN, Command, NewSession, PeerReport, REPORT_LEN, Role};
 pub use control::{Dropped, HANDSHAKE_MAX, Handshaker, PeerIdentity, Reply};
 pub use data::{

@@ -56,6 +56,10 @@ pub trait NetDev {
     /// count unless this is called every few minutes.
     fn traffic(&mut self) -> [Traffic; 2];
 
+    /// Receive frames to these multicast addresses too, and to no others from before. Some
+    /// devices let more through, or all of them.
+    fn set_groups(&mut self, groups: impl IntoIterator<Item = [u8; 6]>);
+
     /// Pass up to `budget` received frames to `sink` and give the device fresh
     /// buffers. Returns the number of frames; `budget` means there may be more.
     fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize;

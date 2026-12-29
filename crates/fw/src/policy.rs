@@ -4,7 +4,7 @@
 use crate::limit::Limit;
 use core::net::Ipv4Addr;
 use heapless::Vec;
-use route::{Iface, Prefix};
+use route::{Iface, Network, Prefix, Prefix6};
 use wire::proto;
 
 pub const MAX_RULES: usize = 128;
@@ -65,9 +65,9 @@ impl Zones {
 
 /// Matches an address. Numbers refer to [`Policy::addr_sets`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Addrs {
+pub enum Addrs<P = Prefix> {
     Any,
-    Net(Prefix),
+    Net(P),
     In(u8),
     NotIn(u8),
 }
@@ -165,11 +165,11 @@ pub enum Action {
 /// One rule. All conditions must hold. Addresses and ports are compared after
 /// port forwarding, as in nftables' forward chain.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Rule {
+pub struct Rule<P = Prefix> {
     pub from: Zones,
     pub to: Zones,
-    pub src: Addrs,
-    pub dst: Addrs,
+    pub src: Addrs<P>,
+    pub dst: Addrs<P>,
     /// Match only what a device sends that is in this one of [`Policy::device_sets`].
     pub device: Option<u8>,
     pub proto: Protocol,
@@ -186,7 +186,7 @@ pub struct Rule {
     pub action: Option<Action>,
 }
 
-impl Rule {
+impl<P> Rule<P> {
     /// Matches every new flow and does nothing. The base for other rules.
     pub const ANY: Self = Self {
         from: Zones::ANY,
@@ -332,22 +332,14 @@ impl Policy {
             Addrs::In(i) | Addrs::NotIn(i) => usize::from(i) < self.addr_sets.len(),
             _ => true,
         };
-        let ports = |p: Ports| match p {
-            Ports::In(i) | Ports::NotIn(i) => usize::from(i) < self.port_sets.len(),
-            Ports::Range(a, b) => a <= b,
-            Ports::Any => true,
-        };
         let iface = |i: Iface| usize::from(i.0) < MAX_IFACES;
         let class = |c: u8| usize::from(c) < crate::shape::CLASSES;
-        let rules = self.rules.iter().all(|r| {
-            addrs(r.src)
-                && addrs(r.dst)
-                && ports(r.sport)
-                && ports(r.dport)
-                && r.device
-                    .is_none_or(|i| usize::from(i) < self.device_sets.len())
-                && r.class.is_none_or(class)
-        });
+        let sets = Sets {
+            addrs: &self.addr_sets,
+            devices: &self.device_sets,
+            ports: &self.port_sets,
+        };
+        let rules = self.rules.iter().all(|r| sets.fit(r));
         let forwards = self.port_forwards.iter().all(|f| {
             let dst = match f.dst {
                 Destination::Interface(i) => iface(i),
@@ -373,11 +365,6 @@ impl Policy {
 
     /// Copies without a temporary, which would be large for a small stack.
     pub(crate) fn copy_from(&mut self, from: &Self) {
-        fn copy<T: Clone, const N: usize>(to: &mut Vec<T, N>, from: &Vec<T, N>) {
-            to.clear();
-            // Same capacity, so this cannot fail.
-            let _ = to.extend_from_slice(from);
-        }
         copy(&mut self.rules, &from.rules);
         copy(&mut self.addr_sets, &from.addr_sets);
         copy(&mut self.device_sets, &from.device_sets);
@@ -394,54 +381,161 @@ impl Policy {
     }
 
     pub(crate) fn addr_matches(&self, m: Addrs, a: Ipv4Addr) -> bool {
-        let within = |i: u8| {
-            self.addr_sets
-                .get(usize::from(i))
-                .is_some_and(|s| s.iter().any(|p| p.contains(a)))
-        };
-        match m {
-            Addrs::Any => true,
-            Addrs::Net(p) => p.contains(a),
-            Addrs::In(i) => within(i),
-            Addrs::NotIn(i) => !within(i),
-        }
-    }
-
-    /// The device sets that this Ethernet address is in, one bit each.
-    pub(crate) fn groups(&self, mac: u64) -> u16 {
-        let mut groups = 0;
-        for (i, set) in self.device_sets.iter().enumerate() {
-            if set.iter().any(|d| d.contains(mac)) {
-                groups |= 1u16.checked_shl(i as u32).unwrap_or(0);
-            }
-        }
-        groups
-    }
-
-    pub(crate) fn port_matches(&self, m: Ports, proto: u8, port: u16) -> bool {
-        if m == Ports::Any {
-            return true;
-        }
-        if proto != proto::TCP && proto != proto::UDP {
-            return false;
-        }
-        let within = |i: u8| {
-            self.port_sets
-                .get(usize::from(i))
-                .is_some_and(|s| s.iter().any(|&(a, b)| (a..=b).contains(&port)))
-        };
-        match m {
-            Ports::Any => true,
-            Ports::Range(a, b) => (a..=b).contains(&port),
-            Ports::In(i) => within(i),
-            Ports::NotIn(i) => !within(i),
-        }
+        addr_matches(&self.addr_sets, m, a)
     }
 
     pub(crate) fn masquerades(&self, from: Zone, to: Zone, src: Ipv4Addr) -> bool {
         self.masquerades
             .iter()
             .any(|m| m.from.contains(from) && m.to.contains(to) && self.addr_matches(m.src, src))
+    }
+}
+
+/// The rules for IPv6, where there is no translation. Interfaces, zones, devices and ports
+/// are those of the policy for IPv4.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Policy6 {
+    /// As for IPv4. [`Protocol::Icmp`] stands for ICMPv6 here, and [`Rule::forwarded`]
+    /// never holds.
+    pub rules: Vec<Rule<Prefix6>, MAX_RULES>,
+    pub addr_sets: Vec<Vec<Prefix6, MAX_ADDRS_PER_SET>, MAX_SETS>,
+    pub device_sets: Vec<Vec<Devices, MAX_DEVICES_PER_SET>, MAX_DEVICE_SETS>,
+    pub port_sets: Vec<Vec<(u16, u16), MAX_PORTS_PER_SET>, MAX_SETS>,
+    /// Zones where only public addresses may be used, and those of the link itself.
+    pub public: Zones,
+    pub public_except: Vec<Prefix6, MAX_EXCEPTIONS>,
+    /// Most flows that one source may have open: a device on the LAN, whatever addresses
+    /// it uses, or a network of 64 bits on the WAN, or else an address.
+    pub source_limit: u32,
+    pub zone_limits: [u32; MAX_ZONES],
+}
+
+impl Default for Policy6 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Policy6 {
+    /// Drops everything.
+    pub const fn new() -> Self {
+        let base = Policy::new();
+        let (source_limit, zone_limits) = (base.source_limit, base.zone_limits);
+        core::mem::forget(base);
+        Self {
+            rules: Vec::new(),
+            addr_sets: Vec::new(),
+            device_sets: Vec::new(),
+            port_sets: Vec::new(),
+            public: Zones::of(&[]),
+            public_except: Vec::new(),
+            source_limit,
+            zone_limits,
+        }
+    }
+
+    pub fn validate(&self) -> Result<(), Invalid> {
+        let sets = Sets {
+            addrs: &self.addr_sets,
+            devices: &self.device_sets,
+            ports: &self.port_sets,
+        };
+        let ok = self.rules.iter().all(|r| sets.fit(r));
+        ok.then_some(()).ok_or(Invalid)
+    }
+
+    /// Copies without a temporary, which would be large for a small stack.
+    pub(crate) fn copy_from(&mut self, from: &Self) {
+        copy(&mut self.rules, &from.rules);
+        copy(&mut self.addr_sets, &from.addr_sets);
+        copy(&mut self.device_sets, &from.device_sets);
+        copy(&mut self.port_sets, &from.port_sets);
+        copy(&mut self.public_except, &from.public_except);
+        self.public = from.public;
+        self.source_limit = from.source_limit;
+        self.zone_limits = from.zone_limits;
+    }
+}
+
+fn copy<T: Clone, const N: usize>(to: &mut Vec<T, N>, from: &Vec<T, N>) {
+    to.clear();
+    // Same capacity, so this cannot fail.
+    let _ = to.extend_from_slice(from);
+}
+
+pub(crate) type AddrSet<P> = Vec<P, MAX_ADDRS_PER_SET>;
+pub(crate) type DeviceSet = Vec<Devices, MAX_DEVICES_PER_SET>;
+pub(crate) type PortSet = Vec<(u16, u16), MAX_PORTS_PER_SET>;
+
+/// The sets that the numbers in rules refer to.
+pub(crate) struct Sets<'a, P> {
+    pub addrs: &'a [AddrSet<P>],
+    pub devices: &'a [DeviceSet],
+    pub ports: &'a [PortSet],
+}
+
+impl<P: Network> Sets<'_, P> {
+    /// Whether everything that a rule refers to is there.
+    fn fit(&self, r: &Rule<P>) -> bool {
+        let addrs = |a: Addrs<P>| match a {
+            Addrs::In(i) | Addrs::NotIn(i) => usize::from(i) < self.addrs.len(),
+            _ => true,
+        };
+        let ports = |p: Ports| match p {
+            Ports::In(i) | Ports::NotIn(i) => usize::from(i) < self.ports.len(),
+            Ports::Range(a, b) => a <= b,
+            Ports::Any => true,
+        };
+        addrs(r.src)
+            && addrs(r.dst)
+            && ports(r.sport)
+            && ports(r.dport)
+            && r.device.is_none_or(|i| usize::from(i) < self.devices.len())
+            && r.class
+                .is_none_or(|c| usize::from(c) < crate::shape::CLASSES)
+    }
+}
+
+pub(crate) fn addr_matches<P: Network>(sets: &[AddrSet<P>], m: Addrs<P>, a: P::Addr) -> bool {
+    let within = |i: u8| {
+        sets.get(usize::from(i))
+            .is_some_and(|s| s.iter().any(|p| p.holds(a)))
+    };
+    match m {
+        Addrs::Any => true,
+        Addrs::Net(p) => p.holds(a),
+        Addrs::In(i) => within(i),
+        Addrs::NotIn(i) => !within(i),
+    }
+}
+
+/// The device sets that this Ethernet address is in, one bit each.
+pub(crate) fn groups(sets: &[DeviceSet], mac: u64) -> u16 {
+    let mut groups = 0;
+    for (i, set) in sets.iter().enumerate() {
+        if set.iter().any(|d| d.contains(mac)) {
+            groups |= 1u16.checked_shl(i as u32).unwrap_or(0);
+        }
+    }
+    groups
+}
+
+pub(crate) fn port_matches(sets: &[PortSet], m: Ports, proto: u8, port: u16) -> bool {
+    if m == Ports::Any {
+        return true;
+    }
+    if proto != proto::TCP && proto != proto::UDP {
+        return false;
+    }
+    let within = |i: u8| {
+        sets.get(usize::from(i))
+            .is_some_and(|s| s.iter().any(|&(a, b)| (a..=b).contains(&port)))
+    };
+    match m {
+        Ports::Any => true,
+        Ports::Range(a, b) => (a..=b).contains(&port),
+        Ports::In(i) => within(i),
+        Ports::NotIn(i) => !within(i),
     }
 }
 

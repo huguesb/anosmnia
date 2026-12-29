@@ -38,6 +38,16 @@ fn half_sip<const C: usize, const D: usize>(key: [u32; 2], words: &[u32], last: 
 }
 
 impl Hasher {
+    /// Of any number of words, and 24 bits. Different numbers never give the same input.
+    #[inline]
+    pub fn hash_long(self, words: &[u32], rest: u32) -> u32 {
+        half_sip::<1, 3>(
+            self.0,
+            words,
+            (words.len() as u32) << 26 | rest & 0xff_ffff | 3 << 24,
+        )
+    }
+
     #[inline]
     pub fn hash(self, words: [u32; 3], byte: u8) -> u32 {
         half_sip::<1, 3>(self.0, &words, 13 << 24 | u32::from(byte))

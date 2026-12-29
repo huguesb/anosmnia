@@ -8,10 +8,10 @@ use abi::{
 use admin::{
     Access, BlockRefusal, ConfigStatus, Counter, Disk, HashText, Health, Keys, Link, Lists,
     ListsRefusal, Refusal, Router, SAVED, SecretChange, SecretKind, SecretNames, SecretRefusal,
-    Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, Waiting, WanLease,
+    Sender, Service, Status, Subject, Time, TimeServer, TunnelStatus, Uplink6, Waiting, WanLease,
 };
 use common::lease::Lease;
-use config::{Document, Key, MAX_POOL, Mac, Name, Net, OwnKeys, is_label};
+use config::{Document, Key, MAX_POOL, Mac, Name, Net, Net6, OwnKeys, is_label};
 use core::fmt::Write as _;
 use core::net::Ipv4Addr;
 
@@ -333,6 +333,14 @@ impl Router for Gate {
                     router: l.gateway,
                     seconds_left: published[0].saturating_sub(now),
                 })
+            }),
+            wan6: network.wants_uplink.then(|| {
+                let given = network.uplink.network;
+                Uplink6 {
+                    network: given.and_then(|g| Net6::new(g.network, g.len)),
+                    seconds_left: given.map_or(0, |g| g.valid_until.saturating_sub(now)),
+                    router: network.uplink.gateway,
+                }
             }),
             links: sockets
                 .map(|(name, speed)| Link {

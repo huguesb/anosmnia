@@ -82,13 +82,13 @@ impl<P> Entry<P> {
 
 /// Result of [`Neighbours::resolve`].
 #[derive(Debug, PartialEq, Eq)]
-pub enum Outcome<P> {
+pub enum Outcome<P, Q = Arp> {
     /// Send the packet to this address.
     Send(Mac, P),
-    /// The packet waits for an answer. Broadcast the request, if there is one,
-    /// and drop `replaced`, which was waiting before.
+    /// The packet waits for an answer. Send the request, if there is one, which is a
+    /// broadcast for ARP, and drop `replaced`, which was waiting before.
     Wait {
-        request: Option<Arp>,
+        request: Option<Q>,
         replaced: Option<P>,
     },
     /// Too many requests, or no address on this interface. Drop the packet.

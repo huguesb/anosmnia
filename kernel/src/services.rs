@@ -36,6 +36,8 @@ pub struct Service {
     /// Whether it may set the WAN address. It wakes up when the WAN link comes up or goes
     /// down.
     pub lease: bool,
+    /// The same for IPv6: the network from the provider and the way to the internet.
+    pub uplink: bool,
     /// Whether it runs the WireGuard handshakes. It wakes up when the WAN address or the time
     /// of day is set.
     pub tunnel: bool,
@@ -184,6 +186,9 @@ pub enum Filter {
     EtherType(u16),
     /// Unfragmented IPv4 UDP packets to this port.
     UdpPort(u16),
+    /// What sets up addresses for IPv6: datagrams to this port, and messages of this kind
+    /// between neighbours.
+    Setup6(u16, u8),
     /// Answers to ARP probes (RFC 5227), which are sent from address 0.0.0.0.
     /// The router has no use for them.
     ProbeAnswers,
@@ -195,6 +200,8 @@ pub struct Kind {
     ether_type: u16,
     /// Destination port of an unfragmented UDP packet, else 0.
     udp_port: u16,
+    /// The protocol of an IPv6 packet and its destination port or kind of message, else 0.
+    upper6: u32,
 }
 
 impl Kind {
@@ -204,6 +211,7 @@ impl Kind {
             return Self {
                 ether_type: 0,
                 udp_port: 0,
+                upper6: 0,
             };
         };
         let be16 = |at: usize| u16::from_be_bytes([head[at], head[at + 1]]);
@@ -219,11 +227,21 @@ impl Kind {
             }
             _ => 0,
         };
+        let upper6 = match (be16(12), head[IP + 6], frame.get(IP + 40..IP + 44)) {
+            (0x86dd, 17, Some(&[_, _, a, b])) => upper6(17, u16::from_be_bytes([a, b])),
+            (0x86dd, 58, Some(&[kind, ..])) => upper6(58, kind.into()),
+            _ => 0,
+        };
         Self {
             ether_type: be16(12),
             udp_port,
+            upper6,
         }
     }
+}
+
+const fn upper6(proto: u8, what: u16) -> u32 {
+    (proto as u32) << 16 | what as u32
 }
 
 impl Filter {
@@ -232,6 +250,9 @@ impl Filter {
         match self {
             Filter::EtherType(t) => kind.ether_type == t,
             Filter::UdpPort(port) => kind.udp_port == port,
+            Filter::Setup6(port, message) => {
+                kind.upper6 == upper6(17, port) || kind.upper6 == upper6(58, message.into())
+            }
             Filter::ProbeAnswers => {
                 kind.ether_type == 0x0806
                     && frame.get(20..22) == Some(&[0, 2])

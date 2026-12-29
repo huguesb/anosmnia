@@ -1,7 +1,8 @@
 //! TCP headers and options.
 
-use crate::checksum::{Delta, transport};
+use crate::checksum::{Delta, transport, transport_v6};
 use crate::ipv4::{self, Header, Ipv4, Options};
+use crate::ipv6::{self, Ipv6};
 use crate::proto;
 use core::net::Ipv4Addr;
 
@@ -141,39 +142,67 @@ pub fn clamp_mss(segment: &mut [u8], max: u16) -> Option<()> {
     Some(())
 }
 
-/// Replaces the packet at the start of `buf` with a reset that answers it
-/// (RFC 9293, section 3.10.7.1). Returns the new length, or `None` if the
-/// packet must not be answered.
-pub fn make_reset(buf: &mut [u8]) -> Option<usize> {
-    let ip = Ipv4::parse(buf)?;
-    let tcp = Tcp::parse(ip.payload())?;
+/// Sequence number, acknowledgement and flags of the reset that answers a segment
+/// (RFC 9293, section 3.10.7.1). `None` if it must not be answered.
+fn reset_for(tcp: &Tcp) -> Option<(u32, u32, u8)> {
     let f = tcp.flags();
-    if ip.proto() != proto::TCP || ip.is_fragment() || f & flags::RST != 0 {
+    if f & flags::RST != 0 {
         return None;
     }
-    let (seq, ack, out_flags) = if f & flags::ACK != 0 {
-        (tcp.ack(), 0, flags::RST)
-    } else {
-        let used = u32::try_from(tcp.payload().len())
-            .ok()?
-            .wrapping_add(u32::from(f & flags::SYN != 0))
-            .wrapping_add(u32::from(f & flags::FIN != 0));
-        (0, tcp.seq().wrapping_add(used), flags::RST | flags::ACK)
-    };
-    let (src, dst): (Ipv4Addr, Ipv4Addr) = (ip.dst(), ip.src());
-    let (src_port, dst_port) = (tcp.dst_port(), tcp.src_port());
+    if f & flags::ACK != 0 {
+        return Some((tcp.ack(), 0, flags::RST));
+    }
+    let used = u32::try_from(tcp.payload().len())
+        .ok()?
+        .wrapping_add(u32::from(f & flags::SYN != 0))
+        .wrapping_add(u32::from(f & flags::FIN != 0));
+    Some((0, tcp.seq().wrapping_add(used), flags::RST | flags::ACK))
+}
 
-    let total = Header::new(src, dst, proto::TCP).write(buf, HEADER_LEN)?;
-    let segment = buf.get_mut(ipv4::HEADER_LEN..total)?;
-    let h = segment.first_chunk_mut::<HEADER_LEN>()?;
-    *h = [0; HEADER_LEN];
-    [h[0], h[1]] = src_port.to_be_bytes();
-    [h[2], h[3]] = dst_port.to_be_bytes();
+/// A header without options and without a checksum.
+fn bare_header(ports: (u16, u16), (seq, ack, flags): (u32, u32, u8)) -> [u8; HEADER_LEN] {
+    let mut h = [0; HEADER_LEN];
+    [h[0], h[1]] = ports.0.to_be_bytes();
+    [h[2], h[3]] = ports.1.to_be_bytes();
     [h[4], h[5], h[6], h[7]] = seq.to_be_bytes();
     [h[8], h[9], h[10], h[11]] = ack.to_be_bytes();
     h[12] = 5 << 4;
-    h[13] = out_flags;
-    [h[16], h[17]] = transport(src, dst, proto::TCP, h).to_be_bytes();
+    h[13] = flags;
+    h
+}
+
+/// Replaces the packet at the start of `buf` with a reset that answers it. Returns the
+/// new length, or `None` if the packet must not be answered.
+pub fn make_reset(buf: &mut [u8]) -> Option<usize> {
+    let ip = Ipv4::parse(buf)?;
+    let tcp = Tcp::parse(ip.payload())?;
+    if ip.proto() != proto::TCP || ip.is_fragment() {
+        return None;
+    }
+    let mut h = bare_header((tcp.dst_port(), tcp.src_port()), reset_for(&tcp)?);
+    let (src, dst): (Ipv4Addr, Ipv4Addr) = (ip.dst(), ip.src());
+    let total = Header::new(src, dst, proto::TCP).write(buf, HEADER_LEN)?;
+    [h[16], h[17]] = transport(src, dst, proto::TCP, &h).to_be_bytes();
+    buf.get_mut(ipv4::HEADER_LEN..total)?.copy_from_slice(&h);
+    Some(total)
+}
+
+/// The same for IPv6.
+pub fn make_reset_v6(buf: &mut [u8]) -> Option<usize> {
+    let ip = Ipv6::parse(buf)?;
+    let upper = ip.upper()?;
+    if upper.proto != proto::TCP || upper.fragment.is_some() {
+        return None;
+    }
+    let tcp = Tcp::parse(upper.payload)?;
+    let mut h = bare_header((tcp.dst_port(), tcp.src_port()), reset_for(&tcp)?);
+    let (src, dst) = (ip.dst(), ip.src());
+    if src.is_multicast() || dst.is_multicast() || dst.is_unspecified() {
+        return None;
+    }
+    let total = ipv6::Header::new(src, dst, proto::TCP).write(buf, HEADER_LEN)?;
+    [h[16], h[17]] = transport_v6(src, dst, proto::TCP, &h).to_be_bytes();
+    buf.get_mut(ipv6::HEADER_LEN..total)?.copy_from_slice(&h);
     Some(total)
 }
 

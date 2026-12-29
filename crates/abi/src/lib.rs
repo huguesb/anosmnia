@@ -102,6 +102,7 @@
 //! | [`sys::REBOOT`] | | does not return; needs permission |
 //! | [`sys::RANDOM`] | buffer, length up to [`MAX_RANDOM`] | 0 or `Unavailable` |
 //! | [`sys::SET_LEASE`] | [`Lease`] or null, length | 0 or `Refused`; needs permission |
+//! | [`sys::SET_UPLINK`] | [`Uplink`], length | 0 or `Refused`; needs permission |
 //! | [`sys::NETWORK`] | buffer of [`NETWORK_LEN`] bytes, length | 0 |
 //! | [`sys::SERVICE`] | number, buffer of [`SERVICE_LEN`] bytes, length | 0, or `Empty` if there is no such service |
 //! | [`sys::TUNNEL_COMMAND`] | encoded `wg::Command`, length | 0, `Refused` or `Unavailable`; needs permission |
@@ -233,6 +234,7 @@ pub mod sys {
     pub const CHANGE_TUNNEL_KEY: u32 = 44;
     pub const ROUTER_KEY_NAMES: u32 = 45;
     pub const CHANGE_ROUTER_KEY: u32 = 46;
+    pub const SET_UPLINK: u32 = 47;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -289,8 +291,8 @@ pub use lists::{
     ListsKept, ListsStep,
 };
 pub use network::{
-    Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS, ServiceState,
-    ServiceStatus,
+    Delegated, Interface, Lease, NETWORK_LEN, Network, REASON_LEN, SERVICE_LEN, SOCKETS,
+    ServiceState, ServiceStatus, Uplink,
 };
 pub use secrets::{
     LOGIN_LEN, SECRET_NAME, SECRET_NAMES_LEN, SecretAnswer, SecretChange, SecretNames,

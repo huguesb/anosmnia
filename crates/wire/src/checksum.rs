@@ -1,6 +1,6 @@
 //! The Internet checksum (RFC 1071) and its incremental update (RFC 1624).
 
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 
 /// Folds a sum of 16-bit words to 16 bits with end-around carry.
 const fn fold(sum: u32) -> u16 {
@@ -63,6 +63,18 @@ pub fn transport(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, segment: &[u8]) -> u16
     Sum::new()
         .addr(src)
         .addr(dst)
+        .word(proto as u16)
+        .word(segment.len() as u16)
+        .bytes(segment)
+        .finish()
+}
+
+/// The same with the pseudo-header of IPv6 (RFC 8200, section 8.1). There, UDP must have
+/// a checksum too.
+pub fn transport_v6(src: Ipv6Addr, dst: Ipv6Addr, proto: u8, segment: &[u8]) -> u16 {
+    Sum::new()
+        .bytes(&src.octets())
+        .bytes(&dst.octets())
         .word(proto as u16)
         .word(segment.len() as u16)
         .bytes(segment)

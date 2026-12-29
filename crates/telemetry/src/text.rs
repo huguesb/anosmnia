@@ -508,6 +508,22 @@ fn network(t: &mut Text, n: &Numbers) -> fmt::Result {
         let now = n.uptime_ms / 1000;
         t.value(&[], u64::from(s.published).saturating_sub(now))?;
     }
+    if n.network.wants_uplink {
+        let up = &n.network.uplink;
+        t.gauge(
+            "omnia_wan_ipv6_up",
+            "1 if the provider has given us a network and leads to the internet. Missing if the config does not want it.",
+        )?;
+        t.value(&[], u8::from(up.network.is_some() && up.gateway.is_some()))?;
+        if let Some(network) = up.network {
+            t.gauge(
+                "omnia_wan_ipv6_network_seconds",
+                "Time until the network from the provider ends.",
+            )?;
+            let now = n.uptime_ms / 1000;
+            t.value(&[], u64::from(network.valid_until).saturating_sub(now))?;
+        }
+    }
     if let Some(s) = service(n, "dhcpd") {
         t.gauge("omnia_lan_leases", "Addresses given to devices on the LAN.")?;
         t.value(&[], s.published)?;

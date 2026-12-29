@@ -10,7 +10,7 @@ import struct
 import subprocess
 import sys
 
-A = 1
+A, AAAA = 1, 28
 NOERROR, NXDOMAIN = 0, 3
 
 # Two kernels on one machine share a clock whose coarse timers swallow the random
@@ -195,7 +195,7 @@ def udp_frame(to_mac, from_mac, src, dst, sport, dport, payload):
 
 
 def pcap(path):
-    """Yield (time, source, destination, protocol, sport, dport, payload) for IPv4.
+    """Yield (time, source, destination, protocol, sport, dport, payload) for both IPs.
 
     Ports and payload are None for anything but whole UDP and TCP packets. Those with a
     damaged header are left out: a bad line can turn any address into a private one.
@@ -207,6 +207,15 @@ def pcap(path):
         sec, usec, size = struct.unpack_from("<III", data, off)
         frame = data[off + 16 : off + 16 + size]
         off += 16 + size
+        if frame[12:14] == b"\x86\xdd" and len(frame) >= 54:
+            src, dst = (ipaddress.ip_address(frame[i : i + 16]) for i in (22, 38))
+            sport = dport = payload = None
+            if frame[20] in (6, 17) and len(frame) >= 62:
+                sport, dport = struct.unpack_from("!HH", frame, 54)
+                skip = 8 if frame[20] == 17 else (frame[66] >> 4) * 4 if len(frame) > 66 else 0
+                payload = frame[54 + skip : 54 + struct.unpack_from("!H", frame, 18)[0]]
+            yield sec + usec / 1e6, src, dst, frame[20], sport, dport, payload
+            continue
         if frame[12:14] != b"\x08\x00" or len(frame) < 34:
             continue
         ip = frame[14:]

@@ -3,15 +3,18 @@
 #![no_std]
 #![no_main]
 
+mod six;
+
 use abi::{Env, Port};
 use common::ethernet;
 use common::lease::{self, Lease, Owner};
 use config::MAX_POOL;
 use core::net::Ipv4Addr;
-use core::ops::RangeInclusive;
+use core::ops::Range;
 use dhcp::server::{Action, Config, Fixed, MAX_ROUTES, MAX_TIME_SERVERS, Server};
 use dhcp::{CLIENT_PORT, HwAddr, MAX_MESSAGE, SERVER_PORT};
 use heapless::Vec;
+use six::Six;
 
 abi::entry!(main);
 
@@ -23,13 +26,18 @@ const FRAMES_OUT: Port = Port(2);
 const FOLLOWERS: [(Port, Port); 2] = [(Port(3), Port(4)), (Port(5), Port(6))];
 /// The kernel says here which clients are blocked, all of them each time.
 const BLOCKED: Port = Port(7);
+/// Those who look for IPv6.
+const SIX_IN: Port = Port(8);
+/// To the service that asks the provider: what it gave us the last time, if anything.
+const LAST_NETWORK: Port = Port(9);
 
 /// Messages taken per round, so that a flood does not hold up the rest.
 const BATCH: usize = 8;
 
 type Leases<'a> = Server<'a, MAX_POOL>;
-/// Addresses that somebody has not been told about.
-type Range = RangeInclusive<u32>;
+/// What somebody has not been told yet: the addresses of the pool by their place in it, and
+/// behind them the fixed ones.
+type Untold = Range<usize>;
 
 fn main(mut env: Env) -> ! {
     let network = abi::network();
@@ -71,42 +79,59 @@ fn main(mut env: Env) -> ! {
         common::idle("the pool does not fit the LAN");
     };
     let saved = env.heap;
-    server.restore(abi::now_ms(), abi::saved(saved));
+    let stored = abi::saved(saved);
+    server.restore(abi::now_ms(), stored);
+    let mut six = Six::new(c, own, stored, abi::now_ms());
     abi::publish(server.leases().count() as u32);
 
-    let pool = config.pool_first.to_bits()..=config.pool_last.to_bits();
-    let mut left = [pool.clone(), pool.clone()];
-    let mut revision = server.revision();
+    let pool = config.pool_last.to_bits() - config.pool_first.to_bits() + 1;
+    let all = 0..pool as usize + fixed.len();
+    let mut left = [all.clone(), all.clone()];
+    let mut revision = (server.revision(), 0);
     let mut out = [0; MAX_MESSAGE];
     loop {
         while let Some(action) = server.poll(abi::now_ms(), &mut out) {
             perform(own, action, &out);
         }
-        if server.revision() != revision {
-            revision = server.revision();
-            if let Some(len) = server.save(abi::now_ms(), saved) {
+        let now = abi::now_ms();
+        let mut current = (server.revision(), 0);
+        if let Some(six) = &mut six {
+            six.poll(now);
+            current.1 = six.revision;
+        }
+        if current != revision {
+            revision = current;
+            if let Some(mut len) = server.save(now, saved) {
+                if let Some(six) = &six {
+                    len = six.save(now, saved, len);
+                }
                 abi::save(&saved[..len]);
             }
             abi::publish(server.leases().count() as u32);
-            left.fill(pool.clone());
+            left.fill(all.clone());
         }
-        let mut ports = FRAMES_IN.mask() | PROBE_ANSWERS.mask() | BLOCKED.mask();
+        let mut ports = FRAMES_IN.mask() | PROBE_ANSWERS.mask() | BLOCKED.mask() | SIX_IN.mask();
         for ((wanted, to), left) in FOLLOWERS.into_iter().zip(&mut left) {
             ports |= wanted.mask();
-            if !tell(&server, to, left) {
+            if !tell(&config, &server, six.as_ref(), to, left) {
                 ports |= to.mask();
             }
         }
-        abi::wait(ports, server.deadline());
+        let next = six.as_ref().map_or(u64::MAX, |s| s.deadline(now));
+        abi::wait(ports, server.deadline().min(next));
         for ((wanted, _), left) in FOLLOWERS.into_iter().zip(&mut left) {
             if abi::recv(wanted, &mut [0]).is_ok() {
-                *left = pool.clone();
+                *left = all.clone();
             }
         }
         if let Ok(blocked) = abi::recv(BLOCKED, &mut [0; 6 * hosts::BLOCKED]) {
             server.set_blocked(abi::now_ms(), blocked.as_chunks().0);
         }
         receive(own, network.wan_mac, &mut server, &mut out);
+        match &mut six {
+            Some(six) => six.receive(&server, network.wan_mac),
+            None => while abi::recv(SIX_IN, &mut [0; 1514]).is_ok() {},
+        }
     }
 }
 
@@ -147,21 +172,38 @@ fn perform(own: HwAddr, action: Action, message: &[u8]) {
 }
 
 /// Pass on who has each address. Returns false if there was no room for all.
-fn tell(server: &Leases, to: Port, left: &mut Range) -> bool {
-    while !left.is_empty() {
+fn tell(config: &Config, server: &Leases, six: Option<&Six>, to: Port, left: &mut Untold) -> bool {
+    let pool = (config.pool_last.to_bits() - config.pool_first.to_bits() + 1) as usize;
+    while left.start < left.end {
         if abi::wait(to.mask(), 0) == 0 {
             return false;
         }
-        let address = Ipv4Addr::from_bits(*left.start());
+        let n = left.start;
+        left.next();
+        let fixed = n.checked_sub(pool).map(|n| &config.fixed[n]);
+        let address = match fixed {
+            Some(f) => f.address,
+            None => Ipv4Addr::from_bits(config.pool_first.to_bits() + n as u32),
+        };
         let owner = server.lease_at(address).map(|l| Owner {
             hwaddr: l.hwaddr,
             expiry_secs: (l.expiry_ms / 1000) as u32,
             name: l.name,
         });
+        let device = fixed.map(|f| f.hwaddr).or(owner.map(|o| o.hwaddr));
+        // One in the pool can be the fixed address of somebody, who comes later.
+        if owner.is_none() && fixed.is_none() && config.fixed.iter().any(|f| f.address == address) {
+            continue;
+        }
+        let ipv6 = six.is_some_and(|s| device.is_some_and(|d| s.has_address(d)));
         let mut message = [0; lease::MAX_LEN];
-        let len = Lease { address, owner }.encode(&mut message);
+        let lease = Lease {
+            address,
+            ipv6,
+            owner,
+        };
+        let len = lease.encode(&mut message);
         let _ = abi::send(to, &message[..len]);
-        left.next();
     }
     true
 }

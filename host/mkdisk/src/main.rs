@@ -143,6 +143,12 @@ fn first_config(path: &Path) -> Result<(Config, Vec<u8>)> {
     for warning in config.warnings() {
         eprintln!("{}", at(&format!("warning: {warning}")));
     }
+    for rule in config.open_to_ipv6() {
+        eprintln!(
+            "{}",
+            at(&format!("warning: {}", usable::not_for_ipv6(rule)))
+        );
+    }
     let mut document = vec![0; MAX_DOCUMENT];
     let len = Document::write(1, &config, &text, &mut document)?;
     document.truncate(len);

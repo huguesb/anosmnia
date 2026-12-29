@@ -365,7 +365,7 @@ pub fn block(
         mac: mac.0,
         left: seconds,
         age: 0,
-        by: context.who.name.clone(),
+        by: hosts::Text::try_from(context.who.name.as_str()).unwrap_or_default(),
         name: cut,
     }))?;
     match seconds {

@@ -143,8 +143,15 @@ fn main(env: Env) -> ! {
             frame[12..14].copy_from_slice(&[0x88, 0xb7]);
             loop {
                 for port in [Port(0), Port(1)] {
-                    while abi::send(port, &frame).is_ok() {}
+                    // Twice as many as the queue holds. Without a limit, a slow machine that
+                    // never gets it full would not wait, and count as hung.
+                    for _ in 0..64 {
+                        if abi::send(port, &frame).is_err() {
+                            break;
+                        }
+                    }
                 }
+                // Returns at once if there is room.
                 abi::wait(3, None);
             }
         }

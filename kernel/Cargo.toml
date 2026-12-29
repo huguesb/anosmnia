@@ -24,6 +24,7 @@ aead = { package = "omnia-aead", path = "../crates/aead" }
 arch-armv7 = { path = "../crates/arch-armv7" }
 config = { path = "../crates/config" }
 dhcp = { path = "../crates/dhcp" }
+dhcp6 = { path = "../crates/dhcp6" }
 dns = { path = "../crates/dns" }
 fdt = { path = "../crates/fdt" }
 fw = { path = "../crates/fw" }

@@ -11,7 +11,7 @@ use wire::tcp::{Tcp, flags};
 pub const ECHO_REPLY: u8 = 255;
 
 /// Port that stands for "echo" in keys. The other port is the identifier.
-const ECHO_PORT: u32 = 0x0800;
+pub(crate) const ECHO_PORT: u32 = 0x0800;
 
 /// Identifies one direction of a flow by the packets that belong to it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -169,7 +169,7 @@ fn options_ok(ip: &Ipv4) -> bool {
 }
 
 /// Refuses combinations that no real TCP sends.
-fn flags_ok(f: u8) -> bool {
+pub(crate) fn flags_ok(f: u8) -> bool {
     match f & (flags::SYN | flags::RST | flags::FIN) {
         flags::SYN | flags::RST => true,
         0 | flags::FIN => f & flags::ACK != 0,

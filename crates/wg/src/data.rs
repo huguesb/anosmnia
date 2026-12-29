@@ -1,13 +1,13 @@
 //! The data path: sealing and opening packets, key rotation and the timers that
 //! follow traffic. Runs in the kernel, on both cores.
-use crate::allowed::{AllowedIps, Cidr};
+use crate::allowed::{AllowedIps, Cidr, Cidr6};
 use crate::boundary::{Command, NewSession, PeerReport, Role};
 use crate::message::DATA;
 use crate::replay::COUNTER_LIMIT;
 use crate::session::{Direction, Slot, View};
 use crate::{ConfigError, MAX_PEERS, time};
 use aead::{Aead, Key, TAG_LEN, counter_nonce};
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use zeroize::Zeroizing;
@@ -22,6 +22,7 @@ pub const DATA_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 #[derive(Clone, Copy, Debug)]
 pub struct PeerRoutes<'a> {
     pub allowed: &'a [Cidr],
+    pub allowed6: &'a [Cidr6],
     pub endpoint: Option<SocketAddrV4>,
     /// Seconds between unconditional keepalives; zero for none.
     pub persistent_keepalive: u16,
@@ -82,7 +83,7 @@ pub enum OpenError {
     NoSession,
     Forged,
     Replayed,
-    /// Authentic, but not IPv4 or from an address the peer may not use.
+    /// Authentic, but no IP packet, or from an address the peer may not use.
     NotAllowed,
 }
 
@@ -522,15 +523,22 @@ impl Peer {
     }
 }
 
-/// Source address and length of an IPv4 packet, which may be followed by
+/// Source address and length of a packet, which may be followed by
 /// padding.
-fn inner_packet(plain: &[u8]) -> Option<(Ipv4Addr, usize)> {
+fn inner_packet(plain: &[u8]) -> Option<(IpAddr, usize)> {
+    let first = *plain.first()?;
+    if first >> 4 == 6 {
+        let header = plain.first_chunk::<40>()?;
+        let len = usize::from(u16::from_be_bytes([header[4], header[5]])).saturating_add(40);
+        let source: [u8; 16] = *header.get(8..)?.first_chunk()?;
+        return (len <= plain.len()).then_some((Ipv6Addr::from(source).into(), len));
+    }
     let header = plain.first_chunk::<20>()?;
-    let [first, _, len_hi, len_lo, .., s0, s1, s2, s3, _, _, _, _] = *header;
+    let [_, _, len_hi, len_lo, .., s0, s1, s2, s3, _, _, _, _] = *header;
     let header_len = usize::from(first & 0xf).wrapping_mul(4);
     let len = usize::from(u16::from_be_bytes([len_hi, len_lo]));
     let ok = first >> 4 == 4 && header_len >= 20 && header_len <= len && len <= plain.len();
-    ok.then_some((Ipv4Addr::new(s0, s1, s2, s3), len))
+    ok.then_some((Ipv4Addr::new(s0, s1, s2, s3).into(), len))
 }
 
 /// Sessions, routes and traffic timers for up to `PEERS` peers with `ROUTES`
@@ -543,6 +551,7 @@ pub struct DataPath<A, const PEERS: usize, const ROUTES: usize> {
     aead: A,
     mtu: usize,
     routes: AllowedIps<ROUTES>,
+    routes6: AllowedIps<ROUTES, Ipv6Addr>,
     peers: [Peer; PEERS],
 }
 
@@ -557,11 +566,15 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
             aead,
             mtu: mtu.into(),
             routes: AllowedIps::new(),
+            routes6: AllowedIps::new(),
             peers: core::array::from_fn(|_| Peer::new()),
         };
         for ((id, peer), config) in (0u8..).zip(&mut this.peers).zip(peers) {
             for range in config.allowed {
                 this.routes.add(*range, id)?;
+            }
+            for range in config.allowed6 {
+                this.routes6.add(*range, id)?;
             }
             peer.endpoint = AtomicU64::new(config.endpoint.map_or(0, |e| endpoint_bits(e) | GUESS));
             peer.persistent_ms = u64::from(config.persistent_keepalive).saturating_mul(1000);
@@ -577,8 +590,11 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
     }
 
     /// The peer a packet for `destination` goes to.
-    pub fn route(&self, destination: Ipv4Addr) -> Option<u8> {
-        self.routes.find(destination)
+    pub fn route(&self, destination: IpAddr) -> Option<u8> {
+        match destination {
+            IpAddr::V4(a) => self.routes.find(a),
+            IpAddr::V6(a) => self.routes6.find(a),
+        }
     }
 
     /// Whether there is a session and an address to send to, for now.

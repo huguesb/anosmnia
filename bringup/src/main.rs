@@ -161,10 +161,17 @@ fn run(app: &mut App, mut mdio: Mdio, mut switch: Switch) -> ! {
 fn command(text: &str, app: &mut App, mdio: &mut Mdio, switch: &mut Switch) {
     let mut words = text.split_ascii_whitespace();
     let Some(name) = words.next() else { return };
+    if name == "group" {
+        match words.next().and_then(parse_mac) {
+            Some(mac) => app.add_group(mac),
+            None => println!("which address?"),
+        }
+        return println!("ok group");
+    }
     let mut number = |default: usize| words.next().and_then(|w| w.parse().ok()).unwrap_or(default);
     match name {
         "help" => println!(
-            "stats | ports | sink | load | wintest 1|0 | loop PORT | unloop PORT | via 0|1 | reboot\n\
+            "stats | ports | sink | group MAC | groups | nogroups | load | wintest 1|0 | loop PORT | unloop PORT | via 0|1 | reboot\n\
              tx SIZE COUNT CHECK | lan SIZE COUNT CHECK   (CHECK 1: fill and verify)"
         ),
         "stats" => {
@@ -180,6 +187,8 @@ fn command(text: &str, app: &mut App, mdio: &mut Mdio, switch: &mut Switch) {
             }
         }
         "sink" => app.sink.report(),
+        "groups" => app.report_groups(),
+        "nogroups" => app.no_groups(),
         "load" => app.report_load(),
         "wintest" => window_test(app, number(0) != 0),
         "loop" => println!("{:?}", switch.loop_back(mdio, number(0) as u8 % LAN_PORTS)),
@@ -197,6 +206,15 @@ fn command(text: &str, app: &mut App, mdio: &mut Mdio, switch: &mut Switch) {
         _ => println!("unknown command; try help"),
     }
     println!("ok {name}");
+}
+
+fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let mut mac = [0; 6];
+    let mut parts = text.split(':');
+    for byte in &mut mac {
+        *byte = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
 }
 
 /// Shrink eth1's DMA window to the lower half of the pool, or undo that. Buffers

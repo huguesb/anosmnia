@@ -17,10 +17,9 @@ use crate::schema::Config;
 pub(crate) fn needed(c: &Config) -> u16 {
     #[cfg(next_schema)]
     if c.next.is_some() {
-        return 2;
+        return 3;
     }
-    let _ = c;
-    1
+    if c.ipv6.is_some() { 2 } else { 1 }
 }
 
 /// Writes the binary form of `c` for systems with this schema. Returns the length used.
@@ -28,7 +27,7 @@ pub(crate) fn write(schema: u16, c: &Config, out: &mut [u8]) -> postcard::Result
     if schema >= SCHEMA {
         return postcard::to_slice(c, out).map(|b| b.len());
     }
-    let older = previous(c);
+    let older = older(schema, c);
     let used = postcard::to_slice(&older, out)?.len();
     // The fields that the older system does not know are absent, and at the end.
     let unknown = usize::from(SCHEMA.saturating_sub(schema));
@@ -42,23 +41,29 @@ pub(crate) fn write(schema: u16, c: &Config, out: &mut [u8]) -> postcard::Result
     }
 }
 
-/// The config for a system with the schema before, with the newer fields absent.
-#[cfg(next_schema)]
-fn previous(c: &Config) -> Config {
+/// The config for a system with an older schema, with the newer fields absent.
+fn older(schema: u16, c: &Config) -> Config {
     let mut older = c.clone();
-    if c.next.as_ref().is_some_and(|n| n.quiet_hub) {
-        // An older system answers whoever comes through the hub. Without the tunnels, nobody
-        // can; nor can the NAS's flow, which needs the site's networks.
-        older.tunnel = None;
-        older.nas = None;
+    #[cfg(next_schema)]
+    if schema < 3 {
+        if c.next.as_ref().is_some_and(|n| n.quiet_hub) {
+            // An older system answers whoever comes through the hub. Without the tunnels,
+            // nobody can; nor can the NAS's flow, which needs the site's networks.
+            older.tunnel = None;
+            older.nas = None;
+            if let Some(v6) = &mut older.ipv6 {
+                (v6.tunnel, v6.site_address) = (None, None);
+                v6.hub_networks.clear();
+                v6.site_networks.clear();
+            }
+        }
+        older.next = None;
     }
-    older.next = None;
+    if schema < 2 {
+        // Such a system has no IPv6 at all, so nothing gets through that way.
+        older.ipv6 = None;
+    }
     older
-}
-
-#[cfg(not(next_schema))]
-fn previous(c: &Config) -> Config {
-    c.clone()
 }
 
 impl Config {
@@ -69,10 +74,17 @@ impl Config {
         let quiet = self.next.as_ref().is_some_and(|n| n.quiet_hub) && self.tunnel.is_some();
         #[cfg(not(next_schema))]
         let quiet = false;
-        let all = [(
-            quiet,
-            "next.quiet_hub, and would answer through the hub, so it gets no tunnels",
-        )];
+        #[cfg(next_schema)]
+        let ipv6 = self.next.is_none() && self.ipv6.is_some();
+        #[cfg(not(next_schema))]
+        let ipv6 = self.ipv6.is_some();
+        let all = [
+            (
+                quiet,
+                "next.quiet_hub, and would answer through the hub, so it gets no tunnels",
+            ),
+            (ipv6, "ipv6, so it routes no IPv6 at all"),
+        ];
         all.into_iter().filter_map(|(on, text)| on.then_some(text))
     }
 }

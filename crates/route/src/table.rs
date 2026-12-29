@@ -1,7 +1,7 @@
 //! Longest-prefix-match route table.
 
 use core::fmt;
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, Ipv6Addr};
 use heapless::Vec;
 
 /// An interface number, chosen by the kernel.
@@ -62,17 +62,98 @@ impl fmt::Debug for Prefix {
     }
 }
 
+/// An IPv6 network.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Prefix6 {
+    net: u128,
+    mask: u128,
+}
+
+impl Prefix6 {
+    pub const ALL: Self = Self { net: 0, mask: 0 };
+    /// Addresses that only mean something on one link.
+    pub const LINK_LOCAL: Self = Self {
+        net: 0xfe80 << 112,
+        mask: 0xffc0 << 112,
+    };
+
+    /// The network that `addr` belongs to. `None` if `len` is over 128.
+    pub const fn new(addr: Ipv6Addr, len: u8) -> Option<Self> {
+        let mask = match len {
+            0 => 0,
+            1..=128 => u128::MAX << (128u8.wrapping_sub(len)),
+            _ => return None,
+        };
+        let net = addr.to_bits() & mask;
+        Some(Self { net, mask })
+    }
+
+    pub const fn host(addr: Ipv6Addr) -> Self {
+        Self {
+            net: addr.to_bits(),
+            mask: u128::MAX,
+        }
+    }
+
+    #[inline]
+    pub const fn contains(self, addr: Ipv6Addr) -> bool {
+        addr.to_bits() & self.mask == self.net
+    }
+
+    pub const fn network(self) -> Ipv6Addr {
+        Ipv6Addr::from_bits(self.net)
+    }
+
+    #[expect(clippy::len_without_is_empty, reason = "a length in bits")]
+    pub const fn len(self) -> u8 {
+        self.mask.count_ones() as u8
+    }
+}
+
+impl fmt::Debug for Prefix6 {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}/{}", self.network(), self.len())
+    }
+}
+
+/// A prefix of either family, for what works the same with both.
+pub trait Network: Copy + Eq {
+    type Addr: Copy;
+    fn holds(self, addr: Self::Addr) -> bool;
+    /// Bits that all its addresses have in common.
+    fn bits(self) -> u8;
+}
+
+impl Network for Prefix {
+    type Addr = Ipv4Addr;
+    #[inline]
+    fn holds(self, addr: Ipv4Addr) -> bool {
+        self.contains(addr)
+    }
+    fn bits(self) -> u8 {
+        self.len()
+    }
+}
+
+impl Network for Prefix6 {
+    type Addr = Ipv6Addr;
+    #[inline]
+    fn holds(self, addr: Ipv6Addr) -> bool {
+        self.contains(addr)
+    }
+    fn bits(self) -> u8 {
+        self.len()
+    }
+}
+
 /// What to do with packets for a prefix.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Target {
+pub enum Target<A = Ipv4Addr> {
     /// Send out of an interface, to a gateway or straight to the destination.
-    Via {
-        iface: Iface,
-        gateway: Option<Ipv4Addr>,
-    },
+    Via { iface: Iface, gateway: Option<A> },
     /// An address of the router.
     Local,
-    /// The broadcast address of an attached subnet.
+    /// The broadcast address of an attached subnet. IPv6 has none.
     Broadcast,
     /// Drop. Keeps traffic for a tunnel that is down off the default route.
     Blackhole,
@@ -80,15 +161,15 @@ pub enum Target {
 
 /// Where a packet goes next.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub struct Hop {
+pub struct Hop<A = Ipv4Addr> {
     pub iface: Iface,
     /// The address to resolve on that link.
-    pub addr: Ipv4Addr,
+    pub addr: A,
 }
 
-impl Target {
+impl<A> Target<A> {
     /// The next hop towards `dst`, for a `Via` target.
-    pub fn hop(self, dst: Ipv4Addr) -> Option<Hop> {
+    pub fn hop(self, dst: A) -> Option<Hop<A>> {
         match self {
             Self::Via { iface, gateway } => Some(Hop {
                 iface,
@@ -106,29 +187,49 @@ pub struct Full;
 ///
 /// Lookup is a linear scan from the longest prefix down. That is quick for the
 /// few routes of a small router, and established flows do not look routes up.
-#[derive(Clone, Debug, Default)]
-pub struct Routes<const N: usize>(Vec<(Prefix, Target), N>);
+#[derive(Clone, Debug)]
+pub struct Routes<const N: usize, P: Network = Prefix>(Vec<(P, Target<P::Addr>), N>);
 
-impl<const N: usize> Routes<N> {
+/// The same for IPv6.
+pub type Routes6<const N: usize> = Routes<N, Prefix6>;
+
+impl<const N: usize, P: Network> Default for Routes<N, P> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<const N: usize, P: Network> Routes<N, P> {
     pub const fn new() -> Self {
         Self(Vec::new())
     }
 
     /// Adds a route, replacing any other for the same prefix.
-    pub fn insert(&mut self, prefix: Prefix, target: Target) -> Result<(), Full> {
+    pub fn insert(&mut self, prefix: P, target: Target<P::Addr>) -> Result<(), Full> {
         if let Some(r) = self.0.iter_mut().find(|r| r.0 == prefix) {
             r.1 = target;
             return Ok(());
         }
-        let shorter = self.0.iter().position(|r| r.0.len() < prefix.len());
+        let shorter = self.0.iter().position(|r| r.0.bits() < prefix.bits());
         let at = shorter.unwrap_or(self.0.len());
         self.0.insert(at, (prefix, target)).map_err(|_| Full)
     }
 
-    pub fn remove(&mut self, prefix: Prefix) {
+    pub fn remove(&mut self, prefix: P) {
         self.0.retain(|r| r.0 != prefix);
     }
 
+    /// The target of the longest prefix that contains `dst`.
+    pub fn lookup(&self, dst: P::Addr) -> Option<Target<P::Addr>> {
+        self.0.iter().find(|r| r.0.holds(dst)).map(|r| r.1)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (P, Target<P::Addr>)> + '_ {
+        self.0.iter().copied()
+    }
+}
+
+impl<const N: usize> Routes<N> {
     /// Adds the routes that follow from giving an interface an address: its
     /// subnet, the address itself and the broadcast address.
     pub fn add_interface(&mut self, iface: Iface, addr: Ipv4Addr, len: u8) -> Result<(), Full> {
@@ -151,14 +252,31 @@ impl<const N: usize> Routes<N> {
         }
         self.remove(Prefix::host(addr));
     }
+}
 
-    /// The target of the longest prefix that contains `dst`.
-    pub fn lookup(&self, dst: Ipv4Addr) -> Option<Target> {
-        self.0.iter().find(|r| r.0.contains(dst)).map(|r| r.1)
+impl<const N: usize> Routes6<N> {
+    /// Adds the routes that follow from giving an interface an address: its subnet, and
+    /// the address itself. The subnet's first address is for whichever of its routers
+    /// hears it (RFC 4291, section 2.6.1), so it is ours too.
+    pub fn add_interface(&mut self, iface: Iface, addr: Ipv6Addr, len: u8) -> Result<(), Full> {
+        let subnet = Prefix6::new(addr, len).ok_or(Full)?;
+        if len < 128 {
+            let gateway = None;
+            self.insert(subnet, Target::Via { iface, gateway })?;
+        }
+        if len < 127 {
+            self.insert(Prefix6::host(subnet.network()), Target::Local)?;
+        }
+        self.insert(Prefix6::host(addr), Target::Local)
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = (Prefix, Target)> + '_ {
-        self.0.iter().copied()
+    /// Undoes `add_interface`.
+    pub fn remove_interface(&mut self, addr: Ipv6Addr, len: u8) {
+        if let Some(subnet) = Prefix6::new(addr, len) {
+            self.remove(Prefix6::host(subnet.network()));
+            self.remove(subnet);
+        }
+        self.remove(Prefix6::host(addr));
     }
 }
 
@@ -260,5 +378,48 @@ mod tests {
                 assert_eq!(r.lookup(dst), best.map(|m| m.1));
             }
         }
+    }
+
+    fn p6(s: &str) -> Prefix6 {
+        let (a, l) = s.split_once('/').unwrap();
+        Prefix6::new(a.parse().unwrap(), l.parse().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn prefixes_v6() {
+        assert_eq!(p6("fd00:1:2::9/48"), p6("fd00:1:2::/48"));
+        assert_eq!(p6("::/0"), Prefix6::ALL);
+        assert_eq!(p6("fe80::/10"), Prefix6::LINK_LOCAL);
+        assert_eq!(p6("::1/128"), Prefix6::host(Ipv6Addr::LOCALHOST));
+        assert_eq!(format!("{:?}", p6("fd00::9/64")), "fd00::/64");
+        assert_eq!(p6("fd00::/64").len(), 64);
+        assert_eq!(Prefix6::new(Ipv6Addr::LOCALHOST, 129), None);
+    }
+
+    #[test]
+    fn typical_router_v6() {
+        let a = |s: &str| s.parse::<Ipv6Addr>().unwrap();
+        let mut r = Routes6::<8>::new();
+        r.add_interface(LAN, a("fd00:0:0:a::1"), 64).unwrap();
+        // The other site while its tunnel is down, and the provider's gateway.
+        r.insert(p6("fd00::/48"), Target::Blackhole).unwrap();
+        let default = Target::Via {
+            iface: WAN,
+            gateway: Some(a("fe80::1")),
+        };
+        r.insert(Prefix6::ALL, default).unwrap();
+        assert_eq!(r.lookup(a("fd00:0:0:a::1")), Some(Target::Local));
+        assert_eq!(r.lookup(a("fd00:0:0:a::")), Some(Target::Local));
+        assert_eq!(r.lookup(a("fd00:0:0:b::9")), Some(Target::Blackhole));
+        let dst = a("fd00:0:0:a::ac10:28");
+        let hop = r.lookup(dst).unwrap().hop(dst).unwrap();
+        assert_eq!((hop.iface, hop.addr), (LAN, dst));
+        let far = a("2001:db8::1");
+        let hop = r.lookup(far).unwrap().hop(far).unwrap();
+        assert_eq!((hop.iface, hop.addr), (WAN, a("fe80::1")));
+
+        r.remove_interface(a("fd00:0:0:a::1"), 64);
+        assert_eq!(r.iter().count(), 2);
+        assert_eq!(r.lookup(dst), Some(Target::Blackhole));
     }
 }

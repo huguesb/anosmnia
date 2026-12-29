@@ -227,6 +227,11 @@ impl Router for Fake {
             clients: Small::new(),
             health: self.health,
             wan: None,
+            wan6: Some(Uplink6 {
+                network: "2001:db8:aaaa:ff00::/56".parse().ok(),
+                seconds_left: u32::MAX,
+                router: "fe80:0:0:0:ffff:ffff:ffff:ffff".parse().ok(),
+            }),
             links: Small::new(),
             lan_leases: 0,
             blocked_hosts: 0,

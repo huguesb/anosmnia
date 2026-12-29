@@ -20,7 +20,7 @@ use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc, Tr
 use heapless::Vec;
 use hosts::{Blocks, Census};
 use route::Iface;
-use router::{Io, Lease, PEERS, Settings};
+use router::{Io, Lease, PEERS, Settings, Uplink6};
 use wire::eth;
 use wire::ipv4::Ipv4;
 
@@ -106,6 +106,11 @@ static HANDOVER: Lock<Option<Forwarder>> = Lock::new(None);
 static HOST_POLLS: AtomicBool = AtomicBool::new(false);
 /// The WAN address in use.
 static LEASE: Lock<Option<Lease>> = Lock::new(None);
+/// The same for IPv6.
+static UPLINK: Lock<abi::Uplink> = Lock::new(abi::Uplink {
+    network: None,
+    gateway: None,
+});
 /// The settings in use, or those that `CHANGE` asks for.
 static SETTINGS: Lock<Settings> = Lock::new(Settings::NONE);
 static NEW_TUNNELS: Lock<Option<&'static Tunnels>> = Lock::new(None);
@@ -223,6 +228,16 @@ impl Ports {
         }
     }
 
+    /// Have the devices receive what the router wants to hear.
+    fn set_groups(&mut self, router: &path::Path) {
+        let Some(path) = router.path6() else { return };
+        for (i, device) in self.devices.iter_mut().enumerate() {
+            if let Some(device) = device {
+                device.set_groups(path.groups(Iface(i as u8)).iter().map(|m| m.0));
+            }
+        }
+    }
+
     /// Transmit a frame if that leaves `reserve` slots of the device free.
     /// While the link is down or the device busy, it is dropped.
     fn transmit(&mut self, i: usize, frame: Buf, reserve: usize) {
@@ -301,10 +316,17 @@ impl Forwarder {
                 let settings = SETTINGS.lock();
                 let good = router.configure(&mut self.ports, &settings, *NEW_TUNNELS.lock(), now);
                 self.ports.configured = Configured::new(Some(&settings));
+                self.ports.set_groups(router);
                 let result = if good { CHANGE_DONE } else { CHANGE_FAILED };
                 CHANGE.store(result, Ordering::Release);
             }
             router.set_lease(*LEASE.lock());
+            let uplink = uplink6(&UPLINK.lock());
+            if router.path6().is_some_and(|p| p.uplink() != uplink) {
+                // It was looked at before it came here.
+                router.set_uplink6(uplink);
+                self.ports.set_groups(router);
+            }
             self.router_due = 0;
         }
         let room = self.router.as_ref().is_none_or(|r| r.has_room());
@@ -495,6 +517,15 @@ const RECEIVERS: [&[(Filter, usize)]; DEVICES] = {
     }
     [&list::<{ count(0) }>(0), &list::<{ count(1) }>(1)]
 };
+
+/// What the router needs to know of it.
+fn uplink6(uplink: &abi::Uplink) -> Uplink6 {
+    Uplink6 {
+        delegated: uplink.network.map(|n| (n.network, n.len)),
+        lan: uplink.network.map(|n| n.own()),
+        gateway: uplink.gateway,
+    }
+}
 
 /// The queue for a frame from `device`: the first with a matching filter.
 fn receiver(device: usize, frame: &[u8]) -> Option<usize> {
@@ -691,16 +722,19 @@ impl Host {
         if let Some(settings) = settings {
             SETTINGS.lock().clone_from(settings);
         }
-        let configured = Configured::new(settings);
+        let mut ports = Ports {
+            devices,
+            links: [false; DEVICES],
+            to_host,
+            delivered: false,
+            configured: Configured::new(settings),
+            refused: [0; DEVICES],
+        };
+        if let Some(router) = &router {
+            ports.set_groups(router);
+        }
         *HANDOVER.lock() = Some(Forwarder {
-            ports: Ports {
-                devices,
-                links: [false; DEVICES],
-                to_host,
-                delivered: false,
-                configured,
-                refused: [0; DEVICES],
-            },
+            ports,
             router,
             router_due: if settings.is_some() { 0 } else { u64::MAX },
             next_link_check: 0,
@@ -742,7 +776,7 @@ impl Host {
             routes,
             tunnels,
             tunnels_place: 0,
-            configured,
+            configured: Configured::new(settings),
             macs,
             tunnels_polled: 0,
             census,
@@ -974,6 +1008,19 @@ impl Host {
         Ok(())
     }
 
+    /// Change what the router has from the provider for IPv6.
+    pub fn set_uplink(&mut self, uplink: abi::Uplink) -> Result<(), Error> {
+        if !self.routes {
+            return Err(Error::Unavailable);
+        }
+        if !uplink6(&uplink).is_valid() {
+            return Err(Error::Refused);
+        }
+        *UPLINK.lock() = uplink;
+        self.tell_forwarder();
+        Ok(())
+    }
+
     /// Have the router use other settings, and wait until it does. After an
     /// error, parts of them may be in place. With `keep_tunnels`, those stay
     /// with their sessions.
@@ -1074,6 +1121,8 @@ impl Host {
             wan_mac,
             lan_mac,
             speeds: SPEEDS.each_ref().map(|s| s.load(Ordering::Relaxed)),
+            wants_uplink: SETTINGS.lock().ipv6.as_ref().is_some_and(|v6| v6.internet),
+            uplink: *UPLINK.lock(),
         }
     }
 

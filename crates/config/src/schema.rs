@@ -1,22 +1,23 @@
 //! The configuration as the admin writes it. Field names here are the TOML keys.
 
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 use heapless::{String, Vec};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-use crate::value::{Certificate, Device, Endpoint, Key, Mac, Net, Ports, ServerKey, SshKey};
+use crate::value::{Certificate, Device, Endpoint, Key, Mac, Net, Net6, Ports, ServerKey, SshKey};
 
 /// Most addresses that the DHCP server can hand out: those of a /22.
 pub const MAX_POOL: usize = 1024;
 
-/// Names things inside the config, and in logs and counters.
-pub type Name = String<32>;
+/// Names things inside the config, and in logs and counters. The lengths of these types take
+/// one byte: a config has hundreds of names, and services copy it on small stacks.
+pub type Name = String<32, u8>;
 /// One label of a DNS name.
-pub type Label = String<63>;
+pub type Label = String<63, u8>;
 /// A DNS name without the final dot.
-pub type Domain = String<128>;
+pub type Domain = String<128, u8>;
 
 fn wan_mtu() -> u16 {
     1500
@@ -153,10 +154,69 @@ pub struct Config {
     pub telemetry: Option<Telemetry>,
     #[serde(default)]
     pub telemetry_tls: Option<TelemetryTls>,
+    /// Since schema 2.
+    #[serde(default)]
+    pub ipv6: Option<Ipv6>,
     /// Only in the test build that pretends to have the next schema.
     #[cfg(next_schema)]
     #[serde(default)]
     pub next: Option<Next>,
+}
+
+/// IPv6 in the LAN and through the tunnels, and to the internet if the provider has it
+/// (docs/architecture.md, section 6.5). Without this section there is none.
+///
+/// Each site has a private network of 64 bits. A device there has its IPv4 address in the
+/// last 32 bits of its private IPv6 address.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Ipv6 {
+    /// Asks the provider for a network with public addresses, for the LAN.
+    #[serde(default)]
+    pub internet: bool,
+    /// The private network of the LAN.
+    pub lan: Net6,
+    /// Our address inside the tunnels.
+    #[serde(default)]
+    pub tunnel: Option<Ipv6Addr>,
+    /// What is behind the hub.
+    #[serde(default)]
+    pub hub_networks: Vec<Net6, 8, u8>,
+    /// The other site's address inside the tunnel.
+    #[serde(default)]
+    pub site_address: Option<Ipv6Addr>,
+    /// What is behind the other site.
+    #[serde(default)]
+    pub site_networks: Vec<Net6, 8, u8>,
+    /// Names of devices whose private IPv6 address was set on the device itself. DNS knows
+    /// those that this router has handed out without being told.
+    #[serde(default)]
+    pub names: Vec<Label, 16, u8>,
+    /// IPv6 networks for sets in the firewall. A rule whose set has none here does not apply
+    /// to IPv6.
+    #[serde(default)]
+    pub set: Vec<AddressSet6, 16, u8>,
+}
+
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddressSet6 {
+    /// That of a set in [`Firewall::set`].
+    pub name: Name,
+    pub networks: Vec<Net6, 8, u8>,
+}
+
+impl Ipv6 {
+    /// The router's own address in the LAN.
+    pub fn own(&self, lan: &Lan) -> Ipv6Addr {
+        self.lan.with(lan.address.address())
+    }
+
+    /// The IPv6 networks of a set in the firewall.
+    pub fn networks_of(&self, set: &Name) -> &[Net6] {
+        let mut sets = self.set.iter();
+        sets.find(|s| s.name == *set).map_or(&[], |s| &s.networks)
+    }
 }
 
 /// What the next schema adds, in the test build that pretends to have one

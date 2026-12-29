@@ -2,7 +2,7 @@
 
 What the system is and how its parts work together, for someone who sees it for the first time. The reasons and the details are in [architecture.md](architecture.md), the installation in [install.md](install.md), and the move of a site to it in [migration.md](migration.md).
 
-It is an operating system for one router model, the Turris Omnia, written in Rust: a small kernel, eight services, and a loader that starts it. There is no Linux in it, no shell, and no login on the console.
+It is an operating system for one router model, the Turris Omnia, written in Rust: a small kernel, nine services, and a loader that starts it. There is no Linux in it, no shell, and no login on the console.
 
 ## 1. Two sites and a hub
 
@@ -31,7 +31,7 @@ flowchart TB
 - **Site tunnel** (thick line). WireGuard, directly from router to router. All traffic between the two LANs uses it. If it is down, that traffic is dropped, and never sent into the internet unprotected.
 - **NAS to NAS** (dotted line). The two NAS boxes have a WireGuard tunnel of their own for backups. The routers forward its packets directly, past the site tunnel, so that nothing is encrypted twice. While the direct way does not work, these packets go through the site tunnel. This is optional.
 - **Hub tunnels.** Each router has one to the hub, with the same key and port as the site tunnel. DNS queries of the LANs go through it, and public resolvers are used only while the hub is down. Monitoring uses it to ping each router and to ask its DNS server for the names of the site.
-- **Internet.** Other traffic leaves each site directly, with NAT.
+- **Internet.** Other traffic leaves each site directly, with NAT for IPv4 and without it for IPv6 (architecture, section 6.5).
 
 The WAN addresses may change at any time. The hub never carries the traffic between the sites, but its program `hubd` helps them to find each other:
 
@@ -72,7 +72,8 @@ flowchart TB
     disk[("eMMC")]
     subgraph services["Isolated services, on core 0"]
         dhcpc["dhcpc: WAN address"]
-        dhcpd["dhcpd: LAN addresses"]
+        wan6["wan6: IPv6 from the provider"]
+        dhcpd["dhcpd: LAN addresses, IPv4 and IPv6"]
         tunnel["tunnel: handshakes"]
         dns["dns: names"]
         admin["admin: status and changes"]

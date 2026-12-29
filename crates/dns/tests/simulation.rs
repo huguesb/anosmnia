@@ -69,6 +69,7 @@ fn run(seed: u64, loss: u32) -> (u32, u32) {
         peer: Some(Peer {
             suffix: site_a.suffix,
             network: site_a.network,
+            networks6: &[],
             server: ip("192.168.10.1"),
         }),
         ..site_a

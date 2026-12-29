@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure routing and WireGuard on a real router.
 
-  tools/measure-router a|b [--seconds N] [--admin]
+  tools/measure-router a|b [--seconds N] [--admin | --ipv6]
 
 The image runs from RAM (tools/hwboot). Everything goes through the WAN port,
 which takes traffic both ways: this machine plays the internet, the other site,
@@ -13,11 +13,15 @@ LAN and this machine's one adapter share a wire, which limits those results.
 one that locks the administrator out, and a restart. It also times logins, alone and
 while a host in the LAN attacks. The image has no code to write to the eMMC, so the
 router must run the good one but refuse to keep it.
+
+--ipv6 checks and measures IPv6 instead, with a stand-in for the ISP and an ordinary
+client on the LAN. This one needs the LAN port on the same network.
 """
 import argparse
 import contextlib
 import importlib.machinery
 import importlib.util
+import ipaddress
 import json
 import os
 import re
@@ -34,6 +38,8 @@ BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
 OUT = f"{ROOT}/target/measure-router"
 DEV = "bench0"
 FAR = "203.0.113.80"
+NETWORK6, SITE6 = "2001:db8:a::/56", "fd00:0:0:b::10.2.0.20"
+GATEWAY6, SERVER6 = "fe80::ffff", "2001:db8:ffff::80"
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 # The namespaces: someone on the internet, the other site, two hosts in the LAN, the hub.
 HOSTS = HOST, SITE, LAN, PC, HUB = "mr-host", "mr-site", "mr-lan", "mr-pc", "mr-hub"
@@ -256,6 +262,38 @@ def remove(name):
     sh("sudo", "ip", "netns", "del", name)
 
 
+def adapter_interrupts():
+    """The number of the interrupt that the adapter's USB port has used most, and its CPU."""
+    counts = {}
+    with open("/proc/interrupts") as f:
+        for line in f:
+            if "xhci" in line:
+                number, *rest = line.split()
+                counts[number.rstrip(":")] = [int(n) for n in rest[:os.cpu_count()]]
+    number = max(counts, key=lambda n: sum(counts[n]))
+    with open(f"/proc/irq/{number}/effective_affinity_list") as f:
+        return number, int(f.read())
+
+
+def spread_work(measure=lambda: rate(SITE, FAR, 1)):
+    """Linux gives all sending for a WireGuard peer to one CPU, the next one for each new
+    peer. If that one also serves the adapter, the tunnel has a quarter of the speed, which
+    looks like a slow router. Then the adapter gets another CPU."""
+    def sends(cpu):
+        with open("/proc/softirqs") as f:
+            return next(int(line.split()[1 + cpu]) for line in f if "NET_TX" in line)
+
+    number, cpu = adapter_interrupts()
+    before = sends(cpu)
+    speed, _ = measure()
+    # About 1,300 a second otherwise, and 7,000 then.
+    if sends(cpu) - before > 3500:
+        # Not a neighbour, which could be the same core.
+        other = (cpu + os.cpu_count() // 2 + 1) % os.cpu_count()
+        root("sh", "-c", f"echo {other} >/proc/irq/{number}/smp_affinity_list")
+        print(f"this machine did all its work on CPU {cpu}, {speed:.0f} Mbit/s: adapter moved to CPU {other}", flush=True)
+
+
 @contextlib.contextmanager
 def network(router):
     """The hosts, and servers for iperf3 at FAR and in LAN. `router` is its address."""
@@ -275,6 +313,7 @@ def network(router):
         # The link and random numbers for handshakes take some seconds.
         for ns, to in ((HOST, router), (SITE, "10.1.0.1")):
             root("ping", "-c1", "-w30", to, ns=ns)
+        spread_work()
         yield
     finally:
         for n in HOSTS:
@@ -310,9 +349,102 @@ def lan(router):
     return True
 
 
-def inside(name, since, seconds, admin):
+def ping6(ns, to, count=20):
+    """How many answers come."""
+    out = sh("sudo", "ip", "netns", "exec", ns, "ping", "-6", "-q", f"-c{count}", "-i0.05", "-W1", to).stdout
+    return int(re.search(r"(\d+) received", out)[1])
+
+
+def ipv6(name, router, seconds):
+    """The ISP of tools/lab on the WAN, which leads to a server on the internet, and on the
+    LAN a computer with an ordinary DHCPv6 client. Also the other site."""
+    state = {"six": {"a": {"mode": "ok", "network": NETWORK6, "preferred": 3600, "valid": 7200, "router": 1800}}}
+    with open(f"{OUT}/state.json", "w") as f:
+        json.dump(state, f)
+    running = []
+    try:
+        for n in (LAN, HOST, SITE):
+            remove(n)
+        host(HOST, "10.77.0.3/24")
+        host(LAN)
+        host(SITE, "10.77.0.2/24")
+        on = lambda ns, dev, *more: root("sysctl", "-qw", *(f"net.ipv6.conf.{dev}.{s}" for s in ("disable_ipv6=0", *more)), ns=ns)
+        for ns in (LAN, HOST, SITE):
+            root("ip", "link", "set", "lo", "up", ns=ns)
+            on(ns, "lo")
+        # It hears the advertisements for the LAN, too, and has to go through the tunnel.
+        root("sysctl", "-qw", "net.ipv6.conf.eth0.disable_ipv6=1", ns=SITE)
+        on(HOST, "eth0", "accept_ra=0", "accept_dad=0", "addr_gen_mode=1")
+        root("ip", "addr", "add", f"{GATEWAY6}/64", "dev", "eth0", "nodad", ns=HOST)
+        root("ip", "addr", "add", f"{SERVER6}/128", "dev", "lo", ns=HOST)
+        running.append(subprocess.Popen(["sudo", "ip", "netns", "exec", HOST, sys.executable, "-B", f"{ROOT}/tools/lab/services.py", "isp6", OUT, "eth0", "a"]))
+        wireguard(SITE, "wg0", 51900, "b", "a", f"{router}:51900", "::/0", f"{SITE6}/128", 1420)
+        on(SITE, "wg0")
+        root("ip", "addr", "replace", f"{SITE6}/128", "dev", "wg0", "nodad", ns=SITE)
+        root("ip", "-6", "route", "add", "fd00:0:0:a::/64", "dev", "wg0", ns=SITE)
+
+        # The computer has both kinds of address from the router, and nothing by hand.
+        with open(f"{OUT}/dhcpcd.conf", "w") as f:
+            f.write("noipv6rs\nduid\nnohook resolv.conf, hostname, timesyncd\nwhitelist 10.1.0.0/24\ninterface eth0\nipv4\nia_na 1\n")
+        # It is on the same wire as the ISP, which it must not hear.
+        mac = json.loads(root("ip", "-j", "link", "show", "eth0", ns=HOST))[0]["address"]
+        root("nft", f"table inet f {{ chain c {{ type filter hook input priority 0; ether saddr {mac} drop; }}; }}", ns=LAN)
+        on(LAN, "eth0", "accept_ra_rt_info_max_plen=64")
+        running.append(subprocess.Popen(["sudo", "ip", "netns", "exec", LAN, "sh", "-c", "mkdir -p /run/dhcpcd /var/lib/dhcpcd && "
+                                         "mount -t tmpfs none /run/dhcpcd && mount -t tmpfs none /var/lib/dhcpcd && "
+                                         f"exec dhcpcd -B -q -f {OUT}/dhcpcd.conf eth0"]))
+
+        def addresses():
+            out = json.loads(root("ip", "-j", "addr", "show", "eth0", ns=LAN))[0]["addr_info"]
+            return [ipaddress.ip_address(a["local"]) for a in out if a["scope"] == "global"]
+
+        def private():
+            own = [a for a in addresses() if a.version == 4]
+            return str(ipaddress.ip_address(f"fd00:0:0:a::{own[0]}")) if own else None
+
+        test.until("the LAN host has the private address that belongs to its IPv4 address", 60,
+                   lambda: private() and ipaddress.ip_address(private()) in addresses())
+        public = lambda: next((str(a) for a in addresses() if a.version == 6 and a in ipaddress.ip_network(NETWORK6)), None)
+        test.until("and one of the network from the ISP", 60, public)
+        own = "2001:db8:a::1"
+        # Random numbers for handshakes take some seconds.
+        root("ping", "-c1", "-w30", private(), ns=SITE)
+        for what, ns, to, wanted in (
+                ("the LAN pings the router", LAN, own, 20),
+                ("the LAN pings the internet", LAN, SERVER6, 20),
+                ("the internet pings the LAN", HOST, public(), 0),
+                ("the internet pings the router, which a rule allows", HOST, own, 20),
+                ("the other site pings the LAN", SITE, private(), 20),
+                ("the LAN pings the other site", LAN, SITE6, 20)):
+            # The first may be lost while both sides look for each other.
+            got = ping6(ns, to)
+            print(f"IPv6, {what}: {got} of 20 answers", flush=True)
+            test.check(abs(got - wanted) <= (1 if wanted else 0), f"{wanted} expected")
+        for ns in (LAN, HOST, SITE):
+            subprocess.run(["sudo", "ip", "netns", "exec", ns, "iperf3", "-s", "-D"], check=True)
+        time.sleep(0.5)
+        connect = sh("sudo", "ip", "netns", "exec", HOST, "timeout", 3, "bash", "-c", f"</dev/tcp/{public()}/5201")
+        test.check(connect.returncode == 124, "the internet cannot connect to a server on the LAN")
+        connect = sh("sudo", "ip", "netns", "exec", LAN, "timeout", 3, "bash", "-c", f"</dev/tcp/{own}/443")
+        test.check(connect.returncode == 1, "the router refuses connections to itself")
+        show("IPv6, LAN to WAN", LAN, SERVER6, seconds)
+        show("IPv4, LAN to WAN", LAN, "10.77.0.3", seconds)
+        # The other site sends the most when the LAN fetches.
+        spread_work(lambda: rate(LAN, SITE6, 1, "-R"))
+        show("IPv6, LAN to the other site", LAN, SITE6, seconds)
+        print("IPv6: ok")
+    finally:
+        for n in (LAN, HOST, SITE):
+            remove(n)
+        for r in running:
+            r.wait()
+
+
+def inside(name, since, seconds, admin, six):
     """Runs in the namespace that has the interface."""
     router = lease(console_of(name), since)
+    if six:
+        return ipv6(name, router, seconds)
     with network(router):
         print(root("ping", "-c20", "-i0.05", "-q", router, ns=HOST).splitlines()[-1])
         print(root("ping", "-c20", "-i0.05", "-q", "10.1.0.1", ns=SITE).splitlines()[-1], "in the tunnel")
@@ -337,12 +469,13 @@ def main():
     p.add_argument("router", choices=["a", "b"])
     p.add_argument("--seconds", type=int, default=8)
     p.add_argument("--admin", action="store_true")
+    p.add_argument("--ipv6", action="store_true")
     p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.inside is not None:
-        return inside(args.router, args.inside, args.seconds, args.admin)
+        return inside(args.router, args.inside, args.seconds, args.admin, args.ipv6)
     os.makedirs(OUT, exist_ok=True)
-    build()
+    build(more=test.with_ipv6("a") if args.ipv6 else "")
     since = os.path.getsize(console_of(args.router))
     # The router first: the network interface is shared with others.
     return subprocess.run([
@@ -350,7 +483,7 @@ def main():
         "--wait", "handled by core", "--",
         f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "600", "--",
         sys.executable, "-B", os.path.abspath(__file__), args.router,
-        "--seconds", str(args.seconds), "--inside", str(since), *["--admin"] * args.admin]).returncode
+        "--seconds", str(args.seconds), "--inside", str(since), *["--admin"] * args.admin, *["--ipv6"] * args.ipv6]).returncode
 
 
 if __name__ == "__main__":
