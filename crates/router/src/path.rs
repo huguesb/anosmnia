@@ -7,7 +7,7 @@ pub use v6::{FLOWS6, Flows6, GROUPS, Path6, Uplink6};
 use crate::settings::Settings;
 use crate::{HUB, HUB_PEER, LAN, PEERS, SITE, SITE_PEER, WAN};
 use aead::Aead;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use fw::shape::{CLASSES, Owner as Payer, Shape, Shaper};
 use fw::{Egress, Firewall, Verdict};
 use hal::{Buf, Crew, Owner, Worker};
@@ -21,6 +21,7 @@ use wire::checksum::Delta;
 use wire::eth::{self, Frame, ethertype};
 use wire::icmp::{self, Icmp};
 use wire::ipv4::{self, Fragments, Header, Ipv4, Ipv4Mut};
+use wire::ipv6;
 use wire::udp::{self, Udp};
 use wire::{proto, tcp};
 
@@ -84,7 +85,7 @@ enum Work {
         done: bool,
     },
     Open {
-        source: SocketAddrV4,
+        source: SocketAddr,
         opening: Opening,
         result: Result<(), OpenError>,
     },
@@ -612,6 +613,9 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     /// Sends a packet of one of the router's services. An unspecified source
     /// address stands for the one of the interface it leaves through.
     pub fn send(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
+        if packet.first().is_some_and(|b| b >> 4 == 6) {
+            return self.send6(io, packet, now);
+        }
         if self.fill_source(&mut packet).is_some() {
             self.send_own(io, packet, None, 0, now);
         }
@@ -746,7 +750,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             Some(tunnels) => {
                 // As long as the packet on the WAN, around the message.
                 let len = tunnels.sealed_len(held.packet.len());
-                let len = len.saturating_add(ipv4::HEADER_LEN + udp::HEADER_LEN);
+                let header = match tunnels.is_over_v6(peer) {
+                    true => ipv6::HEADER_LEN,
+                    false => ipv4::HEADER_LEN,
+                };
+                let len = len.saturating_add(header.saturating_add(udp::HEADER_LEN));
                 // The host is the one in our networks.
                 let inside = match held.from {
                     Side::Internet => v6::receiver6(&held.packet)
@@ -879,7 +887,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             let start = ip.header_len().saturating_add(udp::HEADER_LEN);
             let len = datagram.payload().len();
             if packet.trim_front(start).is_some() && packet.set_len(len).is_some() {
-                self.open(source, packet, now);
+                self.open(source.into(), packet, now);
             }
             return;
         }
@@ -905,7 +913,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
 
     /// Has a WireGuard data message opened. `opened` takes it from there.
     #[inline]
-    fn open(&mut self, source: SocketAddrV4, message: Buf, now: u64) {
+    fn open(&mut self, source: SocketAddr, message: Buf, now: u64) {
         let Some(tunnels) = self.tunnels else { return };
         let Ok(opening) = tunnels.begin_open(now, &message) else {
             return;
@@ -1013,7 +1021,14 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
 
     /// Sends a WireGuard message to a peer: `message` is the payload of a UDP
     /// datagram from the tunnel port.
-    pub fn send_sealed(&mut self, io: &mut impl Io, message: Buf, to: SocketAddrV4, now: u64) {
+    pub fn send_sealed(&mut self, io: &mut impl Io, message: Buf, to: SocketAddr, now: u64) {
+        // Data has a counter, so it must not wait any more. A packet has done so before, and
+        // a message without one is small.
+        let class = (message.first() == Some(&WG_DATA)).then_some(AT_ONCE);
+        let to = match to {
+            SocketAddr::V4(to) => to,
+            SocketAddr::V6(to) => return self.send_sealed6(io, message, to, class, now),
+        };
         let Some(lease) = self.lease else { return };
         // The outer packet must leave through a real interface. Otherwise an
         // endpoint inside a tunnel would send packets round in circles.
@@ -1022,9 +1037,6 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if hop.is_none_or(|h| h.iface != WAN && h.iface != LAN) {
             return;
         }
-        // Data has a counter, so it must not wait any more. A packet has done so before, and
-        // a message without one is small.
-        let class = (message.first() == Some(&WG_DATA)).then_some(AT_ONCE);
         let mut packet = message;
         self.id = self.id.wrapping_add(1);
         let header = Header {
@@ -1034,7 +1046,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             ..Header::new(lease.address, *to.ip(), proto::UDP)
         };
         let port = self.tunnel_port;
-        if put_udp_header(&mut packet, header, port, to.port()).is_some() {
+        let len = packet.len().saturating_add(udp::HEADER_LEN);
+        if put_udp_header(&mut packet, port, to.port()).is_some()
+            && packet.grow_front(ipv4::HEADER_LEN).is_some()
+            && header.write(&mut packet, len).is_some()
+        {
             self.send_own(io, packet, class, 0, now);
         }
     }
@@ -1099,7 +1115,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             // a guess may belong to somebody else by now.
             let site = tunnels.report(now, SITE_PEER).filter(|r| r.proven);
             let site = site.and_then(|r| r.endpoint);
-            self.fw.set_direct_peer(site.map(|e| *e.ip()));
+            self.fw.set_direct_peer(site.and_then(|e| match e {
+                // That flow is for IPv4 only. Else it takes the tunnel.
+                SocketAddr::V4(e) => Some(*e.ip()),
+                SocketAddr::V6(_) => None,
+            }));
         }
         // The firewall's timers must run even when there is no buffer.
         let Some(mut packet) = io.alloc() else {
@@ -1176,9 +1196,9 @@ fn answer_ping(packet: &mut Buf) -> Option<()> {
     Some(())
 }
 
-/// Puts IPv4 and UDP headers in front of a payload. There is no UDP checksum:
+/// Puts a UDP header in front of a payload, without a checksum. IPv4 needs none, as
 /// WireGuard messages carry a stronger one.
-fn put_udp_header(packet: &mut Buf, header: Header, src: u16, dst: u16) -> Option<()> {
+fn put_udp_header(packet: &mut Buf, src: u16, dst: u16) -> Option<()> {
     let len = packet.len().checked_add(udp::HEADER_LEN)?;
     packet.grow_front(udp::HEADER_LEN)?;
     let h = packet.first_chunk_mut::<{ udp::HEADER_LEN }>()?;
@@ -1186,7 +1206,5 @@ fn put_udp_header(packet: &mut Buf, header: Header, src: u16, dst: u16) -> Optio
     [h[2], h[3]] = dst.to_be_bytes();
     [h[4], h[5]] = u16::try_from(len).ok()?.to_be_bytes();
     [h[6], h[7]] = [0, 0];
-    packet.grow_front(ipv4::HEADER_LEN)?;
-    header.write(packet, len)?;
     Some(())
 }

@@ -3,7 +3,7 @@
 
 use crate::queue;
 use crate::storage::Key;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use router::Settings;
 use storage::Area;
 
@@ -152,11 +152,15 @@ impl Configured {
 
 impl Endpoint {
     /// Whether a packet between our `port` and the other side belongs here.
-    pub fn is(self, proto: u8, port: u16, other: SocketAddrV4, configured: &Configured) -> bool {
+    pub fn is(self, proto: u8, port: u16, other: SocketAddr, configured: &Configured) -> bool {
+        // The tunnel is the only service that knows IPv6.
+        if other.is_ipv6() && !matches!(self, Endpoint::Tunnel) {
+            return false;
+        }
         match self {
             Endpoint::Telemetry => {
                 proto == wire::proto::TCP
-                    && other == configured.telemetry
+                    && other == configured.telemetry.into()
                     && abi::telemetry::PORTS.contains(&port)
             }
             Endpoint::Time => {

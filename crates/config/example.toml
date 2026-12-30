@@ -276,6 +276,13 @@ names = ["nas.example.com"]
 # name = "guests"
 # networks = ["fd00:0:0:a::10.1.0.192/122"]
 
+# Where the other ends of the tunnels are over IPv6, for a WAN that has no IPv4, or if it does
+# not work. Needs "internet" above. The hub tells the sites about each other, so "site" is
+# only needed as long as the hub cannot be reached.
+# [tunnel_ipv6]
+# hub = "2001:db8::10"
+# site = "[2001:db8:b::1]:51900"
+
 # The router's own private keys, by the names under which they were stored before with
 # "omniactl tunnel-key add" and "omniactl router-key add". Without a name the router uses
 # the key that it made at its first start.

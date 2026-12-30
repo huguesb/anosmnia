@@ -1,9 +1,10 @@
 //! UDP datagrams.
 
-use crate::checksum::{Delta, transport};
+use crate::checksum::{Delta, transport, transport_v6};
 use crate::ipv4::{self, Header};
+use crate::ipv6;
 use crate::proto;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 pub const HEADER_LEN: usize = 8;
 
@@ -44,6 +45,45 @@ impl<'a> Udp<'a> {
     pub fn checksum_ok(&self, src: Ipv4Addr, dst: Ipv4Addr) -> bool {
         [self.head[6], self.head[7]] == [0, 0] || transport(src, dst, proto::UDP, self.segment) == 0
     }
+
+    /// True if the checksum is correct. In IPv6 there must be one.
+    pub fn checksum_ok_v6(&self, src: Ipv6Addr, dst: Ipv6Addr) -> bool {
+        [self.head[6], self.head[7]] != [0, 0]
+            && transport_v6(src, dst, proto::UDP, self.segment) == 0
+    }
+}
+
+/// Writes a UDP packet, IPv6 header included, and returns its length.
+pub fn write_v6(
+    packet: &mut [u8],
+    src: (Ipv6Addr, u16),
+    dst: (Ipv6Addr, u16),
+    payload: &[u8],
+) -> Option<usize> {
+    let len = HEADER_LEN.checked_add(payload.len())?;
+    let header = ipv6::Header::new(src.0, dst.0, proto::UDP);
+    let total = header.write(packet, len)?;
+    let segment = packet.get_mut(ipv6::HEADER_LEN..total)?;
+    let (h, body) = segment.split_first_chunk_mut::<HEADER_LEN>()?;
+    body.copy_from_slice(payload);
+    [h[0], h[1]] = src.1.to_be_bytes();
+    [h[2], h[3]] = dst.1.to_be_bytes();
+    [h[4], h[5]] = u16::try_from(len).ok()?.to_be_bytes();
+    fill_checksum_v6(src.0, dst.0, segment)?;
+    Some(total)
+}
+
+/// Computes the checksum of a datagram in an IPv6 packet, where it must have one.
+pub fn fill_checksum_v6(src: Ipv6Addr, dst: Ipv6Addr, segment: &mut [u8]) -> Option<()> {
+    segment.get_mut(6..HEADER_LEN)?.fill(0);
+    // Zero would mean that there is none.
+    let sum = match transport_v6(src, dst, proto::UDP, segment) {
+        0 => 0xffff,
+        v => v,
+    };
+    let field = segment.get_mut(6..HEADER_LEN)?;
+    field.copy_from_slice(&sum.to_be_bytes());
+    Some(())
 }
 
 /// Replaces both ports. `delta` is the effect on the checksum of that and of

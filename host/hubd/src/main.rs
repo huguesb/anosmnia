@@ -6,10 +6,10 @@
 
 use std::error::Error;
 use std::io::ErrorKind;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::time::{Duration, Instant};
 
-use peerlookup::{Entry, MESSAGE_LEN, Name};
+use peerlookup::{Endpoints, Entry, MESSAGE_LEN, Name};
 use serde::Deserialize;
 use socket2::{Domain, Socket, Type};
 
@@ -32,6 +32,15 @@ struct Router {
     /// Where it is on the internet, if it does not say so itself because it runs another
     /// system. What a router has said in the last minutes counts more than this.
     address: Option<SocketAddrV4>,
+    /// The same with IPv6. Either or both.
+    address6: Option<SocketAddrV6>,
+}
+
+impl Router {
+    fn fixed(&self) -> Option<Endpoints> {
+        let (v4, v6) = (self.address, self.address6);
+        Some(Endpoints { v4, v6 }).filter(|e| !e.is_empty())
+    }
 }
 
 fn name(text: &str) -> Result<Name, String> {
@@ -62,7 +71,7 @@ const SILENT_MS: u64 = 5 * 60_000;
 
 /// An address from the config is as good as one that was just seen, as long as the router does
 /// not say another one.
-fn keep_fixed(seen: &mut Option<(SocketAddrV4, u64)>, fixed: Option<SocketAddrV4>, now: u64) {
+fn keep_fixed(seen: &mut Option<(Endpoints, u64)>, fixed: Option<Endpoints>, now: u64) {
     if let Some(fixed) = fixed
         && seen.is_none_or(|(at, when)| at == fixed || now.saturating_sub(when) > SILENT_MS)
     {
@@ -82,9 +91,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         .collect::<Result<Vec<Vec<_>>, _>>()?;
     // The routers would ignore it without a word.
     for router in &config.router {
-        if let Some(address) = router.address.filter(|a| !peerlookup::plausible(a)) {
-            let name = &router.name;
-            return Err(format!("{path}: router '{name}' cannot be at {address}").into());
+        let v4 = router.address.map(SocketAddr::V4);
+        for address in [v4, router.address6.map(SocketAddr::V6)] {
+            if let Some(address) = address.filter(|a| !peerlookup::plausible(a)) {
+                let name = &router.name;
+                return Err(format!("{path}: router '{name}' cannot be at {address}").into());
+            }
         }
     }
     let mut routers = Vec::new();
@@ -134,7 +146,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         };
         let now = u64::try_from(start.elapsed().as_millis())?;
         for (entry, router) in routers.iter_mut().zip(&config.router) {
-            keep_fixed(&mut entry.seen, router.address, now);
+            keep_fixed(&mut entry.seen, router.fixed(), now);
         }
         if let Some(reply) = peerlookup::answer(&mut routers, now, *source.ip(), &buffer[..len])
             && let Err(e) = socket.send_to(&reply, from)
@@ -150,7 +162,10 @@ mod tests {
 
     #[test]
     fn a_fixed_address_holds_while_the_router_says_no_other() {
-        let at = |n| SocketAddrV4::new([192, 0, 2, n].into(), 51820);
+        let at = |n| Endpoints {
+            v4: Some(SocketAddrV4::new([192, 0, 2, n].into(), 51820)),
+            v6: None,
+        };
         let mut seen = None;
         keep_fixed(&mut seen, None, 5);
         assert_eq!(seen, None);

@@ -1,13 +1,15 @@
 //! The path of IPv6 packets. It has a firewall and neighbours of its own, and shares the
 //! shaper and the devices on the LAN with IPv4.
 //!
-//! The tunnels carry IPv6 as they do IPv4, and themselves run over IPv4.
+//! The tunnels carry IPv6 as they do IPv4, and themselves run over either.
 
-use super::{ANSWERS, HUB_PEER, Held, Io, NEIGHBOUR_SETS, Router, SITE_PEER, side};
+use super::{
+    ANSWERS, HUB_PEER, Held, Io, NEIGHBOUR_SETS, Router, SITE_PEER, WG_DATA, put_udp_header, side,
+};
 use crate::settings::Settings;
 use crate::{HUB, LAN, SITE, WAN};
 use aead::Aead;
-use core::net::Ipv6Addr;
+use core::net::{Ipv6Addr, SocketAddrV6};
 use fw::{Egress6, Firewall6, Table6, Verdict6};
 use hal::Buf;
 use heapless::Vec;
@@ -17,6 +19,7 @@ use wire::Mac;
 use wire::eth::{self, Frame, ethertype};
 use wire::icmpv6::{self, Icmpv6, NEIGHBOUR_PACKET_LEN, Neighbour};
 use wire::ipv6::{self, Ipv6, solicited_node};
+use wire::udp::{self, Udp};
 use wire::{proto, tcp};
 
 /// Connections at a time.
@@ -103,6 +106,13 @@ impl<'a> Path6<'a> {
     /// The firewall, for its counters.
     pub fn firewall(&self) -> &Firewall6<'a, FLOWS6, LINES6> {
         &self.fw
+    }
+
+    /// Our address on the internet, which the tunnels use. It is the one on the LAN.
+    fn public(&self) -> Option<Ipv6Addr> {
+        self.uplink
+            .lan
+            .filter(|_| self.enabled && self.internet && self.uplink.gateway.is_some())
     }
 
     fn link_local(&self, iface: Iface) -> Option<Ipv6Addr> {
@@ -415,7 +425,16 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     }
 
     /// Sends a packet of the router itself. `on` is the link of an address that needs one.
-    fn send_own6(&mut self, io: &mut impl Io, on: Iface, mut packet: Buf, host: u32, now: u64) {
+    /// It has this class, or that of the rules.
+    fn send_own6(
+        &mut self,
+        io: &mut impl Io,
+        on: Iface,
+        mut packet: Buf,
+        class: Option<u8>,
+        host: u32,
+        now: u64,
+    ) {
         let len = packet.len();
         let Some(v6) = self.v6.as_deref_mut().filter(|v6| v6.enabled) else {
             return;
@@ -423,8 +442,71 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if packet.set_len(packet.capacity()).is_none() {
             return;
         }
-        if let Verdict6::Send(e) = v6.fw.send(Some(on), &mut packet, len, now) {
+        if let Verdict6::Send(mut e) = v6.fw.send(Some(on), &mut packet, len, now) {
+            e.class = class.unwrap_or(e.class);
             self.forward6(io, packet, e, Side::Router, host, now);
+        }
+    }
+
+    /// Sends a datagram of the tunnel service, the only one that has IPv6. An unspecified
+    /// source address stands for ours on the internet.
+    pub(super) fn send6(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
+        let Some(own) = self.v6.as_deref().and_then(Path6::public) else {
+            return;
+        };
+        let Some(ip) = Ipv6::parse(&packet) else {
+            return;
+        };
+        let (src, dst, len) = (ip.src(), ip.dst(), packet.len());
+        let is_plain = |u: ipv6::Upper| u.proto == proto::UDP && u.at == ipv6::HEADER_LEN;
+        if !ip.upper().is_some_and(is_plain)
+            || !src.is_unspecified() && src != own
+            || !self.is_outside(dst)
+        {
+            return;
+        }
+        let len = len.saturating_sub(ipv6::HEADER_LEN);
+        let header = ipv6::Header::new(own, dst, proto::UDP);
+        if header.write(&mut packet, len).is_some()
+            && let Some(segment) = packet.get_mut(ipv6::HEADER_LEN..)
+            && udp::fill_checksum_v6(own, dst, segment).is_some()
+        {
+            self.send_own6(io, WAN, packet, None, 0, now);
+        }
+    }
+
+    /// Whether packets for this address leave through a real interface. An endpoint inside a
+    /// tunnel would send them round in circles.
+    fn is_outside(&self, to: Ipv6Addr) -> bool {
+        let hop = self.v6.as_deref().and_then(|v6| {
+            let target = v6.fw.routes().lookup(to)?;
+            target.hop(to)
+        });
+        hop.is_some_and(|h| h.iface == WAN || h.iface == LAN)
+    }
+
+    /// As [`Router::send_sealed`]. IPv6 demands a checksum.
+    pub(super) fn send_sealed6(
+        &mut self,
+        io: &mut impl Io,
+        message: Buf,
+        to: SocketAddrV6,
+        class: Option<u8>,
+        now: u64,
+    ) {
+        let (dst, port, mut packet) = (*to.ip(), self.tunnel_port, message);
+        let own = self.v6.as_deref().and_then(Path6::public);
+        let Some(own) = own.filter(|_| self.is_outside(dst)) else {
+            return;
+        };
+        let len = packet.len().saturating_add(udp::HEADER_LEN);
+        let header = ipv6::Header::new(own, dst, proto::UDP);
+        if put_udp_header(&mut packet, port, to.port()).is_some()
+            && udp::fill_checksum_v6(own, dst, &mut packet).is_some()
+            && packet.grow_front(ipv6::HEADER_LEN).is_some()
+            && header.write(&mut packet, len).is_some()
+        {
+            self.send_own6(io, WAN, packet, class, 0, now);
         }
     }
 
@@ -485,11 +567,35 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         if upper.proto == proto::ICMPV6 {
             // One to a group gets no answer, as with IPv4.
             if !dst.is_multicast() && answer_ping(&mut packet, dst).is_some() {
-                self.send_own6(io, from, packet, ANSWERS, now);
+                self.send_own6(io, from, packet, None, ANSWERS, now);
             }
             return;
         }
-        // No service has IPv6 yet. Strangers need not know that.
+        let own = self.v6.as_deref().and_then(Path6::public);
+        if upper.proto == proto::UDP
+            && from == WAN
+            && self.tunnel_port != 0
+            && own == Some(dst)
+            && let Some(datagram) = Udp::parse(upper.payload)
+            && datagram.dst_port() == self.tunnel_port
+        {
+            if datagram.payload().first() != Some(&WG_DATA) {
+                // The service looks at the checksum. What has other headers is not from a peer.
+                if upper.at == ipv6::HEADER_LEN {
+                    io.deliver(from, packet);
+                }
+                return;
+            }
+            // Data has a code of its own that is better than a checksum.
+            let source = SocketAddrV6::new(src, datagram.src_port(), 0, 0);
+            let start = upper.at.saturating_add(udp::HEADER_LEN);
+            let len = datagram.payload().len();
+            if packet.trim_front(start).is_some() && packet.set_len(len).is_some() {
+                self.open(source.into(), packet, now);
+            }
+            return;
+        }
+        // No other service has IPv6. Strangers need not know that.
         if from == WAN || dst.is_multicast() || src.is_multicast() {
             return;
         }
@@ -503,7 +609,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             _ => None,
         };
         if answer.and_then(|len| packet.set_len(len)).is_some() {
-            self.send_own6(io, from, packet, ANSWERS, now);
+            self.send_own6(io, from, packet, None, ANSWERS, now);
         }
     }
 

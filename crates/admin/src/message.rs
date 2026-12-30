@@ -1,5 +1,5 @@
 use core::fmt;
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::str::FromStr;
 
 use heapless::{String, Vec};
@@ -527,7 +527,7 @@ pub struct Link {
 pub struct TunnelStatus {
     /// The preshared key that the config asks for.
     pub preshared_key: Option<Name>,
-    pub endpoint: Option<SocketAddrV4>,
+    pub endpoint: Option<SocketAddr>,
     /// Seconds since the last handshake.
     pub handshake_age: Option<u32>,
     pub received: u64,

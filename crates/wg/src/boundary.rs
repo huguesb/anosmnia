@@ -1,6 +1,6 @@
 //! What crosses between the tunnel process and the kernel, as fixed-size bytes.
 use crate::MAX_PEERS;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv6Addr, SocketAddr};
 use noise::Secret;
 use zeroize::Zeroizing;
 
@@ -23,7 +23,7 @@ pub struct NewSession {
     pub send: Secret,
     pub receive: Secret,
     /// Where the handshake message came from.
-    pub endpoint: SocketAddrV4,
+    pub endpoint: SocketAddr,
     /// Newest handshake timestamp accepted from this peer. The kernel only
     /// keeps it for `PeerReport`.
     pub timestamp: [u8; 12],
@@ -35,7 +35,7 @@ pub enum Command {
     /// Use this endpoint until the peer is heard from elsewhere.
     SetEndpoint {
         peer: u8,
-        endpoint: SocketAddrV4,
+        endpoint: SocketAddr,
     },
     /// Erase all sessions with this peer.
     Forget {
@@ -43,7 +43,7 @@ pub enum Command {
     },
 }
 
-pub const COMMAND_LEN: usize = 96;
+pub const COMMAND_LEN: usize = 104;
 
 /// From the kernel to the tunnel process.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +51,7 @@ pub struct PeerReport {
     pub peer: u8,
     /// Traffic needs a new session.
     pub handshake_wanted: bool,
-    pub endpoint: Option<SocketAddrV4>,
+    pub endpoint: Option<SocketAddr>,
     /// The peer has sent an authentic data packet from there. Otherwise it is only what
     /// somebody said, or where a handshake came from.
     pub proven: bool,
@@ -69,7 +69,7 @@ pub struct PeerReport {
     pub received_bytes: u64,
 }
 
-pub const REPORT_LEN: usize = 56;
+pub const REPORT_LEN: usize = 64;
 
 fn put(out: &mut &mut [u8], bytes: &[u8]) {
     // Sizes are fixed; the tests check that everything fits.
@@ -85,16 +85,26 @@ fn take<const N: usize>(input: &mut &[u8]) -> Option<[u8; N]> {
     Some(*head)
 }
 
-/// Port zero stands for "none".
-fn endpoint_bytes(endpoint: Option<SocketAddrV4>) -> [u8; 6] {
-    let [a, b, c, d] = endpoint.map_or([0; 4], |e| e.ip().octets());
-    let [p, q] = endpoint.map_or(0, |e| e.port()).to_be_bytes();
-    [a, b, c, d, p, q]
+/// Port zero stands for "none". An IPv4 address looks like the IPv6 one that maps to it.
+fn endpoint_bytes(endpoint: Option<SocketAddr>) -> [u8; 18] {
+    let mut out = [0; 18];
+    if let Some(e) = endpoint {
+        let (ip, port) = (e.ip().to_canonical(), e.port().to_be_bytes());
+        let ip = match ip {
+            core::net::IpAddr::V4(ip) => ip.to_ipv6_mapped(),
+            core::net::IpAddr::V6(ip) => ip,
+        };
+        let bytes = ip.octets().into_iter().chain(port);
+        out.iter_mut().zip(bytes).for_each(|(o, b)| *o = b);
+    }
+    out
 }
 
-fn endpoint_from([a, b, c, d, p, q]: [u8; 6]) -> Option<SocketAddrV4> {
-    let port = u16::from_be_bytes([p, q]);
-    (port != 0).then(|| SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
+fn endpoint_from(bytes: [u8; 18]) -> Option<SocketAddr> {
+    let (ip, port) = bytes.split_first_chunk::<16>()?;
+    let port = u16::from_be_bytes(*port.first_chunk()?);
+    let ip = Ipv6Addr::from(*ip).to_canonical();
+    (port != 0).then(|| SocketAddr::new(ip, port))
 }
 
 fn valid_peer(peer: u8) -> Option<u8> {
@@ -250,7 +260,7 @@ mod tests {
         }
         // No endpoint.
         let mut bad = *bytes;
-        bad[6..8].fill(0);
+        bad[18..20].fill(0);
         assert!(Command::decode(&bad).is_none());
     }
 
@@ -268,6 +278,8 @@ mod tests {
             sent_bytes: u64::MAX,
             received_bytes: 12,
         };
+        assert_eq!(PeerReport::decode(&report.encode()), Some(report));
+        report.endpoint = Some("[2001:db8::7]:51820".parse().unwrap());
         assert_eq!(PeerReport::decode(&report.encode()), Some(report));
         report.endpoint = None;
         report.proven = false;

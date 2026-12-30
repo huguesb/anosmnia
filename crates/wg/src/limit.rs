@@ -1,6 +1,6 @@
 //! Protection of the process against floods of handshakes, which cost several
 //! curve multiplications each.
-use core::net::Ipv4Addr;
+use core::net::{IpAddr, Ipv6Addr};
 
 /// Messages per second, worth a curve operation, above which senders have to
 /// prove their address with a cookie. One handshake costs about 6 ms on the
@@ -72,7 +72,7 @@ impl Allowance {
 
 #[derive(Clone, Copy)]
 struct Source {
-    address: Ipv4Addr,
+    address: IpAddr,
     allowance: Allowance,
 }
 
@@ -92,7 +92,12 @@ impl SourceLimiter {
         }
     }
 
-    pub fn allow(&mut self, now: u64, address: Ipv4Addr) -> bool {
+    /// With IPv6, everybody has a whole network of 64 bits, and counts as one all the same.
+    pub fn allow(&mut self, now: u64, address: IpAddr) -> bool {
+        let address = match address {
+            IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into(),
+            v4 => v4,
+        };
         let position = self
             .sources
             .iter()
@@ -124,18 +129,23 @@ impl SourceLimiter {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use core::net::Ipv4Addr;
+
+    fn v4(n: u32) -> IpAddr {
+        Ipv4Addr::from(n).into()
+    }
 
     #[test]
     fn burst_then_steady() {
         let mut l = SourceLimiter::new();
-        let a = Ipv4Addr::new(192, 0, 2, 1);
+        let a = v4(1);
         let passed = (0..100).filter(|_| l.allow(1000, a)).count();
         assert_eq!(passed, 5);
         assert!(!l.allow(1049, a));
         assert!(l.allow(1050, a));
         assert!(!l.allow(1050, a));
         // A second source has its own allowance.
-        assert!(l.allow(1050, Ipv4Addr::new(192, 0, 2, 2)));
+        assert!(l.allow(1050, v4(2)));
         // One second of offers every millisecond.
         let passed = (2000..3000).filter(|&t| l.allow(t, a)).count();
         assert!((20..=26).contains(&passed), "{passed}");
@@ -144,20 +154,28 @@ mod tests {
     }
 
     #[test]
+    fn a_network_counts_as_one() {
+        let mut l = SourceLimiter::new();
+        let v6 = |net: u16, host: u16| Ipv6Addr::new(0x2001, 0xdb8, 0, net, 0, 0, 0, host).into();
+        assert_eq!((0..100).filter(|&n| l.allow(0, v6(1, n))).count(), 5);
+        assert!(l.allow(0, v6(2, 1)));
+    }
+
+    #[test]
     fn full_table_refuses_then_recovers() {
         let mut l = SourceLimiter::new();
         // Together they get no more than one alone may send without a cookie.
-        let passed = (0..32).filter(|&i| l.allow(0, Ipv4Addr::from(i))).count();
+        let passed = (0..32).filter(|&i| l.allow(0, v4(i))).count();
         assert_eq!(passed, 16);
-        assert!(!l.allow(0, Ipv4Addr::from(99)));
-        assert!(l.allow(100, Ipv4Addr::from(99)));
+        assert!(!l.allow(0, v4(99)));
+        assert!(l.allow(100, v4(99)));
     }
 
     #[test]
     fn many_strangers_get_no_more_than_a_few() {
         let mut l = SourceLimiter::new();
         let passed = (0..10_000u32)
-            .filter(|&t| l.allow(t.into(), Ipv4Addr::from(t % 1000)))
+            .filter(|&t| l.allow(t.into(), v4(t % 1000)))
             .count();
         assert!((160..=180).contains(&passed), "{passed}");
     }

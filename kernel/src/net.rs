@@ -11,7 +11,7 @@ use crate::services::{Configured, Endpoint, Filter, Kind, Net, QUEUES};
 use crate::sync::{Lock, Once};
 use abi::{Error, PACKET_HEADER};
 use arch_armv7::cpu;
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,
 };
@@ -23,6 +23,7 @@ use route::Iface;
 use router::{Io, Lease, PEERS, Settings, Uplink6};
 use wire::eth;
 use wire::ipv4::Ipv4;
+use wire::ipv6::Ipv6;
 
 pub const DEVICES: usize = 2;
 /// Their total size is also what link.ld aligns them to: 16 MiB.
@@ -61,7 +62,7 @@ enum Outgoing {
     /// From one of the services, through the router.
     Packet(Buf),
     /// A WireGuard message to a peer.
-    Sealed(Buf, SocketAddrV4),
+    Sealed(Buf, SocketAddr),
 }
 
 /// The place of each queue's share of the ring to the first core, so that a
@@ -262,12 +263,12 @@ impl Io for Ports {
     }
 
     fn deliver(&mut self, from: Iface, mut packet: Buf) -> Option<Buf> {
-        let found = Ipv4::parse(&packet).and_then(|ip| {
-            let (src, dst) = ports(ip.payload())?;
-            let other = SocketAddrV4::new(ip.src(), src);
+        let found = parts(&packet).and_then(|p| {
+            let (src, dst) = ports(p.segment)?;
+            let other = SocketAddr::new(p.src, src);
             QUEUES.iter().position(|q| match q.net {
                 Some(Net::Receive { at, from: mask }) => {
-                    mask >> from.0 & 1 != 0 && at.is(ip.proto(), dst, other, &self.configured)
+                    mask >> from.0 & 1 != 0 && at.is(p.proto, dst, other, &self.configured)
                 }
                 _ => false,
             })
@@ -552,13 +553,48 @@ fn receiver(device: usize, frame: &[u8]) -> Option<usize> {
 /// Whether a service that owns `endpoint` may send this packet. The router
 /// checks the source address.
 fn is_from(packet: &[u8], endpoint: Endpoint, configured: &Configured) -> bool {
-    Ipv4::parse(packet).is_some_and(|ip| {
-        ip.total_len() == packet.len()
-            && !ip.is_fragment()
-            && ports(ip.payload()).is_some_and(|(src, dst)| {
-                let other = SocketAddrV4::new(ip.dst(), dst);
-                endpoint.is(ip.proto(), src, other, configured)
+    parts(packet).is_some_and(|p| {
+        p.len == packet.len()
+            && p.is_whole
+            && ports(p.segment).is_some_and(|(src, dst)| {
+                let other = SocketAddr::new(p.dst, dst);
+                endpoint.is(p.proto, src, other, configured)
             })
+    })
+}
+
+/// What decides whose a packet is.
+struct Parts<'a> {
+    src: IpAddr,
+    dst: IpAddr,
+    proto: u8,
+    len: usize,
+    is_whole: bool,
+    segment: &'a [u8],
+}
+
+/// The same for both versions of IP.
+fn parts(packet: &[u8]) -> Option<Parts<'_>> {
+    if packet.first()? >> 4 == 6 {
+        let ip = Ipv6::parse(packet)?;
+        let upper = ip.upper()?;
+        return Some(Parts {
+            src: ip.src().into(),
+            dst: ip.dst().into(),
+            proto: upper.proto,
+            len: ip.total_len(),
+            is_whole: upper.fragment.is_none(),
+            segment: upper.payload,
+        });
+    }
+    let ip = Ipv4::parse(packet)?;
+    Some(Parts {
+        src: ip.src().into(),
+        dst: ip.dst().into(),
+        proto: ip.proto(),
+        len: ip.total_len(),
+        is_whole: !ip.is_fragment(),
+        segment: ip.payload(),
     })
 }
 

@@ -88,7 +88,7 @@ fn make(rate: Option<u32>) -> (Box<Site>, Ports) {
         remote_index: 16,
         send: Secret::from_bytes([1; 32]),
         receive: Secret::from_bytes([2; 32]),
-        endpoint: SocketAddrV4::new(SERVER, 51900),
+        endpoint: SocketAddrV4::new(SERVER, 51900).into(),
         timestamp: [1; 12],
     });
     tunnels.apply(0, &session).unwrap();

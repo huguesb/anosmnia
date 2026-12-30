@@ -1,8 +1,8 @@
 //! Two sites that lose each other and find each other again through the hub. See
 //! docs/architecture.md, section 6.3.
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use ::peerlookup::{Client, Entry, Known, MESSAGE_LEN, Name, answer};
+use ::peerlookup::{Bytes, Client, Endpoints, Entry, Known, MESSAGE_LEN, Name, OLD_LEN, answer};
 
 use crate::input::{Input, random};
 
@@ -10,13 +10,21 @@ use crate::input::{Input, random};
 const KEEPALIVE: u64 = 25_000;
 const STEP: u64 = 250;
 /// 40 seconds until a silent site counts as lost, 30 until both have told the hub where
-/// they are, 30 until the next question, and a keepalive.
-const LONGEST: u64 = 126_000;
+/// they are, 30 until the next question, and a keepalive. If the hub was an old one until a
+/// moment ago, one question more from each.
+const LONGEST: u64 = 186_000;
 const NAMES: [&str; 2] = ["a", "b"];
 const TUNNEL: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 99, 0, 2), Ipv4Addr::new(10, 99, 0, 3)];
 
-fn wan(n: u8) -> SocketAddrV4 {
-    SocketAddrV4::new([203, 0, 113, n].into(), 51820)
+/// With IPv4, IPv6 or both.
+fn wan(n: u8, kinds: u8) -> Endpoints {
+    let v4 = SocketAddrV4::new([203, 0, 113, n].into(), 51820);
+    let v6 = Ipv6Addr::new(0x2001, 0xdb8, n.into(), 0, 0, 0, 0, 1);
+    let v6 = SocketAddrV6::new(v6, 51820, 0, 0);
+    Endpoints {
+        v4: (kinds % 4 != 1).then_some(v4),
+        v6: (!kinds.is_multiple_of(4)).then_some(v6),
+    }
 }
 
 fn can_be(at: SocketAddrV4) -> bool {
@@ -26,14 +34,26 @@ fn can_be(at: SocketAddrV4) -> bool {
     at.port() != 0 && !nobody && !broadcast && !at.ip().is_unspecified()
 }
 
+fn can_be6(at: SocketAddrV6) -> bool {
+    at.port() != 0 && at.ip().segments()[0] >> 13 == 1
+}
+
+/// The address of the same kind.
+fn like(e: Endpoints, at: SocketAddr) -> Option<SocketAddr> {
+    match at {
+        SocketAddr::V4(_) => e.v4.map(Into::into),
+        SocketAddr::V6(_) => e.v6.map(Into::into),
+    }
+}
+
 struct Site {
     number: usize,
     client: Client,
-    wan: Option<SocketAddrV4>,
-    /// What the client was told last, and since when.
-    told: Option<SocketAddrV4>,
+    wan: Endpoints,
+    /// What the client was told last, and since when we have the address that counts.
+    told: Endpoints,
     since: u64,
-    endpoint: Option<SocketAddrV4>,
+    endpoint: Option<SocketAddr>,
     heard: Option<u64>,
     next_keepalive: u64,
     /// The last question, if nothing has answered it.
@@ -58,10 +78,14 @@ impl Site {
             .is_none_or(|at| at < self.since || now - at > 40_000)
     }
 
-    fn ask(&mut self, now: u64, nonce: [u8; 8]) -> Option<[u8; MESSAGE_LEN]> {
+    fn ask(&mut self, now: u64, nonce: [u8; 8]) -> Option<Bytes> {
         let moved = self.told != self.wan;
         if moved {
-            (self.told, self.since, self.nonce) = (self.wan, now, None);
+            let same = |at| like(self.told, at) == like(self.wan, at);
+            if !self.endpoint.is_some_and(same) {
+                self.since = now;
+            }
+            (self.told, self.nonce) = (self.wan, None);
         }
         let lost = self.is_lost(now);
         let news = moved || lost && !self.was_lost;
@@ -69,12 +93,12 @@ impl Site {
         let known = self.known(now);
         let request = self.client.poll(now, self.wan, &known, nonce);
         let next = self.client.next_poll();
-        assert_eq!(next.is_some(), self.wan.is_some());
+        assert_eq!(next.is_some(), !self.wan.is_empty());
         assert!(next.is_none_or(|at| at > now && at <= now + 30_000));
-        let Some(wan) = self.wan else {
+        if self.wan.is_empty() {
             assert!(request.is_none());
             return None;
-        };
+        }
         let pause = self.asked.map(|at| now - at);
         let Some(request) = request else {
             assert!(!news, "it should ask at once");
@@ -82,14 +106,11 @@ impl Site {
             return None;
         };
         assert!(news || pause.unwrap() >= 1000, "too soon");
-        let mut wanted = b"OPL1\x01\0\0\0".to_vec();
-        wanted.extend(nonce);
-        wanted.extend(wan.ip().octets());
-        wanted.extend(wan.port().to_be_bytes());
-        wanted.extend([0; 6]);
-        wanted.extend(NAMES[1 - self.number].bytes());
-        wanted.resize(MESSAGE_LEN, 0);
-        assert_eq!(request[..], wanted);
+        assert_eq!(
+            request[..],
+            message(&request[..4], 1, nonce, self.wan, 1 - self.number)
+        );
+        assert!(self.wan.v4.is_some() || request.starts_with(b"OPL2"));
         // The first answer may be too old, so it soon asks again.
         assert!(!news || next == Some(now + 1000), "it should hurry");
         (self.nonce, self.asked, self.last_nonce) = (Some(nonce), Some(now), nonce);
@@ -100,30 +121,88 @@ impl Site {
     fn hear(&mut self, now: u64, reply: &[u8]) -> bool {
         let known = self.known(now);
         let found = self.client.receive(now, reply, &known);
-        let good = reply.len() == MESSAGE_LEN
-            && reply.starts_with(b"OPL1\x02")
+        let old = reply.len() == OLD_LEN && reply.starts_with(b"OPL1\x02");
+        let good = (old || reply.len() == MESSAGE_LEN && reply.starts_with(b"OPL2\x02"))
             && Some(&reply[8..16]) == self.nonce.as_ref().map(|n| &n[..])
             && reply[28] == NAMES[1 - self.number].as_bytes()[0]
-            && reply[29..] == [0; 15];
+            && reply[29..44] == [0; 15];
         if !good {
             assert_eq!(found, None);
             return false;
         }
         self.nonce = None;
         let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
-        let port = u16::from_be_bytes([reply[20], reply[21]]);
-        let at = SocketAddrV4::new(word(16).into(), port);
+        let port = |at: usize| u16::from_be_bytes([reply[at], reply[at + 1]]);
+        let v4 = Some(SocketAddrV4::new(word(16).into(), port(20))).filter(|a| can_be(*a));
+        let v6 = (!old).then(|| {
+            let ip: [u8; 16] = reply[44..60].try_into().unwrap();
+            SocketAddrV6::new(ip.into(), port(60), 0, 0)
+        });
+        let site = Endpoints {
+            v4,
+            v6: v6.filter(|a| can_be6(*a)),
+        };
         let later = self
             .heard
             .is_none_or(|h| u64::from(word(24)) * 1000 < now - h);
-        let useful = reply[5] == 0 && can_be(at) && self.endpoint != Some(at);
-        let wanted = self.is_lost(now) && later && useful;
-        assert_eq!(found, wanted.then_some(at));
-        if wanted {
-            self.endpoint = Some(at);
+        let wanted = self.is_lost(now) && later && reply[5] == 0;
+        let v4 = site
+            .v4
+            .filter(|_| self.wan.v4.is_some())
+            .map(SocketAddr::V4);
+        let v6 = site
+            .v6
+            .filter(|_| self.wan.v6.is_some())
+            .map(SocketAddr::V6);
+        let is_there = self.endpoint.is_some_and(|at| [v4, v6].contains(&Some(at)));
+        // IPv4 first, and later the other one. How much later is its own business.
+        let first = v4.or(v6);
+        match found {
+            None => assert!(!wanted || first.is_none() || is_there),
+            Some(at) if is_there => {
+                assert!(wanted && Some(at) != self.endpoint && [v4, v6].contains(&found));
+            }
+            Some(_) => assert!(wanted && found == first),
         }
-        wanted
+        self.endpoint = found.or(self.endpoint);
+        found.is_some()
     }
+
+    /// Without the hub: another kind of address, or back to IPv4.
+    fn turn(&mut self, now: u64) -> bool {
+        let known = self.known(now);
+        let other = self.client.other_kind(now, &known);
+        if let Some(at) = other {
+            assert!(
+                like(self.wan, at).is_some() && like(self.wan, self.endpoint.unwrap()).is_none()
+            );
+        }
+        let back = self.client.way_back(now, &known);
+        if let Some(at) = back {
+            assert!(!self.is_lost(now) && self.wan.v4.is_some());
+            assert!(at.is_ipv4() && self.endpoint.is_some_and(|now| now.is_ipv6()));
+        }
+        self.endpoint = other.or(back).or(self.endpoint);
+        other.or(back).is_some()
+    }
+}
+
+/// A request (1) or a reply (2) in the version with this name.
+fn message(magic: &[u8], kind: u8, nonce: [u8; 8], at: Endpoints, whom: usize) -> Vec<u8> {
+    let mut m = magic.to_vec();
+    m.extend([kind, 0, 0, 0]);
+    m.extend(nonce);
+    m.extend(at.v4.map_or([0; 4], |a| a.ip().octets()));
+    m.extend(at.v4.map_or(0, |a| a.port()).to_be_bytes());
+    m.extend([0; 6]);
+    m.extend(NAMES[whom].bytes());
+    m.resize(OLD_LEN, 0);
+    if magic == b"OPL2" {
+        m.extend(at.v6.map_or([0; 16], |a| a.ip().octets()));
+        m.extend(at.v6.map_or(0, |a| a.port()).to_be_bytes());
+        m.extend([0; 2]);
+    }
+    m
 }
 
 /// A message through the tunnel, if both are where the other one thinks. A handshake
@@ -132,10 +211,13 @@ fn send(sites: &mut [Site; 2], from: usize, now: u64, handshake: bool) {
     let [a, b] = sites;
     let (from, to) = if from == 0 { (a, b) } else { (b, a) };
     from.next_keepalive = now + KEEPALIVE;
-    if from.wan.is_none() || to.wan.is_none() || from.endpoint != to.wan {
+    let Some(at) = from.endpoint else { return };
+    // It leaves with our address of the same kind, if we have one.
+    let source = like(from.wan, at);
+    if source.is_none() || like(to.wan, at) != Some(at) {
         return;
     }
-    (to.endpoint, to.heard) = (from.wan, Some(now));
+    (to.endpoint, to.heard) = (source, Some(now));
     if handshake {
         from.heard = Some(now);
     }
@@ -146,6 +228,7 @@ struct World<'a> {
     hub: [Entry<'a>; 2],
     now: u64,
     hub_works: bool,
+    old_hub: bool,
     nonce: u64,
 }
 
@@ -154,10 +237,11 @@ impl World<'_> {
         let now = self.now;
         for n in 0..2 {
             let site = &mut self.sites[n];
-            let moved = site.told != site.wan && site.wan.is_some();
+            let moved = site.told != site.wan && !site.wan.is_empty();
             self.nonce += 1;
             let request = site.ask(now, self.nonce.to_be_bytes());
-            if moved && !loses() {
+            let turned = self.sites[n].turn(now);
+            if (moved || turned) && !loses() {
                 send(&mut self.sites, n, now, true);
             }
             if self.sites[n].next_keepalive <= now {
@@ -169,6 +253,10 @@ impl World<'_> {
             let Some(request) = request.filter(|_| self.hub_works && !loses()) else {
                 continue;
             };
+            // The system before knows only the first version.
+            if self.old_hub && request.len() != OLD_LEN {
+                continue;
+            }
             let reply = answer(&mut self.hub, now, TUNNEL[n], &request).unwrap();
             if !loses() && self.sites[n].hear(now, &reply) && !loses() {
                 send(&mut self.sites, n, now, true);
@@ -184,8 +272,8 @@ fn sites(i: &mut Input) {
     let site = |number: usize| Site {
         number,
         client: Client::new(names[1 - number]),
-        wan: None,
-        told: None,
+        wan: Endpoints::default(),
+        told: Endpoints::default(),
         since: 0,
         endpoint: None,
         heard: None,
@@ -206,6 +294,7 @@ fn sites(i: &mut Input) {
         hub: [entry(0), entry(1)],
         now: start,
         hub_works: true,
+        old_hub: false,
         nonce: 0,
     };
     let mut bad = false;
@@ -215,12 +304,14 @@ fn sites(i: &mut Input) {
         // The two never have the same address at once, but one after the other.
         let place = 10 + 2 * (op >> 4 & 3) + n as u8;
         match op & 15 {
-            0..4 => w.sites[n].wan = Some(wan(place)),
-            4 => w.sites[n].wan = None,
+            0..4 => w.sites[n].wan = wan(place, op),
+            4 => w.sites[n].wan = Endpoints::default(),
             5 => {
-                w.sites[0].wan = Some(wan(place & !1));
-                w.sites[1].wan = Some(wan(place | 1));
+                let kinds = i.u8();
+                w.sites[0].wan = wan(place & !1, kinds);
+                w.sites[1].wan = wan(place | 1, kinds >> 2);
             }
+            6 if op & 16 != 0 => w.old_hub = !w.old_hub,
             6 => w.hub_works = !w.hub_works,
             7 => w.hub.iter_mut().for_each(|e| e.seen = None),
             8 => bad = !bad,
@@ -228,11 +319,14 @@ fn sites(i: &mut Input) {
                 // A router restarts, with an old address of the other one or without.
                 w.sites[n] = site(n);
                 w.sites[n].next_keepalive = w.now;
-                w.sites[n].endpoint = (op & 16 != 0).then_some(wan(place ^ 1));
+                let old = wan(place ^ 1, op >> 5);
+                let old = old.v4.map(SocketAddr::V4).or(old.v6.map(SocketAddr::V6));
+                w.sites[n].endpoint = old.filter(|_| op & 16 != 0);
             }
             10 => {
                 // Other answers, some of them nearly right.
-                let mut reply = b"OPL1\x02".to_vec();
+                let old = i.u8().is_multiple_of(2);
+                let mut reply = if old { b"OPL1\x02" } else { b"OPL2\x02" }.to_vec();
                 reply.extend([u8::from(i.u8() < 60), 0, 0]);
                 // Perhaps the second one to the same question.
                 reply.extend(w.sites[n].last_nonce);
@@ -240,7 +334,11 @@ fn sites(i: &mut Input) {
                 reply.extend(ip);
                 reply.extend([i.u8() % 3, i.u8() % 3, 0, 0, 0, 0, 0, i.u8()]);
                 reply.extend(NAMES[1 - n].bytes());
-                reply.resize(MESSAGE_LEN, 0);
+                reply.resize(OLD_LEN, 0);
+                if !old {
+                    reply.extend(i.pick(&[[0x20; 16], [0xfd; 16], [0; 16]]));
+                    reply.extend([0, i.u8() % 3, 0, 0]);
+                }
                 i.damage(&mut reply);
                 let now = w.now;
                 w.sites[n].hear(now, &reply);
@@ -257,8 +355,17 @@ fn sites(i: &mut Input) {
     }
     // From here on nobody moves and nothing is lost.
     w.hub_works = true;
+    w.old_hub = false;
     for (n, site) in w.sites.iter_mut().enumerate() {
-        site.wan = site.wan.or(Some(wan(30 + n as u8)));
+        if site.wan.is_empty() {
+            site.wan = wan(30 + n as u8, 2);
+        }
+    }
+    let [a, b] = w.sites.each_ref().map(|s| s.wan);
+    let (v4, v6) = (a.v4.and(b.v4).is_some(), a.v6.and(b.v6).is_some());
+    if !v4 && !v6 {
+        // Nothing helps then, until one of them gets the other kind too.
+        w.sites[0].wan = wan(40, 2);
     }
     let end = w.now + LONGEST;
     while w.now < end {
@@ -266,7 +373,10 @@ fn sites(i: &mut Input) {
         w.now += STEP;
     }
     let [a, b] = &w.sites;
-    assert_eq!((a.endpoint, b.endpoint), (b.wan, a.wan), "they are lost");
+    let (to_b, to_a) = (a.endpoint.unwrap(), b.endpoint.unwrap());
+    assert_eq!(like(b.wan, to_b), Some(to_b), "they are lost");
+    assert_eq!(like(a.wan, to_a), Some(to_a), "they are lost");
+    assert_eq!(to_a.is_ipv4(), to_b.is_ipv4());
     for site in [a, b] {
         assert!(w.now - site.heard.unwrap() <= KEEPALIVE + STEP);
     }
@@ -310,39 +420,66 @@ fn hub(i: &mut Input) {
             [255; 4],
         ]);
         let at = SocketAddrV4::new(ip.into(), u16::from(i.u8() % 3));
-        let mut request = b"OPL1\x01\0\0\0".to_vec();
+        let ip6 = i.pick(&[[0x20; 16], [0xfd; 16], [0; 16]]);
+        let at6 = SocketAddrV6::new(ip6.into(), u16::from(i.u8() % 3), 0, 0);
+        let old = i.u8().is_multiple_of(2);
+        let given = Endpoints {
+            v4: Some(at).filter(|a| a.port() != 0),
+            v6: Some(at6).filter(|a| a.port() != 0 && !old),
+        };
+        let mut request = if old {
+            b"OPL1\x01\0\0\0"
+        } else {
+            b"OPL2\x01\0\0\0"
+        }
+        .to_vec();
         request.extend(nonce);
         request.extend(ip);
         request.extend(at.port().to_be_bytes());
         request.extend([0; 6]);
         request.extend(texts[whom].bytes());
-        request.resize(MESSAGE_LEN, 0);
+        request.resize(OLD_LEN, 0);
+        if !old {
+            request.extend(ip6);
+            request.extend(at6.port().to_be_bytes());
+            request.extend([0; 2]);
+        }
         let whole = request.clone();
         i.damage(&mut request);
         let reply = answer(&mut hub, now, [10, 99, 0, from as u8].into(), &request);
         if request != whole {
             let last = hub.get(from).and_then(|e| e.seen);
             model.iter_mut().skip(from).take(1).for_each(|m| *m = last);
-            assert!(last.is_none_or(|(at, _)| can_be(at)));
+            assert!(last.is_none_or(|(e, _)| !e.is_empty()
+                && e.v4.is_none_or(can_be)
+                && e.v6.is_none_or(can_be6)));
         } else {
-            let good = from < 4 && may[from].contains(&whom) && can_be(at);
+            let possible =
+                !given.is_empty() && given.v4.is_none_or(can_be) && given.v6.is_none_or(can_be6);
+            let good = from < 4 && may[from].contains(&whom) && possible;
             assert_eq!(reply.is_some(), good);
             if good {
-                model[from] = Some((at, now));
+                model[from] = Some((given, now));
                 let reply = reply.unwrap();
-                let (place, age) = match model[whom] {
+                let known = model[whom].filter(|(e, _)| !old || e.v4.is_some());
+                let (place, age) = match known {
                     Some((place, then)) => (place, u32::try_from((now - then) / 1000)),
-                    None => (SocketAddrV4::new([0; 4].into(), 0), Ok(0)),
+                    None => (Endpoints::default(), Ok(0)),
                 };
-                assert_eq!(
-                    reply[..6],
-                    [79, 80, 76, 49, 2, model[whom].is_none().into()]
-                );
+                assert_eq!(reply.len(), whole.len());
+                assert_eq!(reply[..4], whole[..4]);
+                assert_eq!(reply[4..6], [2, known.is_none().into()]);
                 assert_eq!(reply[8..16], nonce);
-                assert_eq!(reply[16..20], place.ip().octets());
-                assert_eq!(reply[20..22], place.port().to_be_bytes());
+                let v4 = place.v4.unwrap_or(SocketAddrV4::new([0; 4].into(), 0));
+                assert_eq!(reply[16..20], v4.ip().octets());
+                assert_eq!(reply[20..22], v4.port().to_be_bytes());
+                if !old {
+                    let v6 = place.v6;
+                    assert_eq!(reply[44..60], v6.map_or([0; 16], |a| a.ip().octets()));
+                    assert_eq!(reply[60..62], v6.map_or(0, |a| a.port()).to_be_bytes());
+                }
                 assert_eq!(reply[24..28], age.unwrap_or(u32::MAX).to_be_bytes());
-                assert_eq!(reply[28..], whole[28..]);
+                assert_eq!(reply[28..44], whole[28..44]);
             }
         }
         assert!(

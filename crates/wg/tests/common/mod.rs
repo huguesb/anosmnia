@@ -2,7 +2,7 @@
 #![allow(dead_code)]
 use aead::Portable;
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr};
 use wg::*;
 
 pub struct Rng(pub u64);
@@ -32,7 +32,7 @@ impl Random for Rng {
 
 pub type Data = DataPath<Portable, 2, 4>;
 
-pub fn addr(s: &str) -> SocketAddrV4 {
+pub fn addr(s: &str) -> SocketAddr {
     s.parse().unwrap()
 }
 
@@ -54,7 +54,7 @@ pub fn packet_id(p: &[u8]) -> u64 {
 
 pub struct Node {
     pub site: u8,
-    pub address: SocketAddrV4,
+    pub address: SocketAddr,
     pub clock_offset: i64,
     /// `None` while the tunnel process is dead.
     pub control: Option<Handshaker<2>>,
@@ -110,8 +110,8 @@ impl Node {
 }
 
 pub struct InFlight {
-    pub from: SocketAddrV4,
-    pub to: SocketAddrV4,
+    pub from: SocketAddr,
+    pub to: SocketAddr,
     pub bytes: Vec<u8>,
 }
 
@@ -140,7 +140,8 @@ impl Net {
         });
         let mut psk = [0; 32];
         rng.fill(&mut psk);
-        let addresses = [addr("198.51.100.1:51820"), addr("203.0.113.2:51820")];
+        // One of each kind, so that all tests have both.
+        let addresses = [addr("198.51.100.1:51820"), addr("[2001:db8::2]:51820")];
         let nodes = (0..2usize)
             .map(|i| {
                 let other = 1 - i;
@@ -187,7 +188,7 @@ impl Net {
         }
     }
 
-    pub fn transmit(&mut self, from: SocketAddrV4, to: SocketAddrV4, bytes: &[u8]) {
+    pub fn transmit(&mut self, from: SocketAddr, to: SocketAddr, bytes: &[u8]) {
         if self.keep_log {
             self.log.push(InFlight {
                 from,
@@ -219,7 +220,7 @@ impl Net {
         node.data.apply(node.now(self.time), &command).unwrap();
     }
 
-    pub fn deliver(&mut self, i: usize, from: SocketAddrV4, mut bytes: Vec<u8>) {
+    pub fn deliver(&mut self, i: usize, from: SocketAddr, mut bytes: Vec<u8>) {
         let node = &mut self.nodes[i];
         let now = node.now(self.time);
         if bytes.first() == Some(&4) {

@@ -285,7 +285,7 @@ impl Site {
             remote_index: 16 + u32::from(peer),
             send: Secret::from_bytes([keys[0]; 32]),
             receive: Secret::from_bytes([keys[1]; 32]),
-            endpoint: addr(endpoint),
+            endpoint: addr(endpoint).into(),
             timestamp: [1; 12],
         });
         self.tunnels.apply(self.now, &command).unwrap();
@@ -716,7 +716,7 @@ fn helpers_change_neither_order_nor_content() {
                 remote_index: 16 * (n + 2) + 1,
                 send: key(keys[0]),
                 receive: key(keys[1]),
-                endpoint: addr(&format!("{peer}:51900")),
+                endpoint: addr(&format!("{peer}:51900")).into(),
                 timestamp: [1; 12],
             })
         };
@@ -871,7 +871,7 @@ fn through_tunnel(site: &mut Site, far: &Tunnel, peer: u8, packet: &[u8]) -> Opt
     }
     let mut answer = site.output(WAN)[28..].to_vec();
     let from = addr("198.51.100.10:51900");
-    let opened = far.open(site.now, from, &mut answer).unwrap();
+    let opened = far.open(site.now, from.into(), &mut answer).unwrap();
     Some(answer[opened.packet].to_vec())
 }
 
@@ -905,7 +905,7 @@ fn answers_pings_and_dns_from_both_tunnels() {
             remote_index: 16 + u32::from(peer),
             send: Secret::from_bytes([2; 32]),
             receive: Secret::from_bytes([1; 32]),
-            endpoint: addr("198.51.100.10:51900"),
+            endpoint: addr("198.51.100.10:51900").into(),
             timestamp: [1; 12],
         });
         far.apply(a.now, &command).unwrap();
@@ -928,7 +928,7 @@ fn answers_pings_and_dns_from_both_tunnels() {
             ));
             let mut sealed = a.output(WAN)[28..].to_vec();
             let opened = far
-                .open(a.now, addr("198.51.100.10:51900"), &mut sealed)
+                .open(a.now, addr("198.51.100.10:51900").into(), &mut sealed)
                 .unwrap();
             let inside = describe(&sealed[opened.packet]);
             assert_eq!(inside, format!("{own}:53 > {from}:5000"));
@@ -1786,12 +1786,14 @@ fn the_hub_interface_has_the_tunnel_address() {
         remote_index: 16,
         send: Secret::from_bytes([2; 32]),
         receive: Secret::from_bytes([1; 32]),
-        endpoint: addr("198.51.100.10:51900"),
+        endpoint: addr("198.51.100.10:51900").into(),
         timestamp: [1; 12],
     });
     hub.apply(1000, &command).unwrap();
     let mut message = a.output(WAN)[28..].to_vec();
-    let opened = hub.open(1000, addr("1.2.3.4:5"), &mut message).unwrap();
+    let opened = hub
+        .open(1000, addr("1.2.3.4:5").into(), &mut message)
+        .unwrap();
     let inside = describe(&message[opened.packet]);
     assert_eq!(inside, format!("10.99.0.2:5454 > {HUB_SERVER}:5454"));
     assert_ne!(HUB, WAN);
@@ -1924,7 +1926,7 @@ fn no_fragment_turns_into_a_packet_for_another_port() {
                 remote_index: 16 + u32::from(HUB_PEER),
                 send: Secret::from_bytes([2; 32]),
                 receive: Secret::from_bytes([1; 32]),
-                endpoint: addr("198.51.100.10:51900"),
+                endpoint: addr("198.51.100.10:51900").into(),
                 timestamp: [1; 12],
             }),
         )
@@ -1956,7 +1958,7 @@ fn no_fragment_turns_into_a_packet_for_another_port() {
                 let p = Frame::parse(frame).unwrap().payload;
                 let mut m = p[28..Ipv4::parse(p).unwrap().total_len()].to_vec();
                 let from = addr("198.51.100.10:51900");
-                let packet = far.open(a.now, from, &mut m).unwrap().packet;
+                let packet = far.open(a.now, from.into(), &mut m).unwrap().packet;
                 Ipv4::parse(&m[packet]).unwrap().fragment_offset()
             })
             .collect();

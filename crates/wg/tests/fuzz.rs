@@ -57,11 +57,10 @@ fn boundary(data: &Data, bytes: &[u8]) {
         // A valid command survives the round trip and never harms the kernel.
         assert_eq!(*c.encode(), {
             let mut canonical = *b;
-            canonical[COMMAND_LEN - 4..].fill(0);
             match c {
                 Command::Install(_) => canonical,
                 Command::SetEndpoint { .. } => {
-                    canonical[8..].fill(0);
+                    canonical[20..].fill(0);
                     canonical
                 }
                 Command::Forget { .. } => {

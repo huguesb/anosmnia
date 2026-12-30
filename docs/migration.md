@@ -102,6 +102,7 @@ The router tells the hub and the other site only its own names: those under its 
 
   The names must be those in `[tunnel.site]` of the other router's config. `address` is for the site that moves second, and wrong as soon as its provider gives it another address: check it on the day.
 - [ ] The hub's firewall lets UDP to that port in from the tunnel, and nowhere else.
+- [ ] For sites that may have only IPv6: the hub has a public IPv6 address, its firewall lets UDP to WireGuard's port in over IPv6 too, and the routers have the address in `[tunnel_ipv6]`.
 - [ ] Forwarding of each site's suffix, and of the reverse zone of its LAN if used, stays as it is, since the addresses stay the same. Check that it points to an address of the router that the hub reaches.
 
 - [ ] The hub's entries for the routers stay as they are. Make sure that they are in its provisioning.

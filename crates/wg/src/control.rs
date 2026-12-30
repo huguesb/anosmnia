@@ -7,7 +7,7 @@ use crate::message::{
 };
 use crate::timestamp::Timestamps;
 use crate::{ConfigError, MAX_PEERS, time};
-use core::net::SocketAddrV4;
+use core::net::SocketAddr;
 use noise::{Incoming, Initiator, Protocol, PublicKey, Random, Secret, SecretKey, Transport};
 
 const WIREGUARD: Protocol<'static> = Protocol::ik_psk2(b"WireGuard v1 zx2c4 Jason@zx2c4.com");
@@ -28,7 +28,7 @@ const MOVE_INTERVAL: u64 = 60_000;
 pub struct PeerIdentity {
     pub public_key: PublicKey,
     pub preshared_key: Option<Secret>,
-    pub endpoint: Option<SocketAddrV4>,
+    pub endpoint: Option<SocketAddr>,
 }
 
 /// What to do after receiving a message. Do `command` first, then `send`.
@@ -36,7 +36,7 @@ pub struct PeerIdentity {
 pub struct Reply {
     pub command: Option<Command>,
     /// Destination and length of the message in the output buffer.
-    pub send: Option<(SocketAddrV4, usize)>,
+    pub send: Option<(SocketAddr, usize)>,
 }
 
 /// Why a handshake message was ignored, for counters.
@@ -68,7 +68,7 @@ struct Peer {
     preshared_key: Secret,
     static_static: Secret,
     signer: Signer,
-    endpoint: Option<SocketAddrV4>,
+    endpoint: Option<SocketAddr>,
     /// Our latest initiation, until it is answered.
     pending: Option<Pending>,
     /// Start of the current series of attempts.
@@ -260,7 +260,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
 
     /// Uses a new address for a peer, from DNS or the lookup service. Pass
     /// `Command::SetEndpoint` to the data path as well.
-    pub fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
+    pub fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddr) {
         if let Some(p) = self.peer(peer.into())
             && p.endpoint.replace(endpoint) != Some(endpoint)
         {
@@ -286,7 +286,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
         now: u64,
         rng: &mut impl Random,
         out: &mut [u8; HANDSHAKE_MAX],
-    ) -> Option<(SocketAddrV4, usize)> {
+    ) -> Option<(SocketAddr, usize)> {
         for (id, peer) in self.peers.iter_mut().enumerate() {
             let Some(peer) = peer else { continue };
             let Some(since) = peer.trying_since else {
@@ -339,7 +339,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
     pub fn receive(
         &mut self,
         now: u64,
-        from: SocketAddrV4,
+        from: SocketAddr,
         packet: &[u8],
         rng: &mut impl Random,
         out: &mut [u8; HANDSHAKE_MAX],
@@ -409,7 +409,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
     /// Whether there is time for this message under load. Strangers cannot use up what is
     /// set aside for a peer. It is known by its answer to our own handshake, whose number
     /// only somebody on the path can have seen, or by the address where it was last.
-    fn allows(&mut self, now: u64, from: SocketAddrV4, message: &Message) -> bool {
+    fn allows(&mut self, now: u64, from: SocketAddr, message: &Message) -> bool {
         let own = match *message {
             Message::Response { receiver, .. } => self
                 .peers
@@ -422,14 +422,14 @@ impl<const PEERS: usize> Handshaker<PEERS> {
         };
         match own {
             Some(own) => own.take(now),
-            None => self.limiter.allow(now, *from.ip()),
+            None => self.limiter.allow(now, from.ip()),
         }
     }
 
     fn initiation(
         &mut self,
         now: u64,
-        from: SocketAddrV4,
+        from: SocketAddr,
         remote_index: u32,
         noise: &[u8],
         rng: &mut impl Random,
@@ -481,7 +481,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
 
     fn response(
         &mut self,
-        from: SocketAddrV4,
+        from: SocketAddr,
         remote_index: u32,
         local_index: u32,
         noise: &[u8],
@@ -520,7 +520,7 @@ fn session(
     role: Role,
     (local_index, remote_index): (u32, u32),
     transport: Transport,
-    endpoint: SocketAddrV4,
+    endpoint: SocketAddr,
     timestamp: [u8; TIMESTAMP_LEN],
 ) -> Command {
     Command::Install(NewSession {

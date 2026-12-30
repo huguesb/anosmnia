@@ -191,15 +191,17 @@ def template():
     place in it: with a build for each router, the last of all groups would wait for minutes."""
     folder = f"{ROOT}/target/with-config"  # apart from those of tools/check
     parts = [f"{folder}/template.{name}" for name in ("toml", "tunnel", "admin")]
+    # Not read from the files, which another run may be writing again.
+    keys = [hashlib.sha256(part.rsplit(".")[-1].encode()).digest() for part in parts[1:]]
     kernel = f"{folder}/kernel-virt.bin"
     if "TEST_ROUTER_READY" not in os.environ:
         os.makedirs(folder, exist_ok=True)
         with open(f"{ROOT}/target/test-router/lock", "w") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
             shutil.copy(f"{ROOT}/crates/config/ingress.toml", parts[0])
-            for part in parts[1:]:
+            for part, key in zip(parts[1:], keys):
                 with open(part, "wb") as f:
-                    f.write(base64.b64encode(hashlib.sha256(part.rsplit(".")[-1].encode()).digest()))
+                    f.write(base64.b64encode(key))
             document = packed(parts[0])
             env = os.environ | {"BUILD_DIR": folder, "CONFIG": parts[0], "TUNNEL_KEY": parts[1], "ADMIN_KEY": parts[2]}
             done = sh(f"{ROOT}/tools/build", "virt", env=env)
@@ -211,7 +213,7 @@ def template():
     else:
         document = open(f"{parts[0]}.packed", "rb").read()
     image = open(f"{folder}/template.bin", "rb").read()
-    return image, [document, *(base64.b64decode(open(part, "rb").read()) for part in parts[1:])]
+    return image, [document, *keys]
 
 
 def build(site, info):
@@ -1484,7 +1486,7 @@ def older_system():
     read. When the loader goes back to that one, it must have the same config, or a stricter
     one where it cannot have the same."""
     lan, info, keys = "10.1.0.1", json.loads(lab("info")), f"{ROOT}/target/test-keys"
-    # The newer system and its omniactl: the same, but with schema 2 and its [next].
+    # The newer system and its omniactl: the same, but with the next schema and its [next].
     folder = f"{ROOT}/target/next-schema"
     env = os.environ | {"NEXT_SCHEMA": "1", "BUILD_DIR": folder, "CONFIG": f"{OUT}/a.toml", "TUNNEL_KEY": f"{OUT}/a.key",
                         "ADMIN_KEY": f"{OUT}/a.identity"}
@@ -1540,7 +1542,7 @@ def older_system():
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\3", b"\3"], f"both copies are in the new schema: {found}")
+    check(found == [b"\4", b"\4"], f"both copies are in the new schema: {found}")
     sh("cp", "--sparse=always", f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
@@ -2481,9 +2483,9 @@ def stored_addresses(disk):
             data = f.read(size if size <= 128 else 0)
         if head[:4] == b"OREC" and hashlib.sha256(head[:16] + data).digest() == head[16:48]:
             found = max(found, (number, data))
-    if not found[1] or len(found[1]) != 77:
+    if not found[1] or len(found[1]) != 101:
         return None
-    return tuple(".".join(map(str, found[1][i:i + 4])) for i in (33, 71))
+    return tuple(str(a.ipv4_mapped or a) for a in (ipaddress.IPv6Address(found[1][i:i + 16]) for i in (33, 83)))
 
 
 def use_tunnels(seconds):
@@ -4001,6 +4003,62 @@ def blocklists():
     check(tcp("a-pc", "198.18.0.1", 80) == "refused", "but nothing goes to 198.18.0.1")
 
 
+def without_ipv4():
+    """The ISP gives one site no IPv4 address any more, then neither of them. The tunnels to the
+    hub and between the sites go on over IPv6, also after a restart, and come back to IPv4."""
+    lab("ipv6")
+    for s in SITES:
+        with open(f"{OUT}/only-six-{s}.toml", "w") as f:
+            f.write(open(f"{OUT}/{s}.toml").read() + with_ipv6(s) + '\n[tunnel_ipv6]\nhub = "2001:db8:c::10"\n')
+        ok, out = admin(f"{s}-pc", SITES[s]["lan"] + ".1", "config", "apply", f"{OUT}/only-six-{s}.toml", site=s)
+        check(ok, f"{s}: a config with the hub's IPv6 address is confirmed{'' if ok else ': ' + out}")
+    # What a router says about the other site.
+    status = lambda s: admin(f"{s}-pc", SITES[s]["lan"] + ".1", "status", site=s)[1]
+    over = lambda s, address: bool(re.search(rf"up, {re.escape(address)}:51900", status(s)))
+    v4, v6 = ({"a": "198.51.100.100", "b": "203.0.113.100"}, {"a": "[2001:db8:a00::1]", "b": "[2001:db8:b00::1]"})
+    v4 = {s: json.loads(lab("info"))["sites"][s].get("address", v4[s]) for s in SITES}
+    both = lambda: ping("a-pc", pc("b")) and ping("b-pc", pc("a"))
+    hub = lambda s: ping("hub", private6(s, pc(s))) and ping("hub", {"a": "10.99.0.2", "b": "10.99.0.3"}[s])
+    until("the sites reach each other", 30, both)
+    until("over IPv4, as both have it", 20, lambda: over("a", v4["b"]) and over("b", v4["a"]))
+
+    lab("fault", "dhcp", "a", "silent")
+    until("a: the lease ends", 60, lambda: not ping("a-pc", WEB))
+    until("the site tunnel goes on over IPv6", 15, both)
+    check(over("a", v6["b"]) and over("b", v6["a"]), "both say so")
+    until("the hub reaches both sites", 5, lambda: hub("a") and hub("b"))
+    check(ping("a-pc", private6("b", pc("b"))) and ping("a-pc", pc("b"), 3000), "with IPv4, IPv6 and fragments inside")
+    rates = speed("a-pc", pc("b"), seconds=3), speed("a-pc", pc("b"), "-R", seconds=3)
+    check(min(rates) > 5, f"TCP through it: {rates[0]:.0f} and {rates[1]:.0f} Mbit/s")
+
+    # A start without IPv4, while the other site gets another network.
+    log = f"{OUT}/a.log"
+    boots = lambda: open(log, errors="replace").read().count("packets are handled by core")
+    before = boots()
+    ok, out = admin("a-pc", "10.1.0.1", "reboot")
+    check(ok, f"a restart{'' if ok else ': ' + out}")
+    lab("fault", "ipv6", "b", "network", "2001:db8:b80::/56")
+    # After that, it asks again.
+    lab("fault", "link", "wan-b", "down")
+    lab("fault", "link", "wan-b", "up")
+    until("it starts again", 20, lambda: boots() > before)
+    until("the hub reaches it, although it never had IPv4", 60, lambda: hub("a"))
+    v6["b"] = "[2001:db8:b80::1]"
+    until("and the sites find each other through the hub, where they are now", 90,
+          lambda: both() and over("a", v6["b"]) and over("b", v6["a"]))
+
+    lab("fault", "dhcp", "b", "silent")
+    until("b: the lease ends", 60, lambda: not ping("b-pc", WEB))
+    until("nobody has IPv4, and the sites reach each other", 15, both)
+    until("and the hub both of them", 5, lambda: hub("a") and hub("b"))
+
+    for s in SITES:
+        lab("fault", "dhcp", s, "ok")
+    until("IPv4 is back", 90, lambda: ping("a-pc", WEB) and ping("b-pc", WEB))
+    until("and the site tunnel goes back to it", 60, lambda: over("a", v4["b"]) and over("b", v4["a"]))
+    check(both(), "without a pause")
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -4013,7 +4071,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, without_ipv4, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -4025,6 +4083,7 @@ GROUPS = (
     ("hub_moves", "forged_dns", "administration", "from_hub", "admin_port"),
     ("dhcp_silent", "dhcp_refuse", "wan_link", "cables", "reboot", "updates"),
     ("ipv6",),
+    ("without_ipv4",),
     ("first_start",),
     ("attack", "trial_and_lease"),
     ("older_system",),

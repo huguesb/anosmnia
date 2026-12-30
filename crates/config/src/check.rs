@@ -98,6 +98,10 @@ fn is_private(address: Ipv4Addr) -> bool {
 }
 
 /// Whether all of it is for private use, as RFC 4193 has it: `fd00::/8`.
+fn is_public6(a: Ipv6Addr) -> bool {
+    a.to_bits() >> 125 == 1
+}
+
 fn is_private6(network: &Net6) -> bool {
     const ALL: Ipv6Addr = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 0);
     network.prefix() >= 8 && Net6::new(ALL, 8).is_some_and(|n| n.contains(network.network()))
@@ -180,6 +184,9 @@ impl Config {
         }
         if let Some(ipv6) = &self.ipv6 {
             self.check_ipv6(ipv6)?;
+        }
+        if let Some(t) = &self.tunnel_ipv6 {
+            self.check_tunnel_ipv6(t)?;
         }
         self.check_admin()
     }
@@ -280,6 +287,35 @@ impl Config {
                 && later.any(|l| !refuses(l) && applies(l) && meet(r, l));
             open.then_some(&r.name)
         })
+    }
+
+    /// Where the other ends of the tunnels are over IPv6.
+    fn check_tunnel_ipv6(&self, t: &TunnelIpv6) -> Check {
+        let (hub, site) = ("tunnel_ipv6.hub", "tunnel_ipv6.site");
+        let internet = self.ipv6.as_ref().is_some_and(|v6| v6.internet);
+        need(
+            internet,
+            "tunnel_ipv6",
+            "needs ipv6.internet = true: the tunnels use our address from there",
+        )?;
+        let tunnel = self.tunnel.as_ref();
+        let has_hub = tunnel.is_some_and(|t| t.hub.is_some());
+        let has_site = tunnel.is_some_and(|t| t.site.is_some());
+        need(t.hub.is_none() || has_hub, hub, "there is no tunnel.hub")?;
+        need(
+            t.site.is_none() || has_site,
+            site,
+            "there is no tunnel.site",
+        )?;
+        let text = "not a public IPv6 address";
+        need(t.hub.is_none_or(is_public6), hub, text)?;
+        let at = t.site;
+        need(at.is_none_or(|a| is_public6(*a.ip())), site, text)?;
+        need(
+            at.is_none_or(|a| a.port() != 0),
+            site,
+            "the port must not be 0",
+        )
     }
 
     fn check_ipv6(&self, ipv6: &Ipv6) -> Check {

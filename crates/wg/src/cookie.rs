@@ -9,7 +9,7 @@ use crate::time;
 use blake2::Blake2sMac;
 use blake2::digest::{KeyInit, Mac, consts::U16};
 use chacha20poly1305::{AeadInOut, XChaCha20Poly1305};
-use core::net::SocketAddrV4;
+use core::net::{IpAddr, SocketAddr};
 use noise::hash::hash;
 use noise::{PublicKey, Random};
 use subtle::ConstantTimeEq;
@@ -69,20 +69,25 @@ impl Checker {
             .is_some_and(|(body, mac1, _)| mac(&self.mac1_key, &[body]).ct_eq(mac1).into())
     }
 
-    fn cookie(&mut self, now: u64, from: SocketAddrV4, rng: &mut impl Random) -> Zeroizing<Code> {
+    fn cookie(&mut self, now: u64, from: SocketAddr, rng: &mut impl Random) -> Zeroizing<Code> {
         let fresh = |t: u64| t <= now && now.saturating_sub(t) < time::COOKIE_LIFETIME;
         if !self.renewed.is_some_and(fresh) {
             rng.fill(self.secret.as_mut_slice());
             self.renewed = Some(now);
         }
         let port = from.port().to_be_bytes();
-        Zeroizing::new(mac(self.secret.as_slice(), &[&from.ip().octets(), &port]))
+        // Of different lengths, so that no two addresses look the same.
+        let secret = self.secret.as_slice();
+        Zeroizing::new(match from.ip() {
+            IpAddr::V4(ip) => mac(secret, &[&ip.octets(), &port]),
+            IpAddr::V6(ip) => mac(secret, &[&ip.octets(), &port]),
+        })
     }
 
     pub fn mac2_ok(
         &mut self,
         now: u64,
-        from: SocketAddrV4,
+        from: SocketAddr,
         message: &[u8],
         rng: &mut impl Random,
     ) -> bool {
@@ -97,7 +102,7 @@ impl Checker {
     pub fn reply(
         &mut self,
         now: u64,
-        from: SocketAddrV4,
+        from: SocketAddr,
         message: &[u8],
         sender: u32,
         rng: &mut impl Random,

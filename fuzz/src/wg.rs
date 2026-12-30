@@ -2,7 +2,7 @@
 //! invent messages, and knows the public keys. Only what a node has sent may come
 //! out at the other one, once, and afterwards the tunnel must work again.
 use std::collections::HashSet;
-use std::net::SocketAddrV4;
+use std::net::SocketAddr;
 
 use ::wg::{Cidr, Command, HEADER_LEN, PublicKey};
 use blake2::digest::{Digest, KeyInit, Mac, consts::U16};
@@ -33,7 +33,7 @@ struct Attack {
     /// Packets that were sent and have not arrived.
     under_way: HashSet<Vec<u8>>,
     /// From where each node has heard something that its peer has really sent.
-    heard: [HashSet<SocketAddrV4>; 2],
+    heard: [HashSet<SocketAddr>; 2],
     /// Messages came from other places than their senders.
     moved: bool,
 }

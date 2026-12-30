@@ -16,10 +16,10 @@
 #![no_main]
 
 use abi::{Env, Port};
-use common::{Datagram, any, random, send};
+use common::{Datagram, any, random, received, send, send_to};
 use config::{Config, Name as KeyName};
-use core::net::{Ipv4Addr, SocketAddrV4};
-use peerlookup::{Addresses, Client, Known, Name, next_guess};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use peerlookup::{Addresses, Client, Endpoints, Known, Name, next_guess};
 use wg::{
     Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, PublicKey, Secret, SecretKey,
     Timestamps,
@@ -64,7 +64,15 @@ const MARK_MS: u64 = 5;
 struct Waiting {
     public_key: [u8; 32],
     preshared_key: KeyName,
-    endpoint: Option<SocketAddrV4>,
+    endpoint: Option<SocketAddr>,
+}
+
+/// Where the hub may be, if nobody has heard it lately.
+struct Hub {
+    port: u16,
+    /// For when its name is not found.
+    fallback: Option<Ipv4Addr>,
+    fallback6: Option<Ipv6Addr>,
 }
 
 struct Tunnel {
@@ -76,10 +84,10 @@ struct Tunnel {
     /// When this system was built, in seconds since 1970.
     built: u64,
     port: u16,
-    /// The hub's port and the address to try when its name is not found, if there is a hub.
-    hub: Option<(u16, Option<Ipv4Addr>)>,
+    hub: Option<Hub>,
     /// Where the config says that the other site is.
     site_endpoint: Option<config::Endpoint>,
+    site_endpoint6: Option<SocketAddrV6>,
     next_site_try: u64,
     /// The public keys of the peers.
     keys: [Option<[u8; 32]>; 2],
@@ -87,8 +95,8 @@ struct Tunnel {
     addresses: Addresses,
     next_look: u64,
     next_hub_lookup: u64,
-    /// Our address on the WAN.
-    wan: Option<Ipv4Addr>,
+    /// Where we are on the internet.
+    wan: Endpoints,
     /// Where to ask for the other site, and the state of that.
     lookup: Option<(SocketAddrV4, Client)>,
 }
@@ -106,7 +114,10 @@ fn main(mut env: Env) -> ! {
     loop {
         let now = abi::now_ms();
         let next = [
-            tunnel.wan.and(tunnel.handshaker.next_deadline()),
+            tunnel
+                .handshaker
+                .next_deadline()
+                .filter(|_| !tunnel.wan.is_empty()),
             tunnel.lookup.as_ref().and_then(|(_, c)| c.next_poll()),
             tunnel.new_mark.map(|_| now + MARK_MS),
         ];
@@ -126,6 +137,17 @@ fn report(peer: u8) -> Option<PeerReport> {
     let mut bytes = [0; wg::REPORT_LEN];
     abi::tunnel_report(peer, &mut bytes).ok()?;
     PeerReport::decode(&bytes)
+}
+
+/// Our own endpoints: the lease, and with IPv6 our address in the network from the provider.
+fn own_endpoints(port: u16) -> Endpoints {
+    let network = abi::network();
+    let v6 = (network.uplink.network)
+        .filter(|_| network.wants_uplink && network.uplink.gateway.is_some());
+    Endpoints {
+        v4: network.lease.map(|l| SocketAddrV4::new(l.address, port)),
+        v6: v6.map(|n| SocketAddrV6::new(n.own(), port, 0, 0)),
+    }
 }
 
 /// What the lookup needs to know about the other site.
@@ -167,16 +189,20 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         let peer = usize::from(peer);
         addresses.get(peer, &keys[peer]?)
     };
+    let v6 = document.config.tunnel_ipv6.as_ref();
+    let hub6 = v6.and_then(|v6| v6.hub).map(IpAddr::V6);
+    let site_endpoint6 = v6.and_then(|v6| v6.site);
     let hub = hub_config.and_then(|h| {
-        let address = last(HUB).map(|e| *e.ip()).or(h.fallback)?;
-        Some(SocketAddrV4::new(address, h.port))
+        let last = last(HUB).map(|e| e.ip());
+        let address = last.or(h.fallback.map(IpAddr::V4)).or(hub6)?;
+        Some(SocketAddr::new(address, h.port))
     });
     let site_endpoint = site.and_then(|s| s.endpoint.clone());
     // The config's word counts more than an old address.
     let fixed = site_endpoint
         .as_ref()
-        .and_then(|e| Some(SocketAddrV4::new(e.address()?, e.port)));
-    let last_site = fixed.or(last(SITE));
+        .and_then(|e| Some(SocketAddrV4::new(e.address()?, e.port).into()));
+    let last_site = fixed.or(last(SITE)).or(site_endpoint6.map(SocketAddr::V6));
     let secret = SecretKey::from_bytes(*key);
     let mut handshaker = Handshaker::new(secret, timestamps, []).expect("peers");
     let [hub_key, site_key] = config.preshared_keys();
@@ -216,14 +242,19 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         new_mark: None,
         built,
         port: config.port,
-        hub: hub_config.map(|h| (h.port, h.fallback)),
+        hub: hub_config.map(|h| Hub {
+            port: h.port,
+            fallback: h.fallback,
+            fallback6: v6.and_then(|v6| v6.hub),
+        }),
         site_endpoint,
+        site_endpoint6,
         next_site_try: 0,
         keys,
         addresses,
         next_look: 0,
         next_hub_lookup: 0,
-        wan: abi::network().lease.map(|l| l.address),
+        wan: Endpoints::default(),
         lookup: hub_config
             .and_then(|h| h.lookup)
             .zip(site.and_then(|s| Name::new(&s.name)))
@@ -361,7 +392,7 @@ impl Tunnel {
         }
     }
 
-    fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddrV4) {
+    fn set_endpoint(&mut self, peer: u8, endpoint: SocketAddr) {
         if let Some(waiting) = &mut self.waiting[usize::from(peer)] {
             waiting.endpoint = Some(endpoint);
         }
@@ -383,8 +414,8 @@ impl Tunnel {
             let Ok(message) = abi::recv(HANDSHAKES_IN, &mut buffer) else {
                 break;
             };
-            if let Some(d) = Datagram::parse(message) {
-                self.handshake(d.from, d.payload);
+            if let Some((from, payload)) = received(message) {
+                self.handshake(from, payload);
             }
         }
         for _ in 0..BATCH {
@@ -410,7 +441,7 @@ impl Tunnel {
         }
     }
 
-    fn handshake(&mut self, from: SocketAddrV4, payload: &[u8]) {
+    fn handshake(&mut self, from: SocketAddr, payload: &[u8]) {
         let mut out = [0; HANDSHAKE_MAX];
         let now = abi::now_ms();
         let Ok(reply) =
@@ -427,7 +458,7 @@ impl Tunnel {
             abi::log!("session with {}", PEERS[usize::from(c.peer() & 1)]);
         }
         if let Some((to, len)) = reply.send {
-            send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);
+            send_to(HANDSHAKES_OUT, self.port, to, &out[..len]);
         }
     }
 
@@ -449,10 +480,39 @@ impl Tunnel {
 
     /// With a new address of our own, a handshake tells both peers where we are now,
     /// before there is traffic for them. What was sent before went nowhere.
-    fn has_moved(&mut self, now: u64, wan: Option<Ipv4Addr>) {
-        if core::mem::replace(&mut self.wan, wan) != wan && wan.is_some() {
-            self.handshaker.moved(now, HUB);
-            self.handshaker.moved(now, SITE);
+    fn has_moved(&mut self, now: u64, wan: Endpoints) {
+        let before = core::mem::replace(&mut self.wan, wan);
+        if before == wan || wan.is_empty() {
+            return;
+        }
+        for peer in [HUB, SITE] {
+            let at = report(peer).and_then(|r| r.endpoint);
+            let mut switched = false;
+            if at.is_some_and(|at| !wan.has_kind_of(at)) {
+                // We cannot get there any more, or never could.
+                let other = match peer {
+                    HUB => self.next_hub(None),
+                    _ => self
+                        .site_endpoint6
+                        .filter(|_| wan.v6.is_some())
+                        .map(SocketAddr::V6),
+                };
+                if let Some(other) = other {
+                    abi::log!("trying {} at {other}", PEERS[usize::from(peer)]);
+                    self.set_endpoint(peer, other);
+                    switched = true;
+                }
+            }
+            // A peer knows us only by the address that we use for it.
+            let same = match at {
+                _ if switched => false,
+                Some(SocketAddr::V4(_)) => before.v4 == wan.v4,
+                Some(SocketAddr::V6(_)) => before.v6 == wan.v6,
+                None => false,
+            };
+            if !same {
+                self.handshaker.moved(now, peer);
+            }
         }
     }
 
@@ -471,11 +531,32 @@ impl Tunnel {
     fn try_fixed_site(&mut self, now: u64) -> bool {
         let tried = self.next_site_try > now;
         let hub_knows = self.lookup.is_some() && !Self::hub_is_silent();
-        if self.site_endpoint.is_none() || tried || hub_knows || !Self::is_silent(SITE) {
+        let nowhere = self.site_endpoint.is_none() && self.site_endpoint6.is_none();
+        if nowhere || tried || hub_knows || !Self::is_silent(SITE) {
             return false;
         }
         self.next_site_try = now + HUB_LOOKUP_MS;
         true
+    }
+
+    /// Goes where the config says that the other site is. IPv4 and IPv6 take turns if we have
+    /// both.
+    fn go_to_fixed_site(&mut self) {
+        let v4 = (self.site_endpoint.as_ref()).filter(|_| self.wan.v4.is_some());
+        let v6 = self.site_endpoint6.filter(|_| self.wan.v6.is_some());
+        let at = report(SITE).and_then(|r| r.endpoint);
+        if let Some(v6) = v6
+            && (v4.is_none() || at.is_some_and(|at| at.is_ipv4()))
+        {
+            return self.try_site(v6.into());
+        }
+        match v4.map(|e| (e.address(), e.port)) {
+            Some((Some(address), port)) => self.try_site(SocketAddrV4::new(address, port).into()),
+            Some((None, _)) => {
+                let _ = abi::send(HUB_WANTED, &[SITE]);
+            }
+            None => {}
+        }
     }
 
     /// Where the config's name for the other site points, if somebody knew.
@@ -489,11 +570,11 @@ impl Tunnel {
         };
         // Only while the other site is silent, every 30 seconds at most.
         abi::log!("{} is at {address}", endpoint.host);
-        self.try_site(SocketAddrV4::new(address, endpoint.port));
+        self.try_site(SocketAddrV4::new(address, endpoint.port).into());
     }
 
     /// Goes to this endpoint of the other site, unless it is there already, or has been heard.
-    fn try_site(&mut self, endpoint: SocketAddrV4) {
+    fn try_site(&mut self, endpoint: SocketAddr) {
         let now = report(SITE).and_then(|r| r.endpoint);
         if now != Some(endpoint) && Self::is_silent(SITE) {
             abi::log!("trying the other site at {endpoint}");
@@ -502,61 +583,80 @@ impl Tunnel {
         }
     }
 
+    /// Where to look for the hub after the place in use, which does not answer or cannot be
+    /// reached: where its name points, or else where it was last and what the config says.
+    fn next_hub(&self, found: Option<Ipv4Addr>) -> Option<SocketAddr> {
+        let hub = self.hub.as_ref()?;
+        let now = report(HUB).and_then(|r| r.endpoint);
+        let guesses = match found {
+            Some(address) => [Some(address.into()), None],
+            None => {
+                let last = self.keys[0].and_then(|key| self.addresses.get(0, &key));
+                [last.map(|e| e.ip()), hub.fallback.map(IpAddr::V4)]
+            }
+        };
+        let [first, second] = guesses;
+        let all = [first, second, hub.fallback6.map(IpAddr::V6)];
+        let all = all.map(|ip| {
+            ip.map(|ip| SocketAddr::new(ip, hub.port))
+                .filter(|at| self.wan.has_kind_of(*at))
+                .map(|at| at.ip())
+        });
+        let address = next_guess(now.map(|e| e.ip()), all)?;
+        Some(SocketAddr::new(address, hub.port))
+    }
+
     /// What the hub's name stands for, if somebody knew. If not, there may be guesses.
     fn hub_found(&mut self, address: Option<Ipv4Addr>) {
-        let Some((port, fallback)) = self.hub else {
-            return;
-        };
         let now = report(HUB).and_then(|r| r.endpoint);
-        let address = address.or_else(|| {
-            let last = self.keys[0].and_then(|key| self.addresses.get(0, &key));
-            let last = last.map(|e| *e.ip());
-            next_guess(now.map(|e| *e.ip()), [last, fallback])
-        });
-        let Some(address) = address else {
-            return;
-        };
-        let endpoint = SocketAddrV4::new(address, port);
-        let new = now != Some(endpoint);
-        if new && Self::hub_is_silent() {
-            abi::log!("trying the hub at {address}");
+        if let Some(endpoint) = self.next_hub(address)
+            && now != Some(endpoint)
+            && Self::hub_is_silent()
+        {
+            abi::log!("trying the hub at {}", endpoint.ip());
             self.set_endpoint(HUB, endpoint);
         }
     }
 
     fn poll(&mut self) {
         let now = abi::now_ms();
-        let has_lease = abi::network().lease.is_some();
-        if self.hub.is_some() && self.next_hub_lookup <= now && has_lease && Self::hub_is_silent() {
+        let wan = own_endpoints(self.port);
+        self.has_moved(now, wan);
+        let online = !wan.is_empty();
+        if self.hub.is_some() && self.next_hub_lookup <= now && online && Self::hub_is_silent() {
             self.next_hub_lookup = now + HUB_LOOKUP_MS;
-            let _ = abi::send(HUB_WANTED, &[HUB]);
-        }
-        if has_lease && self.try_fixed_site(now) {
-            match self.site_endpoint.as_ref().map(|e| (e.address(), e.port)) {
-                Some((Some(address), port)) => self.try_site(SocketAddrV4::new(address, port)),
-                _ => {
-                    let _ = abi::send(HUB_WANTED, &[SITE]);
-                }
+            // Without the hub, only resolvers with IPv4 could be asked.
+            if wan.v4.is_some() {
+                let _ = abi::send(HUB_WANTED, &[HUB]);
+            } else {
+                self.hub_found(None);
             }
         }
-        let wan = abi::network().lease.map(|l| l.address);
-        self.has_moved(now, wan);
-        let mut out = [0; HANDSHAKE_MAX];
-        // Without an address of our own, nothing would leave, and the next try would have to wait.
-        while wan.is_some()
-            && let Some((to, len)) =
-                self.handshaker
-                    .poll(now, &mut |b: &mut [u8]| random(b), &mut out)
-        {
-            send(HANDSHAKES_OUT, any(self.port), to, &out[..len]);
+        if online && self.try_fixed_site(now) {
+            self.go_to_fixed_site();
         }
         if let Some((server, client)) = &mut self.lookup {
             let mut nonce = [0; 8];
             random(&mut nonce);
-            let wan = wan.map(|address| SocketAddrV4::new(address, self.port));
-            if let Some(request) = client.poll(now, wan, &known_site(), nonce) {
+            let known = known_site();
+            if let Some(request) = client.poll(now, wan, &known, nonce) {
                 send(LOOKUP_OUT, any(LOOKUP_PORT), *server, &request);
             }
+            let other = client.other_kind(now, &known);
+            if let Some(endpoint) = other.or_else(|| client.way_back(now, &known)) {
+                abi::log!("trying the other site at {endpoint}");
+                self.handshaker.begin(now, SITE);
+                self.set_endpoint(SITE, endpoint);
+            }
+        }
+        let mut out = [0; HANDSHAKE_MAX];
+        // Without an address of our own, nothing would leave, and the next try would have to wait.
+        while online
+            && let Some((to, len)) =
+                self.handshaker
+                    .poll(now, &mut |b: &mut [u8]| random(b), &mut out)
+        {
+            send_to(HANDSHAKES_OUT, self.port, to, &out[..len]);
         }
     }
 }

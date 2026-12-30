@@ -864,8 +864,8 @@ impl Kernel {
             Ok(Outcome::Done) => {}
             Err(what) => p.fail(Failure::Forbidden(what), now),
         }
-        if matches!(number, sys::SET_LEASE | sys::SET_CLOCK) {
-            // Handshakes depend on both, and should not have to wait for the next look.
+        if matches!(number, sys::SET_LEASE | sys::SET_UPLINK | sys::SET_CLOCK) {
+            // Handshakes depend on all of them, and should not have to wait for the next look.
             self.wake(|s| s.tunnel);
         }
     }

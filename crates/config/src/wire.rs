@@ -17,6 +17,9 @@ use crate::schema::Config;
 pub(crate) fn needed(c: &Config) -> u16 {
     #[cfg(next_schema)]
     if c.next.is_some() {
+        return 4;
+    }
+    if c.tunnel_ipv6.is_some() {
         return 3;
     }
     if c.ipv6.is_some() { 2 } else { 1 }
@@ -45,7 +48,7 @@ pub(crate) fn write(schema: u16, c: &Config, out: &mut [u8]) -> postcard::Result
 fn older(schema: u16, c: &Config) -> Config {
     let mut older = c.clone();
     #[cfg(next_schema)]
-    if schema < 3 {
+    if schema < 4 {
         if c.next.as_ref().is_some_and(|n| n.quiet_hub) {
             // An older system answers whoever comes through the hub. Without the tunnels,
             // nobody can; nor can the NAS's flow, which needs the site's networks.
@@ -58,6 +61,10 @@ fn older(schema: u16, c: &Config) -> Config {
             }
         }
         older.next = None;
+    }
+    if schema < 3 {
+        // Such a system only makes tunnels over IPv4.
+        older.tunnel_ipv6 = None;
     }
     if schema < 2 {
         // Such a system has no IPv6 at all, so nothing gets through that way.
@@ -74,16 +81,17 @@ impl Config {
         let quiet = self.next.as_ref().is_some_and(|n| n.quiet_hub) && self.tunnel.is_some();
         #[cfg(not(next_schema))]
         let quiet = false;
-        #[cfg(next_schema)]
-        let ipv6 = self.next.is_none() && self.ipv6.is_some();
-        #[cfg(not(next_schema))]
-        let ipv6 = self.ipv6.is_some();
+        let needed = needed(self);
         let all = [
             (
                 quiet,
                 "next.quiet_hub, and would answer through the hub, so it gets no tunnels",
             ),
-            (ipv6, "ipv6, so it routes no IPv6 at all"),
+            (
+                needed == 3,
+                "tunnel_ipv6, so its tunnels need IPv4 on the WAN",
+            ),
+            (needed == 2, "ipv6, so it routes no IPv6 at all"),
         ];
         all.into_iter().filter_map(|(on, text)| on.then_some(text))
     }

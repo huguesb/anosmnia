@@ -174,7 +174,7 @@ fn keys_have_defaults() {
 #[test]
 fn a_config_without_ipv6_is_in_the_first_schema() {
     let bytes = document(&example());
-    assert_eq!((SCHEMA, u16::from_le_bytes([bytes[4], bytes[5]])), (2, 1));
+    assert_eq!((SCHEMA, u16::from_le_bytes([bytes[4], bytes[5]])), (3, 1));
     let mut out = vec![0; MAX_DOCUMENT];
     let len = Document::parse(&bytes)
         .unwrap()
@@ -182,6 +182,44 @@ fn a_config_without_ipv6_is_in_the_first_schema() {
         .unwrap();
     assert!(out[..len] == bytes[..]);
     assert_eq!(example().lost_in_previous().count(), 0);
+}
+
+/// Where the other ends are over IPv6: what may be said, and that an older system does
+/// without it.
+#[test]
+fn tunnels_over_ipv6() {
+    let read = |ipv6: &str, section: &str| {
+        let ipv6 = format!("[ipv6]\ninternet = {ipv6}\nlan = \"fd00:0:0:a::/64\"\n");
+        let text = format!("{EXAMPLE}\n{ipv6}\n[tunnel_ipv6]\n{section}\n");
+        toml::from_str::<Config>(&text).unwrap()
+    };
+    let hub = "hub = \"2001:db8::1\"";
+    let c = read("true", &format!("{hub}\nsite = \"[2001:db8:b::1]:51900\""));
+    assert_eq!(c.check(), Ok(()));
+    let field = |c: Config| c.check().unwrap_err().field;
+    assert_eq!(field(read("false", hub)), "tunnel_ipv6");
+    for bad in ["fd00::1", "::", "fe80::1", "ff02::1", "::ffff:192.0.2.1"] {
+        let hub = format!("hub = \"{bad}\"");
+        assert_eq!(field(read("true", &hub)), "tunnel_ipv6.hub", "{bad}");
+    }
+    for bad in ["[fd00::1]:5", "[2001:db8::1]:0"] {
+        let site = format!("site = \"{bad}\"");
+        assert_eq!(field(read("true", &site)), "tunnel_ipv6.site", "{bad}");
+    }
+
+    let bytes = document(&c);
+    let mut out = vec![0; MAX_DOCUMENT];
+    let new = Document::parse(&bytes).unwrap();
+    assert_eq!(new.config, c);
+    let len = new.write_previous(&mut out).unwrap();
+    assert_eq!((bytes[4], out[4]), (3, 2));
+    let old = Document::parse(&out[..len]).unwrap().config;
+    let without = Config {
+        tunnel_ipv6: None,
+        ..c.clone()
+    };
+    assert_eq!((old, without.check()), (without, Ok(())));
+    assert_eq!(c.lost_in_previous().count(), 1);
 }
 
 /// The binary part is the fields of the config in their order, with postcard.
@@ -199,8 +237,8 @@ fn the_binary_form_is_the_fields_in_their_order() {
     assert_eq!(first, config.hostname);
 }
 
-/// The test build with `NEXT_SCHEMA=1` has a schema 3 with one more field. It shows how a
-/// new schema has to be written: the copy for a system with schema 2 does without the field,
+/// The test build with `NEXT_SCHEMA=1` has a schema 4 with one more field. It shows how a
+/// new schema has to be written: the copy for a system with schema 3 does without the field,
 /// and is at least as strict as the config.
 #[cfg(next_schema)]
 mod next_schema {
@@ -221,14 +259,14 @@ mod next_schema {
     fn a_config_is_in_the_oldest_schema_with_room_for_it() {
         let schema = |b: &[u8]| u16::from_le_bytes([b[4], b[5]]);
         let (plain, copy_of_plain) = copy(&example());
-        assert_eq!((SCHEMA, schema(&plain)), (3, 1));
+        assert_eq!((SCHEMA, schema(&plain)), (4, 1));
         assert!(copy_of_plain == plain);
         assert_eq!(Document::parse(&plain).unwrap().config.next, None);
 
         let mut quiet = example();
         quiet.next = Some(Next { quiet_hub: true });
         let (new, old) = copy(&quiet);
-        assert_eq!((schema(&new), schema(&old)), (3, 2));
+        assert_eq!((schema(&new), schema(&old)), (4, 3));
         assert_eq!(Document::parse(&new).unwrap().config, quiet);
         // The copy has the stricter config.
         let stricter = Config {
@@ -244,7 +282,7 @@ mod next_schema {
         // Without the field, nothing is lost.
         quiet.next = Some(Next::default());
         let (new, old) = copy(&quiet);
-        assert_eq!((schema(&new), schema(&old)), (3, 2));
+        assert_eq!((schema(&new), schema(&old)), (4, 3));
         assert_eq!(
             Document::parse(&old).unwrap().config.tunnel,
             example().tunnel

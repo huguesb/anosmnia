@@ -6,8 +6,10 @@ pub mod lease;
 
 use abi::{Interface, PACKET_HEADER, Port};
 use config::{Document, MAX_DOCUMENT};
-use core::net::{Ipv4Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use wire::ipv4::{self, Ipv4};
+use wire::ipv6::Ipv6;
+use wire::proto;
 use wire::udp::{self, Udp};
 
 /// Largest packet the router passes to a service or takes from one.
@@ -93,6 +95,37 @@ pub fn send(queue: Port, from: SocketAddrV4, to: SocketAddrV4, payload: &[u8]) {
     let mut packet = [0; MAX_PACKET];
     let whole = ipv4::HEADER_LEN + udp::HEADER_LEN + payload.len() <= MAX_PACKET;
     if whole && let Some(len) = udp::write(&mut packet, from, to, payload) {
+        let _ = abi::send(queue, &packet[..len]);
+    }
+}
+
+/// Takes a message from the router apart that may be a datagram over IPv4 or IPv6: from
+/// whom it is, and what it says.
+pub fn received(message: &[u8]) -> Option<(SocketAddr, &[u8])> {
+    let (_, packet) = message.split_first_chunk::<PACKET_HEADER>()?;
+    if packet.first()? >> 4 != 6 {
+        let d = Datagram::parse(message)?;
+        return Some((d.from.into(), d.payload));
+    }
+    let ip = Ipv6::parse(packet)?;
+    let upper = ip.upper().filter(|u| u.fragment.is_none())?;
+    let udp = Udp::parse(upper.payload).filter(|_| upper.proto == proto::UDP)?;
+    udp.checksum_ok_v6(ip.src(), ip.dst()).then_some((
+        SocketAddrV6::new(ip.src(), udp.src_port(), 0, 0).into(),
+        udp.payload(),
+    ))
+}
+
+/// Sends a datagram through the router from `port`, over IPv4 or IPv6. The router puts in our
+/// address and the checksum.
+pub fn send_to(queue: Port, port: u16, to: SocketAddr, payload: &[u8]) {
+    let to = match to {
+        SocketAddr::V4(to) => return send(queue, any(port), to, payload),
+        SocketAddr::V6(to) => to,
+    };
+    let mut packet = [0; MAX_PACKET];
+    let own = Ipv6Addr::UNSPECIFIED;
+    if let Some(len) = udp::write_v6(&mut packet, (own, port), (*to.ip(), to.port()), payload) {
         let _ = abi::send(queue, &packet[..len]);
     }
 }

@@ -15,7 +15,9 @@ const STACK_TOP: u32 = abi::image::STACK_TOP as u32;
 const PAGE: u32 = 4096;
 /// The stack below that is in use. Calls may write to what is under it.
 const STACK: u32 = 8 << 10;
-const REPORT: u32 = 56;
+/// `wg::REPORT_LEN` and `wg::COMMAND_LEN`.
+const REPORT: u32 = 64;
+const COMMAND: u32 = 104;
 
 struct Random(u32);
 
@@ -180,7 +182,7 @@ impl Caller<'_> {
                 ]
             }
             sys::TUNNEL_COMMAND => {
-                let len = self.random.pick(&[len, 96, 96, 96]);
+                let len = self.random.pick(&[len, COMMAND, COMMAND, COMMAND]);
                 let at = self.input(len);
                 [at, len, any, any]
             }

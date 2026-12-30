@@ -367,11 +367,14 @@ def network(router):
             server.terminate()
 
 
-def wireguard(ns, name, port, own, peer, endpoint, allowed, address, mtu):
-    """An end of a tunnel, with the keys that `build` has made."""
+def wireguard(ns, name, port, own, peer, endpoint, allowed, address, mtu, outside=None):
+    """An end of a tunnel, with the keys that `build` has made. Its messages go through `outside`,
+    if it is not the same: Linux sends them from where the interface was made."""
     with open(f"{OUT}/{peer}.pub") as f:
         public = f.read()
-    root("ip", "link", "add", name, "type", "wireguard", ns=ns)
+    root("ip", "link", "add", name, "type", "wireguard", ns=outside or ns)
+    if outside:
+        root("ip", "-n", outside, "link", "set", name, "netns", ns)
     root("wg", "set", name, "listen-port", port, "private-key", f"{OUT}/{own}.key", "peer", public,
          "allowed-ips", allowed, *(["endpoint", endpoint] if endpoint else []), ns=ns)
     root("ip", "addr", "add", address, "dev", name, ns=ns)
@@ -423,10 +426,14 @@ def ipv6(name, router, seconds):
         root("ip", "addr", "add", f"{GATEWAY6}/64", "dev", "eth0", "nodad", ns=HOST)
         root("ip", "addr", "add", f"{SERVER6}/128", "dev", "lo", ns=HOST)
         running.append(subprocess.Popen(["sudo", "ip", "netns", "exec", HOST, sys.executable, "-B", f"{ROOT}/tools/lab/services.py", "isp6", OUT, "eth0", "a"]))
-        wireguard(SITE, "wg0", 51900, "b", "a", f"{router}:51900", "::/0", f"{SITE6}/128", 1420)
-        on(SITE, "wg0")
-        root("ip", "addr", "replace", f"{SITE6}/128", "dev", "wg0", "nodad", ns=SITE)
-        root("ip", "-6", "route", "add", "fd00:0:0:a::/64", "dev", "wg0", ns=SITE)
+
+        def site_tunnel(endpoint, outside=None):
+            wireguard(SITE, "wg0", 51900, "b", "a", endpoint, "::/0", f"{SITE6}/128", 1420, outside)
+            on(SITE, "wg0")
+            root("ip", "addr", "replace", f"{SITE6}/128", "dev", "wg0", "nodad", ns=SITE)
+            root("ip", "-6", "route", "add", "fd00:0:0:a::/64", "dev", "wg0", ns=SITE)
+
+        site_tunnel(f"{router}:51900")
 
         # The computer has both kinds of address from the router, and nothing by hand.
         with open(f"{OUT}/dhcpcd.conf", "w") as f:
@@ -477,6 +484,14 @@ def ipv6(name, router, seconds):
         # The other site sends the most when the LAN fetches.
         spread_work(lambda: rate(LAN, SITE6, 1, "-R"))
         show("IPv6, LAN to the other site", LAN, SITE6, seconds)
+        # The same without IPv4 around it. The other site is at the server's address then.
+        root("ip", "link", "del", "wg0", ns=SITE)
+        site_tunnel(f"[{own}]:51900", HOST)
+        test.until("the other site is there again, over IPv6", 20, lambda: ping6(SITE, private(), 2))
+        endpoint = root("wg", "show", "wg0", "endpoints", ns=SITE).split()[-1]
+        test.check(endpoint == f"[{own}]:51900", "and the router answers there")
+        spread_work(lambda: rate(LAN, SITE6, 1, "-R"))
+        show("IPv6, LAN to the other site over IPv6", LAN, SITE6, seconds)
         print("IPv6: ok")
     finally:
         for n in (LAN, HOST, SITE):

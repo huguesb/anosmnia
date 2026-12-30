@@ -1,7 +1,7 @@
 //! Small formats: what the loader and the kernel read from a disk, from U-Boot and
 //! from processes.
 use std::collections::BTreeMap;
-use std::net::SocketAddrV4;
+use std::net::IpAddr;
 use std::sync::LazyLock;
 
 use abi::image::{BASE, STACK_TOP};
@@ -290,30 +290,37 @@ fn addresses(i: &mut Input) {
     let mut bytes = Addresses::default().encode().to_vec();
     let len = usize::from(i.u8());
     bytes.resize(len.max(1), 0);
-    bytes[0] = i.u8() % 2;
+    bytes[0] = i.u8() % 3;
     for b in &mut bytes[1..] {
         *b = i.u8();
     }
     let mut a = Addresses::decode(&bytes);
     assert_eq!(Addresses::decode(&a.encode()), a);
+    // The first version has only IPv4.
+    let size = if bytes[0] == 1 { 38 } else { 50 };
     let known = [0, 1].map(|n| {
-        let entry = bytes.get(1 + 38 * n..39 + 38 * n)?;
+        let entry = bytes.get(1 + size * n..1 + size * (n + 1))?;
         a.get(n, entry[..32].try_into().unwrap())
     });
     for (n, at) in known.into_iter().enumerate() {
         let Some(at) = at else { continue };
-        let ip = at.ip();
-        assert!(bytes[0] == 1 && at.port() != 0, "{at}");
-        assert!(
-            !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast())
-        );
+        assert!(bytes[0] != 0 && at.port() != 0, "{at}");
+        let good = match at.ip() {
+            IpAddr::V4(ip) => {
+                !(ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast())
+            }
+            IpAddr::V6(ip) => bytes[0] == 2 && ip.segments()[0] >> 13 == 1,
+        };
+        assert!(good, "{at}");
         assert_eq!(
             a.get(n, &[0xee; 32]).is_some(),
-            bytes[1 + 38 * n..].starts_with(&[0xee; 32])
+            bytes[1 + size * n..].starts_with(&[0xee; 32])
         );
-        let to = SocketAddrV4::new([192, 0, 2, 1].into(), 7);
-        assert!(a.set(n, [5; 32], to) && !a.set(n, [5; 32], to));
-        assert_eq!(a.get(n, &[5; 32]), Some(to));
+        for to in ["192.0.2.1:7", "[2001:db8::1]:7"].map(|t| t.parse().unwrap()) {
+            assert!(a.set(n, [5; 32], to) && !a.set(n, [5; 32], to));
+            assert_eq!(a.get(n, &[5; 32]), Some(to));
+            assert_eq!(Addresses::decode(&a.encode()), a);
+        }
     }
 }
 

@@ -1,7 +1,7 @@
 //! The whole packet path of the kernel: frames from the WAN and the LAN, messages
 //! from peers with valid keys, packets of the router's own services, and changes of
 //! the settings.
-use std::net::{Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::LazyLock;
 
 use ::router::{HUB_PEER, Io, Jobs, LAN, Lease, Queues, Router, SITE_PEER, Settings, Tunnels, WAN};
@@ -156,7 +156,7 @@ impl World {
         };
         let mut message = u.payload().to_vec();
         let from = SocketAddrV4::new(src, TUNNEL_PORT);
-        match peer.data.open(self.now, from, &mut message) {
+        match peer.data.open(self.now, from.into(), &mut message) {
             Ok(opened) if opened.packet.is_empty() => {}
             Ok(opened) => {
                 let inner = &message[opened.packet];
@@ -326,7 +326,7 @@ impl Site {
                     remote_index: remote,
                     send: key(send),
                     receive: key(receive),
-                    endpoint,
+                    endpoint: SocketAddrV4::into(endpoint),
                     timestamp: [1; 12],
                 })
             };
@@ -349,8 +349,11 @@ impl Site {
         buf.truncate(sealed.len);
         let mut packet = vec![0; 28 + buf.len()];
         let from = p.address;
-        let h = Header::new(*from.ip(), *sealed.to.ip(), proto::UDP);
-        udp::write_with(&mut packet, h, from.port(), sealed.to.port(), &buf).unwrap();
+        let SocketAddr::V4(to) = sealed.to else {
+            panic!("a peer without IPv6 heard us over it");
+        };
+        let h = Header::new(*from.ip(), *to.ip(), proto::UDP);
+        udp::write_with(&mut packet, h, from.port(), to.port(), &buf).unwrap();
         let foreign = Ipv4::parse(inner).is_none_or(|ip| !inside(p.networks, ip.src()));
         let before = (self.io.delivered, self.io.to_lan);
         if !self.io.intact {

@@ -14,6 +14,7 @@ use wire::eth::{self, Frame, ethertype};
 use wire::icmpv6::{Icmpv6, NEIGHBOUR_PACKET_LEN, Neighbour};
 use wire::ipv6::{Header, Ipv6, solicited_node};
 use wire::proto;
+use wire::udp::{self, Udp};
 
 const OWN: &str = "2001:db8:a::1";
 const PC: &str = "2001:db8:a::20";
@@ -26,6 +27,8 @@ const GATEWAY_MAC: Mac = Mac([2, 0, 0, 0, 1, 2]);
 struct World {
     pool: &'static Pool<512>,
     sent: Vec<(Iface, Buf)>,
+    /// What services got.
+    delivered: Vec<(Iface, Vec<u8>)>,
 }
 
 impl Io for World {
@@ -35,8 +38,9 @@ impl Io for World {
     fn transmit(&mut self, to: Iface, frame: Buf) {
         self.sent.push((to, frame));
     }
-    fn deliver(&mut self, _: Iface, _: Buf) -> Option<Buf> {
-        panic!("no service has IPv6 yet")
+    fn deliver(&mut self, from: Iface, packet: Buf) -> Option<Buf> {
+        self.delivered.push((from, packet.to_vec()));
+        None
     }
     fn tunnel_wanted(&mut self) {}
 }
@@ -132,7 +136,11 @@ fn site_at(with: bool, n: usize) -> Site {
         let sent = Vec::new();
         Site {
             router: Box::new(router),
-            io: World { pool, sent },
+            io: World {
+                pool,
+                sent,
+                delivered: Vec::new(),
+            },
             now: 0,
             tunnels,
         }
@@ -500,4 +508,129 @@ fn between_the_sites() {
             "{src}"
         );
     }
+}
+
+/// An IPv6 packet with a UDP datagram.
+fn datagram(src: (&str, u16), dst: (&str, u16), payload: &[u8]) -> Vec<u8> {
+    let (from, to) = (ip(src.0), ip(dst.0));
+    let mut b = vec![0; 48];
+    b[40..42].copy_from_slice(&src.1.to_be_bytes());
+    b[42..44].copy_from_slice(&dst.1.to_be_bytes());
+    let len = 8 + payload.len();
+    b[44..46].copy_from_slice(&(len as u16).to_be_bytes());
+    b.extend(payload);
+    udp::fill_checksum_v6(from, to, &mut b[40..]).unwrap();
+    Header::new(from, to, proto::UDP)
+        .write(&mut b, len)
+        .unwrap();
+    b
+}
+
+/// Sites without any IPv4 address on the WAN: the tunnel between them runs over IPv6, and
+/// carries both.
+#[test]
+fn between_sites_that_have_only_ipv6() {
+    let wan = [OWN, "2001:db8:b::1"];
+    let mut sites = [site_at(true, 0), site_at(true, 1)];
+    for (n, s) in sites.iter_mut().enumerate() {
+        let network = ["2001:db8:a::", "2001:db8:b::"][n];
+        assert!(s.router.set_uplink6(Uplink6 {
+            delegated: Some((ip(network), 56)),
+            lan: Some(ip(wan[n])),
+            gateway: Some(ip(GATEWAY)),
+        }));
+        let (role, keys) = [(Role::Initiator, [1, 2]), (Role::Responder, [2, 1])][n];
+        s.install(role, keys, &format!("[{}]:51900", wan[1 - n]));
+        s.settle();
+    }
+    let largest = |from: &str, to: &str| {
+        let mut b = datagram((from, 7), (to, 7), &[5; 1372]);
+        assert_eq!(b.len(), 1420);
+        b[7] = 64;
+        b
+    };
+    let pcs = ["fd00:0:0:a::10.1.0.20", "fd00:0:0:b::10.2.0.20"];
+    for (from, packet) in [
+        (0, echo(pcs[0], pcs[1], 128)),
+        (1, echo(pcs[1], pcs[0], 129)),
+        (0, largest(pcs[0], pcs[1])),
+    ] {
+        let a = &mut sites[from];
+        a.input(LAN, Site::own(LAN), PC_MAC, &packet);
+        a.work();
+        a.everybody();
+        a.work();
+        let out = a.output();
+        let [(WAN, _, message)] = &out[..] else {
+            panic!("{out:?}")
+        };
+        assert!(message.len() <= 1500);
+        let outer = Ipv6::parse(message).unwrap();
+        assert_eq!(
+            (outer.src(), outer.dst()),
+            (ip(wan[from]), ip(wan[1 - from]))
+        );
+        let u = Udp::parse(outer.payload()).unwrap();
+        assert!(u.checksum_ok_v6(outer.src(), outer.dst()));
+        assert_eq!((u.src_port(), u.dst_port()), (51900, 51900));
+        let b = &mut sites[1 - from];
+        b.input(WAN, Site::own(WAN), GATEWAY_MAC, message);
+        b.work();
+        b.everybody();
+        let got: Vec<_> = b.output().into_iter().filter(|p| p.0 == LAN).collect();
+        assert_eq!(got.len(), 1);
+        // The hop limit is one less at both routers.
+        assert_eq!((got[0].2[7], &got[0].2[8..]), (62, &packet[8..]));
+        let report = b.tunnels.unwrap().report(b.now, SITE_PEER).unwrap();
+        assert!(report.proven && report.endpoint.unwrap().is_ipv6());
+    }
+}
+
+/// Handshakes go to the tunnel service and come from it. Nothing else over IPv6 does.
+#[test]
+fn handshakes_over_ipv6() {
+    let mut s = site(true);
+    s.settle();
+    let peer = (SERVER, 51900);
+    let from_wan = |s: &mut Site, p: &[u8]| s.input(WAN, Site::own(WAN), GATEWAY_MAC, p);
+    let first = datagram(peer, (OWN, 51900), &[1; 148]);
+    from_wan(&mut s, &first);
+    assert_eq!(s.io.delivered, [(WAN, first)]);
+    s.io.delivered.clear();
+    // Another port, and our private address, which is for nobody out there.
+    from_wan(&mut s, &datagram(peer, (OWN, 53), &[1; 148]));
+    from_wan(
+        &mut s,
+        &datagram(peer, ("fd00:0:0:a::10.1.0.1", 51900), &[1; 148]),
+    );
+    // From the LAN neither.
+    let inside = datagram((PC, 51900), (OWN, 51900), &[1; 148]);
+    s.input(LAN, Site::own(LAN), PC_MAC, &inside);
+    assert_eq!(s.io.delivered, []);
+    s.everybody();
+    s.output();
+
+    let mut send = |src: &str, dst: &str| {
+        let mut buf = s.io.alloc().unwrap();
+        let packet = datagram((src, 51900), (dst, 51900), &[1; 148]);
+        buf.set_len(packet.len()).unwrap();
+        buf.copy_from_slice(&packet);
+        s.router.send(&mut s.io, buf, s.now);
+        s.everybody();
+        s.output()
+    };
+    let out = send("::", SERVER);
+    assert_eq!((out.len(), out[0].0), (1, WAN));
+    assert_eq!(out[0].2, datagram((OWN, 51900), peer, &[1; 148]));
+    // Not under the address of somebody else, nor to one inside a tunnel.
+    assert_eq!(send(PC, SERVER), []);
+    assert_eq!(send("::", "fd00:0:0:b::1"), []);
+    // Without the provider there is no address to send from.
+    assert!(s.router.set_uplink6(Uplink6::NONE));
+    let mut buf = s.io.alloc().unwrap();
+    let packet = datagram(("::", 51900), peer, &[1; 148]);
+    buf.set_len(packet.len()).unwrap();
+    buf.copy_from_slice(&packet);
+    s.router.send(&mut s.io, buf, s.now);
+    assert_eq!(s.output(), []);
 }

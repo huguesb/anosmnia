@@ -450,7 +450,7 @@ class Lab:
         self.ip("sw", "link", "set", "hub-core", "up" if up else "down")
 
     def hub_address(self, address):
-        self.ip("hub", "addr", "flush", "dev", "core")
+        self.ip("hub", "-4", "addr", "flush", "dev", "core")
         self.ip("hub", "addr", "add", f"{address}/24", "dev", "core")
         self.ip("hub", "route", "replace", "default", "via", "192.0.2.1")
         self.state(names=load(f"{self.dir}/state.json")["names"] | {HUB["name"]: address})

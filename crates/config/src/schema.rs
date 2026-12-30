@@ -1,6 +1,6 @@
 //! The configuration as the admin writes it. Field names here are the TOML keys.
 
-use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 
 use heapless::{String, Vec};
 use serde::de::Error as _;
@@ -157,6 +157,9 @@ pub struct Config {
     /// Since schema 2.
     #[serde(default)]
     pub ipv6: Option<Ipv6>,
+    /// Since schema 3.
+    #[serde(default)]
+    pub tunnel_ipv6: Option<TunnelIpv6>,
     /// Only in the test build that pretends to have the next schema.
     #[cfg(next_schema)]
     #[serde(default)]
@@ -196,6 +199,20 @@ pub struct Ipv6 {
     /// to IPv6.
     #[serde(default)]
     pub set: Vec<AddressSet6, 16, u8>,
+}
+
+/// Where the other ends of the tunnels are over IPv6, for a WAN without IPv4 or with one that
+/// does not work. The sites tell each other through the hub, so mostly the hub's address is
+/// enough. The tunnels only use IPv6 with `ipv6.internet`.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TunnelIpv6 {
+    /// The hub's public address. The port is that of `tunnel.hub`.
+    #[serde(default)]
+    pub hub: Option<Ipv6Addr>,
+    /// The other site, as `tunnel.site.endpoint`.
+    #[serde(default)]
+    pub site: Option<SocketAddrV6>,
 }
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]

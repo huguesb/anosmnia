@@ -71,6 +71,7 @@ mod crowd;
 mod data;
 mod limit;
 mod message;
+mod place;
 mod replay;
 mod session;
 mod timestamp;

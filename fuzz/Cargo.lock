@@ -891,6 +891,9 @@ dependencies = [
 [[package]]
 name = "peerlookup"
 version = "0.1.0"
+dependencies = [
+ "heapless",
+]
 
 [[package]]
 name = "pem-rfc7468"

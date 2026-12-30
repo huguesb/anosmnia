@@ -3,11 +3,12 @@
 use crate::allowed::{AllowedIps, Cidr, Cidr6};
 use crate::boundary::{Command, NewSession, PeerReport, Role};
 use crate::message::DATA;
+use crate::place::Place;
 use crate::replay::COUNTER_LIMIT;
 use crate::session::{Direction, Slot, View};
 use crate::{ConfigError, MAX_PEERS, time};
 use aead::{Aead, Key, TAG_LEN, counter_nonce};
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use zeroize::Zeroizing;
@@ -23,7 +24,7 @@ pub const DATA_OVERHEAD: usize = HEADER_LEN + TAG_LEN;
 pub struct PeerRoutes<'a> {
     pub allowed: &'a [Cidr],
     pub allowed6: &'a [Cidr6],
-    pub endpoint: Option<SocketAddrV4>,
+    pub endpoint: Option<SocketAddr>,
     /// Seconds between unconditional keepalives; zero for none.
     pub persistent_keepalive: u16,
 }
@@ -32,7 +33,7 @@ pub struct PeerRoutes<'a> {
 pub struct Sealed {
     /// Length of the UDP payload at the front of the buffer.
     pub len: usize,
-    pub to: SocketAddrV4,
+    pub to: SocketAddr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -200,10 +201,9 @@ struct Peer {
     roles: AtomicU32,
     /// Held by `apply` and `poll`.
     busy: AtomicBool,
-    /// Address and port, zero for none, and maybe `GUESS`.
-    endpoint: AtomicU64,
-    /// Where the latest handshake came from, or zero.
-    met: AtomicU64,
+    endpoint: Place,
+    /// Where the latest handshake came from.
+    met: Place,
     /// Another endpoint has come into use since the last check.
     moved: AtomicBool,
     /// How many checks in a row have found new data from an endpoint that is still the same,
@@ -226,10 +226,6 @@ struct Peer {
     received_bytes: AtomicU64,
 }
 
-/// Next to an endpoint: no data packet has come from there yet. As one bit of the same
-/// number, it costs nothing for each packet.
-const GUESS: u64 = 1 << 48;
-
 /// An endpoint is firm after so many checks in a row, so long apart, if the latest handshake
 /// came from there too.
 const FIRM_CHECKS: u32 = 5;
@@ -237,15 +233,6 @@ const FIRM_CHECKS: u32 = 5;
 /// come first could keep the right address from being used.
 const STEADY_CHECKS: u32 = 60;
 const CHECK_MS: u64 = 1_000;
-
-fn endpoint_bits(e: SocketAddrV4) -> u64 {
-    u64::from(u32::from(*e.ip())) << 16 | u64::from(e.port())
-}
-
-fn endpoint_from(bits: u64) -> Option<SocketAddrV4> {
-    let port = bits as u16;
-    (port != 0).then(|| SocketAddrV4::new(Ipv4Addr::from((bits >> 16) as u32), port))
-}
 
 fn raise(flag: &AtomicBool) {
     if !flag.load(Ordering::Relaxed) {
@@ -259,8 +246,8 @@ impl Peer {
             slots: core::array::from_fn(|_| Slot::new()),
             roles: AtomicU32::new(Roles::EMPTY.bits()),
             busy: AtomicBool::new(false),
-            endpoint: AtomicU64::new(0),
-            met: AtomicU64::new(0),
+            endpoint: Place::new(),
+            met: Place::new(),
             moved: AtomicBool::new(false),
             checks: AtomicU32::new(0),
             next_check: Moment::unset(),
@@ -278,33 +265,24 @@ impl Peer {
         }
     }
 
-    fn endpoint(&self) -> Option<SocketAddrV4> {
-        endpoint_from(self.endpoint.load(Ordering::Relaxed))
+    fn endpoint(&self) -> Option<SocketAddr> {
+        self.endpoint.get().map(|(at, _)| at)
     }
 
     /// Uses this until a data packet comes from elsewhere.
-    fn guess_endpoint(&self, endpoint: SocketAddrV4) {
-        let bits = endpoint_bits(endpoint);
-        if self.endpoint.load(Ordering::Relaxed) != bits {
-            self.endpoint.store(bits | GUESS, Ordering::Relaxed);
+    fn guess_endpoint(&self, endpoint: SocketAddr) {
+        if self.endpoint.set(endpoint, true) {
             self.moved.store(true, Ordering::Relaxed);
         }
     }
 
     /// An authentic data packet has come from here. Returns whether that is news.
-    fn prove_endpoint(&self, endpoint: SocketAddrV4) -> bool {
-        let bits = endpoint_bits(endpoint);
-        let differs = self.endpoint.load(Ordering::Relaxed) != bits;
-        if differs {
-            self.endpoint.store(bits, Ordering::Relaxed);
+    fn prove_endpoint(&self, endpoint: SocketAddr) -> bool {
+        let news = self.endpoint.set(endpoint, false);
+        if news {
             self.moved.store(true, Ordering::Relaxed);
         }
-        differs
-    }
-
-    /// Whether data and the latest handshake have come from this endpoint.
-    fn has_both(&self, bits: u64) -> bool {
-        bits != 0 && bits == self.met.load(Ordering::Relaxed)
+        news
     }
 
     /// Looks once in a while whether the peer is still where it was. A check without new
@@ -321,7 +299,7 @@ impl Peer {
             self.checked.set(last);
         }
         let checks = self.checks.load(Ordering::Relaxed);
-        let is_guess = self.endpoint.load(Ordering::Relaxed) & GUESS != 0;
+        let is_guess = self.endpoint.get().is_some_and(|(_, guess)| guess);
         let checks = if moved || is_guess {
             0
         } else {
@@ -330,10 +308,12 @@ impl Peer {
         self.checks.store(checks, Ordering::Relaxed);
     }
 
-    fn is_firm(&self, bits: u64) -> bool {
+    /// `at` has proven to be the endpoint. Whether that is enough to keep it for later.
+    fn is_firm(&self, at: SocketAddr) -> bool {
         let checks = self.checks.load(Ordering::Relaxed);
-        let enough = checks >= STEADY_CHECKS || checks >= FIRM_CHECKS && self.has_both(bits);
-        enough && bits & GUESS == 0 && !self.moved.load(Ordering::Relaxed)
+        let has_both = || self.met.get().is_some_and(|(met, _)| met == at);
+        let enough = checks >= STEADY_CHECKS || checks >= FIRM_CHECKS && has_both();
+        enough && !self.moved.load(Ordering::Relaxed)
     }
 
     fn roles(&self) -> Roles {
@@ -398,8 +378,7 @@ impl Peer {
         self.erase_unused(roles);
 
         self.guess_endpoint(session.endpoint);
-        self.met
-            .store(endpoint_bits(session.endpoint), Ordering::Relaxed);
+        self.met.set(session.endpoint, false);
         for (d, s) in self
             .timestamp
             .iter()
@@ -467,13 +446,14 @@ impl Peer {
             *d = s.load(Ordering::Relaxed).to_le_bytes();
         }
         // Once, as the other core may change it.
-        let bits = self.endpoint.load(Ordering::Relaxed);
+        let place = self.endpoint.get();
+        let proven = place.filter(|(_, guess)| !guess).map(|(at, _)| at);
         PeerReport {
             peer: id,
             handshake_wanted,
-            endpoint: endpoint_from(bits),
-            proven: bits != 0 && bits & GUESS == 0,
-            firm: self.is_firm(bits),
+            endpoint: place.map(|(at, _)| at),
+            proven: proven.is_some(),
+            firm: proven.is_some_and(|at| self.is_firm(at)),
             session_age: self.sending(now).map(|(.., view)| view.age(now)),
             timestamp,
             last_receive: self.last_receive.get().map(|t| now.saturating_sub(t)),
@@ -576,7 +556,9 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
             for range in config.allowed6 {
                 this.routes6.add(*range, id)?;
             }
-            peer.endpoint = AtomicU64::new(config.endpoint.map_or(0, |e| endpoint_bits(e) | GUESS));
+            if let Some(endpoint) = config.endpoint {
+                peer.endpoint.set(endpoint, true);
+            }
             peer.persistent_ms = u64::from(config.persistent_keepalive).saturating_mul(1000);
             if peer.persistent_ms > 0 {
                 peer.persistent.set(0);
@@ -601,6 +583,12 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
     pub fn can_seal(&self, now: u64, peer: u8) -> bool {
         self.peer(peer)
             .is_some_and(|p| p.endpoint().is_some() && p.sending(now).is_some())
+    }
+
+    /// Whether messages for this peer go over IPv6.
+    pub fn is_over_v6(&self, peer: u8) -> bool {
+        let endpoint = self.peer(peer).and_then(Peer::endpoint);
+        endpoint.is_some_and(|e| e.is_ipv6())
     }
 
     /// Bytes `seal` needs in the buffer for a packet of `len` bytes.
@@ -727,7 +715,7 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
 
     /// Opens a data message, the UDP payload `buf` received from `from`, in
     /// place.
-    pub fn open(&self, now: u64, from: SocketAddrV4, buf: &mut [u8]) -> Result<Opened, OpenError> {
+    pub fn open(&self, now: u64, from: SocketAddr, buf: &mut [u8]) -> Result<Opened, OpenError> {
         let opening = self.begin_open(now, buf)?;
         self.decrypt(&opening, buf)?;
         self.finish_open(now, from, &opening, buf)
@@ -787,7 +775,7 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
     pub fn finish_open(
         &self,
         now: u64,
-        from: SocketAddrV4,
+        from: SocketAddr,
         Opening(session): &Opening,
         buf: &[u8],
     ) -> Result<Opened, OpenError> {

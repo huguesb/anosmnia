@@ -477,6 +477,16 @@ The hub matters only for the double change and for first contact. In the failing
 
 **How fast.** Without a WAN address the router sends no handshakes. With a new lease it begins one with the hub and the other site at once, even if its last try was just before, and asks the hub where the other site is. The kernel wakes the tunnel service for that. If the address comes and goes, only one try a minute is made out of turn, and the others keep their distance of five seconds. In QEMU both tunnels are up 0.03 seconds after the lease. A site counts as lost if nothing has come from it since our own lease, or for 40 seconds. Only then an answer of the hub is used, and only if the hub has heard the site later than we have. While the site is lost, or the hub silent, the router asks again after 1, 2, 4, 8 and 16 seconds, then every 30, because the first answer may still be the old address of a site that is about to move. In QEMU the site tunnel works 0.3 seconds after the later of the two leases. Before that, the router has to notice that its old address is gone, which takes until it next renews its lease, or until the cable was out.
 
+**IPv4 or IPv6.** The tunnels run over IPv4 where they can, and over IPv6 if one end has no IPv4 address any more. That needs `internet = true` in `[ipv6]`: the router's IPv6 address is its own in the LAN's public network, since it has none on the WAN.
+
+- *The other site* is where the hub says. If both sites have both kinds, IPv4 comes first, as the NAS boxes' direct flow has nothing else. While the site is lost, the two kinds take turns of 10 seconds. If our own address of the kind in use goes away, the router changes to the other kind at once.
+- *Back to IPv4.* A site tunnel that works over IPv6 tries IPv4 as soon as both sites have it again, and then every 10 minutes. If that does not work, the next packet from the other site brings IPv6 back. The tunnel to the hub stays with IPv6 as long as that works, as nothing depends on it.
+- *The hub* is at the IPv4 address of its name, or at `tunnel_ipv6.hub`, a fixed address. Names are looked up over IPv4 only, so a site without IPv4 finds the hub only by that address, or by the last one on its disk. `tunnel_ipv6.site` is the same for the other site, for a config without the hub's lookup.
+- *Not over IPv6:* the direct flow between the NAS boxes. It goes through the site tunnel then.
+- *Size.* A full packet of 1,420 bytes in a tunnel has 1,500 outside, just what fits. The firewall treats the tunnels' port alike for both kinds: it is open, and a handshake from an unknown address meets the same limits, where 64 bits of an IPv6 address count as one source.
+
+In QEMU the site tunnel is back 0.7 seconds after the IPv4 lease has ended. On the router, TCP through it runs at 829 and 863 Mbit/s, and at 834 and 880 over IPv4; the difference is the longer header and the checksum that IPv6 demands.
+
 This gives strangers nothing: only the hub, inside its tunnel, can name an address, and only an authentic packet proves it. Handshakes keep their usual limit of one in 5 seconds for each peer, but for the one after a new lease.
 
 **Last addresses on the disk.** The tunnel service has the kernel store where the other site and the hub last were, each with the public key that it belongs to.
@@ -495,12 +505,13 @@ This gives strangers nothing: only the hub, inside its tunnel, can name an addre
 
 `hubd` is a small Rust daemon on the hub, listening on UDP on the hub's tunnel address only.
 
-- **Request**, sent every 30 seconds, whenever the WAN lease changes, and in growing steps from 1 second while the other site is lost (section 6.3): version, random nonce, the sender's WAN address and port, and the name of the peer it wants.
-- **Reply:** the nonce, the peer's last registered address and port, and the age of that entry.
+- **Request**, sent every 30 seconds, whenever the WAN lease changes, and in growing steps from 1 second while the other site is lost (section 6.3): version, random nonce, the sender's addresses for the tunnel, IPv4, IPv6 or both, each with its port, and the name of the peer it wants.
+- **Reply:** the nonce, the peer's last registered addresses and ports, and the age of that entry.
+- **Versions.** The first version had only IPv4. `hubd` answers each request in its own version. A router whose requests get no answer also tries the first version, if it has an IPv4 address. So the hub and the routers can be updated in any order; until all are, the sites find each other over IPv4 only.
 - **Authentication** is by tunnel source address, which WireGuard ties to the sender's key. A table on the hub states which address may register and look up which name.
 - **Its interface** may be made again, as `wg-quick` does with each restart. `hubd` looks every 10 seconds, and then listens on the new one.
 - **State** is in memory only. After a restart it refills within one interval.
-- **A router with another system** does not register. For one, the table can have a fixed `address = "IP:PORT"`, which is given as if it had just been seen, until that router registers another one. If it then stays silent for five minutes, as after going back to the other system, the fixed address counts again. `hubd` does not start with an address that routers ignore, such as `0.0.0.0` or port 0.
+- **A router with another system** does not register. For one, the table can have a fixed `address = "IP:PORT"`, or `address6 = "[IP]:PORT"`, which is given as if it had just been seen, until that router registers another one. If it then stays silent for five minutes, as after going back to the other system, the fixed address counts again. `hubd` does not start with an address that routers ignore, such as `0.0.0.0` or port 0.
 
 Because routers report their own address, `hubd` does not read WireGuard's state and needs no privileges. Requests and replies have fixed, equal sizes. A lying hub can break the site tunnel but cannot impersonate a site, because the peer's key is in the router config.
 
@@ -526,7 +537,7 @@ flowchart LR
     dhcpd -->|"network before the restart"| wan6
 ```
 
-**From the provider.** `wan6` asks by DHCPv6 for a network (prefix delegation, [RFC 8415](https://www.rfc-editor.org/rfc/rfc8415)) and takes the default route from the provider's router advertisements. It asks for no address: the router needs none on the WAN, since the tunnels run over IPv4. The provider's DNS servers are ignored. `wan6` never gives the network back, as some providers then hand out another. After a restart it asks for the one it had, which `dhcpd` keeps on the disk. The part of the network that the LAN does not use leads nowhere, so packets for it do not go back and forth with the provider.
+**From the provider.** `wan6` asks by DHCPv6 for a network (prefix delegation, [RFC 8415](https://www.rfc-editor.org/rfc/rfc8415)) and takes the default route from the provider's router advertisements. It asks for no address: the router needs none on the WAN, since its address in the LAN's public network does for the tunnels (section 6.3). The provider's DNS servers are ignored. `wan6` never gives the network back, as some providers then hand out another. After a restart it asks for the one it had, which `dhcpd` keeps on the disk. The part of the network that the LAN does not use leads nowhere, so packets for it do not go back and forth with the provider.
 
 **In the LAN.** `dhcpd` announces the private network, the public one while there is one, and routes to the networks of the other site and the hub. It says that it leads to the internet only while the provider has given both a network and a route, so that devices do not try IPv6 in vain. A device gets its private address by its Ethernet address, from the IPv4 lease or fixed address that it has at that moment. One without gets no answer until it has. The server therefore has no leases of its own, only a list of who has asked.
 
@@ -534,7 +545,7 @@ flowchart LR
 - **When the network changes**, devices are told that the old one is not for new connections any more ([RFC 9096](https://www.rfc-editor.org/rfc/rfc9096)), also if it changed while the router was off. They are told of every renewal at once, and keep a network for 90 minutes at most without hearing from us.
 - **No DNS server** is announced over IPv6. Every device has IPv4, and asks there.
 
-**Through the tunnels.** The packets inside are IPv6, those outside stay IPv4. The same checks apply as for IPv4: the longest network wins, and what comes out of a tunnel must have a source that belongs to it. A packet for a private address that no route covers never leaves on the WAN.
+**Through the tunnels.** The packets inside are IPv6, whatever those outside are (section 6.3). The same checks apply as for IPv4: the longest network wins, and what comes out of a tunnel must have a source that belongs to it. A packet for a private address that no route covers never leaves on the WAN.
 
 **The firewall** uses the same rules in the same order, with connections in a table of their own. There is no NAT, and port forwards are for IPv4 only.
 
@@ -543,21 +554,21 @@ flowchart LR
 - Without a rule that lets it in, nothing from the internet reaches a device, as with IPv4. Here only the firewall sees to that.
 - Neighbour discovery and the errors that IPv6 needs, such as "packet too big", do not depend on rules.
 
-**The router itself** answers pings over IPv6, if a rule allows it, and nothing else. DNS, administration and the time are at its IPv4 address, so its name has no IPv6 address.
+**The router itself** answers pings over IPv6, if a rule allows it, and has the tunnels' port there, but nothing else. DNS, administration and the time are at its IPv4 address, so its name has no IPv6 address.
 
 **DNS** answers AAAA questions for a name of the LAN if the device has taken its address from us, and the reverse question for that address. A device whose private address was set by hand can be named in `ipv6.names`. Reverse questions for the other site's networks go there.
 
 **Devices that send everything through the hub** need `::/0` in their tunnel, beside `0.0.0.0/0`, before a site turns `internet` on. Otherwise their IPv6 traffic goes straight to the provider. The router cannot tell that this is not wanted.
 
-**Going back to an older system** that knows only schema 1 leaves the LAN without IPv6, and everything else as it was.
+**Going back to an older system** that knows only schema 1 leaves the LAN without IPv6, and everything else as it was. One that knows only schema 2 needs IPv4 for the tunnels.
 
-Tests: `tools/test-router ipv6` has two sites, a provider that changes, withdraws and forgets the network, and ordinary Linux clients. `tools/measure-router a --ipv6` does the main parts on a real router.
+Tests: `tools/test-router ipv6` has two sites, a provider that changes, withdraws and forgets the network, and ordinary Linux clients. In `without_ipv4`, first one site has no IPv4 and then both. `tools/measure-router a --ipv6` does the main parts on a real router.
 
 ## 7. Configuration
 
 **Format.** The admin edits TOML. `omniactl` validates it and sends a typed binary form (`postcard`, the fields of `Config` in their order, with no names) together with the original text. The router repeats all validation and stores both, so `config get` returns the file as written, comments included. There is no text parser on the router. If text and binary ever disagree, the binary is what runs. `omniactl` compares them when it reads the config, and warns.
 
-**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. There are two schemas so far. The second adds `ipv6`. A new field only ever goes at the very end of `Config`, as one `Option`, and makes a new schema; firmware reads its own schema and the older ones, where the newer fields are absent. `omniactl` refuses a document of a schema that it does not know, and says so.
+**Versioning.** Every config has a schema version, a generation number and a hash. An apply names the generation it was based on and is refused if that is out of date. There are three schemas so far. The second adds `ipv6`, the third `tunnel_ipv6`. A new field only ever goes at the very end of `Config`, as one `Option`, and makes a new schema; firmware reads its own schema and the older ones, where the newer fields are absent. `omniactl` refuses a document of a schema that it does not know, and says so.
 
 **Apply, then confirm or revert:**
 
@@ -601,7 +612,7 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 - Soon after a config is stored, it is written over the older record of its area too, so it is there twice. The next start makes up for a second record that is missing or damaged.
 - Only if both records are damaged, a copy with a higher generation is used: that config was confirmed, or may have been. Then, and when a system cannot read the config, both stay as they are until an administrator applies a new one.
 - An older system that starts right after such a power cut may use a config whose confirmation was not answered. The administrator had asked for it, and it had passed its trial.
-- The tests use a build (`NEXT_SCHEMA=1`) that pretends to have schema 3, with one more field, `next.quiet_hub`, which closes DNS and administration to the hub. Its copy for the schema before has no tunnels. `tools/test-router older_system` goes back to a system with the schema before that way, and crate `config` tests both builds.
+- The tests use a build (`NEXT_SCHEMA=1`) that pretends to have schema 4, with one more field, `next.quiet_hub`, which closes DNS and administration to the hub. Its copy for the schema before has no tunnels. `tools/test-router older_system` goes back to a system with the schema before that way, and crate `config` tests both builds.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The disk can also have the secrets that the config names, and is secret itself then ([install.md](install.md), "On the disk from the start"). The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 

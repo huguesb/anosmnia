@@ -7,7 +7,7 @@
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
 use std::os::fd::AsRawFd;
 use std::sync::{Mutex, mpsc};
 use std::time::{Duration, Instant};
@@ -77,7 +77,7 @@ fn open_tun(name: &str) -> File {
 struct Peer {
     public: [u8; 32],
     psk: [u8; 32],
-    endpoint: Option<SocketAddrV4>,
+    endpoint: Option<SocketAddr>,
     keepalive: u16,
     allowed: Vec<Cidr>,
 }
@@ -100,7 +100,7 @@ fn parse_peer(s: &str) -> Peer {
 }
 
 enum ToControl {
-    Handshake(SocketAddrV4, Vec<u8>),
+    Handshake(SocketAddr, Vec<u8>),
     Report([u8; REPORT_LEN]),
 }
 
@@ -177,7 +177,7 @@ impl Kernel {
     fn udp_to_tun(&self, mut tun: File, to_control: &mpsc::SyncSender<ToControl>) {
         let mut buf = [0; 2048];
         loop {
-            let Ok((n, SocketAddr::V4(from))) = self.udp.recv_from(&mut buf) else {
+            let Ok((n, from)) = self.udp.recv_from(&mut buf) else {
                 continue;
             };
             match buf[0] {
@@ -338,7 +338,7 @@ fn flood(args: &[String]) {
     let [target, public, rate, seconds] = args else {
         panic!("{USAGE}");
     };
-    let target: SocketAddrV4 = target.parse().expect("target");
+    let target: SocketAddr = target.parse().expect("target");
     let (rate, seconds): (u64, u64) = (rate.parse().expect("rate"), seconds.parse().expect("time"));
     let udp = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).expect("bind");
     let mut rng = OsRandom::new();

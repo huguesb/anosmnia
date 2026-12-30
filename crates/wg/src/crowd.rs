@@ -2,7 +2,7 @@
 use crate::cookie::Signer;
 use crate::message::{INITIATION, INITIATION_LEN, Message, header, parse};
 use crate::*;
-use core::net::SocketAddrV4;
+use core::net::SocketAddr;
 
 struct Rng(u64);
 impl Random for Rng {
@@ -18,7 +18,7 @@ impl Random for Rng {
 }
 
 fn pair() -> (Handshaker<1>, Handshaker<1>) {
-    let make = |own: u8, other: u8, at: Option<SocketAddrV4>| {
+    let make = |own: u8, other: u8, at: Option<SocketAddr>| {
         let mut h = Handshaker::<1>::new(
             SecretKey::from_bytes([own; 32]),
             Timestamps::new(0, 0),
@@ -53,14 +53,14 @@ enum Caller {
 fn flood(caller: Caller, sources: usize, seconds: u64) -> (Option<u64>, u64) {
     let (mut server, mut client) = pair();
     let mut rng = Rng(1);
-    let mut strangers: Vec<(SocketAddrV4, Signer)> = (0..sources)
+    let mut strangers: Vec<(SocketAddr, Signer)> = (0..sources)
         .map(|i| {
-            let from = SocketAddrV4::new([198, 18, 0, i as u8].into(), 7);
+            let from = SocketAddr::new([198, 18, 0, i as u8].into(), 7);
             (from, Signer::new(server.public_key()))
         })
         .collect();
-    let home: SocketAddrV4 = "198.51.100.1:51820".parse().unwrap();
-    let away: SocketAddrV4 = "203.0.113.9:1".parse().unwrap();
+    let home: SocketAddr = "198.51.100.1:51820".parse().unwrap();
+    let away: SocketAddr = "203.0.113.9:1".parse().unwrap();
     server.set_endpoint(0, home);
     let (mut costly, mut connected) = (0, None);
     let (mut out, mut m) = ([0; HANDSHAKE_MAX], [0; HANDSHAKE_MAX]);
