@@ -1224,3 +1224,125 @@ fn redirect_of_what_goes_to_the_wan() {
     let answer = receive(&mut f, LAN, &q, 0).on(LAN);
     assert_eq!(Ipv4::parse(&answer).unwrap().proto(), wire::proto::ICMP);
 }
+
+/// Whoever is masqueraded must not get what others send to the router, by choosing the
+/// port of a service as his own and guessing the port that they will use.
+#[test]
+fn nobody_takes_the_ports_of_the_router() {
+    let mut p = policy(1);
+    for (from, to) in [(Zone::HUB, Zone::LAN), (Zone::HUB, Zone::SITE)] {
+        let (from, to) = (Zones::of(&[from]), Zones::of(&[to]));
+        let accept = Some(Action::Accept);
+        p.rules
+            .push(Rule {
+                from,
+                to,
+                action: accept,
+                ..Rule::ANY
+            })
+            .unwrap();
+        p.masquerades
+            .push(Masquerade {
+                from,
+                to,
+                src: Addrs::Any,
+            })
+            .unwrap();
+    }
+    p.reserved_ports.push(8443).unwrap();
+    // Names that devices ask elsewhere come to the router.
+    p.port_forwards
+        .push(PortForward {
+            from: Zones::of(&[Zone::LAN]),
+            src: Addrs::Any,
+            dst: Destination::Interface(LAN),
+            proto: Protocol::Tcp,
+            ports: (9000, 9010),
+            to: ip("192.168.1.50"),
+            to_port: None,
+        })
+        .unwrap();
+    let mut f = router(1);
+    f.set_policy(&p).unwrap();
+    for port in [53, 67, 123, 443, 1023, 8443, 9005, 51820] {
+        let (hub, pc) = (format!("10.9.0.66:{port}"), "192.168.1.20:4000");
+        for tcp in [false, true] {
+            let first = match tcp {
+                true => tcp_with(&hub, pc, SYN, 1, 0, b""),
+                false => udp(&hub, pc, b"x"),
+            };
+            let out = describe(&receive(&mut f, HUB, &first, 0).on(LAN));
+            let from = addr(out.split_once(" > ").unwrap().0);
+            assert_eq!(*from.ip(), ip("192.168.1.1"));
+            if port == 9005 && !tcp {
+                continue; // the forward is for TCP
+            }
+            assert!(from.port() >= 1024 && from.port() != port, "{port} {tcp}");
+            // What the device itself sends to that port does not go to the hub.
+            let own = match tcp {
+                true => tcp_with(pc, &format!("192.168.1.1:{port}"), SYN, 1, 0, b""),
+                false => udp(pc, &format!("192.168.1.1:{port}"), b"x"),
+            };
+            if let Out::Sent(iface, ..) = receive(&mut f, LAN, &own, 0) {
+                assert_ne!(iface, HUB, "{port} {tcp}");
+            }
+        }
+    }
+    // Other ports stay.
+    let out = receive(
+        &mut f,
+        HUB,
+        &udp("10.9.0.66:5000", "192.168.1.20:4000", b""),
+        0,
+    );
+    assert_eq!(
+        describe(&out.on(LAN)),
+        "192.168.1.1:5000 > 192.168.1.20:4000"
+    );
+}
+
+/// Somebody has the router ask for names that nobody answers. Its own flows must not
+/// take the table from others.
+#[test]
+fn unanswered_questions_of_the_router() {
+    let mut f = router(1);
+    let mut port = 0u16;
+    for ms in 0..60_000u64 {
+        for _ in 0..4 {
+            port = (port + 1) % 0x8000;
+            let own = format!("100.64.0.11:{}", 0x4000 + port);
+            send(&mut f, &udp(&own, "9.9.9.9:53", b"q"), ms).on(WAN);
+        }
+        if ms % 100 == 0 {
+            let client = format!("192.168.1.{}:{}", 20 + ms / 100 % 200, 1024 + ms % 60_000);
+            receive(&mut f, LAN, &udp(&client, SERVER, b"x"), ms).on(WAN);
+        }
+    }
+    assert!(f.flows() < 1024, "{}", f.flows());
+}
+
+/// One host gets nearly everything from the internet. The others can still use it, also
+/// after the config has changed, and a new forward ends what has its port.
+#[test]
+fn forwards_leave_ports_for_others() {
+    let mut p = policy(1);
+    p.port_forwards[0].ports = (80, 65535);
+    p.port_forwards[0].to_port = None;
+    let mut f = router(1);
+    let tcp = |src: &str, dst: &str, flags| tcp_with(src, dst, flags, 1, 0, b"");
+    let nat = |out: Out| {
+        describe(&out.on(WAN))
+            .split(' ')
+            .next()
+            .unwrap()
+            .to_string()
+    };
+    let kept = nat(receive(&mut f, LAN, &tcp(CLIENT, SERVER, SYN), 0));
+    assert_eq!(addr(&kept).port(), 4000);
+    f.set_policy(&p).unwrap();
+    let new = nat(receive(&mut f, LAN, &tcp(CLIENT, SERVER, SYN), 1));
+    assert!(addr(&new).port() >= 1024 && addr(&new).port() != 4000);
+    f.set_policy(&p).unwrap();
+    let again = nat(receive(&mut f, LAN, &tcp(CLIENT, SERVER, SYN), 2));
+    assert_eq!(again, new);
+}

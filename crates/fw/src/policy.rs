@@ -278,8 +278,8 @@ pub struct Policy {
     pub public_except: Vec<Prefix, MAX_EXCEPTIONS>,
     /// Hosts on the WAN that may be used although a blocklist has them.
     pub listed_except: Vec<Prefix, MAX_LISTED_EXCEPTIONS>,
-    /// Local ports that masquerading must leave alone, such as that of
-    /// WireGuard.
+    /// Local ports that masquerading must leave alone, such as those of
+    /// WireGuard and of the admin service.
     pub reserved_ports: Vec<u16, 8>,
     /// Most flows that one source address may have open.
     pub source_limit: u32,

@@ -418,6 +418,14 @@ def policy():
         check(tcp(f"{s}-nas", HUB, 443) == "refused", f"{s}: the NAS reaches port 443 of the hub")
         check(ping("hub", pc(s)), f"{s}: the hub reaches LAN hosts")
         check(tcp(f"{s}-nas", HUB, 5454) != "open", f"{s}: but no other")
+        # The hub knows, or guesses, from which port a device will ask the router next.
+        router, port = SITES[s]["lan"] + ".1", 4053
+        code = ("import socket, struct, sys\ns = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_UDP)\n"
+                "s.sendto(struct.pack('!4H', 53, int(sys.argv[2]), 9, 0) + b'x', (sys.argv[1], 0))")
+        check(on("hub", sys.executable, "-c", code, pc(s), port, root=True) is not None, f"{s}: the hub sends something from its port for DNS")
+        name = f"nas.{s}.home.arpa"
+        out = on(f"{s}-pc", "dig", "-b", f"0.0.0.0#{port}", f"@{router}", "+short", "+time=1", "+tries=1", name) or ""
+        check(out.strip() == SITES[s]["lan"] + ".10", f"{s}: a question to the router still gets its answer")
 
 
 def throughput():
@@ -453,6 +461,16 @@ def services_fail():
             until(f"{s}: DNS answers, also for DHCP clients,", 10, lambda: knows() == pc(s))
     steps = [i["sum"]["bits_per_second"] / 1e6 for i in json.loads(flow.communicate()[0])["intervals"]]
     check(min(steps) > 5, f"no pause while services fail: at least {min(steps):.0f} Mbit/s in each second")
+    # With the third failure it starts without the leases, which may be the reason. With the
+    # next one they are not.
+    lan = SITES["a"]["lan"] + ".1"
+    has = lambda: pc("a") in admin("a-pc", lan, "leases")[1]
+    count = lambda: int(re.findall(r"service dhcpd restarts in \d+ ms \(failure (\d+)\)", open(f"{OUT}/a.log").read())[-1])
+    while count() < 3:
+        stop_service("a", "dhcpd")
+    until("a: after three failures the leases are left out", 10, lambda: not has())
+    stop_service("a", "dhcpd")
+    until("a: and after another one they are back", 10, has)
     for s in SITES:
         check(wan(s), f"{s}: the internet is still there")
     # The hub forgets its sessions, so new handshakes are needed.
@@ -1248,6 +1266,19 @@ def ipv6():
     check(ping("inet", f"{old_net}:1"), "the router answers a ping there, as its config says")
     check(tcp("inet", f"{old_net}:1", 443) == "silent" and tcp("a-pc", f"{old_net}:1", 443) != "open", "but has no service there")
     check(not ping("inet", "2001:db8:a00:77::1"), "nor to a network that is not in use")
+
+    # A device says that it has very many addresses, the last one of another network.
+    code = ("import socket, struct, sys\nopt = lambda c, d: struct.pack('!HH', c, len(d)) + d\n"
+            "a = [socket.inet_pton(socket.AF_INET6, x) for x in [sys.argv[1]] * 44 + ['fd99::1']]\n"
+            "ia = bytes(12) + b''.join(opt(5, x + bytes(8)) for x in a)\n"
+            "s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)\n"
+            "r = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_UDP); r.settimeout(3)\n"  # the port is in use
+            "s.sendto(b'\\4abc' + opt(1, b'\\0\\3\\0\\1' + bytes(6)) + opt(3, ia), ('ff02::1:2', 547, 0, socket.if_nametoindex('eth0')))\n"
+            "while (m := r.recv(1500))[9:12] != b'abc' or m[8] != 7: pass\n"
+            "print(m[8:].hex())")
+    out = on("a-pc", sys.executable, "-c", code, own["a-pc"], root=True) or ""
+    check(out.startswith("07616263") and "000d00020004" in out, f"DHCPv6 looks at all addresses that a device has: {out.strip()}")
+    check("service dhcpd failed" not in open(log).read(), "and goes on")
 
     # Through the tunnels, as with IPv4.
     until("the sites reach each other", 30, lambda: ping("a-pc", own["b-pc"]) and ping("b-pc", own["a-nas"]))

@@ -832,12 +832,16 @@ fn share_one_tunnel(pace: u64) -> (usize, usize, u32) {
             })
             .collect();
         let replacer = s.spawn(|| {
-            let mut round = 1;
+            let (mut round, mut next) = (1, pace);
             while !stop.load(Ordering::Relaxed) {
-                if progress.load(Ordering::Relaxed) < u64::from(round) * pace {
+                let sealed = progress.load(Ordering::Relaxed);
+                if sealed < next {
                     std::thread::yield_now();
                     continue;
                 }
+                // Not to catch up after this thread was held up: two replacements at once
+                // would end the session of packets that are still under way.
+                next = sealed + pace;
                 install(round);
                 receiver.poll(now, 0);
                 sender.poll(now, 0);

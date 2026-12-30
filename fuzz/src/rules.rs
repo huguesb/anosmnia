@@ -224,6 +224,9 @@ fn address(p: &Policy, m: Addrs, a: Ipv4Addr) -> bool {
     }
 }
 
+/// Stands for a port that the firewall has chosen.
+const ANOTHER: u16 = 1;
+
 fn has_ports(proto: u8) -> bool {
     proto == proto::TCP || proto == proto::UDP
 }
@@ -279,24 +282,28 @@ fn way(p: &Policy, sets: &DeviceSets, f: Flow) -> Option<Way> {
     if f.from == 1 && hidden(f.src.0) {
         return None;
     }
-    let forward = p.port_forwards.iter().find(|r| {
-        f.from != SELF
-            && has_ports(f.proto)
-            && r.from.contains(from)
-            && kind(r.proto, f.proto)
-            && r.ports.0 <= f.dst.1
-            && f.dst.1 <= r.ports.1
-            && address(p, r.src, f.src.0)
-            && match r.dst {
-                Destination::Interface(n) => own(n.0.into()) == Some(f.dst.0),
-                Destination::Addrs(a) => address(p, a, f.dst.0),
-                Destination::Behind(n) => {
-                    let dst = f.dst.0.octets();
-                    HOSTS.iter().position(|h| h.contains(&dst)) == Some(n.0.into())
-                        && !(n.0 == 1 && hidden(f.dst.0))
+    let forward = |f: &Flow| {
+        let (from, dst) = (zone(f.from), f.dst.0.octets());
+        p.port_forwards.iter().find(|r| {
+            f.from != SELF
+                && has_ports(f.proto)
+                && r.from.contains(from)
+                && kind(r.proto, f.proto)
+                && r.ports.0 <= f.dst.1
+                && f.dst.1 <= r.ports.1
+                && address(p, r.src, f.src.0)
+                && match r.dst {
+                    Destination::Interface(n) => own(n.0.into()) == Some(f.dst.0),
+                    Destination::Addrs(a) => address(p, a, f.dst.0),
+                    Destination::Behind(n) => {
+                        HOSTS.iter().position(|h| h.contains(&dst)) == Some(n.0.into())
+                            && !(n.0 == 1 && hidden(f.dst.0))
+                    }
                 }
-            }
-    });
+        })
+    };
+    let service = |f: &Flow| f.from != 1 && f.dst.1 < 1024 || forward(f).is_some();
+    let forward = forward(&f);
     let dst = forward.map_or(f.dst, |r| {
         let to = r.to_port.map(|t| t.wrapping_add(f.dst.1 - r.ports.0));
         (r.to, to.unwrap_or(f.dst.1))
@@ -336,6 +343,17 @@ fn way(p: &Policy, sets: &DeviceSets, f: Flow) -> Option<Way> {
                 m.from.contains(from) && m.to.contains(zone(to)) && address(p, m.src, f.src.0)
             }));
     let src = if masked { (own(to)?, f.src.1) } else { f.src };
+    // Nobody may choose a port that the router needs itself.
+    let back = Flow {
+        from: to,
+        src: dst,
+        dst: src,
+        ..f
+    };
+    let src = match masked && f.from != SELF && has_ports(f.proto) && service(&back) {
+        true => (src.0, ANOTHER),
+        false => src,
+    };
     // What starts no flow cannot be translated.
     let plain = !masked && dst == f.dst;
     let broadcast = dst.0.octets() == HOSTS[SELF][2];
@@ -425,6 +443,13 @@ pub fn run(data: &[u8]) {
         let mut wanted = way(&policy, &sets, f).filter(|_| !forged);
         if let Some((SELF, .., class)) = &mut wanted {
             *class = 0;
+        }
+        if let (Some((_, src, ..)), Some((_, wanted, ..))) = (seen, &mut wanted)
+            && wanted.1 == ANOTHER
+        {
+            // Any one will do, if it is not the one that was taken.
+            assert!(src.1 >= 1024 && src.1 != f.src.1, "{f:?} with {policy:?}");
+            wanted.1 = src.1;
         }
         assert_eq!(seen, wanted, "{f:?} with {policy:?}");
     }

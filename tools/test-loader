@@ -399,6 +399,20 @@ def k_power(t):
     return "5 short starts, and still the new version"
 
 
+def k_failing_service(t):
+    """Somebody makes a service fail again and again. The system gets its tries back all the
+    same, or he could bring back an older one."""
+    with boot_kernel(t, kernel_disk(t), "log", "healthy=2") as m:
+        m.wait("packets are handled by")
+        end = time.monotonic() + 90
+        while "well enough" not in m.log():
+            check(time.monotonic() < end, "it never counts as working")
+            check("all is well" not in m.log(), "the service failed too seldom for this test")
+            m.type("stop dhcpd")  # nothing happens if it is not running
+            time.sleep(0.3)
+    return re.search(r"well enough.*", m.log())[0]
+
+
 def k_trial(t):
     disk = kernel_disk(t, "2.0.0")
     with boot_kernel(t, disk, "trial", "healthy=1 trial=3") as m:
@@ -1016,6 +1030,7 @@ CASES = {
     "kernel": kernel,
     "k-update": k_update,
     "k-trial": k_trial,
+    "k-failing-service": k_failing_service,
     "k-stack": k_stack,
     "k-power": k_power,
     "k-no-disk": k_no_disk,

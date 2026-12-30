@@ -40,7 +40,7 @@ fn implied_rules_come_first() {
     let m = &s.policy.masquerades;
     assert_eq!((m[0].from, m[0].to), (Zones::ANY, Zones::of(&[Zone::WAN])));
     assert_eq!(m[1].to, Zones::of(&[Zone::LAN]));
-    assert_eq!(s.policy.reserved_ports[..], [68, 51900, 51821]);
+    assert_eq!(s.policy.reserved_ports[..], [68, 51900, 51821, 443]);
 }
 
 #[test]

@@ -105,11 +105,17 @@ pub fn answer(
         // Whether what it has fits this LAN, as after a cable was plugged in.
         kind::CONFIRM => {
             let network = |a: Ipv6Addr| a.to_bits() >> 64;
-            let mut all = associations().flat_map(|a| a.addresses().collect::<Few>());
-            let first = all.next()?;
-            let fits = core::iter::once(first)
-                .chain(all)
-                .all(|a| network(a) == network(lan));
+            // As many as there are: the client decides how many it sends.
+            let (mut any, mut fits) = (false, true);
+            for association in associations() {
+                for a in association.addresses() {
+                    any = true;
+                    fits &= network(a) == network(lan);
+                }
+            }
+            if !any {
+                return None;
+            }
             w.status(match fits {
                 true => status::SUCCESS,
                 false => status::NOT_ON_LINK,
@@ -131,9 +137,6 @@ pub fn answer(
     let len = w.finish()?;
     Some(Answer { len, change })
 }
-
-/// The addresses of one association that are looked at.
-type Few = heapless::Vec<Ipv6Addr, 32>;
 
 fn associate(w: &mut Writer, a: &Association, grant: Option<Grant>, request: u8) {
     let known = matches!(request, kind::RENEW | kind::REBIND);
@@ -181,7 +184,7 @@ mod tests {
     };
 
     fn ask(kind: u8, server: Option<&[u8]>, has: &[Ipv6Addr], more: &[(u16, &[u8])]) -> Vec<u8> {
-        let mut b = vec![0; 1024];
+        let mut b = vec![0; 1500];
         let mut w = Writer::new(&mut b, kind, [1, 2, 3]);
         w.option(option::CLIENT_ID, CLIENT);
         if let Some(server) = server {
@@ -273,6 +276,11 @@ mod tests {
         let other = Ipv6Addr::new(0xfd00, 0, 0, 0xb, 0, 0, 0, 1);
         assert_eq!(confirm(&[PC, other]).unwrap().2, Some(status::NOT_ON_LINK));
         assert_eq!(confirm(&[]), None);
+        // As many as fit into a message, and the last one counts too.
+        let mut many = [PC; 45];
+        assert_eq!(confirm(&many).unwrap().2, None);
+        many[44] = other;
+        assert_eq!(confirm(&many).unwrap().2, Some(status::NOT_ON_LINK));
         for (kind, change) in [
             (kind::RELEASE, Change::Gone),
             (kind::DECLINE, Change::Taken),

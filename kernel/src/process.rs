@@ -12,7 +12,7 @@ use crate::platform;
 use crate::queue::Queue;
 use crate::random::{self, Seeder};
 use crate::services::{Port, QUEUES, SERVICES, Service, TURN_US};
-use crate::storage::{Keeper, Key};
+use crate::storage::{Keeper, Key, Well};
 use abi::image::STACK_TOP;
 use abi::time::Clock;
 use abi::{
@@ -158,6 +158,9 @@ struct Process {
     reason: Reason,
     /// What the service wants to find after a restart, and its length.
     saved: (&'static mut [u8], usize),
+    /// It is kept, but the service does not get it, because it may be the reason for the
+    /// failures.
+    withheld: bool,
     /// Whether that still has to be handed to the storage.
     unstored: bool,
     #[cfg(feature = "dev")]
@@ -222,6 +225,7 @@ impl Process {
             counts: [0; abi::COUNTS],
             reason: Reason([0; REASON_LEN], 0),
             saved: (saved, len),
+            withheld: false,
             unstored: false,
             #[cfg(feature = "dev")]
             busy: None,
@@ -318,6 +322,7 @@ impl Process {
         }
         if now - self.started > STABLE_US {
             self.failures = 0;
+            self.withheld = false;
         }
         let delay = (FIRST_RESTART_MS << self.failures.min(16)).min(LAST_RESTART_MS);
         self.failures += 1;
@@ -325,8 +330,14 @@ impl Process {
         self.published = 0;
         // The state may be the reason. The time mark cannot be, and without it
         // the tunnels would not come up.
-        if self.failures >= DISCARD_AFTER && self.service.stored != Some(Area::TimeMark) {
-            self.saved.1 = 0;
+        if self.failures >= DISCARD_AFTER {
+            match self.service.stored {
+                Some(Area::TimeMark) => {}
+                // Whoever can make the service fail must not get rid of the leases that way.
+                // If it fails without them too, they are not the reason.
+                Some(Area::Leases) => self.withheld = !self.withheld,
+                _ => self.saved.1 = 0,
+            }
         }
         self.state = State::Failed(now + delay * 1000);
 
@@ -775,7 +786,12 @@ impl Kernel {
     /// Once a second: report drops, and service the watchdog if all is well.
     fn check(&mut self, now: u64) {
         let fails = |p: &Process| matches!(p.state, State::Failed(_) | State::Unusable);
-        self.keeper.check(now, !self.processes.iter().any(fails));
+        let mut admin = self.processes.iter().filter(|p| p.service.admin);
+        let well = Well {
+            all: !self.processes.iter().any(fails),
+            admin: !admin.any(fails),
+        };
+        self.keeper.check(now, well);
         self.keeper.lists().touch(); // the time of a category may be over
         if self.keeper.look_after_blocks(now) {
             self.net.set_blocked(self.keeper.blocks());
@@ -1026,6 +1042,12 @@ fn system_call(
         }
         sys::SAVE => {
             let state = space.readable(a0, a1).ok_or(BAD_POINTER)?;
+            if p.withheld && now - p.started <= STABLE_US {
+                // What it has now does not replace the rest before it runs stably.
+                net.set_leases(dhcp::server::saved_leases(state));
+                return Ok(Outcome::Return(0));
+            }
+            p.withheld = false;
             let (room, len) = &mut p.saved;
             let is_new = *state != room[..*len];
             let to = room.get_mut(..state.len()).ok_or("length")?;
@@ -1040,7 +1062,8 @@ fn system_call(
         }
         sys::SAVED => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
-            copy_out(&p.saved.0[..p.saved.1], out)
+            let len = if p.withheld { 0 } else { p.saved.1 };
+            copy_out(&p.saved.0[..len], out)
         }
         sys::REMEMBER if p.service.tunnel => {
             let addresses = space.readable(a0, a1).ok_or(BAD_POINTER)?;

@@ -29,6 +29,16 @@ static BUFFERS: Once<[u8; MEMORY]> = Once::new([0; MEMORY]);
 /// A broken disk must not hold up a restart for longer.
 const FINISH_LIMIT_US: u64 = 1_000_000;
 
+/// So many times as long as usual is enough if only the admin service runs all the time.
+const LONG: u64 = 20;
+
+/// Which services are running.
+#[derive(Clone, Copy)]
+pub struct Well {
+    pub all: bool,
+    pub admin: bool,
+}
+
 /// In microseconds.
 #[derive(Clone, Copy)]
 struct Limits {
@@ -700,8 +710,8 @@ impl Keeper {
         }
     }
 
-    /// Once a second. `well` is whether all services are running.
-    pub fn check(&mut self, now: u64, well: bool) {
+    /// Once a second.
+    pub fn check(&mut self, now: u64, well: Well) {
         restart::alive(now);
         // Before anything that needs the disk.
         if self.on_trial() && now.saturating_sub(self.since) >= self.limits.trial {
@@ -712,13 +722,24 @@ impl Keeper {
         let Some(storage) = &mut self.storage else {
             return;
         };
-        if !well {
+        if !well.all {
             self.well_since = None;
         }
         let since = *self.well_since.get_or_insert(now);
-        if !self.healthy && well && now - since >= self.limits.healthy && !self.config_refused {
+        let all = well.all && now - since >= self.limits.healthy;
+        // Somebody in the LAN may know how to make a service fail. That must not use up the
+        // tries of this system, or he could bring back an older one.
+        let enough = well.admin && now >= self.limits.healthy.saturating_mul(LONG);
+        if !self.healthy && (all || enough) && !self.config_refused {
             self.healthy = true;
-            log!("all is well");
+            log!(
+                "{}",
+                if all {
+                    "all is well"
+                } else {
+                    "well enough: it runs for long"
+                }
+            );
             storage.healthy();
         }
     }

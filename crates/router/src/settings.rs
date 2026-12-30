@@ -298,6 +298,10 @@ impl Settings {
                 class: class(config, default)?.unwrap_or(0),
             });
         }
+        // For TCP, unlike the others, so it may be the same as one of them.
+        reserved
+            .push(config.admin.port)
+            .map_err(|_| Error::TooLarge)?;
         self.policy.reserved_ports = reserved;
         if !config.nat.wan_masquerade {
             return Ok(());

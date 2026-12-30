@@ -1077,16 +1077,13 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             ports: ports(key.sport(), plan.dport),
             proto: key.proto,
         };
+        // The router may use its own ports.
+        let masked = from != SELF && plan.src.is_some();
         let free = |k: &Key| {
-            // The router may use its own ports.
-            let reserved = from != SELF
-                && plan.src.is_some()
-                && k.proto == proto::UDP
-                && (self.policy.reserved_ports.contains(&k.sport())
-                    || self.policy.direct.is_some_and(|d| d.wan_port == k.sport()));
-            !reserved && self.table.find(&k.reversed()).is_none()
+            !(masked && self.is_reserved(k, plan.to)) && self.table.find(&k.reversed()).is_none()
         };
-        if free(&wanted) {
+        let forwarded = |k: &Key| masked && self.is_forwarded(k, plan.to);
+        if free(&wanted) && !forwarded(&wanted) {
             return Some(wanted);
         }
         let redirected = plan.dst.to_bits() != key.dst;
@@ -1095,7 +1092,7 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             return None;
         }
         let h = self.table.hasher();
-        (0..TRIES)
+        let mut others = (0..TRIES)
             .map(|i| {
                 let n = h.hash([key.src, key.dst ^ i, key.ports], 4);
                 let port = FIRST_PORT.saturating_add(n % PORTS) as u16;
@@ -1104,7 +1101,34 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                     ..wanted
                 }
             })
-            .find(free)
+            .filter(free);
+        // Forwards may take nearly all ports. Then it is one of theirs, but the sender has
+        // not chosen it.
+        let first = others.next()?;
+        if !forwarded(&first) {
+            return Some(first);
+        }
+        others.find(|k| !forwarded(k)).or(Some(first))
+    }
+
+    /// Whether hosts at `to` may use the source of `key`, an address of the router, for a
+    /// service of the router. Flows come before rules. So a sender who got this port for his
+    /// own would get what the destination sends to the service, such as its DNS questions,
+    /// and could answer it.
+    fn is_reserved(&self, key: &Key, to: Iface) -> bool {
+        let (p, port) = (&self.policy, key.sport());
+        // On the internet we have no services there, and some servers insist on them.
+        let low = port < 1024 && self.zone(to) != Some(Zone::WAN);
+        key.has_ports()
+            && (low
+                || p.reserved_ports.contains(&port)
+                || p.direct.is_some_and(|d| d.wan_port == port))
+    }
+
+    /// The same for port forwards.
+    fn is_forwarded(&self, key: &Key, to: Iface) -> bool {
+        self.zone(to)
+            .is_some_and(|z| self.redirect(z, &key.reversed()).is_some())
     }
 
     /// Fills in what may change when a flow is approved again.
@@ -1153,7 +1177,12 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         };
         let src = plan.src.map_or(key.src, Ipv4Addr::to_bits);
         let same = (src, plan.dst.to_bits(), plan.dport) == (new.src, new.dst, new.dport());
-        if !same || plan.broadcast {
+        // The router may have a new service, or a port forward for what the sender has chosen.
+        let chosen = new.sport() == key.sport();
+        let taken = from != SELF
+            && plan.src.is_some()
+            && (self.is_reserved(&new, plan.to) || chosen && self.is_forwarded(&new, plan.to));
+        if !same || plan.broadcast || taken {
             return Approval::Refused;
         }
         self.approve(&mut flow, &plan);
