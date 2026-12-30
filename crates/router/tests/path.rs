@@ -591,12 +591,59 @@ fn services_get_what_they_listen_for() {
     let answer = a.output(LAN);
     assert_eq!(describe(&answer), format!("10.1.0.1:53 > {HOST}:5000"));
     // A handshake from anywhere; the rest only from known sessions.
-    for (kind, services) in [(1u8, 1), (2, 1), (3, 1), (4, 0)] {
-        let message = udp("192.0.2.9:7", &format!("{WAN_A}:51900"), &[kind; 40]);
+    for (kind, len, services) in [
+        (1u8, 148, 1),
+        (2, 92, 1),
+        (3, 64, 1),
+        (1, 40, 0),
+        (4, 40, 0),
+    ] {
+        let mut message = vec![0; len];
+        message[0] = kind;
+        let message = udp("192.0.2.9:7", &format!("{WAN_A}:51900"), &message);
         a.input(WAN, &message);
         assert_eq!(a.io.delivered.drain(..).count(), services, "type {kind}");
         a.silent();
     }
+}
+
+/// One stranger does not fill the way to the tunnel service. A peer is no stranger.
+#[test]
+fn few_handshakes_of_a_stranger() {
+    let mut a = site(1);
+    a.io.ports.insert((proto::UDP, 51900));
+    let mut message = [0; 148];
+    message[0] = 1;
+    let count = |a: &mut Site, from: &str| {
+        for _ in 0..100 {
+            a.input(WAN, &udp(from, &format!("{WAN_A}:51900"), &message));
+        }
+        a.io.delivered.drain(..).count()
+    };
+    assert_eq!(count(&mut a, "192.0.2.9:7"), 10);
+    assert_eq!(count(&mut a, "192.0.2.9:8"), 0);
+    assert_eq!(count(&mut a, "192.0.2.10:7"), 10);
+    let endpoint = "192.0.2.77:51900".parse().unwrap();
+    let command = wg::Command::SetEndpoint { peer: 0, endpoint };
+    a.tunnels.apply(a.now, &command).unwrap();
+    assert_eq!(count(&mut a, "192.0.2.77:1"), 100);
+    // Nor is who answers a message of ours, wherever he is.
+    let answers = |a: &mut Site, number: u32| {
+        let mut message = [0; 92];
+        message[0] = 2;
+        message[8..12].copy_from_slice(&number.to_le_bytes());
+        for _ in 0..100 {
+            a.input(
+                WAN,
+                &udp("192.0.2.9:7", &format!("{WAN_A}:51900"), &message),
+            );
+        }
+        a.io.delivered.drain(..).count()
+    };
+    assert_eq!(answers(&mut a, 0x1234), 0);
+    message[4..8].copy_from_slice(&0x1234_u32.to_le_bytes());
+    a.send(&udp("0.0.0.0:51900", "192.0.2.77:51900", &message));
+    assert_eq!((answers(&mut a, 0x1234), answers(&mut a, 0)), (100, 0));
 }
 
 #[test]

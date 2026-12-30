@@ -87,7 +87,7 @@ impl Key6 {
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Dir6 {
     key: Key6,
-    /// Whom the flow counts for. See [`Policy6::source_limit`].
+    /// Whom the flow counts for. See [`Policy6::source_limits`].
     source: Addr,
     from: u8,
     to: u8,
@@ -862,7 +862,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall6<'a, FLOWS, LINES> {
         };
         let time = ticks(now);
         if from != SELF {
-            if self.table.source_flows(source) >= self.policy.source_limit
+            let limit = self.policy.source_limits.get(usize::from(zone.0));
+            if self.table.source_flows(source) >= limit.copied().unwrap_or(0)
                 && !self.table.make_room(&newcomer, Among::Source, time)
             {
                 return Err(Stop::Drop(Reason::SourceLimit));
@@ -1103,12 +1104,12 @@ enum Opened {
 }
 
 /// Whom a flow counts for. Everybody has as many addresses as he likes, so on the LAN it is
-/// the device, and on the internet the network.
+/// the device, and on the internet the network of 48 bits, as many get one of those.
 fn source(zone: Zone, sender: Sender, src: Addr) -> Addr {
     let [a, b, _, _] = src;
     let [m0, m1, m2, m3, m4, m5] = sender.mac;
     match zone {
-        Zone::WAN => [a, b, 0, 0],
+        Zone::WAN => [a, b & 0xffff_0000, 0, 0],
         _ if sender.mac != [0; 6] => {
             let high = u32::from_be_bytes([0, 0, m0, m1]);
             [0, 0, high, u32::from_be_bytes([m2, m3, m4, m5])]

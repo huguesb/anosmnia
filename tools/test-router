@@ -2386,7 +2386,9 @@ def foreseen():
     sh("ssh-keygen", "-q", "-N", "", "-C", "", "-t", "ed25519", "-f", router)
     pin = sh(OMNIACTL, "router-key", "show", router).stdout.strip()
     # The one that the hub knows.
-    for path, text in ((key, open(f"{OUT}/a.key").read()), (psk, sh("wg", "genpsk").stdout)):
+    # One random key in 32 looks like a private key. This one never does.
+    shared = base64.b64encode(b"\1" + os.urandom(31)).decode()
+    for path, text in ((key, open(f"{OUT}/a.key").read()), (psk, f"{shared}\n")):
         with open(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as f:
             f.write(text)
     base = open(f"{OUT}/a.toml").read() + '\n[keys]\ntunnel = "t-1"\nrouter = "r-1"\n'
@@ -3226,7 +3228,7 @@ def sites_without_hub():
         lab("fault", "name", "a.example.net", moved)
         info = json.loads(lab("info"))
         ROUTERS["b"] = start("b", info)
-        until("router b looks up router a's name", 60, lambda: has_log("b", f"a.example.net is at {moved}"))
+        until("router b looks up router a's name", 60, lambda: has_log("b", f"the name of the other site stands for {moved}"))
         check(has_log("b", f"trying the other site at {moved}:{port}"), "and goes there")
         ROUTERS["a"] = start("a", info)
         until("router a has its new address", 60, lambda: wan("a") == moved)
@@ -4059,6 +4061,54 @@ def without_ipv4():
     check(both(), "without a pause")
 
 
+def handshake_flood():
+    """Strangers who are really at their addresses, and answer cookies, send handshakes. The
+    peers still get theirs: without a new one every three minutes, a tunnel ends."""
+    lab("ipv6")
+    with open(f"{OUT}/six-a.toml", "w") as f:
+        f.write(open(f"{OUT}/a.toml").read() + with_ipv6("a"))
+    ok, out = admin("a-pc", "10.1.0.1", "config", "apply", f"{OUT}/six-a.toml")
+    check(ok, f"a config with IPv6{'' if ok else ': ' + out}")
+    many = [f"192.0.2.{n}" for n in range(100, 200)]
+    for s in many:
+        on("inet", "ip", "addr", "add", f"{s}/24", "dev", "core", root=True)
+    lines = lambda what: [line.split() for line in on("hub", "wg", "show", "wg0", what, root=True).splitlines()]
+    key, *nets = next(line for line in lines("allowed-ips") if "10.99.0.2/32" in line)
+    preshared = dict(lines("preshared-keys"))[key]
+    with open(os.open(f"{OUT}/hub.psk", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as f:
+        f.write("" if preshared == "(none)" else preshared)
+    address = wan("a")
+    # The tunnel to the other site may be from there, too, which is no stranger.
+    until("the router has IPv6", 30, lambda: ping("inet", "2001:db8:a00::1"))
+
+    def new_session(endpoint):
+        """Seconds until the hub, which has forgotten all, has a session with the router."""
+        on("hub", "wg", "set", "wg0", "peer", key, "remove", root=True)
+        on("hub", "wg", "set", "wg0", "peer", key, "preshared-key", f"{OUT}/hub.psk", "allowed-ips", ",".join(nets), "endpoint", endpoint, root=True)
+        start = time.monotonic()
+        while not ping("hub", "10.99.0.2") and time.monotonic() < start + 30:
+            pass
+        return time.monotonic() - start
+
+    tun = f"{ROOT}/target/release/examples/tun"
+    public = base64.b64decode(key).hex()
+    # The last one is as if somebody forged the hub's address: he sees no cookies.
+    for node, where, sources in (("inet", address, many), ("inet", address, many[:1]), ("inet", "[2001:db8:a00::1]", ["2001:db8:c::80"]), ("hub", address, None)):
+        mode = ("pester", f"{where}:51900", public, "20000", "60", *sources) if sources else ("flood", f"{where}:51900", public, "20000", "60")
+        flood = subprocess.Popen([*LAB, "exec", node, tun, *mode], stdout=subprocess.PIPE, text=True)
+        try:
+            time.sleep(2)
+            check(flood.poll() is None, "the flood goes on")
+            times = [new_session(f"{address}:51900") for _ in range(3)]
+        finally:
+            flood.terminate()
+            flood.wait()
+        whom = f"{len(sources)} strangers" if sources else "the hub's address"
+        # The hub sends its first message again after 5 s, with the cookie that it gets. If
+        # it does not get through, the router begins one once it has heard nothing for 15 s.
+        check(max(times) < (11 if sources else 21), f"20,000 handshakes/s from {whom} at {where}: the hub has a new session after {max(times):.1f} s at most")
+
+
 def scenario(name):
     def run():
         done = sh(*LAB, "test", "--running", name)
@@ -4071,7 +4121,7 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, without_ipv4, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
+         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, without_ipv4, handshake_flood, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -4084,6 +4134,7 @@ GROUPS = (
     ("dhcp_silent", "dhcp_refuse", "wan_link", "cables", "reboot", "updates"),
     ("ipv6",),
     ("without_ipv4",),
+    ("handshake_flood",),
     ("first_start",),
     ("attack", "trial_and_lease"),
     ("older_system",),
@@ -4194,6 +4245,8 @@ def main():
         sys.exit("hubd or omniactl does not build")
     if sh("cargo", "build", "--release", "-p", "config", "--example", "pack", cwd=ROOT).returncode:
         sys.exit("the example pack does not build")
+    if sh("cargo", "build", "--release", "-p", "wg", "--example", "tun", cwd=ROOT).returncode:
+        sys.exit("the example tun does not build")
     time_servers()
     if not args.case and not args.keep:
         return run_all(args.changed)
@@ -4238,6 +4291,8 @@ def main():
                 # Its flood is 1000 questions a second for DNS, with room for 32. A short wait
                 # for a CPU is enough.
                 log = re.sub(r"queue 12: full, refused", "", log)
+            if "handshake_flood" in (args.case or CASES):
+                log = re.sub(r"queue (1|43): full, refused", "", log)  # that of strangers
             if "trial_and_lease" in (args.case or CASES):
                 log = log.replace("config: the packet path refused it: Refused", "", 1)  # so was that
             if tight := tight_stacks(s):

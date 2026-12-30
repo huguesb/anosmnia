@@ -13,6 +13,7 @@ pub(crate) struct Health {
     /// When the streak last changed or the hub last answered.
     changed_ms: u64,
     next_probe_ms: u64,
+    probed_ms: Option<u64>,
 }
 
 impl Health {
@@ -24,6 +25,7 @@ impl Health {
             streak: 0,
             changed_ms: now_ms,
             next_probe_ms: if exists { now_ms } else { u64::MAX },
+            probed_ms: None,
         }
     }
 
@@ -37,6 +39,20 @@ impl Health {
 
     pub fn delay_probe(&mut self, now_ms: u64) {
         self.next_probe_ms = now_ms.saturating_add(CONFIRM_INTERVAL);
+    }
+
+    /// Probes soon, but not more often than usual while things settle. What a client has
+    /// asked proves nothing, as the fault may be with those the hub has to ask.
+    pub fn suspect(&mut self, now_ms: u64) {
+        let soon = self
+            .probed_ms
+            .map_or(now_ms, |at| at.saturating_add(CONFIRM_INTERVAL));
+        self.next_probe_ms = self.next_probe_ms.min(soon.max(now_ms));
+    }
+
+    /// A probe leaves.
+    pub fn probed(&mut self, now_ms: u64) {
+        self.probed_ms = Some(now_ms);
     }
 
     /// The hub answered a query. Only probes can end an outage.

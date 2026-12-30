@@ -233,6 +233,8 @@ const FIRM_CHECKS: u32 = 5;
 /// come first could keep the right address from being used.
 const STEADY_CHECKS: u32 = 60;
 const CHECK_MS: u64 = 1_000;
+/// Packets of the session before may arrive for so long after a new one has begun.
+const IN_FLIGHT: u64 = 5_000;
 
 fn raise(flag: &AtomicBool) {
     if !flag.load(Ordering::Relaxed) {
@@ -377,7 +379,11 @@ impl Peer {
         });
         self.erase_unused(roles);
 
-        self.guess_endpoint(session.endpoint);
+        // An answer shows that the way there works in both directions. A handshake of the peer
+        // does not: its first data packet will.
+        if initiator || self.sending(now).is_none() {
+            self.guess_endpoint(session.endpoint);
+        }
         self.met.set(session.endpoint, false);
         for (d, s) in self
             .timestamp
@@ -406,6 +412,18 @@ impl Peer {
         usable.then_some((id, slot, view))
     }
 
+    /// Whether a packet of the session in this slot says where the peer is now. Those of an
+    /// older one may have been on their way when the peer began to use another address with
+    /// the newer one. On a busy tunnel they would lead back to the old address for ever.
+    fn is_telling(&self, now: u64, slot: u8) -> bool {
+        let roles = self.roles();
+        let newer = [roles.next, roles.current].into_iter();
+        let mut newer = newer
+            .take_while(|id| *id != slot)
+            .filter_map(|id| self.slot(id)?.view());
+        !newer.any(|v| v.age(now) < IN_FLIGHT)
+    }
+
     fn sent(&self, now: u64, len: usize, jitter: u32) {
         if len > 0 {
             let wait = time::KEEPALIVE_TIMEOUT
@@ -424,7 +442,8 @@ impl Peer {
             self.keepalive
                 .set_if_unset(now.saturating_add(time::KEEPALIVE_TIMEOUT));
         }
-        self.restart_persistent(now);
+        // The persistent keepalive goes on, unlike in Linux. If each side waited longer
+        // because of the other's, one of them would never hear anything on a quiet tunnel.
         self.last_receive.set(now);
         self.received_bytes.fetch_add(len as u64, Ordering::Relaxed);
     }
@@ -589,6 +608,12 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
     pub fn is_over_v6(&self, peer: u8) -> bool {
         let endpoint = self.peer(peer).and_then(Peer::endpoint);
         endpoint.is_some_and(|e| e.is_ipv6())
+    }
+
+    /// Whether a peer is at this address, as far as we know.
+    pub fn is_peer_at(&self, ip: IpAddr) -> bool {
+        let mut endpoints = self.peers.iter().filter_map(Peer::endpoint);
+        endpoints.any(|e| e.ip() == ip)
     }
 
     /// Bytes `seal` needs in the buffer for a packet of `len` bytes.
@@ -812,7 +837,9 @@ impl<A: Aead, const PEERS: usize, const ROUTES: usize> DataPath<A, PEERS, ROUTES
             peer.handshake_wanted.store(false, Ordering::Relaxed);
             raise(&peer.changed);
         }
-        if from.port() != 0 && peer.prove_endpoint(from) {
+        let is_known = peer.endpoint.get() == Some((from, false));
+        let is_news = from.port() != 0 && !is_known && peer.is_telling(now, slot_id);
+        if is_news && peer.prove_endpoint(from) {
             raise(&peer.changed);
         }
         // Renew early enough that a one-way flow never meets an expired key.

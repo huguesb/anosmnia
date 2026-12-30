@@ -659,7 +659,7 @@ fn dhcp() {
 fn limits() {
     let mut f = router(1);
     let mut p = policy(1);
-    p.source_limit = 10;
+    p.source_limits = [10; fw::policy::MAX_ZONES];
     p.zone_limits[usize::from(Zone::LAN.0)] = 15;
     f.set_policy(&p).unwrap();
     let mut open = |host: u8, port: u16, answered: bool| {
@@ -689,7 +689,7 @@ fn limits() {
 fn short_connections_at_the_limit() {
     let mut f = router(1);
     let mut p = policy(1);
-    p.source_limit = 10;
+    p.source_limits = [10; fw::policy::MAX_ZONES];
     f.set_policy(&p).unwrap();
     for port in 4000..4500 {
         let client = format!("192.168.1.20:{port}");
@@ -706,7 +706,7 @@ fn short_connections_at_the_limit() {
 fn questions_to_dns_servers_do_not_fill_the_table() {
     let mut f = router(1);
     let mut p = policy(1);
-    p.source_limit = 500;
+    p.source_limits = [500; fw::policy::MAX_ZONES];
     f.set_policy(&p).unwrap();
     for n in 0..3000_u16 {
         // One in 20 ms, of which the source limit holds those of the last 3 s.
@@ -898,7 +898,7 @@ fn a_full_table_leaves_room_for_the_others() {
 fn a_full_table_keeps_answered_flows() {
     let mut f = router(1);
     let mut p = policy(1);
-    p.source_limit = 5000;
+    p.source_limits = [5000; fw::policy::MAX_ZONES];
     f.set_policy(&p).unwrap();
     open_tcp(&mut f, "192.168.1.20:4001", "9.9.9.9:443");
     for port in 0..5000 {
@@ -1319,6 +1319,30 @@ fn unanswered_questions_of_the_router() {
         }
     }
     assert!(f.flows() < 1024, "{}", f.flows());
+}
+
+/// The host that a forward leads to is known by that port, whoever speaks first. Else those
+/// it has told about it, with the help of a STUN server, would not reach it.
+#[test]
+fn the_target_of_a_forward_has_its_port() {
+    let mut p = policy(1);
+    p.port_forwards[0].proto = Protocol::Udp;
+    let mut f = router(1);
+    f.set_policy(&p).unwrap();
+    let forward = &p.port_forwards[0];
+    let (outside, inside) = (forward.ports.0, forward.to_port.unwrap());
+    let out = |f: &mut _, src: &str| {
+        let p = receive(f, LAN, &udp(src, SERVER, b""), 0).on(WAN);
+        describe(&p).split(' ').next().unwrap().to_string()
+    };
+    let target = format!("{}:{inside}", forward.to);
+    let own = format!("100.64.0.11:{outside}");
+    assert_eq!(out(&mut f, &target), own);
+    // Also after a change of the config.
+    f.set_policy(&p).unwrap();
+    assert_eq!(out(&mut f, &target), own);
+    // Nobody else gets it.
+    assert_ne!(out(&mut f, &format!("192.168.1.20:{outside}")), own);
 }
 
 /// One host gets nearly everything from the internet. The others can still use it, also

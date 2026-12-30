@@ -6,10 +6,10 @@
 mod gate;
 
 use abi::{Env, PACKET_HEADER, Port};
-use admin::{Connections, DIRECTIONS, HEAP, Restart};
+use admin::{Connections, DIRECTIONS, HEAP, Restart, STRANGER_HEAP};
 use common::lease::Lease;
 use config::MAX_DOCUMENT;
-use erase::Erasing;
+use erase::{Erasing, Regions};
 use gate::Gate;
 use linked_list_allocator::LockedHeap;
 use tls::HostKeys;
@@ -17,10 +17,13 @@ use zeroize::Zeroizing;
 
 abi::entry!(main);
 
-/// For the connections. If it is ever full, this service starts again. Keys are in it,
-/// so it erases what is freed.
+/// For the connections, with a part for each one that strangers cannot leave. If the rest is
+/// ever full, this service starts again. Keys are in it, so it erases what is freed.
 #[global_allocator]
-static ALLOCATOR: Erasing<LockedHeap> = Erasing(LockedHeap::empty());
+static ALLOCATOR: Erasing<Regions<LockedHeap, CLIENTS>> = Erasing(Regions::new(
+    LockedHeap::empty(),
+    [const { LockedHeap::empty() }; CLIENTS],
+));
 
 /// For the table that the first use of P-384 fills.
 struct OneThread;
@@ -77,8 +80,10 @@ struct Admin {
 
 fn main(env: Env) -> ! {
     let (heap, rest) = env.heap.split_at_mut(HEAP);
-    // SAFETY: nobody else has this memory, now or later, and this happens once.
-    unsafe { ALLOCATOR.0.lock().init(heap.as_mut_ptr(), heap.len()) };
+    ALLOCATOR.0.init(heap, STRANGER_HEAP, |heap, memory| {
+        // SAFETY: nobody else has this memory, now or later, and this happens once.
+        unsafe { heap.lock().init(memory.as_mut_ptr(), memory.len()) };
+    });
     let (document, log) = rest.split_at_mut(MAX_DOCUMENT);
     assert!(
         log.len() >= TEXT,
@@ -92,7 +97,8 @@ fn main(env: Env) -> ! {
     let ports = SEGMENTS_IN.iter().fold(LEASES.mask(), |m, p| m | p.mask());
     let _ = abi::send(LEASES_WANTED, &[1]);
     loop {
-        abi::publish(ALLOCATOR.0.lock().used() as u32);
+        let heaps = ALLOCATOR.0.each.iter().chain([&ALLOCATOR.0.common]);
+        abi::publish(heaps.map(|h| h.lock().used()).sum::<usize>() as u32);
         let next = admin.connections.next_poll().into_iter().chain(reboot_at);
         abi::wait(ports, next.min());
         let now = abi::now_ms();

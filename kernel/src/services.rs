@@ -109,6 +109,10 @@ pub enum Endpoint {
     Tcp(u16),
     /// The UDP port that the configuration gives to WireGuard.
     Tunnel,
+    /// The same, for what comes from where a peer is, and for answers to our own messages.
+    /// See `Io::knock`.
+    TunnelPeers,
+    TunnelAnswers,
     /// Where this router asks DNS servers from, over UDP and TCP.
     DnsClient,
     /// Where the telemetry service connects from. It only gets to the server that the
@@ -174,6 +178,8 @@ impl Endpoint {
                     && other.port() == 53
                     && dns::UPSTREAM_PORTS.contains(&port)
             }
+            // Nothing gets there by its port alone.
+            Endpoint::TunnelPeers | Endpoint::TunnelAnswers => false,
             Endpoint::Udp(p) => proto == wire::proto::UDP && port == p,
             Endpoint::Tcp(p) => proto == wire::proto::TCP && port == p,
             Endpoint::Tunnel => proto == wire::proto::UDP && port == configured.tunnel_port,

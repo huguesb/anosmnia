@@ -2,7 +2,10 @@
 //! docs/architecture.md, section 6.3.
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 
-use ::peerlookup::{Bytes, Client, Endpoints, Entry, Known, MESSAGE_LEN, Name, OLD_LEN, answer};
+use ::peerlookup::{
+    Bytes, Client, Endpoints, Entry, Known, MESSAGE_LEN, Name, OLD_LEN, Paths, Site as Place, Step,
+    answer,
+};
 
 use crate::input::{Input, random};
 
@@ -11,8 +14,12 @@ const KEEPALIVE: u64 = 25_000;
 const STEP: u64 = 250;
 /// 40 seconds until a silent site counts as lost, 30 until both have told the hub where
 /// they are, 30 until the next question, and a keepalive. If the hub was an old one until a
-/// moment ago, one question more from each.
-const LONGEST: u64 = 186_000;
+/// moment ago, one question more from each. Then each place has its turn.
+const LONGEST: u64 = 186_000 + 50_000;
+/// Then IPv4 is tried again if both have it.
+const RETURN: u64 = 301_000;
+/// Pause between two tries of a handshake.
+const AGAIN: u64 = 5_250;
 const NAMES: [&str; 2] = ["a", "b"];
 const TUNNEL: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 99, 0, 2), Ipv4Addr::new(10, 99, 0, 3)];
 
@@ -49,6 +56,9 @@ fn like(e: Endpoints, at: SocketAddr) -> Option<SocketAddr> {
 struct Site {
     number: usize,
     client: Client,
+    paths: Paths,
+    /// Where handshakes go, and when the next one is due.
+    aim: Option<(SocketAddr, u64)>,
     wan: Endpoints,
     /// What the client was told last, and since when we have the address that counts.
     told: Endpoints,
@@ -72,26 +82,32 @@ impl Site {
         }
     }
 
-    /// Nothing has come since our own address, or for 40 seconds.
+    /// Nothing has come since our own address, or for 40 seconds, or we cannot get there.
     fn is_lost(&self, now: u64) -> bool {
-        self.heard
-            .is_none_or(|at| at < self.since || now - at > 40_000)
+        let there = self.endpoint.and_then(|at| like(self.wan, at));
+        let silent = |at| at < self.since || now - at > 40_000;
+        there.is_none() || self.heard.is_none_or(silent)
     }
 
     fn ask(&mut self, now: u64, nonce: [u8; 8]) -> Option<Bytes> {
         let moved = self.told != self.wan;
         if moved {
             let same = |at| like(self.told, at) == like(self.wan, at);
-            if !self.endpoint.is_some_and(same) {
+            let stays = self.endpoint.is_some_and(same);
+            if !stays {
                 self.since = now;
             }
+            let known = self.known(now);
+            let tells = self.paths.set_own(now, self.wan, &known);
+            assert_eq!(tells, !stays && !self.wan.is_empty());
             (self.told, self.nonce) = (self.wan, None);
         }
         let lost = self.is_lost(now);
         let news = moved || lost && !self.was_lost;
         self.was_lost = lost;
         let known = self.known(now);
-        let request = self.client.poll(now, self.wan, &known, nonce);
+        assert_eq!(self.paths.in_doubt(now, &known), lost);
+        let request = self.client.poll(now, self.wan, lost, nonce);
         let next = self.client.next_poll();
         assert_eq!(next.is_some(), !self.wan.is_empty());
         assert!(next.is_none_or(|at| at > now && at <= now + 30_000));
@@ -117,10 +133,9 @@ impl Site {
         Some(request)
     }
 
-    /// Something from the hub. Returns whether there is a new place to try.
-    fn hear(&mut self, now: u64, reply: &[u8]) -> bool {
-        let known = self.known(now);
-        let found = self.client.receive(now, reply, &known);
+    /// Something from the hub.
+    fn hear(&mut self, now: u64, reply: &[u8]) {
+        let found = self.client.receive(now, reply);
         let old = reply.len() == OLD_LEN && reply.starts_with(b"OPL1\x02");
         let good = (old || reply.len() == MESSAGE_LEN && reply.starts_with(b"OPL2\x02"))
             && Some(&reply[8..16]) == self.nonce.as_ref().map(|n| &n[..])
@@ -128,7 +143,7 @@ impl Site {
             && reply[29..44] == [0; 15];
         if !good {
             assert_eq!(found, None);
-            return false;
+            return;
         }
         self.nonce = None;
         let word = |at: usize| u32::from_be_bytes(reply[at..at + 4].try_into().unwrap());
@@ -142,48 +157,40 @@ impl Site {
             v4,
             v6: v6.filter(|a| can_be6(*a)),
         };
-        let later = self
-            .heard
-            .is_none_or(|h| u64::from(word(24)) * 1000 < now - h);
-        let wanted = self.is_lost(now) && later && reply[5] == 0;
-        let v4 = site
-            .v4
-            .filter(|_| self.wan.v4.is_some())
-            .map(SocketAddr::V4);
-        let v6 = site
-            .v6
-            .filter(|_| self.wan.v6.is_some())
-            .map(SocketAddr::V6);
-        let is_there = self.endpoint.is_some_and(|at| [v4, v6].contains(&Some(at)));
-        // IPv4 first, and later the other one. How much later is its own business.
-        let first = v4.or(v6);
-        match found {
-            None => assert!(!wanted || first.is_none() || is_there),
-            Some(at) if is_there => {
-                assert!(wanted && Some(at) != self.endpoint && [v4, v6].contains(&found));
-            }
-            Some(_) => assert!(wanted && found == first),
+        let age_ms = u64::from(word(24)) * 1000;
+        let is_there = reply[5] == 0 && !site.is_empty();
+        let expected = Place { at: site, age_ms };
+        assert_eq!(found, is_there.then_some(expected));
+        if let Some(place) = found {
+            let known = self.known(now);
+            self.paths.tell(now, &place, &known);
         }
-        self.endpoint = found.or(self.endpoint);
-        found.is_some()
     }
 
-    /// Without the hub: another kind of address, or back to IPv4.
-    fn turn(&mut self, now: u64) -> bool {
-        let known = self.known(now);
-        let other = self.client.other_kind(now, &known);
-        if let Some(at) = other {
-            assert!(
-                like(self.wan, at).is_some() && like(self.wan, self.endpoint.unwrap()).is_none()
-            );
+    /// Where a handshake should go now.
+    fn turn(&mut self, now: u64) -> Option<SocketAddr> {
+        let (known, lost) = (self.known(now), self.is_lost(now));
+        let step = self.paths.poll(now, &known);
+        let to = match step {
+            Step::Settled => None,
+            Step::Seek(at) => {
+                assert!(lost);
+                let due = self.aim.is_none_or(|(to, next)| to != at || next <= now);
+                if due {
+                    self.aim = Some((at, now + AGAIN));
+                }
+                due.then_some(at)
+            }
+            Step::Probe(at) => {
+                assert!(!lost && at.is_ipv4() && self.endpoint.unwrap().is_ipv6());
+                Some(at)
+            }
+        };
+        if !matches!(step, Step::Seek(_)) {
+            self.aim = None;
         }
-        let back = self.client.way_back(now, &known);
-        if let Some(at) = back {
-            assert!(!self.is_lost(now) && self.wan.v4.is_some());
-            assert!(at.is_ipv4() && self.endpoint.is_some_and(|now| now.is_ipv6()));
-        }
-        self.endpoint = other.or(back).or(self.endpoint);
-        other.or(back).is_some()
+        assert!(to.is_none_or(|at| like(self.wan, at).is_some()));
+        to
     }
 }
 
@@ -205,12 +212,30 @@ fn message(magic: &[u8], kind: u8, nonce: [u8; 8], at: Endpoints, whom: usize) -
     m
 }
 
-/// A message through the tunnel, if both are where the other one thinks. A handshake
-/// has an answer.
-fn send(sites: &mut [Site; 2], from: usize, now: u64, handshake: bool) {
+/// A handshake for this address. Only an answer moves the tunnel of who began it, and only
+/// data in the new session that of the other.
+fn shake(
+    sites: &mut [Site; 2],
+    from: usize,
+    at: SocketAddr,
+    now: u64,
+    loses: &mut dyn FnMut() -> bool,
+) {
+    let to = like(sites[1 - from].wan, at) == Some(at);
+    let source = like(sites[from].wan, at).unwrap();
+    if to && !loses() && !loses() {
+        (sites[from].endpoint, sites[from].heard) = (Some(at), Some(now));
+        if !loses() {
+            let other = &mut sites[1 - from];
+            (other.endpoint, other.heard) = (Some(source), Some(now));
+        }
+    }
+}
+
+/// A packet through the tunnel, if the other one is where we think.
+fn send(sites: &mut [Site; 2], from: usize, now: u64, old_system: bool) {
     let [a, b] = sites;
     let (from, to) = if from == 0 { (a, b) } else { (b, a) };
-    from.next_keepalive = now + KEEPALIVE;
     let Some(at) = from.endpoint else { return };
     // It leaves with our address of the same kind, if we have one.
     let source = like(from.wan, at);
@@ -218,8 +243,9 @@ fn send(sites: &mut [Site; 2], from: usize, now: u64, handshake: bool) {
         return;
     }
     (to.endpoint, to.heard) = (source, Some(now));
-    if handshake {
-        from.heard = Some(now);
+    if old_system {
+        // It says nothing as long as it hears something.
+        to.next_keepalive = now + KEEPALIVE;
     }
 }
 
@@ -229,6 +255,8 @@ struct World<'a> {
     now: u64,
     hub_works: bool,
     old_hub: bool,
+    /// Peers that send no keepalive after they have got one, as Linux does.
+    old_system: bool,
     nonce: u64,
 }
 
@@ -237,17 +265,15 @@ impl World<'_> {
         let now = self.now;
         for n in 0..2 {
             let site = &mut self.sites[n];
-            let moved = site.told != site.wan && !site.wan.is_empty();
             self.nonce += 1;
             let request = site.ask(now, self.nonce.to_be_bytes());
-            let turned = self.sites[n].turn(now);
-            if (moved || turned) && !loses() {
-                send(&mut self.sites, n, now, true);
+            if let Some(at) = self.sites[n].turn(now) {
+                shake(&mut self.sites, n, at, now, loses);
             }
             if self.sites[n].next_keepalive <= now {
                 self.sites[n].next_keepalive = now + KEEPALIVE;
                 if !loses() {
-                    send(&mut self.sites, n, now, false);
+                    send(&mut self.sites, n, now, self.old_system);
                 }
             }
             let Some(request) = request.filter(|_| self.hub_works && !loses()) else {
@@ -258,8 +284,8 @@ impl World<'_> {
                 continue;
             }
             let reply = answer(&mut self.hub, now, TUNNEL[n], &request).unwrap();
-            if !loses() && self.sites[n].hear(now, &reply) && !loses() {
-                send(&mut self.sites, n, now, true);
+            if !loses() {
+                self.sites[n].hear(now, &reply);
             }
         }
     }
@@ -272,6 +298,8 @@ fn sites(i: &mut Input) {
     let site = |number: usize| Site {
         number,
         client: Client::new(names[1 - number]),
+        paths: Paths::new(Endpoints::default(), None),
+        aim: None,
         wan: Endpoints::default(),
         told: Endpoints::default(),
         since: 0,
@@ -295,6 +323,7 @@ fn sites(i: &mut Input) {
         now: start,
         hub_works: true,
         old_hub: false,
+        old_system: i.u8().is_multiple_of(2),
         nonce: 0,
     };
     let mut bad = false;
@@ -321,7 +350,9 @@ fn sites(i: &mut Input) {
                 w.sites[n].next_keepalive = w.now;
                 let old = wan(place ^ 1, op >> 5);
                 let old = old.v4.map(SocketAddr::V4).or(old.v6.map(SocketAddr::V6));
-                w.sites[n].endpoint = old.filter(|_| op & 16 != 0);
+                let old = old.filter(|_| op & 16 != 0);
+                w.sites[n].paths = Paths::new(Endpoints::default(), old);
+                w.sites[n].endpoint = old;
             }
             10 => {
                 // Other answers, some of them nearly right.
@@ -377,8 +408,22 @@ fn sites(i: &mut Input) {
     assert_eq!(like(b.wan, to_b), Some(to_b), "they are lost");
     assert_eq!(like(a.wan, to_a), Some(to_a), "they are lost");
     assert_eq!(to_a.is_ipv4(), to_b.is_ipv4());
-    for site in [a, b] {
-        assert!(w.now - site.heard.unwrap() <= KEEPALIVE + STEP);
+    // Nothing happens any more, so the tunnel stays where it is, over IPv4 if there is any.
+    let end = w.now + RETURN;
+    while w.now < end {
+        w.step(&mut || false);
+        w.now += STEP;
+    }
+    let is_v4 = w.sites[0].wan.v4.and(w.sites[1].wan.v4).is_some();
+    let end = w.now + RETURN;
+    while w.now < end {
+        w.step(&mut || false);
+        for site in &w.sites {
+            assert_eq!(site.endpoint.unwrap().is_ipv4(), is_v4);
+            let longest = if w.old_system { 40_000 } else { KEEPALIVE };
+            assert!(w.now - site.heard.unwrap() <= longest + STEP);
+        }
+        w.now += STEP;
     }
 }
 

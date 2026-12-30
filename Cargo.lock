@@ -13,6 +13,7 @@ dependencies = [
  "abi",
  "base64ct",
  "config",
+ "erase",
  "heapless 0.9.4",
  "hosts",
  "image",

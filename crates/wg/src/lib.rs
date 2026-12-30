@@ -83,6 +83,7 @@ pub use data::{
     ApplyError, DATA_OVERHEAD, DataPath, Due, HEADER_LEN, OpenError, Opened, Opening, PeerRoutes,
     SealError, Sealed, Sealing,
 };
+pub use message::{Numbers, numbers};
 pub use noise::{PublicKey, Random, Secret, SecretKey};
 pub use timestamp::{MARK_LIMIT_S, Timestamps};
 

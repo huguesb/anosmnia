@@ -592,17 +592,21 @@ fn handshakes_over_ipv6() {
     let mut s = site(true);
     s.settle();
     let peer = (SERVER, 51900);
+    let hello = |to: (&str, u16)| {
+        let mut message = [0; 148];
+        message[0] = 1;
+        datagram(peer, to, &message)
+    };
     let from_wan = |s: &mut Site, p: &[u8]| s.input(WAN, Site::own(WAN), GATEWAY_MAC, p);
-    let first = datagram(peer, (OWN, 51900), &[1; 148]);
+    let first = hello((OWN, 51900));
     from_wan(&mut s, &first);
     assert_eq!(s.io.delivered, [(WAN, first)]);
     s.io.delivered.clear();
     // Another port, and our private address, which is for nobody out there.
-    from_wan(&mut s, &datagram(peer, (OWN, 53), &[1; 148]));
-    from_wan(
-        &mut s,
-        &datagram(peer, ("fd00:0:0:a::10.1.0.1", 51900), &[1; 148]),
-    );
+    from_wan(&mut s, &hello((OWN, 53)));
+    from_wan(&mut s, &hello(("fd00:0:0:a::10.1.0.1", 51900)));
+    // Nor what cannot be a handshake.
+    from_wan(&mut s, &datagram(peer, (OWN, 51900), &[1; 148]));
     // From the LAN neither.
     let inside = datagram((PC, 51900), (OWN, 51900), &[1; 148]);
     s.input(LAN, Site::own(LAN), PC_MAC, &inside);

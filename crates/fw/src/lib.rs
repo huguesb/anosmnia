@@ -40,6 +40,7 @@ mod packet;
 pub mod policy;
 mod rules;
 pub mod shape;
+mod strangers;
 
 pub use conntrack::Table;
 #[cfg(feature = "inspect")]
@@ -50,3 +51,4 @@ pub use firewall6::{Egress6, Firewall6, MAX_ADDRS6, Table6, Verdict6};
 pub use limit::Limit;
 pub use policy::{Policy, Policy6, Zone};
 pub use shape::Shaper;
+pub use strangers::Strangers;

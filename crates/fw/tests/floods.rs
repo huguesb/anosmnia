@@ -250,3 +250,44 @@ fn a_device_at_the_other_site() {
         "{during:?} {after:?}"
     );
 }
+
+/// One address from the internet with many ports, all of them answered with a cookie. Others
+/// keep what they have, also if they are quiet, and can still begin something new.
+#[test]
+fn one_address_from_the_internet() {
+    const VISITORS: u32 = 50;
+    let mut s = Site::new();
+    let own = "100.64.0.11:51820";
+    let visitor = |n: u32| format!("50.1.2.{n}:51820");
+    // More than a question and its answer.
+    for n in (0..VISITORS).flat_map(|n| [n; 3]) {
+        assert!(s.receive(WAN, &udp(&visitor(n), own, b"hello")));
+        assert!(s.send(&udp(own, &visitor(n), b"hello")));
+    }
+    let (mut opened, mut tried) = (0, 0);
+    for ms in 0..100_000_u32 {
+        s.pass();
+        for n in 0..5 {
+            let from = format!("60.1.1.1:{}", 1024 + (ms * 5 + n) % 60_000);
+            for _ in 0..3 {
+                if s.receive(WAN, &udp(&from, own, b"hello")) {
+                    s.send(&udp(own, &from, b"cookie"));
+                }
+            }
+        }
+        if ms % 1000 == 999 {
+            tried += 1;
+            let from = format!("70.1.1.{tried}:51820");
+            opened += u32::from(s.receive(WAN, &udp(&from, own, b"hello")));
+        }
+    }
+    // Without the flow, the router would need another one of its own for this.
+    let mut kept = 0;
+    for n in 0..VISITORS {
+        let before = s.f.flows();
+        s.send(&udp(own, &visitor(n), b"hello"));
+        kept += u32::from(s.f.flows() == before);
+    }
+    println!("{kept} of {VISITORS} kept, {opened} of {tried} new");
+    assert_eq!((kept, opened), (VISITORS, tried));
+}

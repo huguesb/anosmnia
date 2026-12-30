@@ -180,18 +180,20 @@ impl<const N: usize> Server<N> {
                 weak.min_by_key(|(_, s)| (s.rank, s.deadline_ms))?.0
             }
         };
-        let place = self.sessions.get_mut(place)?;
-        if let Some(old) = place.take() {
+        let slot = self.sessions.get_mut(place)?;
+        if let Some(old) = slot.take() {
             self.work.disconnect(old.id);
         }
         self.last_id = self.last_id.checked_add(1)?;
-        *place = Some(Session {
+        let tls = self.tls.as_ref()?;
+        let (tls, fits) = erase::within(place, || tls.accept());
+        *slot = Some(Session {
             id: self.last_id,
             address,
             since_ms: now_ms,
             rank: Rank::New,
             deadline_ms: now_ms.saturating_add(HANDSHAKE_MS),
-            tls: self.tls.as_ref()?.accept()?,
+            tls: tls.filter(|_| fits)?,
             records: Vec::new(),
             head: Zeroizing::default(),
             body: None,
@@ -336,7 +338,19 @@ impl<const N: usize> Server<N> {
         router: &mut impl Router,
         out: &mut [u8],
     ) -> Step {
-        let step = self.advance(id, now_ms, input, router, out);
+        // Until he has proven who he is, nobody gets more than his part of the memory.
+        let place = self.sessions.iter().position(|s| {
+            let s = s.as_ref();
+            s.is_some_and(|s| s.id == id && s.rank == Rank::New)
+        });
+        let step = match place {
+            Some(place) => {
+                let act = || self.advance(id, now_ms, input, router, out);
+                let (step, fits) = erase::within(place, act);
+                step.filter(|_| fits)
+            }
+            None => self.advance(id, now_ms, input, router, out),
+        };
         let mut step = step.unwrap_or(Step {
             close: true,
             ..Step::default()
@@ -393,6 +407,8 @@ impl<const N: usize> Server<N> {
         if let Some(key) = session.tls.client() {
             // It may have been removed from the config since.
             let who = self.access.who(key)?;
+            // His first request may have come with the end of the login.
+            erase::trust();
             session.rank = match who.role {
                 Role::Read | Role::Lists => Rank::Useful,
                 Role::Admin => Rank::Essential,

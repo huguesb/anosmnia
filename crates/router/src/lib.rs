@@ -37,8 +37,8 @@ mod path;
 mod settings;
 
 pub use path::{
-    FLOWS6, Flows6, GROUPS, Helper, Io, JOBS, Job, Jobs, Lease, Path6, Queues, Router, Tunnels,
-    Uplink6,
+    Caller, FLOWS6, Flows6, GROUPS, Helper, Io, JOBS, Job, Jobs, Lease, Path6, Queues, Router,
+    Tunnels, Uplink6,
 };
 pub use settings::{Error, Ipv6, Settings, Tunnel};
 

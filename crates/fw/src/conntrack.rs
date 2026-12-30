@@ -769,6 +769,9 @@ impl<const FLOWS: usize, const LINES: usize, D: Side> Table<FLOWS, LINES, D> {
     /// Ends a flow in favour of a new one, if there is one that is worth less. Looks at a
     /// limited number, which finds one with near certainty if they are not rare.
     ///
+    /// In a zone at its limit, only a source with as many flows as the newcomer's loses one
+    /// that has not ended.
+    ///
     /// Best is one that has expired or is closed, then the one of those not yet answered
     /// that was silent for the longest time. The last resort are answered ones of a host
     /// with very many, at least twice as many as the newcomer. Nobody else loses a
@@ -804,11 +807,16 @@ impl<const FLOWS: usize, const LINES: usize, D: Side> Table<FLOWS, LINES, D> {
                 Among::Zone(_) => f.in_use(now),
                 _ => f.assured(),
             };
-            if over || !assured && !spared && silent >= PATIENCE {
+            // In a zone that is full, nobody gets the places of those who have fewer.
+            let fair = match among {
+                Among::Zone(_) => src == new.src || self.source_flows(src) >= few,
+                _ => true,
+            };
+            if over || !assured && !spared && fair && silent >= PATIENCE {
                 self.remove(i);
                 return true;
             }
-            if spared || among == Among::Source {
+            if spared || !fair || among == Among::Source {
                 continue;
             }
             if !assured {

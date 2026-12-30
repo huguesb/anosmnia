@@ -696,6 +696,59 @@ fn slow_names_do_not_take_the_hub_down() {
     }
 }
 
+/// Its server may be broken, or belong to somebody who wants the LAN's questions elsewhere.
+/// The hub has the answer in its cache, but needs a moment for the name of the probe.
+#[test]
+fn a_name_that_fails_does_not_take_the_hub_down() {
+    let mut b = Bench::new();
+    let (mut probes, mut late) = (0, vec![]);
+    for round in 0..500 {
+        let name = format!("{round}.broken.example");
+        b.query(lan(2, 1), &Msg::query(3, &name, A));
+        for up in b.upstream() {
+            if is_probe(&up) {
+                probes += 1;
+                late.push((b.now + 300, up));
+            } else {
+                b.now += 10;
+                b.answer(&up, &up.msg.answer(SERVFAIL, &[]));
+            }
+        }
+        b.wait(10);
+        let now = b.now;
+        for (_, up) in late.extract_if(.., |(at, _)| *at <= now) {
+            b.answer(&up, &up.msg.answer(NXDOMAIN, &[]));
+        }
+        assert!(b.server.hub_is_up(), "round {round}");
+    }
+    // 10 seconds have passed.
+    assert!((1..=11).contains(&probes), "{probes}");
+}
+
+/// The same with names whose servers never answer, one shortly after the other, so that
+/// always one of them runs out of time.
+#[test]
+fn names_without_an_answer_do_not_take_the_hub_down() {
+    for pause in [20, 50, 150, 400, 700, 1500] {
+        let mut b = Bench::new();
+        let mut late = vec![];
+        for round in 0..30_000 / pause {
+            let name = format!("{round}.silent.example");
+            b.query(lan((round % 5) as u8 + 2, 1), &Msg::query(3, &name, A));
+            for _ in 0..pause / 10 {
+                b.wait(10);
+                let probes = b.upstream().into_iter().filter(is_probe);
+                late.extend(probes.map(|up| (b.now + 300, up)));
+                let now = b.now;
+                for (_, up) in late.extract_if(.., |(at, _)| *at <= now) {
+                    b.answer(&up, &up.msg.answer(NXDOMAIN, &[]));
+                }
+                assert!(b.server.hub_is_up(), "one each {pause} ms, at {now}");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_hub_that_only_fails_is_down() {
     let mut b = Bench::silent();

@@ -471,6 +471,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             && let Some(segment) = packet.get_mut(ipv6::HEADER_LEN..)
             && udp::fill_checksum_v6(own, dst, segment).is_some()
         {
+            self.note_handshake(segment);
             self.send_own6(io, WAN, packet, None, 0, now);
         }
     }
@@ -581,8 +582,10 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         {
             if datagram.payload().first() != Some(&WG_DATA) {
                 // The service looks at the checksum. What has other headers is not from a peer.
-                if upper.at == ipv6::HEADER_LEN {
-                    io.deliver(from, packet);
+                if upper.at == ipv6::HEADER_LEN
+                    && let Some(numbers) = wg::numbers(datagram.payload())
+                {
+                    self.knock(io, src.into(), numbers, packet, now);
                 }
                 return;
             }

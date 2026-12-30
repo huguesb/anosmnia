@@ -281,8 +281,8 @@ pub struct Policy {
     /// Local ports that masquerading must leave alone, such as those of
     /// WireGuard and of the admin service.
     pub reserved_ports: Vec<u16, 8>,
-    /// Most flows that one source address may have open.
-    pub source_limit: u32,
+    /// Most flows that one source address may have open, by the zone it is in.
+    pub source_limits: [u32; MAX_ZONES],
     /// Most flows that may come from each zone, by zone number. The router
     /// itself has no limit.
     pub zone_limits: [u32; MAX_ZONES],
@@ -306,6 +306,11 @@ const fn limits(places: u32) -> [u32; MAX_ZONES] {
     limits
 }
 
+/// Limits for one source. Whoever is alone in his zone leaves most of its part to others.
+const fn each(places: u32) -> [u32; MAX_ZONES] {
+    limits(places / 4)
+}
+
 impl Default for Policy {
     fn default() -> Self {
         Self::new()
@@ -327,7 +332,7 @@ impl Policy {
             public_except: Vec::new(),
             listed_except: Vec::new(),
             reserved_ports: Vec::new(),
-            source_limit: 4096,
+            source_limits: each(16384),
             zone_limits: limits(16384),
         }
     }
@@ -381,7 +386,7 @@ impl Policy {
         copy(&mut self.listed_except, &from.listed_except);
         self.direct = from.direct;
         self.public = from.public;
-        self.source_limit = from.source_limit;
+        self.source_limits = from.source_limits;
         self.zone_limits = from.zone_limits;
     }
 
@@ -410,8 +415,8 @@ pub struct Policy6 {
     pub public: Zones,
     pub public_except: Vec<Prefix6, MAX_EXCEPTIONS>,
     /// Most flows that one source may have open: a device on the LAN, whatever addresses
-    /// it uses, or a network of 64 bits on the WAN, or else an address.
-    pub source_limit: u32,
+    /// it uses, or a network of 48 bits on the WAN, or else an address.
+    pub source_limits: [u32; MAX_ZONES],
     pub zone_limits: [u32; MAX_ZONES],
 }
 
@@ -424,9 +429,6 @@ impl Default for Policy6 {
 impl Policy6 {
     /// Drops everything.
     pub const fn new() -> Self {
-        let base = Policy::new();
-        let source_limit = base.source_limit;
-        core::mem::forget(base);
         Self {
             rules: Vec::new(),
             addr_sets: Vec::new(),
@@ -434,7 +436,7 @@ impl Policy6 {
             port_sets: Vec::new(),
             public: Zones::of(&[]),
             public_except: Vec::new(),
-            source_limit,
+            source_limits: each(8192),
             zone_limits: limits(8192),
         }
     }
@@ -457,7 +459,7 @@ impl Policy6 {
         copy(&mut self.port_sets, &from.port_sets);
         copy(&mut self.public_except, &from.public_except);
         self.public = from.public;
-        self.source_limit = from.source_limit;
+        self.source_limits = from.source_limits;
         self.zone_limits = from.zone_limits;
     }
 }

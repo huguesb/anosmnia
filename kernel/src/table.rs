@@ -50,6 +50,8 @@ const WAN_SETUP6_IN: usize = 39;
 const WAN_SETUP6_OUT: usize = 40;
 const LAN_SETUP6_IN: usize = 41;
 const LAST_NETWORK: usize = 42;
+const PEER_HANDSHAKES_IN: usize = 43;
+const HANDSHAKE_ANSWERS: usize = 44;
 
 /// In seconds since 1970.
 const BUILD_TIME: u32 = match u32::from_str_radix(env!("BUILD_TIME"), 10) {
@@ -174,6 +176,8 @@ pub const QUEUES: &[QueueSpec] = &[
     setup6_from(LAN, dhcp6::SERVER_PORT, dhcp6::advert::SOLICITATION),
     // What the provider had given us before the start, and its length.
     between(1, 17),
+    receive(16, SMALL, Endpoint::TunnelPeers, FROM_WAN),
+    receive(8, SMALL, Endpoint::TunnelAnswers, FROM_WAN),
 ];
 
 pub const SERVICES: &[Service] = &[
@@ -269,7 +273,7 @@ pub const SERVICES: &[Service] = &[
         arg: 0,
         // The cache gets what is left of this.
         ram: 640 << 10,
-        stack: 960 << 10,
+        stack: 896 << 10,
         cpu_us: 25_000,
         reboot: false,
         lease: false,
@@ -327,6 +331,8 @@ pub const SERVICES: &[Service] = &[
             Port::Send(HANDSHAKES_OUT),
             Port::Send(LOOKUP_OUT),
             Port::Send(HUB_WANTED),
+            Port::Recv(PEER_HANDSHAKES_IN),
+            Port::Recv(HANDSHAKE_ANSWERS),
         ],
     },
     Service {

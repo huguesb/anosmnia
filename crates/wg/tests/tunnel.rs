@@ -455,6 +455,8 @@ fn a_flood_does_not_keep_the_real_peer_out() {
                     cookies += 1;
                 }
                 Err(Dropped::Unauthentic) => costly += 1,
+                // Not everybody gets a cookie.
+                Err(Dropped::RateLimited) => {}
                 Err(e) => panic!("{e:?}"),
             }
         }
@@ -626,7 +628,8 @@ fn an_endpoint_is_proven_by_data() {
         timestamp: [1; 12],
     });
     net.nodes[0].data.apply(net.time, &session).unwrap();
-    assert_eq!((proven(&net, 0), firm(&net)), (None, false));
+    // Only data would show that the peer is there now.
+    assert_eq!((proven(&net, 0), firm(&net)), (Some(b), false));
     flow(&mut net, 20_000);
     assert!(
         !firm(&net),
@@ -635,6 +638,100 @@ fn an_endpoint_is_proven_by_data() {
     flow(&mut net, 50_000);
     // After a minute, that is enough.
     assert_eq!((proven(&net, 0), firm(&net)), (Some(b), true));
+}
+
+/// Each side hears from the other often enough to know that it is still there.
+#[test]
+fn both_sides_of_a_quiet_tunnel_send_something() {
+    let mut net = Net::new(
+        20,
+        Setup {
+            keepalive: 25,
+            ..Setup::default()
+        },
+    );
+    net.connect();
+    net.run_with(1_000_000, 100, |n| {
+        for i in 0..2 {
+            let heard = n.nodes[i].data.report(n.time, 0).unwrap().last_receive;
+            assert!(heard.unwrap() < 26_000, "{i} heard nothing for {heard:?}");
+        }
+    });
+}
+
+/// Two nodes with both kinds of addresses, and a tunnel over IPv6.
+fn over_ipv6(seed: u64) -> Net {
+    let mut net = Net::new(seed, Setup::default());
+    net.nodes[0].second = Some(addr("[2001:db8::1]:51820"));
+    net.nodes[1].second = Some(addr("198.51.100.2:51820"));
+    net.connect();
+    assert!(is_over(&net, false));
+    net
+}
+
+fn is_over(net: &Net, ipv4: bool) -> bool {
+    let at = |n: &Node| n.data.report(net.time, 0).unwrap().endpoint.unwrap();
+    net.nodes.iter().all(|n| at(n).is_ipv4() == ipv4)
+}
+
+/// Packets are on their way over the old address all the time.
+#[test]
+fn a_busy_tunnel_changes_to_an_address_that_answers() {
+    for (seed, delay) in [(21, (5, 6)), (22, (30, 60)), (23, (150, 400))] {
+        let mut net = over_ipv6(seed);
+        net.delay = delay;
+        let busy = |n: &mut Net| {
+            for i in 0..2 {
+                n.send(i, 100).unwrap();
+            }
+        };
+        net.run_with(6000, 1, busy);
+        let to = net.nodes[1].second.unwrap();
+        net.nodes[0].control.as_mut().unwrap().probe(0, to);
+        net.run_with(3 * delay.1 + 20, 1, busy);
+        net.run_with(20_000, 1, |n| {
+            busy(n);
+            assert!(is_over(n, true), "at {}", n.time);
+        });
+        net.assert_no_repeats();
+    }
+}
+
+/// A handshake that gets through in one direction only changes nothing.
+#[test]
+fn a_way_that_is_half_broken_is_not_used() {
+    for from in 0..2 {
+        let mut net = over_ipv6(24);
+        let [a, b] = [net.nodes[0].address, net.nodes[1].second.unwrap()];
+        net.broken = Some(if from == 0 { (a, b) } else { (b, a) });
+        for _ in 0..5 {
+            net.nodes[0].control.as_mut().unwrap().probe(0, b);
+            net.run_with(10_000, 100, |n| {
+                assert!(is_over(n, false));
+                n.expect_flow();
+            });
+        }
+    }
+}
+
+/// Handshakes can go elsewhere for a while. Only an answer moves the tunnel.
+#[test]
+fn tries_elsewhere_do_not_move_the_tunnel() {
+    let mut net = over_ipv6(25);
+    let to = addr("203.0.113.99:7");
+    let aim = |net: &mut Net, at| {
+        let now = net.time;
+        net.nodes[0].control.as_mut().unwrap().aim(now, 0, at);
+    };
+    let before = net.nodes[0].sent_handshakes;
+    aim(&mut net, Some(to));
+    net.run_with(60_000, 100, |n| n.expect_flow());
+    assert!(net.nodes[0].sent_handshakes - before >= 10);
+    let real = net.nodes[1].second.unwrap();
+    aim(&mut net, Some(real));
+    net.run(100);
+    assert!(is_over(&net, true));
+    net.expect_flow();
 }
 
 #[test]

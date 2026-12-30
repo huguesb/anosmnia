@@ -18,8 +18,8 @@
 use abi::{Env, Port};
 use common::{Datagram, any, random, received, send, send_to};
 use config::{Config, Name as KeyName};
-use core::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
-use peerlookup::{Addresses, Client, Endpoints, Known, Name, next_guess};
+use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use peerlookup::{Addresses, Client, Endpoints, Known, Name, Paths, Site, Step};
 use wg::{
     Command, HANDSHAKE_MAX, Handshaker, PeerIdentity, PeerReport, PublicKey, Secret, SecretKey,
     Timestamps,
@@ -38,7 +38,17 @@ const HANDSHAKES_OUT: Port = Port(4);
 const LOOKUP_OUT: Port = Port(5);
 /// To the DNS service: whose address is wanted, HUB or SITE.
 const HUB_WANTED: Port = Port(6);
-const INPUTS: u32 = REPORTS.mask() | HANDSHAKES_IN.mask() | LOOKUP_IN.mask() | HUB_ADDRESS.mask();
+/// Handshakes from where a peer is, and answers to ours. Others cannot hold them up.
+const PEERS_IN: Port = Port(7);
+const ANSWERS_IN: Port = Port(8);
+/// In the order of their worth.
+const ALL_HANDSHAKES: [Port; 3] = [ANSWERS_IN, PEERS_IN, HANDSHAKES_IN];
+const INPUTS: u32 = REPORTS.mask()
+    | HANDSHAKES_IN.mask()
+    | LOOKUP_IN.mask()
+    | HUB_ADDRESS.mask()
+    | PEERS_IN.mask()
+    | ANSWERS_IN.mask();
 
 const HUB: u8 = 0;
 const SITE: u8 = 1;
@@ -49,11 +59,8 @@ const BATCH: usize = 8;
 /// The kernel wakes us when the WAN address or the time of day changes. Everything else is
 /// looked at this often.
 const CHECK_MS: u64 = 1_000;
-/// With nothing heard for this long, another endpoint is worth a try. Peers
-/// send something every 25 seconds.
-const SILENT_MS: u64 = 40_000;
-/// While the hub is silent, its name is looked up this often.
-const HUB_LOOKUP_MS: u64 = 30_000;
+/// While the hub is lost, its name is looked up this often, and so is that of the other site.
+const NAME_MS: u64 = 30_000;
 
 const BUILD_TIME: &str = env!("BUILD_TIME");
 /// While a new mark is on its way to the disk, look this often.
@@ -67,14 +74,6 @@ struct Waiting {
     endpoint: Option<SocketAddr>,
 }
 
-/// Where the hub may be, if nobody has heard it lately.
-struct Hub {
-    port: u16,
-    /// For when its name is not found.
-    fallback: Option<Ipv4Addr>,
-    fallback6: Option<Ipv6Addr>,
-}
-
 struct Tunnel {
     handshaker: Handshaker<2>,
     waiting: [Option<Waiting>; 2],
@@ -84,17 +83,18 @@ struct Tunnel {
     /// When this system was built, in seconds since 1970.
     built: u64,
     port: u16,
-    hub: Option<Hub>,
-    /// Where the config says that the other site is.
-    site_endpoint: Option<config::Endpoint>,
-    site_endpoint6: Option<SocketAddrV6>,
-    next_site_try: u64,
+    /// Which way each tunnel takes.
+    paths: [Option<Paths>; 2],
+    /// The ports of peers that have a name in the config, and when to look it up again.
+    names: [Option<u16>; 2],
+    next_names: [u64; 2],
+    /// Where the last tries went, for the log.
+    sought: [Option<SocketAddr>; 2],
     /// The public keys of the peers.
     keys: [Option<[u8; 32]>; 2],
     /// Where they were last, as the kernel knows it.
     addresses: Addresses,
     next_look: u64,
-    next_hub_lookup: u64,
     /// Where we are on the internet.
     wan: Endpoints,
     /// Where to ask for the other site, and the state of that.
@@ -150,11 +150,11 @@ fn own_endpoints(port: u16) -> Endpoints {
     }
 }
 
-/// What the lookup needs to know about the other site.
-fn known_site() -> Known {
-    report(SITE).map_or(Known::default(), |r| Known {
+/// What the kernel knows about the way to a peer. A handshake says as much as data.
+fn known(peer: u8) -> Known {
+    report(peer).map_or(Known::default(), |r| Known {
         endpoint: r.endpoint,
-        heard_ms: r.last_receive,
+        heard_ms: r.last_receive.into_iter().chain(r.session_age).min(),
     })
 }
 
@@ -190,19 +190,24 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         addresses.get(peer, &keys[peer]?)
     };
     let v6 = document.config.tunnel_ipv6.as_ref();
-    let hub6 = v6.and_then(|v6| v6.hub).map(IpAddr::V6);
-    let site_endpoint6 = v6.and_then(|v6| v6.site);
-    let hub = hub_config.and_then(|h| {
-        let last = last(HUB).map(|e| e.ip());
-        let address = last.or(h.fallback.map(IpAddr::V4)).or(hub6)?;
-        Some(SocketAddr::new(address, h.port))
+    let hub6 = v6.and_then(|v6| v6.hub);
+    let hub_places = hub_config.map(|h| Endpoints {
+        v4: h.fallback.map(|a| SocketAddrV4::new(a, h.port)),
+        v6: hub6.map(|a| SocketAddrV6::new(a, h.port, 0, 0)),
     });
-    let site_endpoint = site.and_then(|s| s.endpoint.clone());
+    let named = site.and_then(|s| s.endpoint.as_ref());
+    let site_places = site.map(|_| Endpoints {
+        v4: named.and_then(|e| Some(SocketAddrV4::new(e.address()?, e.port))),
+        v6: v6.and_then(|v6| v6.site),
+    });
+    let first = |places: Option<Endpoints>| places.and_then(|p| p.v4.map(Into::into));
+    let second = |places: Option<Endpoints>| places.and_then(|p| p.v6.map(Into::into));
+    // Its port is always that in the config.
+    let last_hub = last(HUB).zip(hub_config);
+    let last_hub = last_hub.map(|(e, h)| SocketAddr::new(e.ip(), h.port));
+    let hub = last_hub.or(first(hub_places)).or(second(hub_places));
     // The config's word counts more than an old address.
-    let fixed = site_endpoint
-        .as_ref()
-        .and_then(|e| Some(SocketAddrV4::new(e.address()?, e.port).into()));
-    let last_site = fixed.or(last(SITE)).or(site_endpoint6.map(SocketAddr::V6));
+    let last_site = first(site_places).or(last(SITE)).or(second(site_places));
     let secret = SecretKey::from_bytes(*key);
     let mut handshaker = Handshaker::new(secret, timestamps, []).expect("peers");
     let [hub_key, site_key] = config.preshared_keys();
@@ -242,18 +247,19 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
         new_mark: None,
         built,
         port: config.port,
-        hub: hub_config.map(|h| Hub {
-            port: h.port,
-            fallback: h.fallback,
-            fallback6: v6.and_then(|v6| v6.hub),
-        }),
-        site_endpoint,
-        site_endpoint6,
-        next_site_try: 0,
+        paths: [
+            hub_places.map(|p| Paths::new(p, last_hub)),
+            site_places.map(|p| Paths::new(p, last(SITE))),
+        ],
+        names: [
+            hub_config.map(|h| h.port),
+            named.filter(|e| e.address().is_none()).map(|e| e.port),
+        ],
+        next_names: [0; 2],
+        sought: [None; 2],
         keys,
         addresses,
         next_look: 0,
-        next_hub_lookup: 0,
         wan: Endpoints::default(),
         lookup: hub_config
             .and_then(|h| h.lookup)
@@ -411,10 +417,11 @@ impl Tunnel {
             }
         }
         for _ in 0..BATCH {
-            let Ok(message) = abi::recv(HANDSHAKES_IN, &mut buffer) else {
+            let mut all = ALL_HANDSHAKES.into_iter();
+            let Some(len) = all.find_map(|p| Some(abi::recv(p, &mut buffer).ok()?.len())) else {
                 break;
             };
-            if let Some((from, payload)) = received(message) {
+            if let Some((from, payload)) = buffer.get(..len).and_then(received) {
                 self.handshake(from, payload);
             }
         }
@@ -434,10 +441,7 @@ impl Tunnel {
                 continue;
             };
             let address = address.as_array().map(|&a: &[u8; 4]| a.into());
-            match who {
-                HUB => self.hub_found(address),
-                _ => self.site_found(address),
-            }
+            self.name_found(who & 1, address);
         }
     }
 
@@ -471,182 +475,91 @@ impl Tunnel {
             return;
         }
         let now = abi::now_ms();
-        if let Some(endpoint) = client.receive(now, payload, &known_site()) {
-            abi::log!("the other site has a new address");
-            self.handshaker.begin(now, SITE);
-            self.set_endpoint(SITE, endpoint);
-        }
-    }
-
-    /// With a new address of our own, a handshake tells both peers where we are now,
-    /// before there is traffic for them. What was sent before went nowhere.
-    fn has_moved(&mut self, now: u64, wan: Endpoints) {
-        let before = core::mem::replace(&mut self.wan, wan);
-        if before == wan || wan.is_empty() {
-            return;
-        }
-        for peer in [HUB, SITE] {
-            let at = report(peer).and_then(|r| r.endpoint);
-            let mut switched = false;
-            if at.is_some_and(|at| !wan.has_kind_of(at)) {
-                // We cannot get there any more, or never could.
-                let other = match peer {
-                    HUB => self.next_hub(None),
-                    _ => self
-                        .site_endpoint6
-                        .filter(|_| wan.v6.is_some())
-                        .map(SocketAddr::V6),
-                };
-                if let Some(other) = other {
-                    abi::log!("trying {} at {other}", PEERS[usize::from(peer)]);
-                    self.set_endpoint(peer, other);
-                    switched = true;
-                }
-            }
-            // A peer knows us only by the address that we use for it.
-            let same = match at {
-                _ if switched => false,
-                Some(SocketAddr::V4(_)) => before.v4 == wan.v4,
-                Some(SocketAddr::V6(_)) => before.v6 == wan.v6,
-                None => false,
-            };
-            if !same {
-                self.handshaker.moved(now, peer);
-            }
-        }
-    }
-
-    /// Whether nothing has come from the hub, or the other site, for some time.
-    fn is_silent(peer: u8) -> bool {
-        let age = report(peer).and_then(|r| r.last_receive);
-        age.is_none_or(|age| age > SILENT_MS)
-    }
-
-    fn hub_is_silent() -> bool {
-        Self::is_silent(HUB)
-    }
-
-    /// Whether the config's endpoint of the other site is worth a try now: the other site is
-    /// silent, and the hub cannot say where it is.
-    fn try_fixed_site(&mut self, now: u64) -> bool {
-        let tried = self.next_site_try > now;
-        let hub_knows = self.lookup.is_some() && !Self::hub_is_silent();
-        let nowhere = self.site_endpoint.is_none() && self.site_endpoint6.is_none();
-        if nowhere || tried || hub_knows || !Self::is_silent(SITE) {
-            return false;
-        }
-        self.next_site_try = now + HUB_LOOKUP_MS;
-        true
-    }
-
-    /// Goes where the config says that the other site is. IPv4 and IPv6 take turns if we have
-    /// both.
-    fn go_to_fixed_site(&mut self) {
-        let v4 = (self.site_endpoint.as_ref()).filter(|_| self.wan.v4.is_some());
-        let v6 = self.site_endpoint6.filter(|_| self.wan.v6.is_some());
-        let at = report(SITE).and_then(|r| r.endpoint);
-        if let Some(v6) = v6
-            && (v4.is_none() || at.is_some_and(|at| at.is_ipv4()))
+        if let Some(site) = client.receive(now, payload)
+            && let Some(paths) = &mut self.paths[usize::from(SITE)]
         {
-            return self.try_site(v6.into());
-        }
-        match v4.map(|e| (e.address(), e.port)) {
-            Some((Some(address), port)) => self.try_site(SocketAddrV4::new(address, port).into()),
-            Some((None, _)) => {
-                let _ = abi::send(HUB_WANTED, &[SITE]);
-            }
-            None => {}
+            paths.tell(now, &site, &known(SITE));
         }
     }
 
-    /// Where the config's name for the other site points, if somebody knew.
-    fn site_found(&mut self, address: Option<Ipv4Addr>) {
-        let Some(endpoint) = &self.site_endpoint else {
+    /// Where the config's name for a peer points, if somebody knew.
+    fn name_found(&mut self, peer: u8, address: Option<Ipv4Addr>) {
+        let (now, n) = (abi::now_ms(), usize::from(peer));
+        let (Some(port), Some(paths)) = (self.names[n], &mut self.paths[n]) else {
             return;
         };
         let Some(address) = address else {
-            abi::log!("nobody knows where {} is", endpoint.host);
+            // Every 30 seconds at most, and only while the peer is lost.
+            abi::log!("nobody knows the address of {}", PEERS[n]);
             return;
         };
-        // Only while the other site is silent, every 30 seconds at most.
-        abi::log!("{} is at {address}", endpoint.host);
-        self.try_site(SocketAddrV4::new(address, endpoint.port).into());
-    }
-
-    /// Goes to this endpoint of the other site, unless it is there already, or has been heard.
-    fn try_site(&mut self, endpoint: SocketAddr) {
-        let now = report(SITE).and_then(|r| r.endpoint);
-        if now != Some(endpoint) && Self::is_silent(SITE) {
-            abi::log!("trying the other site at {endpoint}");
-            self.handshaker.begin(abi::now_ms(), SITE);
-            self.set_endpoint(SITE, endpoint);
-        }
-    }
-
-    /// Where to look for the hub after the place in use, which does not answer or cannot be
-    /// reached: where its name points, or else where it was last and what the config says.
-    fn next_hub(&self, found: Option<Ipv4Addr>) -> Option<SocketAddr> {
-        let hub = self.hub.as_ref()?;
-        let now = report(HUB).and_then(|r| r.endpoint);
-        let guesses = match found {
-            Some(address) => [Some(address.into()), None],
-            None => {
-                let last = self.keys[0].and_then(|key| self.addresses.get(0, &key));
-                [last.map(|e| e.ip()), hub.fallback.map(IpAddr::V4)]
-            }
+        abi::log!("the name of {} stands for {address}", PEERS[n]);
+        let at = Endpoints {
+            v4: Some(SocketAddrV4::new(address, port)),
+            v6: None,
         };
-        let [first, second] = guesses;
-        let all = [first, second, hub.fallback6.map(IpAddr::V6)];
-        let all = all.map(|ip| {
-            ip.map(|ip| SocketAddr::new(ip, hub.port))
-                .filter(|at| self.wan.has_kind_of(*at))
-                .map(|at| at.ip())
-        });
-        let address = next_guess(now.map(|e| e.ip()), all)?;
-        Some(SocketAddr::new(address, hub.port))
+        // The hub knows more about the other site than its name does.
+        if peer == HUB || !paths.is_told() {
+            paths.tell(now, &Site { at, age_ms: 0 }, &known(peer));
+        }
     }
 
-    /// What the hub's name stands for, if somebody knew. If not, there may be guesses.
-    fn hub_found(&mut self, address: Option<Ipv4Addr>) {
-        let now = report(HUB).and_then(|r| r.endpoint);
-        if let Some(endpoint) = self.next_hub(address)
-            && now != Some(endpoint)
-            && Self::hub_is_silent()
-        {
-            abi::log!("trying the hub at {}", endpoint.ip());
-            self.set_endpoint(HUB, endpoint);
+    /// Follows our own addresses and those of the peers.
+    fn find_ways(&mut self, now: u64, wan: Endpoints) {
+        for peer in [HUB, SITE] {
+            let (n, known) = (usize::from(peer), known(peer));
+            let Some(paths) = &mut self.paths[n] else {
+                continue;
+            };
+            // With a new address of our own, a handshake tells the peer where we are now,
+            // before there is traffic for it. What was sent before went nowhere.
+            if paths.set_own(now, wan, &known) {
+                self.handshaker.moved(now, peer);
+            }
+            let step = paths.poll(now, &known);
+            let lost = paths.in_doubt(now, &known);
+            match step {
+                Step::Settled => self.handshaker.aim(now, peer, None),
+                Step::Seek(at) => self.seek(now, peer, at, &known),
+                Step::Probe(at) => self.handshaker.probe(peer, at),
+            }
+            // Without the hub, only resolvers with IPv4 could be asked.
+            let due = self.names[n].is_some() && self.next_names[n] <= now;
+            if lost && due && wan.v4.is_some() {
+                self.next_names[n] = now + NAME_MS;
+                let _ = abi::send(HUB_WANTED, &[peer]);
+            }
         }
+    }
+
+    /// Handshakes go there until one is answered. The kernel only needs to know if it has no
+    /// session: then nothing else can leave, and an answer from there is no stranger's.
+    fn seek(&mut self, now: u64, peer: u8, at: SocketAddr, known: &Known) {
+        if known.endpoint != Some(at) {
+            let has_session = report(peer).is_some_and(|r| r.session_age.is_some());
+            if self.sought[usize::from(peer)].replace(at) != Some(at) {
+                abi::log!("trying {} at {at}", PEERS[usize::from(peer)]);
+            }
+            if !has_session {
+                self.set_endpoint(peer, at);
+            }
+        }
+        self.handshaker.aim(now, peer, Some(at));
     }
 
     fn poll(&mut self) {
         let now = abi::now_ms();
         let wan = own_endpoints(self.port);
-        self.has_moved(now, wan);
+        self.wan = wan;
+        self.find_ways(now, wan);
         let online = !wan.is_empty();
-        if self.hub.is_some() && self.next_hub_lookup <= now && online && Self::hub_is_silent() {
-            self.next_hub_lookup = now + HUB_LOOKUP_MS;
-            // Without the hub, only resolvers with IPv4 could be asked.
-            if wan.v4.is_some() {
-                let _ = abi::send(HUB_WANTED, &[HUB]);
-            } else {
-                self.hub_found(None);
-            }
-        }
-        if online && self.try_fixed_site(now) {
-            self.go_to_fixed_site();
-        }
         if let Some((server, client)) = &mut self.lookup {
             let mut nonce = [0; 8];
             random(&mut nonce);
-            let known = known_site();
-            if let Some(request) = client.poll(now, wan, &known, nonce) {
+            let paths = self.paths[usize::from(SITE)].as_ref();
+            let lost = paths.is_some_and(|p| p.in_doubt(now, &known(SITE)));
+            if let Some(request) = client.poll(now, wan, lost, nonce) {
                 send(LOOKUP_OUT, any(LOOKUP_PORT), *server, &request);
-            }
-            let other = client.other_kind(now, &known);
-            if let Some(endpoint) = other.or_else(|| client.way_back(now, &known)) {
-                abi::log!("trying the other site at {endpoint}");
-                self.handshaker.begin(now, SITE);
-                self.set_endpoint(SITE, endpoint);
             }
         }
         let mut out = [0; HANDSHAKE_MAX];

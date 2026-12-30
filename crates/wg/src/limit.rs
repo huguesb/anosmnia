@@ -36,6 +36,10 @@ impl LoadMeter {
             // Stay careful for a moment, or each new second lets a burst in.
             self.until = now.saturating_add(1000);
         }
+        self.is_high(now)
+    }
+
+    pub fn is_high(&self, now: u64) -> bool {
         now < self.until
     }
 }
@@ -58,6 +62,13 @@ pub(crate) struct Allowance {
 impl Allowance {
     pub fn take(&mut self, now: u64) -> bool {
         self.take_from(now, BURST, REFILL_MS)
+    }
+
+    /// For cookies to all strangers, or for those to where a peer is. The router's own messages
+    /// need room to leave, too, which is 1000 a second for all.
+    pub fn take_cookie(&mut self, now: u64, is_peer: bool) -> bool {
+        let refill_ms = if is_peer { 5 } else { 2 };
+        self.take_from(now, 8, refill_ms)
     }
 
     fn take_from(&mut self, now: u64, burst: u64, refill_ms: u64) -> bool {
@@ -92,10 +103,10 @@ impl SourceLimiter {
         }
     }
 
-    /// With IPv6, everybody has a whole network of 64 bits, and counts as one all the same.
+    /// With IPv6, anybody can have a whole network of 48 bits, and counts as one all the same.
     pub fn allow(&mut self, now: u64, address: IpAddr) -> bool {
         let address = match address {
-            IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 64 << 64).into(),
+            IpAddr::V6(ip) => Ipv6Addr::from_bits(ip.to_bits() >> 80 << 80).into(),
             v4 => v4,
         };
         let position = self
@@ -156,7 +167,8 @@ mod tests {
     #[test]
     fn a_network_counts_as_one() {
         let mut l = SourceLimiter::new();
-        let v6 = |net: u16, host: u16| Ipv6Addr::new(0x2001, 0xdb8, 0, net, 0, 0, 0, host).into();
+        let v6 =
+            |net: u16, host: u16| Ipv6Addr::new(0x2001, 0xdb8, net, host, 0, 0, 0, host).into();
         assert_eq!((0..100).filter(|&n| l.allow(0, v6(1, n))).count(), 5);
         assert!(l.allow(0, v6(2, 1)));
     }

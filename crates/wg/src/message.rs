@@ -40,6 +40,26 @@ fn word(input: &mut &[u8]) -> Option<u32> {
     Some(u32::from_le_bytes(*head))
 }
 
+/// The random numbers in a handshake message or a cookie: its sender's, and that of the
+/// message that it answers.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Numbers {
+    pub own: Option<u32>,
+    pub answers: Option<u32>,
+}
+
+/// `None` if this cannot be one, by its type and length.
+pub fn numbers(packet: &[u8]) -> Option<Numbers> {
+    let (own, answers) = match parse(packet)? {
+        Message::Initiation { sender, .. } => (Some(sender), None),
+        Message::Response {
+            sender, receiver, ..
+        } => (Some(sender), Some(receiver)),
+        Message::Cookie { receiver, .. } => (None, Some(receiver)),
+    };
+    Some(Numbers { own, answers })
+}
+
 /// Accepts exactly the lengths and types above. The three reserved bytes are
 /// part of the type word, so they are checked to be zero.
 pub(crate) fn parse(packet: &[u8]) -> Option<Message<'_>> {

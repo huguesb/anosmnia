@@ -107,6 +107,17 @@ struct Model<'a, const FLOWS: usize, const LINES: usize> {
     rests: Vec<Vec<u8>>,
 }
 
+/// One of the router's own addresses.
+fn is_router(address: u32) -> bool {
+    let own = [
+        [192, 168, 1, 1],
+        [10, 9, 0, 1],
+        wan_addr(1).octets(),
+        [100, 64, 0, 77],
+    ];
+    own.contains(&address.to_be_bytes())
+}
+
 /// Whether nothing more will come, so that its place is free for anybody.
 fn is_over(p: &Place) -> bool {
     let question = p.key.3 == proto::UDP && p.key.2 as u16 == 53;
@@ -117,6 +128,7 @@ fn is_over(p: &Place) -> bool {
             && p.packets.iter().all(|n| *n <= 2)
             && p.state == State::Established
             && p.silent >= wait
+        || p.key.3 == proto::ICMP && p.state == State::Established && is_router(p.key.1)
         // The router's answer to a question whose place has gone to another.
         || p.zone == Zone::SELF && p.key.3 == proto::UDP && p.key.2 >> 16 == 53
 }

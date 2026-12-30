@@ -581,7 +581,7 @@ fn devices_and_refusals() {
 #[test]
 fn many_addresses_bring_nobody_more() {
     let mut p = policy();
-    p.source_limit = 10;
+    p.source_limits = [10; fw::policy::MAX_ZONES];
     p.rules
         .push(Rule {
             from: Zones::of(&[Zone::WAN]),
@@ -605,8 +605,10 @@ fn many_addresses_bring_nobody_more() {
         let _ = receive(&mut fw, WAN, &udp(&src, PC_PUBLIC, (4000, 22), 10));
     }
     assert_eq!(fw.flows(), 21);
-    let p = udp("2001:db8:bad:1::1", PC_PUBLIC, (4000, 22), 10);
-    assert!(receive(&mut fw, WAN, &p).is_ok());
+    for (net, ok) in [("2001:db8:bad:1::1", false), ("2001:db8:bae::1", true)] {
+        let p = udp(net, PC_PUBLIC, (4000, 22), 10);
+        assert_eq!(receive(&mut fw, WAN, &p).is_ok(), ok);
+    }
 }
 
 #[test]

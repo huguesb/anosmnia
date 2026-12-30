@@ -277,6 +277,9 @@ pub mod admin {
     /// Heap for its connections. The worst case is measured in a test of crate `admin`,
     /// and is well below this, since memory that is free may be in pieces.
     pub const HEAP: usize = 1280 << 10;
+    /// Of that, for each connection until its client has proven who it is. A login takes
+    /// 44 KB, and with many certificates a stranger could want 98 KB.
+    pub const STRANGER_HEAP: usize = 64 << 10;
     /// Bytes to keep for its next life.
     pub const SAVED: usize = 80;
 }

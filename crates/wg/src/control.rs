@@ -75,6 +75,10 @@ struct Peer {
     trying_since: Option<u64>,
     next_try: u64,
     last_sent: Option<u64>,
+    /// Where handshakes go instead, while nobody answers at the endpoint.
+    aim: Option<SocketAddr>,
+    /// Where to send a single one, to see whether that way works too.
+    probe: Option<SocketAddr>,
     /// When a new address of our own last led to a try at once.
     moved: Option<u64>,
     /// Newest timestamp accepted from the peer, and when it arrived.
@@ -83,6 +87,7 @@ struct Peer {
     /// What it may send under load: answers to our handshakes, and handshakes of its own.
     answers: Allowance,
     initiations: Allowance,
+    cookies: Allowance,
 }
 
 impl Peer {
@@ -125,6 +130,8 @@ pub struct Handshaker<const PEERS: usize> {
     checker: Checker,
     load: LoadMeter,
     limiter: SourceLimiter,
+    /// For strangers.
+    cookies: Allowance,
     timestamps: Timestamps,
     peers: [Option<Peer>; PEERS],
 }
@@ -145,6 +152,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
             public,
             load: LoadMeter::new(),
             limiter: SourceLimiter::new(),
+            cookies: Allowance::default(),
             timestamps,
             peers: [const { None }; PEERS],
         };
@@ -176,11 +184,14 @@ impl<const PEERS: usize> Handshaker<PEERS> {
             trying_since: None,
             next_try: 0,
             last_sent: None,
+            aim: None,
+            probe: None,
             moved: None,
             timestamp: [0; TIMESTAMP_LEN],
             last_initiation: None,
             answers: Allowance::default(),
             initiations: Allowance::default(),
+            cookies: Allowance::default(),
         });
         Ok(())
     }
@@ -232,6 +243,31 @@ impl<const PEERS: usize> Handshaker<PEERS> {
     pub fn begin(&mut self, now: u64, peer: u8) {
         if let Some(peer) = self.peer(peer.into()) {
             peer.start_trying(now);
+        }
+    }
+
+    /// Sends handshakes to this address until one is answered, or with `None` to the endpoint
+    /// again. The endpoint itself changes only with an answer.
+    pub fn aim(&mut self, now: u64, peer: u8, at: Option<SocketAddr>) {
+        let Some(peer) = self.peer(peer.into()) else {
+            return;
+        };
+        let before = peer.aim.or(peer.endpoint);
+        peer.aim = at;
+        if at.is_some() {
+            peer.start_trying(now);
+            if at != before {
+                // Earlier tries went elsewhere, so this one need not wait.
+                peer.next_try = now;
+            }
+        }
+    }
+
+    /// Sends one handshake to this address with the next `poll`, while the tunnel goes on as
+    /// it is. If there is an answer, the tunnel uses that address from then on.
+    pub fn probe(&mut self, peer: u8, at: SocketAddr) {
+        if let Some(peer) = self.peer(peer.into()) {
+            peer.probe = Some(at);
         }
     }
 
@@ -289,10 +325,12 @@ impl<const PEERS: usize> Handshaker<PEERS> {
     ) -> Option<(SocketAddr, usize)> {
         for (id, peer) in self.peers.iter_mut().enumerate() {
             let Some(peer) = peer else { continue };
-            let Some(since) = peer.trying_since else {
+            // One that is needed comes first.
+            let probe = peer.probe.take().filter(|_| peer.trying_since.is_none());
+            let Some(since) = peer.trying_since.or(probe.map(|_| now)) else {
                 continue;
             };
-            if peer.next_try > now {
+            if probe.is_none() && peer.next_try > now {
                 // A clock that went back must not silence us for long.
                 let latest = now.saturating_add(2 * time::REKEY_TIMEOUT);
                 peer.next_try = peer.next_try.min(latest);
@@ -308,10 +346,13 @@ impl<const PEERS: usize> Handshaker<PEERS> {
             peer.next_try = now
                 .saturating_add(time::REKEY_TIMEOUT)
                 .saturating_add(jitter);
-            let Some(to) = peer.endpoint else { continue };
+            let Some(to) = probe.or(peer.aim).or(peer.endpoint) else {
+                continue;
+            };
             let Some(timestamp) = self.timestamps.next(now) else {
                 // Waiting for the caller to store a mark, which takes some milliseconds.
                 peer.next_try = now.saturating_add(10);
+                peer.probe = probe;
                 continue;
             };
             let local_index = new_index(id, rng);
@@ -381,8 +422,22 @@ impl<const PEERS: usize> Handshaker<PEERS> {
         if !self.checker.mac1_ok(packet) {
             return Err(Dropped::Unauthentic);
         }
-        if self.load.count(now) {
+        // Whoever answers a message of ours has seen it, so he is no stranger who invents
+        // addresses. Under load, a cookie would only cost another round.
+        let is_answer = matches!(message, Message::Response { .. });
+        if self.load.count(now) && is_answer {
+            if !self.allows(now, from, &message) {
+                return Err(Dropped::RateLimited);
+            }
+        } else if self.load.is_high(now) {
             if !self.checker.mac2_ok(now, from, packet, rng) {
+                let cookies = match self.seems(from, &message) {
+                    Some(peer) => peer.cookies.take_cookie(now, true),
+                    None => self.cookies.take_cookie(now, false),
+                };
+                if !cookies {
+                    return Err(Dropped::RateLimited);
+                }
                 let len = self.checker.reply(now, from, packet, sender, rng, out);
                 return Ok(Reply {
                     command: None,
@@ -406,23 +461,24 @@ impl<const PEERS: usize> Handshaker<PEERS> {
         }
     }
 
-    /// Whether there is time for this message under load. Strangers cannot use up what is
-    /// set aside for a peer. It is known by its answer to our own handshake, whose number
-    /// only somebody on the path can have seen, or by the address where it was last.
-    fn allows(&mut self, now: u64, from: SocketAddr, message: &Message) -> bool {
-        let own = match *message {
-            Message::Response { receiver, .. } => self
-                .peers
-                .get_mut(peer_of(receiver))
-                .and_then(Option::as_mut)
-                .map(|p| &mut p.answers),
+    /// The peer that a message seems to be from: by the number of our own handshake that it
+    /// answers, which only somebody on the path can have seen, or by the address where it was
+    /// last.
+    fn seems(&mut self, from: SocketAddr, message: &Message) -> Option<&mut Peer> {
+        match *message {
+            Message::Response { receiver, .. } => self.peer(peer_of(receiver)),
             _ => (self.peers.iter_mut().flatten())
-                .find(|p| p.endpoint.is_some_and(|e| e.ip() == from.ip()))
-                .map(|p| &mut p.initiations),
-        };
-        match own {
-            Some(own) => own.take(now),
-            None => self.limiter.allow(now, from.ip()),
+                .find(|p| p.endpoint.is_some_and(|e| e.ip() == from.ip())),
+        }
+    }
+
+    /// Whether there is time for this message under load. Strangers cannot use up what is
+    /// set aside for a peer.
+    fn allows(&mut self, now: u64, from: SocketAddr, message: &Message) -> bool {
+        match (self.seems(from, message), message) {
+            (Some(peer), Message::Response { .. }) => peer.answers.take(now),
+            (Some(peer), _) => peer.initiations.take(now),
+            (None, _) => self.limiter.allow(now, from.ip()),
         }
     }
 
@@ -499,7 +555,7 @@ impl<const PEERS: usize> Handshaker<PEERS> {
                 .finish(&self.secret, &peer.preshared_key, noise, &mut [])?;
         peer.pending = None;
         peer.stop_trying();
-        peer.endpoint = Some(from);
+        (peer.endpoint, peer.aim) = (Some(from), None);
         let ids = (local_index, remote_index);
         Ok(Reply {
             command: Some(session(

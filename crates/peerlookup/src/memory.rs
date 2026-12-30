@@ -90,19 +90,6 @@ fn entry(bytes: &[u8]) -> Option<([u8; KEY], SocketAddr)> {
     plausible(&endpoint).then_some((*key, endpoint))
 }
 
-/// The address to try after `now`, which has not answered: each in turn. The same one may be
-/// there twice.
-pub fn next_guess<const N: usize>(
-    now: Option<IpAddr>,
-    guesses: [Option<IpAddr>; N],
-) -> Option<IpAddr> {
-    let all = || guesses.into_iter().flatten();
-    // Behind its first place, or a list with one twice would never go past that.
-    let mut behind = all().skip_while(|ip| Some(*ip) != now);
-    let after = behind.find(|ip| Some(*ip) != now);
-    after.or_else(|| all().next())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -165,20 +152,5 @@ mod tests {
         old.extend([0; 38]);
         let found = Addresses::decode(&old);
         assert_eq!(found.0, [Some(([1; 32], HUB)), None]);
-    }
-
-    #[test]
-    fn guesses_take_turns() {
-        let [a, b, c] = [1, 2, 3].map(|n| Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, n))));
-        assert_eq!(next_guess(None, [a, b]), a);
-        assert_eq!(next_guess(a, [a, b]), b);
-        assert_eq!(next_guess(b, [a, b]), a);
-        assert_eq!(next_guess(c, [a, b]), a);
-        assert_eq!(next_guess(a, [a, None]), a);
-        assert_eq!(next_guess(None, [None, b]), b);
-        assert_eq!(next_guess(None, [None, None]), None);
-        assert_eq!(next_guess(a, [a, a, b]), b);
-        assert_eq!(next_guess(b, [a, None, b, c]), c);
-        assert_eq!(next_guess(b, [a, b, a]), a);
     }
 }

@@ -568,7 +568,7 @@ impl<'a> Server<'a> {
         self.release(i);
         if unresolved && route == Route::Default && self.health.is_up() {
             self.doubt = true;
-            self.hub_failed(sent_ms, now_ms);
+            self.health.suspect(now_ms);
         }
     }
 
@@ -592,7 +592,10 @@ impl<'a> Server<'a> {
                 true => unknown_name(io.random()),
             };
             match question {
-                Some(q) => self.start_internal(now_ms, q, Purpose::Probe, hub, io),
+                Some(q) => {
+                    self.health.probed(now_ms);
+                    self.start_internal(now_ms, q, Purpose::Probe, hub, io);
+                }
                 None => self.health.delay_probe(now_ms),
             }
         }

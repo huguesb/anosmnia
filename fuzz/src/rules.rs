@@ -302,12 +302,17 @@ fn way(p: &Policy, sets: &DeviceSets, f: Flow) -> Option<Way> {
                 }
         })
     };
-    let service = |f: &Flow| f.from != 1 && f.dst.1 < 1024 || forward(f).is_some();
+    let target = |f: &Flow| {
+        forward(f).map(|r| {
+            let to = r.to_port.map(|t| t.wrapping_add(f.dst.1 - r.ports.0));
+            (r.to, to.unwrap_or(f.dst.1))
+        })
+    };
+    let service = |back: &Flow| {
+        back.from != 1 && back.dst.1 < 1024 || target(back).is_some_and(|t| t != f.src)
+    };
     let forward = forward(&f);
-    let dst = forward.map_or(f.dst, |r| {
-        let to = r.to_port.map(|t| t.wrapping_add(f.dst.1 - r.ports.0));
-        (r.to, to.unwrap_or(f.dst.1))
-    });
+    let dst = target(&f).unwrap_or(f.dst);
     let to = HOSTS
         .iter()
         .position(|h| h.contains(&dst.0.octets()))
@@ -350,9 +355,20 @@ fn way(p: &Policy, sets: &DeviceSets, f: Flow) -> Option<Way> {
         dst: src,
         ..f
     };
-    let src = match masked && f.from != SELF && has_ports(f.proto) && service(&back) {
-        true => (src.0, ANOTHER),
-        false => src,
+    let src = if masked && f.from != SELF && has_ports(f.proto) {
+        // Whoever others reach through a forward is known by its port.
+        let own = p.port_forwards.iter().find_map(|r| {
+            let first = r.to_port.unwrap_or(r.ports.0);
+            let port =
+                (r.ports.0..=r.ports.1).find(|n| first.wrapping_add(n - r.ports.0) == f.src.1);
+            let dst = (src.0, port?);
+            (target(&Flow { dst, ..back }) == Some(f.src)).then_some(dst)
+        });
+        let may = |src: &(Ipv4Addr, u16)| !service(&Flow { dst: *src, ..back });
+        let port = own.into_iter().chain([src]).find(may);
+        port.unwrap_or((src.0, ANOTHER))
+    } else {
+        src
     };
     // What starts no flow cannot be translated.
     let plain = !masked && dst == f.dst;

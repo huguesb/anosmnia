@@ -69,7 +69,7 @@ impl Bench {
         configure(&mut fw, 1);
         let mut p = policy(1);
         p.zone_limits = [u32::MAX; fw::policy::MAX_ZONES];
-        p.source_limit = u32::MAX;
+        p.source_limits = [u32::MAX; fw::policy::MAX_ZONES];
         fw.set_policy(&p).unwrap();
         let hosts: Vec<Ipv4Addr> = (0..32)
             .map(|i| Ipv4Addr::new(192, 168, 1, 100 + i))

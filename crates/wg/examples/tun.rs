@@ -18,7 +18,9 @@ const USAGE: &str = "usage:
       PEER is PUBLIC_HEX,PSK_HEX,ENDPOINT|-,KEEPALIVE,RANGE[,RANGE...]
       RESTART_SECONDS: kill and restart the handshake side this often, 0 never
   tun flood TARGET PUBLIC_HEX PER_SECOND SECONDS
-      sends handshakes with a valid first code from unknown keys";
+      sends handshakes with a valid first code from unknown keys
+  tun pester TARGET PUBLIC_HEX PER_SECOND SECONDS SOURCE...
+      the same from these addresses, each of which answers the cookies it gets";
 
 const MTU: u16 = 1420;
 
@@ -373,11 +375,72 @@ fn flood(args: &[String]) {
     }
 }
 
+/// Under load, a message counts only with the cookie for its sender. It is good for two
+/// minutes, and for the same message again and again.
+fn pester(args: &[String]) {
+    let [target, public, rate, seconds, sources @ ..] = args else {
+        panic!("{USAGE}");
+    };
+    let target: SocketAddr = target.parse().expect("target");
+    let (rate, seconds): (u64, u64) = (rate.parse().expect("rate"), seconds.parse().expect("time"));
+    let mut rng = OsRandom::new();
+    let start = Instant::now();
+    let mut senders: Vec<_> = (sources.iter())
+        .map(|source| {
+            let mut timestamps = Timestamps::new(0, 0);
+            timestamps.mark_stored(1);
+            let peer = PeerIdentity {
+                public_key: PublicKey(key(public)),
+                preshared_key: None,
+                endpoint: Some(target),
+            };
+            let wg = Handshaker::<1>::new(SecretKey::generate(&mut rng), timestamps, [peer])
+                .unwrap_or_else(|e| panic!("{e:?}"));
+            let ip: std::net::IpAddr = source.parse().expect("source");
+            let udp = UdpSocket::bind((ip, 0)).expect("bind");
+            udp.set_nonblocking(true).expect("nonblocking");
+            (udp, wg, Vec::new(), 0)
+        })
+        .collect();
+    let (mut sent, mut cookies) = (0u64, 0u64);
+    let (mut buffer, mut out) = ([0; 256], [0; HANDSHAKE_MAX]);
+    while start.elapsed() < Duration::from_secs(seconds) {
+        for (udp, wg, message, renewed) in &mut senders {
+            let now = start.elapsed().as_millis() as u64;
+            let mut news = message.is_empty() || now > *renewed + 20_000;
+            while let Ok((n, from)) = udp.recv_from(&mut buffer) {
+                if wg
+                    .receive(now, from, &buffer[..n], &mut rng, &mut out)
+                    .is_ok()
+                {
+                    cookies += 1;
+                    news = true;
+                }
+            }
+            if news {
+                // Signed with the latest cookie.
+                wg.retry(now, 0);
+                if let Some((_, n)) = wg.poll(now, &mut rng, &mut out) {
+                    *message = out[..n].to_vec();
+                    *renewed = now;
+                }
+            }
+            if udp.send_to(message, target).is_ok() {
+                sent += 1;
+            }
+        }
+        let due = Duration::from_micros(sent * 1_000_000 / rate);
+        std::thread::sleep(due.saturating_sub(start.elapsed()));
+    }
+    println!("{sent} sent, {cookies} cookies");
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match args.split_first() {
         Some((mode, rest)) if mode == "run" => run(rest),
         Some((mode, rest)) if mode == "flood" => flood(rest),
+        Some((mode, rest)) if mode == "pester" => pester(rest),
         _ => panic!("{USAGE}"),
     }
 }

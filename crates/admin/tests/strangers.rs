@@ -8,6 +8,7 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 use admin::*;
+use erase::Regions;
 use fake::*;
 use linked_list_allocator::LockedHeap;
 use tls::client::rustls::client::ResolvesClientCert;
@@ -25,7 +26,8 @@ std::thread_local! {
 }
 /// Pointers are larger here than on the router.
 const HERE: usize = HEAP * size_of::<usize>() / 4;
-static INNER: LockedHeap = LockedHeap::empty();
+static INNER: Regions<LockedHeap, 8> =
+    Regions::new(LockedHeap::empty(), [const { LockedHeap::empty() }; 8]);
 #[repr(align(4096))]
 struct Memory(std::cell::UnsafeCell<[u8; HERE]>);
 // SAFETY: only the allocator uses it.
@@ -39,7 +41,7 @@ unsafe impl GlobalAlloc for Limited {
         if COUNTING.get() {
             // SAFETY: as promised by the caller.
             let at = unsafe { INNER.alloc(layout) };
-            PEAK.set(PEAK.get().max(INNER.lock().used()));
+            PEAK.set(PEAK.get().max(used()));
             if !at.is_null() {
                 return at;
             }
@@ -67,6 +69,29 @@ fn counted<T>(act: impl FnOnce() -> T) -> T {
     let result = act();
     COUNTING.set(false);
     result
+}
+
+/// Gives the allocator its memory, all of it free. The tests take turns: each has it until it
+/// drops what this returns.
+fn start() -> std::sync::MutexGuard<'static, ()> {
+    static TURN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let turn = TURN.lock().unwrap_or_else(|e| e.into_inner());
+    // SAFETY: nobody else uses it, and one test runs at a time.
+    let memory = unsafe { &mut *MEMORY.0.get() };
+    let each = STRANGER_HEAP * size_of::<usize>() / 4;
+    INNER.init(memory, each, |heap, memory| {
+        // SAFETY: as above.
+        unsafe {
+            *heap.lock() = linked_list_allocator::Heap::empty();
+            heap.lock().init(memory.as_mut_ptr(), memory.len());
+        }
+    });
+    turn
+}
+
+fn used() -> usize {
+    let heaps = INNER.each.iter().chain([&INNER.common]);
+    heaps.map(|h| h.lock().used()).sum()
 }
 
 /// Any router will do, and it shows many certificates.
@@ -141,13 +166,12 @@ fn stranger(size: usize, each: usize) -> ClientConnection {
 
 #[test]
 fn strangers_with_many_certificates() {
-    // SAFETY: nobody else uses it.
-    unsafe { INNER.lock().init(MEMORY.0.get().cast(), HERE) };
+    let _turn = start();
     let mut router = Fake::default();
     let (p, key) = (provider(), host_keys(ROUTER));
     let mut server: Box<Server<8>> =
         Box::new(counted(|| Server::new(0, p, key, false, &mut router)));
-    let idle = INNER.lock().used();
+    let idle = used();
     // The first two fit into what the router takes, and the last does not.
     for (size, each, fits) in [
         (tls::FIRST_INPUT - 150, 0, true),
@@ -190,7 +214,8 @@ fn strangers_with_many_certificates() {
                     rest = &rest[step.used..];
                     closed = step.close;
                 }
-                assert_eq!(closed, !fits, "{size} bytes, {each} in each");
+                // Even less may fill his part of the memory, which ends the connection too.
+                assert!(closed || fits, "{size} bytes, {each} in each");
                 id
             })
             .collect();
@@ -199,6 +224,203 @@ fn strangers_with_many_certificates() {
         assert!(PEAK.get() < HERE * 7 / 10);
         ids.into_iter()
             .for_each(|id| counted(|| server.disconnect(id)));
-        assert_eq!(INNER.lock().used(), idle);
+        assert_eq!(used(), idle);
     }
+}
+
+/// A hello with one extension full of the smallest entries, cut off somewhere.
+fn hello(kind: u16, entry: &[u8], size: usize, cut: usize) -> Vec<u8> {
+    let mut list = entry.repeat(size / entry.len());
+    list.splice(0..0, (list.len() as u16).to_be_bytes());
+    let mut extensions = vec![0, 43, 0, 3, 2, 3, 4];
+    extensions.extend(kind.to_be_bytes());
+    extensions.extend((list.len() as u16).to_be_bytes());
+    extensions.extend(list);
+    let mut body = [&[3, 3][..], &[1; 32], &[0, 0, 2, 0x13, 3, 1, 0]].concat();
+    body.extend((extensions.len() as u16).to_be_bytes());
+    body.extend(extensions);
+    let mut record = vec![22, 3, 1];
+    record.extend((body.len() as u16 + 4).to_be_bytes());
+    record.extend([1, 0]);
+    record.extend((body.len() as u16).to_be_bytes());
+    record.extend(body);
+    record.truncate(record.len().saturating_sub(cut).max(1));
+    record
+}
+
+/// Strangers come, send parts of messages of all sizes and go, in any order. That leaves
+/// holes, but only in their own parts of the memory.
+#[test]
+fn strangers_who_leave_holes() {
+    let _turn = start();
+    let mut router = Fake {
+        leases: 1024,
+        log: vec![b'x'; 64 << 10],
+        ..Fake::default()
+    };
+    let (p, key) = (provider(), host_keys(ROUTER));
+    let mut server: Box<Server<8>> =
+        Box::new(counted(|| Server::new(0, p, key, false, &mut router)));
+    let mut state = 1u64;
+    let mut below = move |n: usize| {
+        state = state.wrapping_mul(0x5851_f42d_4c95_7f2d).wrapping_add(11);
+        (state >> 33) as usize % n
+    };
+    let mut ids: [Option<u32>; 8] = [None; 8];
+    let idle = INNER.common.lock().used();
+    let hole = largest_hole();
+    for round in 0..3000 {
+        let n = below(8);
+        if let Some(id) = ids[n].take() {
+            counted(|| server.disconnect(id));
+        }
+        let address = std::net::Ipv4Addr::from(0x0a01_0014 + n as u32);
+        let id = counted(|| server.connect(0, address)).unwrap();
+        ids[n] = Some(id);
+        let input = match below(20).saturating_sub(9) {
+            0 => {
+                let mut client = stranger(tls::FIRST_INPUT - 150, below(3));
+                let mut input = output(&mut client);
+                let mut out = [0; MAX_OUT];
+                let step = counted(|| server.step(id, 0, &input, &mut router, &mut out));
+                input.clear();
+                let mut answer = &out[..step.reply];
+                while !answer.is_empty() {
+                    client.read_tls(&mut answer).unwrap();
+                    let _ = client.process_new_packets();
+                }
+                let flight = output(&mut client);
+                flight[..flight.len().saturating_sub(below(400))].to_vec()
+            }
+            kind => {
+                let (kind, entry) = [
+                    (51, &[0x11, 0xec, 0, 1, 7][..]),
+                    (16, &[1, b'x']),
+                    (10, &[0x12, 0x34]),
+                    (13, &[0x12, 0x34]),
+                    (0, &[0, 0, 1, b'a']),
+                ][kind % 5];
+                let size = 10 + below(7000);
+                hello(kind, entry, size, [0, 1, below(size)][below(3)])
+            }
+        };
+        for part in input.chunks(1 + below(8000)) {
+            let step = counted(|| server.step(id, 0, part, &mut router, &mut [0; MAX_OUT]));
+            if step.close {
+                ids[n] = None;
+                break;
+            }
+        }
+        assert_eq!(INNER.common.lock().used(), idle, "in round {round}");
+        assert_eq!(
+            FULL.get(),
+            0,
+            "no room for that many bytes in round {round}"
+        );
+    }
+    // Those who are left do not keep an administrator from a login and his largest answer.
+    counted(|| server.disconnect(ids[0].take().unwrap_or(0)));
+    let id = counted(|| server.connect(0, [10, 1, 0, 9].into())).unwrap();
+    let mut client = client(ADMIN);
+    let request = b"GET /leases HTTP/1.1\r\nHost: router\r\n\r\n";
+    std::io::Write::write_all(&mut client.writer(), request).unwrap();
+    let mut input = vec![];
+    let mut answered = 0;
+    loop {
+        input.extend(output(&mut client));
+        let mut out = [0; MAX_OUT];
+        let step = counted(|| server.step(id, 0, &input, &mut router, &mut out));
+        assert!(!step.close);
+        input.drain(..step.used);
+        answered += step.reply;
+        let mut answer = &out[..step.reply];
+        while !answer.is_empty() {
+            client.read_tls(&mut answer).unwrap();
+            client.process_new_packets().unwrap();
+        }
+        let _ = std::io::Read::read_to_end(&mut client.reader(), &mut vec![]);
+        if step.used == 0 && step.reply == 0 && !client.wants_write() {
+            break;
+        }
+    }
+    assert_eq!(server.rank(id), Some(tcp::Rank::Essential));
+    assert!(answered > 50_000, "{answered}");
+    counted(|| server.disconnect(id));
+    // They have left nothing where the others' memory is, and no holes.
+    assert_eq!(largest_hole(), hole);
+}
+
+fn largest_hole() -> usize {
+    let (mut fits, mut not) = (0, HERE);
+    while not - fits > 1024 {
+        let size = fits.midpoint(not);
+        let layout = Layout::from_size_align(size, 8).unwrap();
+        // SAFETY: given back at once.
+        let at = unsafe { INNER.common.alloc(layout) };
+        if at.is_null() {
+            not = size;
+        } else {
+            // SAFETY: as above.
+            unsafe { INNER.common.dealloc(at, layout) };
+            fits = size;
+        }
+    }
+    fits
+}
+
+/// More than his part: the connection ends, and the others go on.
+#[test]
+fn a_stranger_who_needs_too_much() {
+    let _turn = start();
+    let mut router = Fake::default();
+    let (p, key) = (provider(), host_keys(ROUTER));
+    let mut server: Box<Server<8>> =
+        Box::new(counted(|| Server::new(0, p, key, false, &mut router)));
+    let idle = used();
+    let ids = [(); 2].map(|()| counted(|| server.connect(0, [10, 1, 0, 20].into())).unwrap());
+    // Somebody has nearly all of it.
+    let layout =
+        Layout::from_size_align(STRANGER_HEAP * size_of::<usize>() / 4 - 20_000, 8).unwrap();
+    let (at, _) = erase::within(0, || unsafe { INNER.alloc(layout) });
+    let hello = output(&mut client(ADMIN));
+    let mut step = |id| counted(|| server.step(id, 0, &hello, &mut router, &mut [0; MAX_OUT]));
+    assert!(step(ids[0]).close && !step(ids[1]).close);
+    // SAFETY: from above.
+    unsafe { INNER.dealloc(at, layout) };
+    counted(|| server.disconnect(ids[1]));
+    assert_eq!((used(), FULL.get()), (idle, 0));
+}
+
+/// What a login needs of a stranger's part.
+#[test]
+fn a_login_fits() {
+    let _turn = start();
+    let mut router = Fake::default();
+    let (p, key) = (provider(), host_keys(ROUTER));
+    let mut server: Box<Server<8>> =
+        Box::new(counted(|| Server::new(0, p, key, false, &mut router)));
+    let idle = used();
+    let id = counted(|| server.connect(0, [10, 1, 0, 9].into())).unwrap();
+    let mut client = client(ADMIN);
+    PEAK.set(0);
+    while server.rank(id) == Some(tcp::Rank::New) {
+        let mut input = output(&mut client);
+        let mut out = [0; MAX_OUT];
+        loop {
+            let step = counted(|| server.step(id, 0, &input, &mut router, &mut out));
+            input.drain(..step.used);
+            let mut answer = &out[..step.reply];
+            while !answer.is_empty() {
+                client.read_tls(&mut answer).unwrap();
+                client.process_new_packets().unwrap();
+            }
+            if step.used == 0 && step.reply == 0 {
+                break;
+            }
+        }
+    }
+    // The same as on the router only when this is built for ARM.
+    let (login, part) = (PEAK.get() - idle, STRANGER_HEAP * size_of::<usize>() / 4);
+    println!("a login: {login} of {part}");
+    assert!(login < part * 3 / 4);
 }

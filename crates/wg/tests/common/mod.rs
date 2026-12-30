@@ -55,6 +55,8 @@ pub fn packet_id(p: &[u8]) -> u64 {
 pub struct Node {
     pub site: u8,
     pub address: SocketAddr,
+    /// Another one, of the other kind.
+    pub second: Option<SocketAddr>,
     pub clock_offset: i64,
     /// `None` while the tunnel process is dead.
     pub control: Option<Handshaker<2>>,
@@ -86,6 +88,12 @@ impl Default for Setup {
 }
 
 impl Node {
+    /// Where a packet for `to` comes from.
+    fn source(&self, to: SocketAddr) -> SocketAddr {
+        let second = self.second.filter(|a| a.is_ipv4() == to.is_ipv4());
+        second.unwrap_or(self.address)
+    }
+
     fn now(&self, time: u64) -> u64 {
         time.saturating_add_signed(self.clock_offset)
     }
@@ -122,6 +130,8 @@ pub struct Net {
     queue: BTreeMap<(u64, u64), InFlight>,
     seq: u64,
     pub loss: u64,
+    /// Nothing gets from the one to the other.
+    pub broken: Option<(SocketAddr, SocketAddr)>,
     pub duplicate: u64,
     pub delay: (u64, u64),
     /// Everything ever sent, for replays.
@@ -156,6 +166,7 @@ impl Net {
                 let mut node = Node {
                     site: i as u8,
                     address: addresses[i],
+                    second: None,
                     clock_offset: 0,
                     control: None,
                     data: Data::new(Portable, 1420, &[routes]).unwrap(),
@@ -180,6 +191,7 @@ impl Net {
             queue: BTreeMap::new(),
             seq: 0,
             loss: 0,
+            broken: None,
             duplicate: 0,
             delay: (5, 6),
             log: vec![],
@@ -196,7 +208,7 @@ impl Net {
                 bytes: bytes.to_vec(),
             });
         }
-        if self.rng.chance(self.loss) {
+        if self.broken == Some((from, to)) || self.rng.chance(self.loss) {
             return;
         }
         let copies = 1 + u64::from(self.rng.chance(self.duplicate));
@@ -237,13 +249,13 @@ impl Net {
         let mut out = [0; HANDSHAKE_MAX];
         match control.receive(now, from, &bytes, &mut self.rng, &mut out) {
             Ok(reply) => {
-                let source = node.address;
+                let source = reply.send.map(|(to, _)| node.source(to));
                 if let Some(command) = reply.command {
                     self.apply(i, command);
                     self.poll_data(i);
                 }
                 if let Some((to, n)) = reply.send {
-                    self.transmit(source, to, &out[..n]);
+                    self.transmit(source.unwrap(), to, &out[..n]);
                 }
             }
             Err(e) => node.dropped.push(e),
@@ -261,7 +273,7 @@ impl Net {
             let mut buf = [0; DATA_OVERHEAD];
             if let Ok(s) = node.data.seal(now, 0, &mut buf, 0) {
                 node.sent_keepalives += 1;
-                let from = node.address;
+                let from = node.source(s.to);
                 self.transmit(from, s.to, &buf[..s.len]);
             }
         }
@@ -283,7 +295,7 @@ impl Net {
                 return;
             };
             node.sent_handshakes += 1;
-            let from = node.address;
+            let from = node.source(to);
             self.transmit(from, to, &out[..n]);
         }
         panic!("poll never stops");
@@ -305,7 +317,7 @@ impl Net {
             .data
             .seal(node.now(self.time), peer, &mut buf, p.len())
             .ok()?;
-        let from = node.address;
+        let from = node.source(s.to);
         self.transmit(from, s.to, &buf[..s.len]);
         Some(id)
     }
@@ -320,7 +332,10 @@ impl Net {
                     break;
                 }
                 let p = entry.remove();
-                let target = self.nodes.iter().position(|n| n.address == p.to);
+                let target = self
+                    .nodes
+                    .iter()
+                    .position(|n| n.address == p.to || n.second == Some(p.to));
                 if let Some(i) = target {
                     self.deliver(i, p.from, p.bytes);
                 }

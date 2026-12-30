@@ -20,7 +20,8 @@ which reproduce micro-benchmarks run on an Armada 385 (Cortex-A9 r4p1):
   NEON about a cycle, and so do most multiplications, also where NEON waits for a result.
   Inside a batch, a MAC block costs about 8 cycles.
 - vsra issues in one cycle, not two like vsri, but its result comes three cycles later. As
-  long as only two quarter rounds overlap, vshl and vsra gain nothing.
+  long as only two quarter rounds overlap, vshl and vsra gain nothing: with the best four of
+  200 schedules, a packet took between 0.3% less and 0.5% more time than now.
 
 Correctness does not depend on any of this; bench-hw measures the result.
 """

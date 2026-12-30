@@ -7,9 +7,9 @@ pub use v6::{FLOWS6, Flows6, GROUPS, Path6, Uplink6};
 use crate::settings::Settings;
 use crate::{HUB, HUB_PEER, LAN, PEERS, SITE, SITE_PEER, WAN};
 use aead::Aead;
-use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use core::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use fw::shape::{CLASSES, Owner as Payer, Shape, Shaper};
-use fw::{Egress, Firewall, Verdict};
+use fw::{Egress, Firewall, Strangers, Verdict};
 use hal::{Buf, Crew, Owner, Worker};
 use heapless::Deque;
 use hosts::{Heard, Side, Tried, Watch};
@@ -127,6 +127,19 @@ impl<A: Aead> Helper<'_, A> {
     }
 }
 
+/// From whom a handshake is, as far as the packet path can tell.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Caller {
+    /// He answers one of ours.
+    Answer,
+    /// A peer is at this address.
+    Peer,
+    Stranger,
+}
+
+/// Each peer gets one in 5 seconds, and an answer to each of its own.
+const ASKED: usize = 8;
+
 /// What the path needs from its surroundings.
 pub trait Io {
     /// An empty buffer, or `None` if there are too few.
@@ -139,6 +152,11 @@ pub trait Io {
     /// Give an unfragmented IPv4 packet for the router to the service that it is
     /// for. Hands it back if there is none.
     fn deliver(&mut self, from: Iface, packet: Buf) -> Option<Buf>;
+    /// Passes a WireGuard handshake from the WAN to the service for it. One should not have to
+    /// wait behind those of another sort.
+    fn knock(&mut self, packet: Buf, _from: Caller) {
+        self.deliver(WAN, packet);
+    }
 
     /// Traffic waits for a tunnel: have its timers looked at soon.
     fn tunnel_wanted(&mut self);
@@ -228,6 +246,9 @@ pub struct Router<'a, A, const FLOWS: usize, const LINES: usize> {
     /// Who is on the LAN.
     hosts: Watch<'a>,
     tunnel_port: u16,
+    strangers: Strangers,
+    /// The numbers of the last handshake messages that have left, and where the next one goes.
+    asked: ([u32; ASKED], usize),
     pending: [Deque<(u64, Buf), PENDING>; PEERS],
     lease: Option<Lease>,
     v6: Option<&'a mut Path6<'a>>,
@@ -268,6 +289,8 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             helper: Helper(worker),
             hosts,
             tunnel_port: 0,
+            strangers: Strangers::new(),
+            asked: ([0; ASKED], 0),
             pending: [const { Deque::new() }; PEERS],
             lease: None,
             v6: None,
@@ -460,6 +483,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     pub fn set_key(&mut self, key: [u32; 2]) {
         self.fw.set_key(key);
         self.hosts.set_key(key);
+        self.strangers.set_key(key);
     }
 
     /// Drops everything from and to these hosts on the LAN, and nobody else. Connections
@@ -615,6 +639,11 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     pub fn send(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
         if packet.first().is_some_and(|b| b >> 4 == 6) {
             return self.send6(io, packet, now);
+        }
+        if let Some(ip) = Ipv4::parse(&packet)
+            && ip.proto() == proto::UDP
+        {
+            self.note_handshake(ip.payload());
         }
         if self.fill_source(&mut packet).is_some() {
             self.send_own(io, packet, None, 0, now);
@@ -881,8 +910,14 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
             && self.tunnel_port != 0
             && let Some(datagram) = Udp::parse(ip.payload())
             && datagram.dst_port() == self.tunnel_port
-            && datagram.payload().first() == Some(&WG_DATA)
         {
+            if datagram.payload().first() != Some(&WG_DATA) {
+                let (source, plain) = (ip.src().into(), ip.header_len() == ipv4::HEADER_LEN);
+                if plain && let Some(numbers) = wg::numbers(datagram.payload()) {
+                    self.knock(io, source, numbers, packet, now);
+                }
+                return;
+            }
             let source = SocketAddrV4::new(ip.src(), datagram.src_port());
             let start = ip.header_len().saturating_add(udp::HEADER_LEN);
             let len = datagram.payload().len();
@@ -908,6 +943,50 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         };
         if answer.and_then(|len| packet.set_len(len)).is_some() {
             self.send_own(io, packet, None, ANSWERS, now);
+        }
+    }
+
+    /// Passes a handshake on, but not too many from one stranger: the others would find the
+    /// way to the service full.
+    ///
+    /// Anybody can forge the address of a peer, but not the number of a message that he has
+    /// not seen.
+    pub(super) fn knock(
+        &mut self,
+        io: &mut impl Io,
+        from: IpAddr,
+        numbers: wg::Numbers,
+        packet: Buf,
+        now: u64,
+    ) {
+        let (asked, _) = &self.asked;
+        let caller = if numbers
+            .answers
+            .is_some_and(|n| n != 0 && asked.contains(&n))
+        {
+            Caller::Answer
+        } else if self.tunnels.is_some_and(|t| t.is_peer_at(from)) {
+            Caller::Peer
+        } else if self.strangers.allow(from, now) {
+            Caller::Stranger
+        } else {
+            return;
+        };
+        io.knock(packet, caller);
+    }
+
+    /// Remembers a handshake message that leaves.
+    pub(super) fn note_handshake(&mut self, datagram: &[u8]) {
+        let numbers = Udp::parse(datagram).and_then(|d| {
+            let ours = self.tunnel_port != 0 && d.src_port() == self.tunnel_port;
+            wg::numbers(d.payload()).filter(|_| ours)
+        });
+        if let Some(own) = numbers.and_then(|n| n.own) {
+            let (asked, next) = &mut self.asked;
+            if let Some(place) = asked.get_mut(*next % ASKED) {
+                *place = own;
+            }
+            *next = next.wrapping_add(1);
         }
     }
 

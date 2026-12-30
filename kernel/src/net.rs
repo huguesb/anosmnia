@@ -20,7 +20,7 @@ use hal::{Buf, Consumer, MIN_FRAME, NetDev, Pool, PoolMemory, Producer, Spsc, Tr
 use heapless::Vec;
 use hosts::{Blocks, Census};
 use route::Iface;
-use router::{Io, Lease, PEERS, Settings, Uplink6};
+use router::{Caller, Io, Lease, PEERS, Settings, Uplink6};
 use wire::eth;
 use wire::ipv4::Ipv4;
 use wire::ipv6::Ipv6;
@@ -221,6 +221,14 @@ struct Ports {
 
 impl Ports {
     /// Pass a message on to the first core, for a queue.
+    /// A packet for a service, with where it came from.
+    fn pass_on(&mut self, q: usize, from: Iface, mut packet: Buf) {
+        if packet.grow_front(PACKET_HEADER).is_some() {
+            packet[..PACKET_HEADER].copy_from_slice(&[from.0, 0, 0, 0]);
+            self.enqueue(q, packet);
+        }
+    }
+
     fn enqueue(&mut self, q: usize, message: Buf) {
         if UNDERWAY[q].load(Ordering::Relaxed) < SHARE {
             UNDERWAY[q].fetch_add(1, Ordering::Relaxed);
@@ -262,7 +270,7 @@ impl Io for Ports {
         Ports::transmit(self, to.0.into(), frame, 0);
     }
 
-    fn deliver(&mut self, from: Iface, mut packet: Buf) -> Option<Buf> {
+    fn deliver(&mut self, from: Iface, packet: Buf) -> Option<Buf> {
         let found = parts(&packet).and_then(|p| {
             let (src, dst) = ports(p.segment)?;
             let other = SocketAddr::new(p.src, src);
@@ -274,11 +282,36 @@ impl Io for Ports {
             })
         });
         let Some(q) = found else { return Some(packet) };
-        if packet.grow_front(PACKET_HEADER).is_some() {
-            packet[..PACKET_HEADER].copy_from_slice(&[from.0, 0, 0, 0]);
-            self.enqueue(q, packet);
-        }
+        self.pass_on(q, from, packet);
         None
+    }
+
+    fn knock(&mut self, packet: Buf, from: Caller) {
+        /// The queues for answers and for peers.
+        const PLACES: [Option<usize>; 2] = {
+            let (mut places, mut i) = ([None; 2], 0);
+            while i < QUEUES.len() {
+                if let Some(Net::Receive { at, .. }) = QUEUES[i].net {
+                    match at {
+                        Endpoint::TunnelAnswers => places[0] = Some(i),
+                        Endpoint::TunnelPeers => places[1] = Some(i),
+                        _ => {}
+                    }
+                }
+                i += 1;
+            }
+            places
+        };
+        let [answers, peers] = PLACES;
+        let place = match from {
+            Caller::Answer => answers,
+            Caller::Peer => peers,
+            Caller::Stranger => None,
+        };
+        match place {
+            Some(q) => self.pass_on(q, router::WAN, packet),
+            None => _ = self.deliver(router::WAN, packet),
+        }
     }
 
     fn tunnel_wanted(&mut self) {

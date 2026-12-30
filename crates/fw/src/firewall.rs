@@ -824,7 +824,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
             vital: from == SELF && !late_answer,
         };
         if from != SELF {
-            if self.table.source_flows(key.src) >= self.policy.source_limit
+            let limit = self.policy.source_limits.get(usize::from(zone.0));
+            if self.table.source_flows(key.src) >= limit.copied().unwrap_or(0)
                 && !self.table.make_room(&newcomer, Among::Source, ticks(now))
             {
                 return Err(Stop::Drop(Reason::SourceLimit));
@@ -1082,9 +1083,13 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         let free = |k: &Key| {
             !(masked && self.is_reserved(k, plan.to)) && self.table.find(&k.reversed()).is_none()
         };
-        let forwarded = |k: &Key| masked && self.is_forwarded(k, plan.to);
-        if free(&wanted) && !forwarded(&wanted) {
-            return Some(wanted);
+        let forwarded = |k: &Key| masked && self.is_forwarded(k, plan.to, key);
+        let own = masked
+            .then(|| self.outside(key, &wanted, plan.to))
+            .flatten();
+        let mut first = [own, Some(wanted)].into_iter().flatten();
+        if let Some(good) = first.find(|k| free(k) && !forwarded(k)) {
+            return Some(good);
         }
         let redirected = plan.dst.to_bits() != key.dst;
         let translated = plan.src.is_some() || redirected || from == SELF;
@@ -1125,10 +1130,30 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                 || p.direct.is_some_and(|d| d.wan_port == port))
     }
 
-    /// The same for port forwards.
-    fn is_forwarded(&self, key: &Key, to: Iface) -> bool {
-        self.zone(to)
-            .is_some_and(|z| self.redirect(z, &key.reversed()).is_some())
+    /// The same for port forwards. One that leads to the sender of `inside` is his own.
+    fn is_forwarded(&self, key: &Key, to: Iface, inside: &Key) -> bool {
+        let target = |z| self.redirect(z, &key.reversed());
+        let target = self.zone(to).and_then(target);
+        target.is_some_and(|(a, port)| (a.to_bits(), port) != (inside.src, inside.sport()))
+    }
+
+    /// `wanted` with the port under which a forward makes the sender of `inside` known to
+    /// the other side. Whoever is told about it, as with STUN, must be able to reach him.
+    fn outside(&self, inside: &Key, wanted: &Key, to: Iface) -> Option<Key> {
+        let zone = self.zone(to).filter(|_| inside.has_ports())?;
+        let own = |f: &PortForward| {
+            let first = f.to_port.unwrap_or(f.ports.0);
+            let port = inside.sport().checked_sub(first)?.checked_add(f.ports.0)?;
+            let fits = f.to.to_bits() == inside.src && port <= f.ports.1;
+            let key = Key {
+                ports: ports(port, wanted.dport()),
+                ..*wanted
+            };
+            // There may be another forward before it.
+            let target = self.redirect(zone, &key.reversed()).filter(|_| fits)?;
+            (target == (f.to, inside.sport())).then_some(key)
+        };
+        self.policy.port_forwards.iter().find_map(own)
     }
 
     /// Fills in what may change when a flow is approved again.
@@ -1181,7 +1206,8 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         let chosen = new.sport() == key.sport();
         let taken = from != SELF
             && plan.src.is_some()
-            && (self.is_reserved(&new, plan.to) || chosen && self.is_forwarded(&new, plan.to));
+            && (self.is_reserved(&new, plan.to)
+                || chosen && self.is_forwarded(&new, plan.to, &key));
         if !same || plan.broadcast || taken {
             return Approval::Refused;
         }
