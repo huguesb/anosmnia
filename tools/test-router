@@ -76,7 +76,9 @@ def check(ok, text):
 
 
 def sh(*args, **kw):
-    return subprocess.run([str(a) for a in args], **{"text": True, "capture_output": True} | kw)
+    """Without input, unless it is given: a question must not wait for whoever runs the tests."""
+    given = {} if "input" in kw else {"stdin": subprocess.DEVNULL}
+    return subprocess.run([str(a) for a in args], **{"text": True, "capture_output": True} | given | kw)
 
 
 def time_servers():
@@ -1204,9 +1206,11 @@ def private6(site, address):
 
 
 def addresses6(node):
-    """What a host has made of the advertisements: address to the seconds that it is preferred."""
+    """What a host has made of the advertisements: address to the seconds that it is preferred.
+    Without those that it still checks for duplicates, for up to 2 seconds. If only the private
+    address is ready, it asks the internet from that one and gets no answer."""
     out = json.loads(on(node, "ip", "-j", "-6", "addr", "show", "eth0", "scope", "global") or "[]")
-    found = {a["local"]: a["preferred_life_time"] for i in out for a in i.get("addr_info", []) if "local" in a}
+    found = {a["local"]: a["preferred_life_time"] for i in out for a in i.get("addr_info", []) if "local" in a and not a.get("tentative")}
     return {str(ipaddress.ip_address(a)): left for a, left in found.items()}
 
 

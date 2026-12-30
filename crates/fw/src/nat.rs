@@ -15,6 +15,10 @@ const ECHO_ID: core::ops::Range<usize> = 4..6;
 /// transport header; for one, `later_fragment` limits this to the addresses.
 #[inline]
 pub fn translate(ip: &mut Ipv4Mut, dir: &Dir, later_fragment: bool) -> Option<()> {
+    if (dir.src, dir.dst, dir.ports) == (dir.new_src, dir.new_dst, dir.new_ports) {
+        // As between the sites.
+        return Some(());
+    }
     ip.set_addrs(
         Ipv4Addr::from_bits(dir.new_src),
         Ipv4Addr::from_bits(dir.new_dst),

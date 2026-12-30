@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure routing and WireGuard on a real router.
 
-  tools/measure-router a|b [--seconds N] [--admin | --ipv6]
+  tools/measure-router a|b [--seconds N] [--admin | --ipv6 | --load]
 
 The image runs from RAM (tools/hwboot). Everything goes through the WAN port,
 which takes traffic both ways: this machine plays the internet, the other site,
@@ -16,6 +16,10 @@ router must run the good one but refuse to keep it.
 
 --ipv6 checks and measures IPv6 instead, with a stand-in for the ISP and an ordinary
 client on the LAN. This one needs the LAN port on the same network.
+
+--load fills the tunnel both ways, twice. The host on the LAN is a second machine then, so
+that each has a wire of its own and the router is the limit. It runs OpenWrt with iperf3 on
+the same network, has the address 172.31.77.2, offers no DHCP, and knows ~/.ssh/bench_owrt.
 """
 import argparse
 import contextlib
@@ -37,6 +41,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = f"{ROOT}/target/with-config"  # apart from those of tools/check
 OUT = f"{ROOT}/target/measure-router"
 DEV = "bench0"
+SECOND = "172.31.77.2"
 FAR = "203.0.113.80"
 NETWORK6, SITE6 = "2001:db8:a::/56", "fd00:0:0:b::10.2.0.20"
 GATEWAY6, SERVER6 = "fe80::ffff", "2001:db8:ffff::80"
@@ -129,6 +134,46 @@ def show_both(what, ns, to, seconds):
     end = json.loads(root("iperf3", "-J", "-t", seconds, "-c", to, "--bidir", ns=ns))["end"]
     speeds = [end[k]["bits_per_second"] / 1e6 for k in ("sum_received", "sum_received_bidir_reverse")]
     print(f"{what}, both at once: {speeds[0]:.0f} + {speeds[1]:.0f} Mbit/s", flush=True)
+
+
+def show_load(what, ns, to, seconds):
+    """Traffic both ways, and how much of the cores it takes."""
+    root("iperf3", "-J", "-t", 1, "-c", to, ns=ns)
+    transfer = subprocess.Popen(["sudo", "ip", "netns", "exec", ns, "iperf3", "-J", "-t", str(seconds + 5), "-c", to, "--bidir"],
+                                stdout=subprocess.PIPE, text=True)
+    time.sleep(2)
+    before = cores()
+    time.sleep(seconds)
+    after = cores()
+    end = json.loads(transfer.communicate()[0])["end"]
+    speeds = [end[k]["bits_per_second"] / 1e6 for k in ("sum_received", "sum_received_bidir_reverse")]
+    took = after[0] - before[0]
+    uses = {k: 100 * (after[1][k] - before[1][k]) / took for k in before[1]}
+    print(f"{what}, both at once: {speeds[0]:.0f} + {speeds[1]:.0f} Mbit/s; " + ", ".join(
+        f"core {core} {use} {share:.1f}%" for (core, use), share in sorted(uses.items())), flush=True)
+
+
+def second_machine():
+    """Makes the OpenWrt machine a host on the LAN until it restarts. Returns its address."""
+    address = "10.1.0.30"
+    root("ip", "addr", "add", "172.31.77.1/24", "dev", "eth0", ns=LAN)
+    root("ssh", "-F", "/dev/null", "-i", os.path.expanduser("~/.ssh/bench_owrt"), "-o", "BatchMode=yes", "-o", "ConnectTimeout=5",
+         "-o", "StrictHostKeyChecking=accept-new", "-o", f"UserKnownHostsFile={OUT}/second-machine", f"root@{SECOND}",
+         f"ip addr replace {address}/24 dev br-lan; ip route replace 10.2.0.0/24 via 10.1.0.1; "
+         "killall iperf3 2>/dev/null; iperf3 -s -D", ns=LAN)
+    time.sleep(1)
+    return address
+
+
+def cores():
+    """The router's uptime, and for each core how many seconds went to what."""
+    ok, out = omniactl("metrics", wait=5)
+    if not ok:
+        raise RuntimeError(f"no metrics: {out}")
+    uses = re.findall(r'^omnia_cpu_seconds_total\{([^}]*)\} ([\d.]+)', out, re.M)
+    label = lambda s, name: re.search(rf'{name}="([^"]*)"', s)[1]
+    uptime = float(re.search(r"^omnia_uptime_seconds(?:\{[^}]*\})? ([\d.]+)", out, re.M)[1])
+    return uptime, {(label(s, "core"), label(s, "use")): float(n) for s, n in uses}
 
 
 def lease(console, since):
@@ -440,7 +485,7 @@ def ipv6(name, router, seconds):
             r.wait()
 
 
-def inside(name, since, seconds, admin, six):
+def inside(name, since, seconds, admin, six, load):
     """Runs in the namespace that has the interface."""
     router = lease(console_of(name), since)
     if six:
@@ -448,7 +493,7 @@ def inside(name, since, seconds, admin, six):
     with network(router):
         print(root("ping", "-c20", "-i0.05", "-q", router, ns=HOST).splitlines()[-1])
         print(root("ping", "-c20", "-i0.05", "-q", "10.1.0.1", ns=SITE).splitlines()[-1], "in the tunnel")
-        if not admin:
+        if not admin and not load:
             show("NAT", HOST, FAR, seconds)
             show("WireGuard and NAT", SITE, FAR, seconds)
             show_both("NAT", HOST, FAR, seconds)
@@ -457,11 +502,17 @@ def inside(name, since, seconds, admin, six):
             print("no LAN port on this network")
         elif admin:
             administration(name, router)
+        elif load:
+            to = second_machine()
+            for _ in range(2):
+                show_load("other site and LAN", SITE, to, 12)
         else:
             show("LAN to WAN", LAN, FAR, seconds)
             show("other site to LAN", SITE, "10.1.0.20", seconds)
             show_both("LAN and WAN", LAN, FAR, seconds)
             show_both("other site and LAN", SITE, "10.1.0.20", seconds)
+            show_load("LAN and WAN", LAN, FAR, 12)
+            show_load("other site and LAN", SITE, "10.1.0.20", 12)
 
 
 def main():
@@ -470,10 +521,11 @@ def main():
     p.add_argument("--seconds", type=int, default=8)
     p.add_argument("--admin", action="store_true")
     p.add_argument("--ipv6", action="store_true")
+    p.add_argument("--load", action="store_true", help="only how much of the cores the tunnel takes")
     p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.inside is not None:
-        return inside(args.router, args.inside, args.seconds, args.admin, args.ipv6)
+        return inside(args.router, args.inside, args.seconds, args.admin, args.ipv6, args.load)
     os.makedirs(OUT, exist_ok=True)
     build(more=test.with_ipv6("a") if args.ipv6 else "")
     since = os.path.getsize(console_of(args.router))
@@ -483,7 +535,7 @@ def main():
         "--wait", "handled by core", "--",
         f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "600", "--",
         sys.executable, "-B", os.path.abspath(__file__), args.router,
-        "--seconds", str(args.seconds), "--inside", str(since), *["--admin"] * args.admin, *["--ipv6"] * args.ipv6]).returncode
+        "--seconds", str(args.seconds), "--inside", str(since), *["--admin"] * args.admin, *["--ipv6"] * args.ipv6, *["--load"] * args.load]).returncode
 
 
 if __name__ == "__main__":

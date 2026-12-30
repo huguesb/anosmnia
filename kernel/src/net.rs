@@ -287,6 +287,19 @@ impl Io for Ports {
     }
 }
 
+/// Has the first core help with the cipher if there is enough to do. Returns whether there is.
+fn wake_helper(router: &Path) -> bool {
+    // A single packet is not worth the trouble.
+    let enough = router.helper().waiting() > 1;
+    if enough {
+        fence(Ordering::SeqCst);
+        if HELPER_SLEEPS.load(Ordering::Relaxed) {
+            GIC.wake(0);
+        }
+    }
+    enough
+}
+
 impl Forwarder {
     /// Handle up to a batch of frames per direction and device. Returns whether
     /// there was anything to do.
@@ -330,6 +343,7 @@ impl Forwarder {
             self.router_due = 0;
         }
         let room = self.router.as_ref().is_none_or(|r| r.has_room());
+        let mut helped = false;
         for i in 0..if room { DEVICES } else { 0 } {
             let mut frames = Vec::<Buf, BATCH>::new();
             if let Some(device) = &mut self.ports.devices[i] {
@@ -352,6 +366,8 @@ impl Forwarder {
                     }
                 } else if let Some(router) = &mut self.router {
                     router.receive(&mut self.ports, Iface(i as u8), frame, now);
+                    // It can begin while we look at the rest of the batch.
+                    helped = helped || wake_helper(router);
                 }
             }
         }
@@ -375,13 +391,8 @@ impl Forwarder {
             if busy || self.router_due <= now {
                 self.router_due = router.poll(&mut self.ports, now);
             }
-            // A single packet is not worth the trouble.
-            if router.helper().waiting() > 1 {
-                fence(Ordering::SeqCst);
-                if HELPER_SLEEPS.load(Ordering::Relaxed) {
-                    GIC.wake(0);
-                }
-            }
+            // It may have finished what it was woken for, and sleep again.
+            wake_helper(router);
             busy |= router.work(&mut self.ports, now);
         }
         self.ports

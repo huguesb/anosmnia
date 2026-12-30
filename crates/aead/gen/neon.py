@@ -16,9 +16,11 @@ which reproduce micro-benchmarks run on an Armada 385 (Cortex-A9 r4p1):
 - After a 128-bit store the next NEON memory access waits until five cycles
   have passed, eleven after a 256-bit one. So spills are single registers, kept
   apart by arithmetic.
-- Integer add, logic and load instructions issue beside NEON for free. umull and
-  umlal each cost NEON one cycle, so a MAC block costs about 16 cycles inside a
-  batch, against 62 on its own.
+- Integer add and logic instructions issue beside NEON for free. Every integer load costs
+  NEON about a cycle, and so do most multiplications, also where NEON waits for a result.
+  Inside a batch, a MAC block costs about 8 cycles.
+- vsra issues in one cycle, not two like vsri, but its result comes three cycles later. As
+  long as only two quarter rounds overlap, vshl and vsra gain nothing.
 
 Correctness does not depend on any of this; bench-hw measures the result.
 """
@@ -34,7 +36,7 @@ TIMING = {
     "veor": (1, 2, 3),
     "vrev": (1, 1, 2),
     "vshl": (1, 1, 3),
-    "vsri": (2, 1, 4),
+    "vsri": (2, 1, 2),
     "vdup": (1, 1, 2),
     "vtrn": (2, 1, 3),
     "vswp": (1, 1, 2),
@@ -90,7 +92,7 @@ def schedule(texts, ready=None, noise=None):
             a = ins[i]
             lat = None
             if a.defs & b.uses:
-                lat = max(a.cost, a.res - b.src + a.cost)
+                lat = 3 if a.kind == "vsri" else max(a.cost, a.res - b.src + a.cost)
             elif a.gdefs & (b.uses | b.gdefs | b.defs) or (a.uses | a.defs) & (b.defs | b.gdefs):
                 lat = a.cost
             if a.mem and b.mem:
@@ -192,14 +194,11 @@ DOUBLE_ROUND = (
     + quarter(3, 4, 9, 14, 11)
 )
 
-# ---- Poly1305, radix 2^32. r4..r8 = h, r0 = input, r12 = multiplier.
-# Every r and s word (s = r + r/4) is loaded once per use: the core renames.
+# ---- Poly1305, radix 2^32. r4..r8 = h, r0 = input.
+# d0 = r1:r2, d1 = r3:r9, d2 = r9:r2 after the first carry, d3 = r10:r11.
+# Every load costs NEON a cycle, so each r and s word (s = r + r/4) stays for all of its
+# products, in registers that have no other use at the time: six loads instead of eleven.
 R = {"r0": 64, "r1": 68, "r2": 72, "r3": 76, "s1": 80, "s2": 84, "s3": 88}
-
-
-def const(name):
-    return f"ldr r12, [sp, #{R[name]}]"
-
 
 POLY_BLOCK = [
     "ldr r1, [r0]",
@@ -208,44 +207,39 @@ POLY_BLOCK = [
     "ldr r9, [r0, #12]",
     "adds r4, r4, r1",
     "adcs r5, r5, r2",
+    f"ldrd r10, r11, [sp, #{R['r0']}]",  # r0, r1
     "adcs r6, r6, r3",
-    const("r0"),
     "adcs r7, r7, r9",
     "adc r8, r8, #1",
-    "umull r1, r2, r4, r12",
-    "umull r3, r9, r5, r12",
-    const("s3"),
+    "umull r1, r2, r4, r10",
+    f"ldr r12, [sp, #{R['s3']}]",
+    "umull r3, r9, r5, r10",
     "add r0, r0, #16",
+    "umlal r3, r9, r4, r11",
+    f"ldrd r10, r11, [sp, #{R['s1']}]",  # s1, s2
     "umlal r1, r2, r5, r12",
     "umlal r3, r9, r6, r12",
-    const("s2"),
-    "umlal r1, r2, r6, r12",
-    "umlal r3, r9, r7, r12",
-    const("s1"),
-    "umlal r1, r2, r7, r12",
-    "umlal r3, r9, r8, r12",
-    const("r1"),
-    "umlal r3, r9, r4, r12",
+    "umlal r1, r2, r6, r11",
+    "umlal r3, r9, r7, r11",
+    "umlal r1, r2, r7, r10",
+    "umlal r3, r9, r8, r10",
     "adds r3, r3, r2",
     "mov r2, #0",
     "adc r9, r9, #0",
-    "umlal r9, r2, r5, r12",
-    "umull r10, r11, r6, r12",
-    const("r2"),
-    "umlal r9, r2, r4, r12",
-    "umlal r10, r11, r5, r12",
-    const("r0"),
+    "umlal r9, r2, r8, r11",
+    "umlal r9, r2, r7, r12",
+    "umull r10, r11, r8, r12",
+    f"ldr r12, [sp, #{R['r0']}]",
     "umlal r9, r2, r6, r12",
     "umlal r10, r11, r7, r12",
-    const("s3"),
-    "umlal r9, r2, r7, r12",
-    "umlal r10, r11, r8, r12",
-    const("s2"),
-    "umlal r9, r2, r8, r12",
-    const("r3"),
-    "umlal r10, r11, r4, r12",
-    const("r0"),
     "mul r8, r12, r8",
+    f"ldr r12, [sp, #{R['r1']}]",
+    "umlal r9, r2, r5, r12",
+    "umlal r10, r11, r6, r12",
+    f"ldrd r6, r7, [sp, #{R['r2']}]",  # r2, r3
+    "umlal r9, r2, r4, r6",
+    "umlal r10, r11, r5, r6",
+    "umlal r10, r11, r4, r7",
     "adds r10, r10, r2",
     "adc r8, r8, r11",
     "bic r12, r8, #3",
@@ -273,11 +267,12 @@ def search(attempt, seeds):
     return min((attempt(seed) for seed in range(seeds)), key=lambda r: r[1])
 
 
-def merge(neon, cycles, integer):
+def merge(neon, integer):
+    """Spreads the integer instructions evenly. In bunches they are slower."""
     out, k = [], 0
-    for cycle, text in neon:
+    for at, (_, text) in enumerate(neon):
         out.append(text)
-        while k < len(integer) and k * cycles < (cycle + 1) * len(integer):
+        while k < len(integer) and k * len(neon) < (at + 1) * len(integer):
             out.append(integer[k])
             k += 1
     return out + integer[k:]
@@ -340,7 +335,9 @@ def texts(s):
     return [t for _, t in s]
 
 
-rounds, round_cycles = search(lambda seed: steady(DOUBLE_ROUND, seed), 1500)
+# The fastest on the router of the 18 that looked best among the first 120. They differ by 1%,
+# which the model does not see.
+rounds, round_cycles = steady(DOUBLE_ROUND, 91)
 pro, pro_cycles, _ = schedule(prologue())
 epi, epi_cycles, _ = search(
     lambda seed: schedule(epilogue(), None, random.Random(seed) if seed else None), 300)
@@ -399,7 +396,7 @@ print("""    mov     lr, sp
     mov     r0, r10
     .balign 16
 1:""")
-emit(merge(rounds, round_cycles, POLY_BLOCK * 2))
+emit(merge(rounds, POLY_BLOCK * 2))
 print("""    ldr     r12, [sp, #92]
     subs    r12, r12, #1
     str     r12, [sp, #92]
@@ -440,7 +437,7 @@ print("""    ldr     r12, [sp, #104]
     .type   aead_neon_poly, %function
 aead_neon_poly:
     push    {r4-r11, lr}
-    sub     sp, sp, #100
+    sub     sp, sp, #100            @ words at a multiple of 8, as 9 registers are above
     str     r0, [sp, #96]
     mov     lr, r2
     mov     r10, r1
@@ -497,6 +494,19 @@ aead_neon_zero:
     bne     1b
     bx      lr
     .size   aead_neon_zero, . - aead_neon_zero
+
+@ void aead_neon_words(u32 *dst r0, const u8 *src r1, u32 n r2), n > 0
+    .balign 16
+    .global aead_neon_words
+    .type   aead_neon_words, %function
+aead_neon_words:
+1:  ldr     r3, [r1], #4
+    subs    r2, r2, #1
+    str     r3, [r0], #4
+    bne     1b
+    mov     r3, #0                  @ it may be from a key
+    bx      lr
+    .size   aead_neon_words, . - aead_neon_words
 
 @ void aead_neon_prefetch(const void *p r0, u32 lines r1), > 0
     .balign 16

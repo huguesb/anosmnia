@@ -74,7 +74,7 @@ flowchart TB
 ```
 
 - The process set is fixed at build time. There is no dynamic loading.
-- Each process has a fixed memory budget, fixed-size message queues and a CPU budget enforced by a timer interrupt. A full queue drops messages from its sender only.
+- Each process has a fixed memory budget, fixed-size message queues and a CPU budget enforced by a timer interrupt. A full queue drops messages from its sender only. Reading the clock is the only system call that returns without looking for other work, in 0.2 us instead of 2.5 or more; the timer still ends the turn.
 - A process can only make the calls and use the queues listed for it in a static table. `dns` cannot reach storage; only `tunnel` can read WireGuard keys, and hands session keys to the kernel. `admin` passes new keys and logins on, but of the stored ones it can only read its own.
 - The kernel restarts a failed process with increasing delays and never gives up. A process that keeps failing does **not** reset the router.
 - Services must rebuild their state from storage or the kernel after a restart.
@@ -445,7 +445,16 @@ So a longer line costs up to 8%, though NAT also loses 8% there. That was the te
 | One direction | 814 to 819 Mbit/s | about 900, the limit of the wire | about 890 |
 | Both at once, per direction | about 400 | about 800 | about 440 |
 
-The test bench cannot show the second row fully, since both directions share one gigabit adapter there. It can show one direction, and both at about 450 Mbit/s each with time to spare on the cores.
+**Both directions full (2026-12-29, router a, `tools/measure-router --load`).** With a second machine as the host on the LAN, each direction has a wire of its own, and the router is the limit. One TCP stream each way through the site tunnel, both directions added up, average of four runs of 12 seconds:
+
+| | Together | Core 0 idle |
+|---|---|---|
+| Before | 1,397 Mbit/s | 21% |
+| Faster cipher: 15,200 cycles to encrypt a full packet and 14,700 to decrypt it, from 16,200 and 16,300 | 1,466 | 22% |
+| Headers are not rewritten where there is no NAT | 1,472 | 22% |
+| Core 0 is woken as soon as two jobs wait, not after a batch of up to 32 frames per port | 1,584 | 7% |
+
+Core 1 is never idle in any of them. TCP divides the sum unevenly, such as 707 + 868.
 
 **Alternatives.** One direction per core would not speed up a single backup. Running the whole path on both cores would need locks in the firewall. Making the cipher faster helps in either case, but 10% is needed for one direction and more than half for both.
 

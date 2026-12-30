@@ -624,8 +624,6 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
         if dir == 0 && !self.direct.up {
             return None;
         }
-        // Copied, because receiving a probe changes its neighbour.
-        let flow = *flow;
         if dir == 1 && from == flow.dirs[1].input() {
             let payload = ip.payload_mut().get(udp::HEADER_LEN..).unwrap_or(&[]);
             match self.direct.receive(payload, now) {
@@ -636,7 +634,9 @@ impl<'a, const FLOWS: usize, const LINES: usize> Firewall<'a, FLOWS, LINES> {
                 None => {}
             }
         }
-        let done = forward(&flow, dir, from, ip, &Kind::Udp).map(|done| Done {
+        // Again, because receiving a probe changes its neighbour. A copy is 128 bytes.
+        let flow = self.direct.flow.as_ref()?;
+        let done = forward(flow, dir, from, ip, &Kind::Udp).map(|done| Done {
             direct: true,
             ..done
         });

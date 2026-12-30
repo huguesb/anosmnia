@@ -473,6 +473,14 @@ impl Kernel {
     /// Handle an entry from user mode. On return, `frame` holds the registers
     /// of whoever runs next.
     pub fn trap(&mut self, frame: &mut Frame, trap: Trap) {
+        if matches!(trap, Trap::Call) && frame.r[12] == sys::NOW {
+            // Services ask often, and nothing else can come of it. The timer still runs, and
+            // what is due waits for it as if the service had not called. The time that this
+            // takes is charged with the rest of the service's turn.
+            let now = platform::now_us();
+            (frame.r[0], frame.r[1]) = (now as u32, (now >> 32) as u32);
+            return;
+        }
         self.called = matches!(trap, Trap::Call);
         let current = self.current.expect("trap without a process");
         self.processes[current].frame = *frame;
@@ -895,11 +903,6 @@ fn system_call(
                 p.log_dropped += 1;
             }
             Ok(Outcome::Return(0))
-        }
-        sys::NOW => {
-            p.frame.r[0] = now as u32;
-            p.frame.r[1] = (now >> 32) as u32;
-            Ok(Outcome::Done)
         }
         sys::WAIT => {
             let known = p.service.ports.len() as u32;

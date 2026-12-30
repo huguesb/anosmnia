@@ -46,6 +46,8 @@ unsafe extern "C" {
     /// Clears `blocks > 0` blocks of 32 bytes, 16-byte aligned.
     fn aead_neon_zero(p: *mut u8, blocks: usize);
     fn aead_neon_wipe();
+    /// Copies `n > 0` words from any address. The compiler would load single bytes.
+    fn aead_neon_words(dst: *mut u32, src: *const u8, n: usize);
     /// Asks for `lines > 0` cache lines of 32 bytes. Never faults.
     fn aead_neon_prefetch(p: *const u8, lines: usize);
 }
@@ -63,6 +65,8 @@ struct Ctx {
     r: [u32; 4],
     s: [u32; 3],
     h: [u32; 5],
+    /// Added to the MAC at the end. The assembly does not use it.
+    pad: [u32; 4],
 }
 
 /// Room for one batch of keystream, erased on drop. Left uninitialised until
@@ -88,10 +92,9 @@ impl Scratch {
 
 impl Drop for Ctx {
     fn drop(&mut self) {
-        self.state.zeroize();
-        self.r.zeroize();
-        self.s.zeroize();
-        self.h.zeroize();
+        const { assert!(size_of::<Self>() == 128) }
+        // SAFETY: 16-byte aligned, and exactly this long. All zeros is a valid value.
+        unsafe { aead_neon_zero((&raw mut *self).cast(), 4) }
     }
 }
 
@@ -104,12 +107,22 @@ impl Drop for Scratch {
     }
 }
 
+/// The first words of `bytes`, as far as there are any.
 fn words<const N: usize>(bytes: &[u8]) -> [u32; N] {
     let mut out = [0; N];
-    for (w, b) in out.iter_mut().zip(bytes.as_chunks::<4>().0) {
-        *w = u32::from_le_bytes(*b);
+    let n = (bytes.len() / 4).min(N);
+    if n > 0 {
+        // SAFETY: both have `n` words, and cannot overlap.
+        unsafe { aead_neon_words(out.as_mut_ptr(), bytes.as_ptr(), n) }
     }
     out
+}
+
+/// Whether the tags are the same, in a time that does not depend on them.
+fn same(a: &Tag, b: &Tag) -> bool {
+    let (a, b): ([u32; 4], [u32; 4]) = (words(a), words(b));
+    let different = a.iter().zip(&b).fold(0, |all, (a, b)| all | (a ^ b));
+    different.ct_eq(&0).into()
 }
 
 /// XORs as much of `src` as fits into `dst`.
@@ -139,14 +152,6 @@ fn prefetch(data: &[u8], from: usize, len: usize) {
 
 struct Stream {
     ctx: Ctx,
-    /// Pad added to the MAC at the end.
-    pad: [u32; 4],
-}
-
-impl Drop for Stream {
-    fn drop(&mut self) {
-        self.pad.zeroize();
-    }
 }
 
 impl Stream {
@@ -159,21 +164,22 @@ impl Stream {
                 r: [0; 4],
                 s: [0; 3],
                 h: [0; 5],
+                pad: [0; 4],
             },
-            pad: [0; 4],
         }
     }
 
     /// Runs the first batch into `first`, which must be zero. The keystream for
     /// data starts at byte 64 of it.
     fn start(&mut self, key: &Key, nonce: &Nonce, first: &mut [u8; BATCH]) {
-        let k: [u32; 8] = words(key);
-        let n: [u32; 3] = words(nonce);
-        let constants = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
-        let all = constants.iter().chain(&k).chain(&[0]).chain(&n);
-        for (d, s) in self.ctx.state.iter_mut().zip(all) {
-            *d = *s;
-        }
+        let mut k: [u32; 8] = words(key);
+        let [k0, k1, k2, k3, k4, k5, k6, k7] = k;
+        let [n0, n1, n2] = words(nonce);
+        let [c0, c1, c2, c3] = [0x6170_7865, 0x3320_646e, 0x7962_2d32, 0x6b20_6574];
+        self.ctx.state = [
+            c0, c1, c2, c3, k0, k1, k2, k3, k4, k5, k6, k7, 0, n0, n1, n2,
+        ];
+        k.zeroize();
         self.batch(first, &[]);
         let mut poly_key: [u32; 8] = words(first);
         let [r0, r1, r2, r3, pad @ ..] = poly_key;
@@ -185,7 +191,7 @@ impl Stream {
         );
         self.ctx.r = [r0, r1, r2, r3];
         self.ctx.s = [r1, r2, r3].map(|r| r.wrapping_add(r >> 2));
-        self.pad = pad;
+        self.ctx.pad = pad;
         poly_key.zeroize();
     }
 
@@ -217,8 +223,14 @@ impl Stream {
     }
 
     fn advance(&mut self) {
-        let [.., counter, _, _, _] = &mut self.ctx.state;
+        let counter = self.counter();
         *counter = counter.wrapping_add(4);
+    }
+
+    /// The number of the block that comes next.
+    fn counter(&mut self) -> &mut u32 {
+        let [.., counter, _, _, _] = &mut self.ctx.state;
+        counter
     }
 
     /// Absorbs `data`, padded with zeros to a whole block.
@@ -261,7 +273,7 @@ impl Stream {
         // over is 0 or 1; g - p's top bits vanish in the 128-bit result.
         let mask = 0u128.wrapping_sub(u128::from(over));
         let h = (h & !mask) | (g & mask);
-        let [a, b, c, d] = self.pad;
+        let [a, b, c, d] = self.ctx.pad;
         h.wrapping_add(low(a, b, c, d)).to_le_bytes()
     }
 }
@@ -342,10 +354,22 @@ impl Aead for Neon {
 
         // The MAC covers ciphertext, so `absorbed` must be past a batch's end
         // before that batch is written back. A batch absorbs more than it
-        // decrypts; decrypting the head last leaves only 128 bytes that have
-        // to be absorbed on their own.
+        // decrypts. So the keystream for the end comes first: that batch writes
+        // nothing back, and what it absorbs is the lead that the others need.
+        // The head and the end are decrypted last.
         let mut absorbed = 0usize;
         let mut at = len.min(FIRST);
+        let whole = len.saturating_sub(at) & !(BATCH - 1);
+        let end = at.saturating_add(whole);
+        let mut scratch = Scratch::new();
+        let mut last = None;
+        if end < len {
+            let last = last.insert(scratch.zeroed());
+            let next = *stream.counter();
+            *stream.counter() = next.wrapping_add((whole / 64) as u32);
+            absorbed = stream.batch(last, buf);
+            *stream.counter() = next;
+        }
         while len.saturating_sub(at) >= BATCH {
             let end = at.wrapping_add(BATCH);
             let first_stop = end.saturating_sub(MAC_MAX);
@@ -357,15 +381,9 @@ impl Aead for Neon {
             absorbed = stream.batch_within(buf, at, absorbed);
             at = end;
         }
-        if at < len {
-            let mut scratch = Scratch::new();
-            let last = scratch.zeroed();
-            let todo = buf.get(absorbed..).unwrap_or_default();
-            let n = stream.batch(last, todo);
-            stream.mac(todo.get(n..).unwrap_or_default());
-            xor(buf.get_mut(at..).unwrap_or_default(), last);
-        } else {
-            stream.mac(buf.get(absorbed..).unwrap_or_default());
+        stream.mac(buf.get(absorbed..).unwrap_or_default());
+        if let Some(last) = last {
+            xor(buf.get_mut(end..).unwrap_or_default(), last);
         }
         let head = len.min(FIRST);
         xor(
@@ -373,7 +391,7 @@ impl Aead for Neon {
             keystream.as_flattened(),
         );
         let expected = stream.finish(aad.len(), len);
-        if bool::from(expected.ct_eq(tag)) {
+        if same(&expected, tag) {
             Ok(())
         } else {
             buf.zeroize();
@@ -418,7 +436,7 @@ mod tests {
             ];
             stream.ctx.r = r;
             stream.ctx.s = [r[1], r[2], r[3]].map(|r| r + (r >> 2));
-            stream.pad = pad;
+            stream.ctx.pad = pad;
             stream.mac(&data);
             let want = Poly1305::new(&key.into()).compute_unpadded(&data);
             assert_eq!(stream.tag()[..], want[..], "{key:02x?} {data:02x?}");

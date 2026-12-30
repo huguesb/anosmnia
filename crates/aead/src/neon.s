@@ -74,243 +74,233 @@ aead_neon_batch:
 1:
     vadd.i32 q1, q1, q5
     ldr r1, [r0]
-    vadd.i32 q2, q2, q6
-    ldr r2, [r0, #4]
     vadd.i32 q0, q0, q4
+    ldr r2, [r0, #4]
     veor q13, q13, q1
     ldr r3, [r0, #8]
     veor q12, q12, q0
+    vadd.i32 q2, q2, q6
     ldr r9, [r0, #12]
-    veor q14, q14, q2
     vrev32.16 q13, q13
     adds r4, r4, r1
+    vadd.i32 q9, q9, q13
+    adcs r5, r5, r2
     vrev32.16 q12, q12
     vadd.i32 q8, q8, q12
-    adcs r5, r5, r2
-    vadd.i32 q9, q9, q13
+    ldrd r10, r11, [sp, #64]
+    veor q11, q5, q9
     adcs r6, r6, r3
     veor q10, q4, q8
-    veor q11, q5, q9
-    ldr r12, [sp, #64]
-    vrev32.16 q14, q14
     adcs r7, r7, r9
-    vshl.i32 q4, q10, #12
+    veor q14, q14, q2
     vshl.i32 q5, q11, #12
     adc r8, r8, #1
+    vshl.i32 q4, q10, #12
+    umull r1, r2, r4, r10
     vadd.i32 q3, q3, q7
-    vsri.32 q4, q10, #20
-    umull r1, r2, r4, r12
-    vsri.32 q5, q11, #20
-    umull r3, r9, r5, r12
-    vadd.i32 q0, q0, q4
     ldr r12, [sp, #88]
-    add r0, r0, #16
-    veor q15, q15, q3
-    veor q10, q12, q0
-    umlal r1, r2, r5, r12
+    vsri.32 q5, q11, #20
+    vsri.32 q4, q10, #20
+    umull r3, r9, r5, r10
     vadd.i32 q1, q1, q5
-    vrev32.16 q15, q15
+    add r0, r0, #16
+    vadd.i32 q0, q0, q4
+    umlal r3, r9, r4, r11
+    veor q11, q13, q1
+    veor q10, q12, q0
+    ldrd r10, r11, [sp, #80]
+    veor q15, q15, q3
+    umlal r1, r2, r5, r12
+    vshl.i32 q13, q11, #8
     umlal r3, r9, r6, r12
     vshl.i32 q12, q10, #8
-    ldr r12, [sp, #84]
-    veor q11, q13, q1
-    vsri.32 q12, q10, #24
-    umlal r1, r2, r6, r12
-    umlal r3, r9, r7, r12
-    vshl.i32 q13, q11, #8
-    ldr r12, [sp, #80]
-    vadd.i32 q8, q8, q12
-    umlal r1, r2, r7, r12
+    vrev32.16 q15, q15
+    umlal r1, r2, r6, r11
     vsri.32 q13, q11, #24
-    umlal r3, r9, r8, r12
-    vst1.64 {d16-d17}, [lr:128]!
-    ldr r12, [sp, #68]
+    umlal r3, r9, r7, r11
+    vsri.32 q12, q10, #24
+    umlal r1, r2, r7, r10
     vadd.i32 q9, q9, q13
-    umlal r3, r9, r4, r12
-    veor q10, q4, q8
-    adds r3, r3, r2
+    vadd.i32 q8, q8, q12
+    umlal r3, r9, r8, r10
     veor q11, q5, q9
-    vst1.64 {d18-d19}, [lr:128]!
+    adds r3, r3, r2
+    veor q10, q4, q8
     mov r2, #0
+    vst1.64 {d16-d17}, [lr:128]!
     vshl.i32 q4, q10, #7
     adc r9, r9, #0
     vshl.i32 q5, q11, #7
-    umlal r9, r2, r5, r12
-    vld1.64 {d16-d17}, [lr:128]!
-    umull r10, r11, r6, r12
-    vsri.32 q4, q10, #25
-    ldr r12, [sp, #72]
-    vadd.i32 q8, q8, q14
-    umlal r9, r2, r4, r12
-    umlal r10, r11, r5, r12
-    vld1.64 {d18-d19}, [lr:128]
-    veor q10, q6, q8
-    ldr r12, [sp, #64]
-    umlal r9, r2, r6, r12
-    vadd.i32 q9, q9, q15
-    vsri.32 q5, q11, #25
-    umlal r10, r11, r7, r12
-    vshl.i32 q6, q10, #12
-    ldr r12, [sp, #88]
-    veor q11, q7, q9
+    umlal r9, r2, r8, r11
+    vrev32.16 q14, q14
     umlal r9, r2, r7, r12
-    vadd.i32 q0, q0, q5
-    vsri.32 q6, q10, #20
-    umlal r10, r11, r8, r12
-    vshl.i32 q7, q11, #12
-    ldr r12, [sp, #84]
-    sub lr, lr, #16
-    umlal r9, r2, r8, r12
-    vadd.i32 q2, q2, q6
-    vsri.32 q7, q11, #20
-    ldr r12, [sp, #76]
-    veor q10, q14, q2
-    umlal r10, r11, r4, r12
-    vadd.i32 q3, q3, q7
+    vst1.64 {d18-d19}, [lr:128]!
+    vsri.32 q4, q10, #25
+    umull r10, r11, r8, r12
+    vsri.32 q5, q11, #25
     ldr r12, [sp, #64]
-    mul r8, r12, r8
-    vshl.i32 q14, q10, #8
-    veor q11, q15, q3
-    adds r10, r10, r2
-    vadd.i32 q3, q3, q4
-    vsri.32 q14, q10, #24
-    adc r8, r8, r11
-    vshl.i32 q15, q11, #8
-    bic r12, r8, #3
+    vld1.64 {d16-d17}, [lr:128]!
+    umlal r9, r2, r6, r12
+    vld1.64 {d18-d19}, [lr:128]
     vadd.i32 q8, q8, q14
+    umlal r10, r11, r7, r12
+    vadd.i32 q9, q9, q15
+    mul r8, r12, r8
+    veor q10, q6, q8
+    ldr r12, [sp, #68]
+    veor q11, q7, q9
+    vadd.i32 q0, q0, q5
+    umlal r9, r2, r5, r12
+    vshl.i32 q6, q10, #12
+    umlal r10, r11, r6, r12
+    vshl.i32 q7, q11, #12
+    ldrd r6, r7, [sp, #72]
+    sub lr, lr, #16
+    vsri.32 q6, q10, #20
+    umlal r9, r2, r4, r6
+    vsri.32 q7, q11, #20
+    umlal r10, r11, r5, r6
+    vadd.i32 q2, q2, q6
+    umlal r10, r11, r4, r7
+    vadd.i32 q3, q3, q7
+    veor q10, q14, q2
+    adds r10, r10, r2
+    veor q11, q15, q3
+    adc r8, r8, r11
+    vadd.i32 q3, q3, q4
+    bic r12, r8, #3
+    vshl.i32 q14, q10, #8
+    vshl.i32 q15, q11, #8
     add r12, r12, r8, lsr #2
+    vsri.32 q14, q10, #24
     and r8, r8, #3
     vsri.32 q15, q11, #24
-    veor q10, q6, q8
     adds r4, r1, r12
-    veor q14, q14, q3
-    adcs r5, r3, #0
+    vadd.i32 q8, q8, q14
     vadd.i32 q9, q9, q15
+    adcs r5, r3, #0
+    veor q10, q6, q8
     adcs r6, r9, #0
-    vshl.i32 q6, q10, #7
     veor q15, q15, q0
     adcs r7, r10, #0
     veor q11, q7, q9
+    vshl.i32 q6, q10, #7
     adc r8, r8, #0
-    vsri.32 q6, q10, #25
     vrev32.16 q15, q15
     ldr r1, [r0]
-    vadd.i32 q8, q8, q15
+    vshl.i32 q7, q11, #7
     ldr r2, [r0, #4]
-    vadd.i32 q1, q1, q6
+    vsri.32 q6, q10, #25
+    vadd.i32 q8, q8, q15
     ldr r3, [r0, #8]
+    vadd.i32 q1, q1, q6
+    ldr r9, [r0, #12]
+    vsri.32 q7, q11, #25
+    adds r4, r4, r1
     veor q10, q5, q8
     veor q12, q12, q1
-    ldr r9, [r0, #12]
-    vshl.i32 q7, q11, #7
-    adds r4, r4, r1
-    vshl.i32 q5, q10, #12
-    vrev32.16 q12, q12
     adcs r5, r5, r2
-    vadd.i32 q9, q9, q12
-    vsri.32 q7, q11, #25
-    adcs r6, r6, r3
-    veor q11, q6, q9
-    ldr r12, [sp, #64]
-    vsri.32 q5, q10, #20
-    adcs r7, r7, r9
-    vshl.i32 q6, q11, #12
-    adc r8, r8, #1
-    vrev32.16 q14, q14
-    umull r1, r2, r4, r12
-    vadd.i32 q0, q0, q5
-    vsri.32 q6, q11, #20
-    umull r3, r9, r5, r12
-    veor q10, q15, q0
-    ldr r12, [sp, #88]
     vadd.i32 q2, q2, q7
+    ldrd r10, r11, [sp, #64]
+    vshl.i32 q5, q10, #12
+    adcs r6, r6, r3
+    vrev32.16 q12, q12
+    vadd.i32 q9, q9, q12
+    adcs r7, r7, r9
+    vsri.32 q5, q10, #20
+    adc r8, r8, #1
+    veor q11, q6, q9
+    umull r1, r2, r4, r10
+    vadd.i32 q0, q0, q5
+    veor q13, q13, q2
+    ldr r12, [sp, #88]
+    vshl.i32 q6, q11, #12
+    umull r3, r9, r5, r10
+    veor q10, q15, q0
     add r0, r0, #16
+    veor q14, q14, q3
+    vsri.32 q6, q11, #20
+    umlal r3, r9, r4, r11
+    vshl.i32 q15, q10, #8
+    ldrd r10, r11, [sp, #80]
     vadd.i32 q1, q1, q6
     umlal r1, r2, r5, r12
-    vshl.i32 q15, q10, #8
-    veor q11, q12, q1
-    umlal r3, r9, r6, r12
-    veor q13, q13, q2
+    vrev32.16 q14, q14
     vsri.32 q15, q10, #24
-    ldr r12, [sp, #84]
-    vshl.i32 q12, q11, #8
-    umlal r1, r2, r6, r12
-    vrev32.16 q13, q13
-    umlal r3, r9, r7, r12
+    umlal r3, r9, r6, r12
+    veor q11, q12, q1
+    umlal r1, r2, r6, r11
     vadd.i32 q8, q8, q15
-    ldr r12, [sp, #80]
-    vsri.32 q12, q11, #24
-    veor q10, q5, q8
-    umlal r1, r2, r7, r12
+    umlal r3, r9, r7, r11
+    vrev32.16 q13, q13
+    vshl.i32 q12, q11, #8
+    umlal r1, r2, r7, r10
     vst1.64 {d16-d17}, [lr:128]!
-    umlal r3, r9, r8, r12
-    vadd.i32 q9, q9, q12
-    ldr r12, [sp, #68]
-    vshl.i32 q5, q10, #7
-    umlal r3, r9, r4, r12
-    veor q11, q6, q9
+    umlal r3, r9, r8, r10
+    vsri.32 q12, q11, #24
     adds r3, r3, r2
-    vst1.64 {d18-d19}, [lr:128]
-    vshl.i32 q6, q11, #7
+    veor q10, q5, q8
+    vadd.i32 q9, q9, q12
     mov r2, #0
-    sub lr, lr, #48
+    vshl.i32 q5, q10, #7
     adc r9, r9, #0
+    vst1.64 {d18-d19}, [lr:128]
+    umlal r9, r2, r8, r11
+    sub lr, lr, #48
+    veor q11, q6, q9
+    umlal r9, r2, r7, r12
     vsri.32 q5, q10, #25
-    vld1.64 {d16-d17}, [lr:128]!
-    umlal r9, r2, r5, r12
-    vld1.64 {d18-d19}, [lr:128]
-    umull r10, r11, r6, r12
-    ldr r12, [sp, #72]
-    vadd.i32 q8, q8, q13
-    umlal r9, r2, r4, r12
-    vadd.i32 q9, q9, q14
-    veor q10, q7, q8
-    umlal r10, r11, r5, r12
-    vsri.32 q6, q11, #25
+    umull r10, r11, r8, r12
+    vshl.i32 q6, q11, #7
     ldr r12, [sp, #64]
-    veor q11, q4, q9
+    vld1.64 {d16-d17}, [lr:128]!
+    vld1.64 {d18-d19}, [lr:128]
     umlal r9, r2, r6, r12
-    vshl.i32 q7, q10, #12
+    vadd.i32 q8, q8, q13
     umlal r10, r11, r7, r12
+    vadd.i32 q9, q9, q14
+    mul r8, r12, r8
+    veor q10, q7, q8
+    vsri.32 q6, q11, #25
+    ldr r12, [sp, #68]
+    veor q11, q4, q9
+    umlal r9, r2, r5, r12
+    vshl.i32 q7, q10, #12
+    umlal r10, r11, r6, r12
     sub lr, lr, #16
     vshl.i32 q4, q11, #12
-    ldr r12, [sp, #88]
+    ldrd r6, r7, [sp, #72]
     vsri.32 q7, q10, #20
+    umlal r9, r2, r4, r6
     vsri.32 q4, q11, #20
-    umlal r9, r2, r7, r12
-    umlal r10, r11, r8, r12
+    umlal r10, r11, r5, r6
     vadd.i32 q2, q2, q7
-    ldr r12, [sp, #84]
     vadd.i32 q3, q3, q4
-    umlal r9, r2, r8, r12
+    umlal r10, r11, r4, r7
     veor q10, q13, q2
-    ldr r12, [sp, #76]
-    veor q11, q14, q3
-    vshl.i32 q13, q10, #8
-    umlal r10, r11, r4, r12
-    ldr r12, [sp, #64]
-    vshl.i32 q14, q11, #8
-    vsri.32 q13, q10, #24
-    mul r8, r12, r8
     adds r10, r10, r2
-    vsri.32 q14, q11, #24
+    veor q11, q14, q3
     adc r8, r8, r11
-    vadd.i32 q8, q8, q13
+    vshl.i32 q13, q10, #8
+    vshl.i32 q14, q11, #8
     bic r12, r8, #3
-    veor q10, q7, q8
+    vsri.32 q13, q10, #24
     add r12, r12, r8, lsr #2
-    vadd.i32 q9, q9, q14
+    vsri.32 q14, q11, #24
     and r8, r8, #3
-    veor q11, q4, q9
+    vadd.i32 q8, q8, q13
+    vadd.i32 q9, q9, q14
     adds r4, r1, r12
-    vshl.i32 q7, q10, #7
+    veor q10, q7, q8
     adcs r5, r3, #0
-    vshl.i32 q4, q11, #7
+    veor q11, q4, q9
     adcs r6, r9, #0
-    vsri.32 q7, q10, #25
+    vshl.i32 q7, q10, #7
+    vshl.i32 q4, q11, #7
     adcs r7, r10, #0
-    vsri.32 q4, q11, #25
+    vsri.32 q7, q10, #25
     adc r8, r8, #0
+    vsri.32 q4, q11, #25
     ldr     r12, [sp, #92]
     subs    r12, r12, #1
     str     r12, [sp, #92]
@@ -324,108 +314,108 @@ aead_neon_batch:
     .balign 16
 3:
     vadd.i32 q1, q1, q5
-    vadd.i32 q2, q2, q6
     vadd.i32 q0, q0, q4
     veor q13, q13, q1
     veor q12, q12, q0
-    veor q14, q14, q2
+    vadd.i32 q2, q2, q6
     vrev32.16 q13, q13
+    vadd.i32 q9, q9, q13
     vrev32.16 q12, q12
     vadd.i32 q8, q8, q12
-    vadd.i32 q9, q9, q13
-    veor q10, q4, q8
     veor q11, q5, q9
-    vrev32.16 q14, q14
-    vshl.i32 q4, q10, #12
+    veor q10, q4, q8
+    veor q14, q14, q2
     vshl.i32 q5, q11, #12
+    vshl.i32 q4, q10, #12
     vadd.i32 q3, q3, q7
-    vsri.32 q4, q10, #20
     vsri.32 q5, q11, #20
-    vadd.i32 q0, q0, q4
-    veor q15, q15, q3
-    veor q10, q12, q0
+    vsri.32 q4, q10, #20
     vadd.i32 q1, q1, q5
-    vrev32.16 q15, q15
-    vshl.i32 q12, q10, #8
+    vadd.i32 q0, q0, q4
     veor q11, q13, q1
-    vsri.32 q12, q10, #24
+    veor q10, q12, q0
+    veor q15, q15, q3
     vshl.i32 q13, q11, #8
-    vadd.i32 q8, q8, q12
+    vshl.i32 q12, q10, #8
+    vrev32.16 q15, q15
     vsri.32 q13, q11, #24
-    vst1.64 {d16-d17}, [lr:128]!
+    vsri.32 q12, q10, #24
     vadd.i32 q9, q9, q13
-    veor q10, q4, q8
+    vadd.i32 q8, q8, q12
     veor q11, q5, q9
-    vst1.64 {d18-d19}, [lr:128]!
+    veor q10, q4, q8
+    vst1.64 {d16-d17}, [lr:128]!
     vshl.i32 q4, q10, #7
     vshl.i32 q5, q11, #7
-    vld1.64 {d16-d17}, [lr:128]!
+    vrev32.16 q14, q14
+    vst1.64 {d18-d19}, [lr:128]!
     vsri.32 q4, q10, #25
-    vadd.i32 q8, q8, q14
-    vld1.64 {d18-d19}, [lr:128]
-    veor q10, q6, q8
-    vadd.i32 q9, q9, q15
     vsri.32 q5, q11, #25
-    vshl.i32 q6, q10, #12
+    vld1.64 {d16-d17}, [lr:128]!
+    vld1.64 {d18-d19}, [lr:128]
+    vadd.i32 q8, q8, q14
+    vadd.i32 q9, q9, q15
+    veor q10, q6, q8
     veor q11, q7, q9
     vadd.i32 q0, q0, q5
-    vsri.32 q6, q10, #20
+    vshl.i32 q6, q10, #12
     vshl.i32 q7, q11, #12
     sub lr, lr, #16
-    vadd.i32 q2, q2, q6
+    vsri.32 q6, q10, #20
     vsri.32 q7, q11, #20
-    veor q10, q14, q2
+    vadd.i32 q2, q2, q6
     vadd.i32 q3, q3, q7
-    vshl.i32 q14, q10, #8
+    veor q10, q14, q2
     veor q11, q15, q3
     vadd.i32 q3, q3, q4
-    vsri.32 q14, q10, #24
+    vshl.i32 q14, q10, #8
     vshl.i32 q15, q11, #8
-    vadd.i32 q8, q8, q14
+    vsri.32 q14, q10, #24
     vsri.32 q15, q11, #24
-    veor q10, q6, q8
-    veor q14, q14, q3
+    vadd.i32 q8, q8, q14
     vadd.i32 q9, q9, q15
-    vshl.i32 q6, q10, #7
+    veor q10, q6, q8
     veor q15, q15, q0
     veor q11, q7, q9
-    vsri.32 q6, q10, #25
+    vshl.i32 q6, q10, #7
     vrev32.16 q15, q15
+    vshl.i32 q7, q11, #7
+    vsri.32 q6, q10, #25
     vadd.i32 q8, q8, q15
     vadd.i32 q1, q1, q6
+    vsri.32 q7, q11, #25
     veor q10, q5, q8
     veor q12, q12, q1
-    vshl.i32 q7, q11, #7
+    vadd.i32 q2, q2, q7
     vshl.i32 q5, q10, #12
     vrev32.16 q12, q12
     vadd.i32 q9, q9, q12
-    vsri.32 q7, q11, #25
-    veor q11, q6, q9
     vsri.32 q5, q10, #20
-    vshl.i32 q6, q11, #12
-    vrev32.16 q14, q14
+    veor q11, q6, q9
     vadd.i32 q0, q0, q5
-    vsri.32 q6, q11, #20
-    veor q10, q15, q0
-    vadd.i32 q2, q2, q7
-    vadd.i32 q1, q1, q6
-    vshl.i32 q15, q10, #8
-    veor q11, q12, q1
     veor q13, q13, q2
+    vshl.i32 q6, q11, #12
+    veor q10, q15, q0
+    veor q14, q14, q3
+    vsri.32 q6, q11, #20
+    vshl.i32 q15, q10, #8
+    vadd.i32 q1, q1, q6
+    vrev32.16 q14, q14
     vsri.32 q15, q10, #24
-    vshl.i32 q12, q11, #8
-    vrev32.16 q13, q13
+    veor q11, q12, q1
     vadd.i32 q8, q8, q15
+    vrev32.16 q13, q13
+    vshl.i32 q12, q11, #8
+    vst1.64 {d16-d17}, [lr:128]!
     vsri.32 q12, q11, #24
     veor q10, q5, q8
-    vst1.64 {d16-d17}, [lr:128]!
     vadd.i32 q9, q9, q12
     vshl.i32 q5, q10, #7
-    veor q11, q6, q9
     vst1.64 {d18-d19}, [lr:128]
-    vshl.i32 q6, q11, #7
     sub lr, lr, #48
+    veor q11, q6, q9
     vsri.32 q5, q10, #25
+    vshl.i32 q6, q11, #7
     vld1.64 {d16-d17}, [lr:128]!
     vld1.64 {d18-d19}, [lr:128]
     vadd.i32 q8, q8, q13
@@ -447,8 +437,8 @@ aead_neon_batch:
     vsri.32 q13, q10, #24
     vsri.32 q14, q11, #24
     vadd.i32 q8, q8, q13
-    veor q10, q7, q8
     vadd.i32 q9, q9, q14
+    veor q10, q7, q8
     veor q11, q4, q9
     vshl.i32 q7, q10, #7
     vshl.i32 q4, q11, #7
@@ -573,7 +563,7 @@ aead_neon_batch:
     .type   aead_neon_poly, %function
 aead_neon_poly:
     push    {r4-r11, lr}
-    sub     sp, sp, #100
+    sub     sp, sp, #100            @ words at a multiple of 8, as 9 registers are above
     str     r0, [sp, #96]
     mov     lr, r2
     mov     r10, r1
@@ -592,44 +582,39 @@ aead_neon_poly:
     ldr r9, [r0, #12]
     adds r4, r4, r1
     adcs r5, r5, r2
+    ldrd r10, r11, [sp, #64]
     adcs r6, r6, r3
-    ldr r12, [sp, #64]
     adcs r7, r7, r9
     adc r8, r8, #1
-    umull r1, r2, r4, r12
-    umull r3, r9, r5, r12
+    umull r1, r2, r4, r10
     ldr r12, [sp, #88]
+    umull r3, r9, r5, r10
     add r0, r0, #16
+    umlal r3, r9, r4, r11
+    ldrd r10, r11, [sp, #80]
     umlal r1, r2, r5, r12
     umlal r3, r9, r6, r12
-    ldr r12, [sp, #84]
-    umlal r1, r2, r6, r12
-    umlal r3, r9, r7, r12
-    ldr r12, [sp, #80]
-    umlal r1, r2, r7, r12
-    umlal r3, r9, r8, r12
-    ldr r12, [sp, #68]
-    umlal r3, r9, r4, r12
+    umlal r1, r2, r6, r11
+    umlal r3, r9, r7, r11
+    umlal r1, r2, r7, r10
+    umlal r3, r9, r8, r10
     adds r3, r3, r2
     mov r2, #0
     adc r9, r9, #0
-    umlal r9, r2, r5, r12
-    umull r10, r11, r6, r12
-    ldr r12, [sp, #72]
-    umlal r9, r2, r4, r12
-    umlal r10, r11, r5, r12
+    umlal r9, r2, r8, r11
+    umlal r9, r2, r7, r12
+    umull r10, r11, r8, r12
     ldr r12, [sp, #64]
     umlal r9, r2, r6, r12
     umlal r10, r11, r7, r12
-    ldr r12, [sp, #88]
-    umlal r9, r2, r7, r12
-    umlal r10, r11, r8, r12
-    ldr r12, [sp, #84]
-    umlal r9, r2, r8, r12
-    ldr r12, [sp, #76]
-    umlal r10, r11, r4, r12
-    ldr r12, [sp, #64]
     mul r8, r12, r8
+    ldr r12, [sp, #68]
+    umlal r9, r2, r5, r12
+    umlal r10, r11, r6, r12
+    ldrd r6, r7, [sp, #72]
+    umlal r9, r2, r4, r6
+    umlal r10, r11, r5, r6
+    umlal r10, r11, r4, r7
     adds r10, r10, r2
     adc r8, r8, r11
     bic r12, r8, #3
@@ -683,6 +668,19 @@ aead_neon_zero:
     bne     1b
     bx      lr
     .size   aead_neon_zero, . - aead_neon_zero
+
+@ void aead_neon_words(u32 *dst r0, const u8 *src r1, u32 n r2), n > 0
+    .balign 16
+    .global aead_neon_words
+    .type   aead_neon_words, %function
+aead_neon_words:
+1:  ldr     r3, [r1], #4
+    subs    r2, r2, #1
+    str     r3, [r0], #4
+    bne     1b
+    mov     r3, #0                  @ it may be from a key
+    bx      lr
+    .size   aead_neon_words, . - aead_neon_words
 
 @ void aead_neon_prefetch(const void *p r0, u32 lines r1), > 0
     .balign 16
