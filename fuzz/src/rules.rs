@@ -224,8 +224,8 @@ fn address(p: &Policy, m: Addrs, a: Ipv4Addr) -> bool {
     }
 }
 
-/// Stands for a port that the firewall has chosen.
-const ANOTHER: u16 = 1;
+/// Stands for a port that the firewall has chosen. No forward here leads to it.
+const ANOTHER: u16 = 30_000;
 
 fn has_ports(proto: u8) -> bool {
     proto == proto::TCP || proto == proto::UDP
