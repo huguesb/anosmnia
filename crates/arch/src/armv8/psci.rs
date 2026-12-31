@@ -12,18 +12,22 @@ pub const SYSTEM_RESET: u32 = 0x8400_0009;
 #[unsafe(no_mangle)]
 static FIRMWARE_BY_SMC: AtomicU32 = AtomicU32::new(0);
 
+/// Returns 0 or what the function answers. Less than 0 is an error.
+///
 /// # Safety
 /// What the firmware is asked to do must not harm the memory in use.
-pub unsafe fn call(function: u32, a: [usize; 3]) {
+pub unsafe fn call(function: u32, a: [usize; 3]) -> i32 {
+    let result: u64;
     let smc = FIRMWARE_BY_SMC.load(Ordering::Relaxed);
     // SAFETY: promised by the caller. The rest may change by the calling convention.
     unsafe {
         asm!("cbz {smc:w}, 2f", "smc #0", "b 3f", "2:", "hvc #0", "3:",
              smc = in(reg) smc,
-             inout("x0") u64::from(function) => _, inout("x1") a[0] => _,
+             inout("x0") u64::from(function) => result, inout("x1") a[0] => _,
              inout("x2") a[1] => _, inout("x3") a[2] => _,
              out("x4") _, out("x5") _, out("x6") _, out("x7") _, out("x8") _,
              out("x9") _, out("x10") _, out("x11") _, out("x12") _, out("x13") _,
              out("x14") _, out("x15") _, out("x16") _, out("x17") _, options(nostack));
     }
+    result as i32
 }

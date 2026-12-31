@@ -142,7 +142,7 @@ pub fn run_second_core() {
 
 /// Make the second network device fail in the way an empty frame once did: its
 /// interrupt line stays on for good.
-#[cfg_attr(feature = "omnia", allow(unused_variables))]
+#[cfg_attr(not(feature = "virt"), allow(unused_variables))]
 pub fn break_device(devices: &mut [Option<platform::NetDevice>]) {
     #[cfg(feature = "virt")]
     if due(platform::now_us()) == Some(Fault::StuckLine)

@@ -32,6 +32,13 @@ mod virtio;
 #[cfg(feature = "virt")]
 pub use virt::*;
 
+#[cfg(feature = "e8450")]
+mod e8450;
+#[cfg(feature = "e8450")]
+mod none;
+#[cfg(feature = "e8450")]
+pub use e8450::*;
+
 /// Physical address of the second core's first instruction.
 fn second_core_entry() -> usize {
     unsafe extern "C" {
