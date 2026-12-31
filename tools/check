@@ -315,6 +315,8 @@ def main():
          ("config tests with the next schema", ["cargo", "test", "-p", "config"],
           {"NEXT_SCHEMA": "1", "CARGO_TARGET_DIR": f"{ROOT}/target/next-schema-test"}, ["crates/config", *common])],
         [("NEON in an emulator", ["crates/aead/test-arm"], {"CARGO_TARGET_DIR": f"{ROOT}/target/neon"},
+          ["crates/aead", *common]),
+         ("NEON in an emulator, 64 bits", ["crates/aead/test-arm", "--64"], {"CARGO_TARGET_DIR": f"{ROOT}/target/neon"},
           ["crates/aead", *common])],
         # They mostly wait.
         [("power cuts, made up", ["tools/test-plug"], None, ["tools"])],

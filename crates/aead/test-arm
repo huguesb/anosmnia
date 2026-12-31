@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# Runs the tests on an emulated Cortex-A9, NEON version included. Needs
-# qemu-arm and: rustup target add armv7-unknown-linux-musleabi
-# The CPU model traps on instructions newer than the A9. Speed means nothing.
+# Runs the tests on an emulated Cortex-A9, or with --64 on a Cortex-A53, NEON version
+# included. Needs qemu-arm or qemu-aarch64.
+# The CPU model traps on instructions newer than the CPU. Speed means nothing.
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/../.."
 t=armv7-unknown-linux-musleabi
+emulator="qemu-arm -cpu cortex-a9"
+if [ "${1:-}" = --64 ]; then
+  shift
+  t=aarch64-unknown-linux-musl
+  emulator="qemu-aarch64 -cpu cortex-a53"
+fi
 v=${t//-/_}
 export CARGO_TARGET_${v^^}_LINKER=rust-lld
-export CARGO_TARGET_${v^^}_RUNNER="qemu-arm -cpu cortex-a9"
+export CARGO_TARGET_${v^^}_RUNNER="$emulator"
 [ $# -gt 0 ] || set -- -p omnia-aead
 exec cargo test --release --target "$t" "$@"

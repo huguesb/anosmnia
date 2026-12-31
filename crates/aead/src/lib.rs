@@ -4,7 +4,7 @@
 //!
 //! - [`Portable`]: the RustCrypto crates. Works anywhere, including user-mode
 //!   processes that may not touch NEON registers.
-//! - [`Neon`] (32-bit ARM only): assembly tuned for the Cortex-A9. The type can
+//! - [`Neon`] (ARM only): assembly tuned for the Cortex-A9 and the Cortex-A53. The type can
 //!   only be made through an `unsafe` constructor, whose contract states what
 //!   the kernel owes it; see "Kernel obligations" in `neon.rs`.
 //!
@@ -23,9 +23,9 @@
     )
 )]
 
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 mod neon;
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 pub use neon::Neon;
 
 use chacha20poly1305::{AeadInOut, ChaCha20Poly1305, KeyInit};

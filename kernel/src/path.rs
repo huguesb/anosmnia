@@ -2,10 +2,7 @@
 
 use crate::random;
 use crate::sync::Once;
-#[cfg(target_arch = "arm")]
 use aead::Neon as Cipher;
-#[cfg(target_arch = "aarch64")]
-use aead::Portable as Cipher;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use fw::Firewall;
@@ -57,10 +54,7 @@ pub unsafe fn make_tunnels(tunnel: &Tunnel, place: usize) -> Option<&'static Tun
     // SAFETY: start-up has switched NEON on for the kernel alone, the MMU is on,
     // alignment checks are off, and the kernel is never interrupted or
     // preempted. Its stacks are large.
-    #[cfg(target_arch = "arm")]
     let cipher = unsafe { Cipher::new() };
-    #[cfg(target_arch = "aarch64")]
-    let cipher = Cipher;
     let made = Tunnels::new(cipher, tunnel.mtu, &peers)
         .inspect_err(|e| log!("config: tunnels: {e:?}"))
         .ok()?;

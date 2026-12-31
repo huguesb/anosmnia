@@ -104,7 +104,7 @@ fn portable() {
     rejects_damage(&Portable);
 }
 
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 mod neon {
     use super::*;
     use aead::Neon;
