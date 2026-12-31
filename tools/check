@@ -47,6 +47,7 @@ OUT = f"{ROOT}/target/check"
 STATE = os.environ.get("XDG_STATE_HOME") or os.path.expanduser("~/.local/state")
 TIMES = f"{STATE}/omnia/devloop.tsv"
 ARM = ["--release", "--target", "armv7a-none-eabi"]
+ARM64 = ["--release", "--target", "aarch64-unknown-none-softfloat"]
 STRICT = ["--", "-D", "warnings"]
 NOT_RUN = 77  # the exit code of a test that lacks a program of others
 # Cargo never removes what it built from older sources. More than this in target/debug goes.
@@ -263,11 +264,11 @@ def main():
     def build(name, **env):
         return f"build {name}{', writing' if env else ''}", ["tools/build", *name.split()], {"BUILD_TIME": built, **env}
 
-    def lint(name, platform, *options, **more):
+    def lint(name, platform, *options, target=ARM, **more):
         """In the folder of a build, whose lock it would only wait for elsewhere."""
         folder = f"{ROOT}/target/{platform}"
         env = {"CARGO_TARGET_DIR": folder, "SERVICE_DIR": f"{folder}/services", "BUILD_TIME": built, **more}
-        return f"lint {name}", ["cargo", "clippy", *options, *ARM, *STRICT], env
+        return f"lint {name}", ["cargo", "clippy", *options, *target, *STRICT], env
 
     def orders(test):
         """See crates/hal/src/crew.rs."""
@@ -300,6 +301,10 @@ def main():
           [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]]],
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
+        [build("virt64 selftest"),
+         [[lint("kernel, 64 bits", "virt64-selftest", "-p", "kernel", "--features", "virt,disk-write,dev,selftest", target=ARM64, **keys),
+           lint("test services, 64 bits", "virt64-selftest", "-p", "selftest", target=ARM64)],
+          [("kernel tests, short, 64 bits", ["tools/test-kernel", "--64", "--short", "--no-build"])]]],
         [orders("owner_and_one_worker")],
         # The way back from a newer schema, as crate config shows it.
         [("config with the next schema", ["cargo", "clippy", "-p", "config", "--all-targets", *STRICT],
@@ -323,7 +328,10 @@ def main():
         alone += [orders("owner_and_two_workers"),
                   ("kernel tests, long", ["tools/test-kernel", "--long"], None,
                    inputs.files(system, *inputs.tools("test-kernel"))),
+                  ("kernel tests, long, 64 bits", ["tools/test-kernel", "--64", "--long"], None,
+                   inputs.files(system, *inputs.tools("test-kernel"))),
                   ("two routers", routers),
+                  ("two routers, 64 bits", [*routers, "--64"]),
                   ("two routers with every disturbance", ["tools/soak", "try"], None,
                    inputs.files(system | inputs.built_from("hubd"), *inputs.tools("soak"))),
                   ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"], None,

@@ -2,7 +2,10 @@
 
 use crate::random;
 use crate::sync::Once;
-use aead::Neon;
+#[cfg(target_arch = "arm")]
+use aead::Neon as Cipher;
+#[cfg(target_arch = "aarch64")]
+use aead::Portable as Cipher;
 use core::cell::UnsafeCell;
 use core::mem::MaybeUninit;
 use fw::Firewall;
@@ -16,14 +19,14 @@ const LINES: usize = FLOWS / 2;
 /// one for each neighbour of either family, and on their way through the cipher.
 pub const MAX_HELD: usize = 1024 + 2 * 16 + 4 * (256 + route::MORE_WAITING) + JOBS;
 
-pub type Tunnels = router::Tunnels<Neon>;
-pub type Path = Router<'static, Neon, FLOWS, LINES>;
-pub type Helper = router::Helper<'static, Neon>;
+pub type Tunnels = router::Tunnels<Cipher>;
+pub type Path = Router<'static, Cipher, FLOWS, LINES>;
+pub type Helper = router::Helper<'static, Cipher>;
 
 static TABLE: Once<fw::Table<FLOWS, LINES>> = Once::new(fw::Table::new());
 /// The tunnels in use, and a place to build others.
 static TUNNELS: [Place; 2] = [const { Place(UnsafeCell::new(MaybeUninit::uninit())) }; 2];
-static CREW: Once<Jobs<Neon>> = Once::new(Jobs::new());
+static CREW: Once<Jobs<Cipher>> = Once::new(Jobs::new());
 static QUEUES: Once<Queues> = Once::new(Queues::new());
 static PATH: Once<MaybeUninit<Path>> = Once::new(MaybeUninit::uninit());
 /// Not zeroed at boot: there is no more room in front of the packet buffers.
@@ -54,7 +57,10 @@ pub unsafe fn make_tunnels(tunnel: &Tunnel, place: usize) -> Option<&'static Tun
     // SAFETY: start-up has switched NEON on for the kernel alone, the MMU is on,
     // alignment checks are off, and the kernel is never interrupted or
     // preempted. Its stacks are large.
-    let cipher = unsafe { Neon::new() };
+    #[cfg(target_arch = "arm")]
+    let cipher = unsafe { Cipher::new() };
+    #[cfg(target_arch = "aarch64")]
+    let cipher = Cipher;
     let made = Tunnels::new(cipher, tunnel.mtu, &peers)
         .inspect_err(|e| log!("config: tunnels: {e:?}"))
         .ok()?;

@@ -1,4 +1,4 @@
-//! QEMU `virt` machine with a Cortex-A15.
+//! QEMU `virt` machine with a Cortex-A15 or, for 64 bits, a Cortex-A53.
 
 use crate::mem::phys;
 use crate::sync::{Lock, Once};

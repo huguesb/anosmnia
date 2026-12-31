@@ -3,13 +3,16 @@
 packets between LAN, internet, the hub and the other site, the firewall, both
 tunnels, DHCP and DNS, and what happens when links, servers or services fail.
 
-  tools/test-router [--keep] [CASE ...]
-  tools/test-router --changed
+  tools/test-router [--64] [--keep] [CASE ...]
+  tools/test-router [--64] --changed
 
 Without CASE, all are run, on several networks at once; with --changed, only the groups for
 which something has changed since they passed (tools/inputs.py). Those of
 "tools/lab/lab test --list" are cases too. --keep leaves the network and the routers running.
 Consoles are logged in target/test-router/.
+
+With --64, the routers have a 64-bit CPU. The loader does not run on that yet, so cases that
+start from the disk are left out.
 """
 import argparse
 import base64
@@ -43,7 +46,12 @@ import limit
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Networks are shared by the whole machine, so other checkouts need other names.
-NAME = os.environ.get("TEST_ROUTER") or f"t{zlib.crc32(ROOT.encode()) % 10000}"
+IS_64_BIT = bool(os.environ.get("TEST_ROUTER_64")) or "--64" in sys.argv
+BITS = "-64" if IS_64_BIT else ""
+PLATFORM = "virt64" if IS_64_BIT else "virt"
+QEMU = ("qemu-system-aarch64", "-M", "virt,highmem=off,gic-version=2", "-cpu", "cortex-a53") if IS_64_BIT else (
+    "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15")
+NAME = os.environ.get("TEST_ROUTER") or f"t{zlib.crc32((ROOT + BITS).encode()) % 10000}"
 OUT = f"{ROOT}/target/test-router/{NAME}"
 LAB = [f"{ROOT}/tools/lab/lab", "--name", NAME]
 DOCUMENT = 16384  # bytes of every config in an image
@@ -189,11 +197,11 @@ def packed(file):
 def template():
     """An image with a config and keys that no router has, and these three. Others take their
     place in it: with a build for each router, the last of all groups would wait for minutes."""
-    folder = f"{ROOT}/target/with-config"  # apart from those of tools/check
+    folder = f"{ROOT}/target/with-config{BITS}"  # apart from those of tools/check
     parts = [f"{folder}/template.{name}" for name in ("toml", "tunnel", "admin")]
     # Not read from the files, which another run may be writing again.
     keys = [hashlib.sha256(part.rsplit(".")[-1].encode()).digest() for part in parts[1:]]
-    kernel = f"{folder}/kernel-virt.bin"
+    kernel = f"{folder}/kernel-{PLATFORM}.bin"
     if "TEST_ROUTER_READY" not in os.environ:
         os.makedirs(folder, exist_ok=True)
         with open(f"{ROOT}/target/test-router/lock", "w") as lock:
@@ -204,7 +212,7 @@ def template():
                     f.write(base64.b64encode(key))
             document = packed(parts[0])
             env = os.environ | {"BUILD_DIR": folder, "CONFIG": parts[0], "TUNNEL_KEY": parts[1], "ADMIN_KEY": parts[2]}
-            done = sh(f"{ROOT}/tools/build", "virt", env=env)
+            done = sh(f"{ROOT}/tools/build", PLATFORM, env=env)
             if done.returncode:
                 sys.exit(done.stderr)
             # Whole files, as another run may be reading them.
@@ -262,7 +270,7 @@ def start(site, info, cores=2, installed=None, writes=None, waits=False):
         open(writes, "w").close()
         drive = ["-blockdev", f"driver=blklogwrites,node-name=disk,file.driver=file,file.filename={disk},log.driver=file,log.filename={writes}"]
     command = [
-        *LAB, "exec", "sw", "qemu-system-arm", "-M", "virt,highmem=off", "-cpu", "cortex-a15", "-smp", cores,
+        *LAB, "exec", "sw", *QEMU, "-smp", cores,
         "-m", "256M", "-display", "none", "-monitor", "none", *first,
         "-chardev", f"socket,id=c,path={OUT}/{site}.sock,server=on,wait=off,logfile={log}", "-serial", "chardev:c",
         "-qmp", f"unix:{OUT}/{site}.qmp,server=on,wait=off",
@@ -4158,6 +4166,13 @@ GROUPS = (
 )
 
 
+if IS_64_BIT:
+    WITH_LOADER = {"updates", "older_system", "config_cuts", "first_start", "brought_keys", "damaged_keys", "playbook",
+                   "foreseen", "remember"}
+    CASES = {name: case for name, case in CASES.items() if name not in WITH_LOADER}
+    GROUPS = tuple(filter(None, (tuple(c for c in group if c in CASES) for group in GROUPS)))
+
+
 # omniactl is a tool for nearly all cases, but these are about what it does. A change of it alone
 # does not need the others.
 ABOUT_OMNIACTL = {"administration", "from_hub", "admin_port", "updates", "hosts", "blocklists", "preshared_keys",
@@ -4181,7 +4196,7 @@ def run_all(changed):
     changed since they passed."""
     assert {c for g in GROUPS for c in g} == set(CASES)
 
-    records = f"{ROOT}/target/test-router/passed"
+    records = f"{ROOT}/target/test-router/passed{BITS}"
     os.makedirs(records, exist_ok=True)
     states = [depends_on(group) for group in GROUPS]
     record = lambda i: f"{records}/{GROUPS[i][0]}"
@@ -4198,12 +4213,12 @@ def run_all(changed):
 
     def run(i):
         begin = time.monotonic()
-        done = sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER": f"{NAME}{(string.ascii_lowercase + string.digits)[i]}"})
+        done = sh(sys.executable, "-B", os.path.abspath(__file__), *GROUPS[i], env=os.environ | {"TEST_ROUTER_64": BITS, "TEST_ROUTER": f"{NAME}{(string.ascii_lowercase + string.digits)[i]}"})
         return done, time.monotonic() - begin
 
     # The longest first, so that the others fit beside them. With more at once on 16 CPUs, a
     # router waits so long for one that it takes its services for hung.
-    history = f"{ROOT}/target/test-router/seconds.json"
+    history = f"{ROOT}/target/test-router/seconds{BITS}.json"
     took = json.load(open(history)) if os.path.exists(history) else {}
     chosen.sort(key=lambda i: -took.get(GROUPS[i][0], 1000))
     failed, times = 0, []
@@ -4237,6 +4252,7 @@ def main():
     p.add_argument("--keep", action="store_true")
     p.add_argument("--changed", action="store_true")
     p.add_argument("--cores", type=int, default=2)
+    p.add_argument("--64", action="store_true", dest="is_64_bit")
     p.add_argument("case", nargs="*", choices=[[], *CASES])
     args = p.parse_args()
     os.makedirs(OUT, exist_ok=True)

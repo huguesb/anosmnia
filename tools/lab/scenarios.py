@@ -162,8 +162,11 @@ def hub_dns_down(net):
 def hub_moves(net):
     """The hub gets a new address, found through its public name."""
     net.lab.hub_address("192.0.2.11")
-    until("names through the hub", 90, lambda: net.resolver("a") == "hub"
-          and net.ping("hub", site_info("a")["tunnel"]))
+    # Both, or the hub moves back just when the other site has found it, which then has to
+    # wait until it may look for the name again.
+    for site in SITES:
+        until(f"{site}: names through the hub", 90, lambda: net.resolver(site) == "hub"
+              and net.ping("hub", site_info(site)["tunnel"]))
 
 
 def forged_dns(net):

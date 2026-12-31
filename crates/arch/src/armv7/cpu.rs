@@ -50,6 +50,13 @@ pub fn dsb() {
     unsafe { asm!("dsb", options(nostack, preserves_flags)) }
 }
 
+/// What follows sees earlier changes of system registers and page tables.
+#[inline(always)]
+pub fn isb() {
+    // SAFETY: a barrier has no effect on program state.
+    unsafe { asm!("isb", options(nostack, preserves_flags)) }
+}
+
 #[inline(always)]
 pub fn dmb() {
     // SAFETY: as above.
@@ -120,7 +127,8 @@ pub fn restrict_user_registers() {
 /// `kernel_l1` must be the physical address of a complete table that maps all
 /// code and data in use at the same addresses as the boot table does.
 /// `empty_l1` must be the physical address of a [`mmu::UserL1`] without entries.
-pub unsafe fn switch_tables(kernel_l1: usize, empty_l1: usize) {
+/// `_offset` is only of use to other CPUs.
+pub unsafe fn switch_tables(kernel_l1: usize, empty_l1: usize, _offset: usize) {
     // SAFETY: promised by the caller. TTBR1 is set before TTBCR puts it to use,
     // and TTBR0 is replaced only once nothing above the user range depends on it.
     unsafe {

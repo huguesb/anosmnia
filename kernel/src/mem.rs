@@ -22,6 +22,7 @@ static BOOT_L1: Once<KernelL1> = Once::new(KernelL1::NEW);
 #[unsafe(link_section = ".tables")]
 static KERNEL_L1: Once<KernelL1> = Once::new(KernelL1::NEW);
 /// For when no process runs: nothing is mapped.
+#[unsafe(no_mangle)]
 #[unsafe(link_section = ".tables")]
 static EMPTY_L1: UserL1 = UserL1::NEW;
 #[unsafe(link_section = ".tables")]
@@ -92,6 +93,7 @@ pub unsafe fn map_devices_for_boot() {
         }
     }
     cpu::dsb();
+    cpu::isb();
 }
 
 /// Where the note for the next start is visible, uncached; see `restart`.
@@ -108,11 +110,15 @@ pub unsafe fn map_dtb_for_boot(phys: usize) -> *const u8 {
     // SAFETY: as in `map_devices_for_boot`.
     let table = unsafe { &mut *(&raw const BOOT_L1).cast_mut().cast::<KernelL1>() };
     for i in 0..3 {
-        if let Some(at) = (phys & !(SECTION - 1)).checked_add(i * SECTION) {
-            boot_section(table, DTB_WINDOW + i * SECTION, at, Kind::KernelRodata);
+        let at = (phys & !(SECTION - 1)) as u64 + (i * SECTION) as u64;
+        // Tables only hold physical addresses below 4 GiB.
+        if at < 1 << 32 {
+            let window = DTB_WINDOW + i * SECTION;
+            boot_section(table, window, at as usize, Kind::KernelRodata);
         }
     }
     cpu::dsb();
+    cpu::isb();
     (DTB_WINDOW + phys % SECTION) as *const u8
 }
 
@@ -254,5 +260,5 @@ pub unsafe fn activate() {
     let (kernel, empty) = ((&raw const KERNEL_L1).addr(), (&raw const EMPTY_L1).addr());
     // SAFETY: both tables map the kernel's image and memory at the same place,
     // and the final one also has all devices in use.
-    unsafe { cpu::switch_tables(phys(kernel), phys(empty)) }
+    unsafe { cpu::switch_tables(phys(kernel), phys(empty), symbol!(__phys_offset)) }
 }

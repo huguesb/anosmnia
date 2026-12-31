@@ -5,21 +5,25 @@
 #![warn(clippy::undocumented_unsafe_blocks)]
 
 pub mod armv7;
+#[cfg(target_pointer_width = "64")]
+pub mod armv8;
 
 #[cfg(target_arch = "arm")]
 pub use armv7::{cpu, mmu, psci, timer, trap};
+#[cfg(target_arch = "aarch64")]
+pub use armv8::{cpu, mmu, psci, timer, trap};
 /// What drivers need of it when tests run them on a PC.
-#[cfg(not(target_arch = "arm"))]
+#[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
 pub mod cpu {
     pub fn dmb() {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
 }
-#[cfg(not(target_arch = "arm"))]
+#[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
 pub mod mmu {
     pub const DEVICES_AT: usize = 0;
 }
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 pub mod gic;
 
 /// Read a device register.

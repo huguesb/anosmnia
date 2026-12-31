@@ -2,7 +2,9 @@
 """Test the kernel in QEMU: services that misbehave must not disturb others, and
 the kernel's own memory protection must work.
 
-  tools/test-kernel [--repeat N] [--no-build] [--hardware a|b] [CASE ...]
+  tools/test-kernel [--repeat N] [--no-build] [--64 | --hardware a|b] [CASE ...]
+
+With --64, it is the kernel for 64-bit CPUs, and logs are in target/test-kernel-64/.
 
 "calls" makes random system calls with every right, for --seconds in all.
 
@@ -38,6 +40,7 @@ import limit
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 IMAGE = f"{ROOT}/target/kernel-virt-selftest.bin"
 CALLS_IMAGE = f"{ROOT}/target/kernel-virt-calls.bin"
+MACHINE = ["qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15"]
 LOGS = f"{ROOT}/target/test-kernel"
 
 # Faulty service: what the kernel must say about it. See table_selftest.rs.
@@ -94,6 +97,20 @@ KERNEL_FAULTS = {
     "panic-second": "KERNEL PANIC on core 1",
     "hang-second": "second core is stuck, watchdog not serviced",
 }
+
+
+def use_64_bits():
+    """What is different there: the kernel is at the top of the address space, and while it
+    runs, the memory of processes is not mapped at all."""
+    global IMAGE, CALLS_IMAGE, LOGS, MACHINE
+    IMAGE, CALLS_IMAGE = (path.replace("virt", "virt64") for path in (IMAGE, CALLS_IMAGE))
+    LOGS += "-64"
+    MACHINE = ["qemu-system-aarch64", "-M", "virt,gic-version=2", "-cpu", "cortex-a53"]
+    FAILURES["write-kernel"] = "permission denied, writing 0xffffffff80020000"
+    for fault, text in KERNEL_FAULTS.items():
+        KERNEL_FAULTS[fault] = text.replace("ing 0x8", "ing 0xffffffff8")
+    KERNEL_FAULTS["read-user"] = "KERNEL FAULT on core 0: unmapped address, writing 0x01fe"
+    KERNEL_FAULTS["exec-user"] = "KERNEL FAULT on core 0: unmapped address, executing 0x0001"
 
 
 class Failed(Exception):
@@ -157,7 +174,7 @@ class Machine:
     """A running QEMU with its serial log, and optionally two network links.
     Nobody reads from the second, so that its device cannot send."""
 
-    def __init__(self, attempt, *options, cores=2, net=False, image=IMAGE, console=False):
+    def __init__(self, attempt, *options, cores=2, net=False, image=None, console=False):
         self.attempt, name = attempt, attempt.name
         # In simulated time, the time here says nothing about the kernel.
         self.patience = 10 if attempt.simulated else 1
@@ -171,10 +188,10 @@ class Machine:
             serial = ["-chardev", f"socket,id=c,path={self.dir}/console,server=on,wait=off,logfile={self.log_path}",
                       "-serial", "chardev:c"]
         command = [
-            "qemu-system-arm", "-M", "virt", "-cpu", "cortex-a15", "-m", "256M",
+            *MACHINE, "-m", "256M",
             "-smp", str(cores), "-display", "none", "-monitor", "none",
             *serial, "-no-reboot",
-            "-global", "virtio-mmio.force-legacy=false", "-kernel", image, *options,
+            "-global", "virtio-mmio.force-legacy=false", "-kernel", image or IMAGE, *options,
         ]
         if net:
             guest, host = f"{self.dir}/guest", f"{self.dir}/host"
@@ -751,7 +768,7 @@ def run(case, round_, router):
             attempt = Attempt(f"{name}-again", True)
             ok, text = True, CASES[case](attempt)
     except (Failed, subprocess.TimeoutExpired) as e:
-        ok, text = False, f"{e} (see target/test-kernel/{attempt.name}.log)"
+        ok, text = False, f"{e} (see {os.path.relpath(LOGS, ROOT)}/{attempt.name}.log)"
     return ok, text + before, time.monotonic() - start
 
 
@@ -765,7 +782,12 @@ def main():
     parser.add_argument("--long", action="store_true", help="only the others")
     parser.add_argument("--seconds", type=int, default=SECONDS, help="how long to make random system calls")
     parser.add_argument("--hardware", choices=["a", "b"])
+    parser.add_argument("--64", action="store_true", dest="is_64_bit", help="the kernel for 64-bit CPUs, in QEMU")
     args = parser.parse_args()
+    if args.is_64_bit:
+        if args.hardware:
+            parser.error("there is no 64-bit router yet")
+        use_64_bits()
     SECONDS = args.seconds
     router = args.hardware
     cases = HARDWARE_CASES if router else list(CASES)
@@ -774,10 +796,11 @@ def main():
     unknown = set(args.cases) - set(cases)
     if unknown:
         parser.error(f"unknown case: {', '.join(unknown)}")
+    virt = "virt64" if args.is_64_bit else "virt"
     if not args.no_build and any(c.startswith("calls") for c in args.cases or cases):
-        subprocess.run([f"{ROOT}/tools/build", "virt", "calls"], check=True)
+        subprocess.run([f"{ROOT}/tools/build", virt, "calls"], check=True)
     if not args.no_build:
-        subprocess.run([f"{ROOT}/tools/build", "omnia" if router else "virt", "selftest"], check=True)
+        subprocess.run([f"{ROOT}/tools/build", "omnia" if router else virt, "selftest"], check=True)
     os.makedirs(LOGS, exist_ok=True)
 
     failed = 0

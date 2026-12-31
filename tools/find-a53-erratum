@@ -1,0 +1,37 @@
+#!/usr/bin/env python3
+"""Fail if a 64-bit program can meet erratum 835769 of the Cortex-A53: a multiply-accumulate
+with 64 bits right after an access to memory may give a wrong result. The compiler keeps them
+apart if asked to, but nothing shows when it was not: the emulator has no such fault.
+
+  tools/find-a53-erratum OBJDUMP PROGRAM ...
+"""
+import re
+import subprocess
+import sys
+
+ACCESS = re.compile(r"ld|st|prfm|cas|swp")
+MULTIPLY = {"madd", "msub", "smaddl", "smsubl", "umaddl", "umsubl"}
+
+
+def pairs(listing):
+    """What follows a jump may be reached from elsewhere, but is not run after it."""
+    before, found, instructions = "", [], 0
+    for line in listing.splitlines():
+        if m := re.match(r"\s*[0-9a-f]+:\s+([a-z][\w.]*)\s*(.*)", line):
+            instructions += 1
+            if m[1] in MULTIPLY and m[2].startswith("x") and ACCESS.match(before):
+                found.append(line.strip())
+            before = m[1]
+    return found, instructions
+
+
+bad = False
+for program in sys.argv[2:]:
+    listing = subprocess.run([sys.argv[1], "-d", "--no-show-raw-insn", program], check=True, capture_output=True, text=True).stdout
+    found, instructions = pairs(listing)
+    if not instructions:
+        sys.exit(f"{program}: no instructions found")
+    for line in found:
+        print(f"{program}: right after an access to memory: {line}", file=sys.stderr)
+    bad |= bool(found)
+sys.exit(bad)

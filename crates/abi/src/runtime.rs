@@ -15,6 +15,7 @@ use core::fmt::{self, Write};
 // Nothing leads to the endless loop at BUSY_LOOP, except a kernel for tests.
 global_asm!(
     ".section .text._start, \"ax\"",
+    #[cfg(target_arch = "arm")]
     ".arm",
     ".global _start",
     "_start: bl __service_main",
@@ -66,6 +67,7 @@ macro_rules! entry {
 pub unsafe fn call(number: u32, a: [u32; 4]) -> (u32, u32) {
     let (r0, r1);
     // SAFETY: the kernel only changes r0, r1 and memory the caller passed.
+    #[cfg(target_arch = "arm")]
     unsafe {
         asm!(
             "svc #0",
@@ -74,6 +76,19 @@ pub unsafe fn call(number: u32, a: [u32; 4]) -> (u32, u32) {
             inlateout("r1") a[1] => r1,
             in("r2") a[2],
             in("r3") a[3],
+            options(nostack, preserves_flags),
+        );
+    }
+    // SAFETY: as above. The kernel looks at half of each register.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!(
+            "svc #0",
+            in("w8") number,
+            inlateout("w0") a[0] => r0,
+            inlateout("w1") a[1] => r1,
+            in("w2") a[2],
+            in("w3") a[3],
             options(nostack, preserves_flags),
         );
     }

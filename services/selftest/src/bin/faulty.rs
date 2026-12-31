@@ -9,7 +9,19 @@ use core::hint::black_box;
 abi::entry!(main);
 
 static CONSTANT: u32 = 7;
-static mut CODE: u32 = 0xe12f_ff1e; // bx lr
+/// Returns at once.
+static mut CODE: u32 = if cfg!(target_arch = "arm") {
+    0xe12f_ff1e
+} else {
+    0xd65f_03c0
+};
+/// An address in the kernel, where it has its text or data.
+const KERNEL: usize = if cfg!(target_arch = "arm") {
+    0x8002_0000
+} else {
+    // The same, in the top 4 GiB.
+    0x8002_0000_usize.wrapping_sub(1 << (usize::BITS / 2))
+};
 
 /// Write to an address that Rust would not let us write to.
 fn poke(addr: usize) {
@@ -17,7 +29,7 @@ fn poke(addr: usize) {
     unsafe { asm!("str {0}, [{0}]", in(reg) addr) }
 }
 
-fn peek(addr: usize) -> u32 {
+fn peek(addr: usize) -> usize {
     let v;
     // SAFETY: none, as above.
     unsafe { asm!("ldr {}, [{}]", out(reg) v, in(reg) addr) }
@@ -26,15 +38,20 @@ fn peek(addr: usize) -> u32 {
 
 fn jump(addr: usize) {
     // SAFETY: none, as above.
-    unsafe { asm!("blx {}", in(reg) addr, out("lr") _) }
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        asm!("blx {}", in(reg) addr, out("lr") _)
+    }
+    // SAFETY: none, as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!("blr {}", in(reg) addr, out("lr") _)
+    }
 }
 
 fn syscall(number: u32, args: [u32; 3]) {
     // SAFETY: none, as above.
-    unsafe {
-        asm!("svc #0", in("r12") number, inout("r0") args[0] => _,
-             inout("r1") args[1] => _, in("r2") args[2]);
-    }
+    unsafe { abi::call(number, [args[0], args[1], args[2], 0]) };
 }
 
 #[allow(unconditional_recursion)]
@@ -94,11 +111,19 @@ fn main(env: Env) -> ! {
         11 => syscall(abi::sys::LOG, [0x8000_0000, 16, 0]),
         // Have the kernel write to our own read-only text.
         12 => syscall(abi::sys::RECV, [0, main as *const () as u32, 4]),
-        13 => poke(0x8002_0000), // kernel memory
+        13 => poke(KERNEL),
         // SAFETY: none, as above.
+        #[cfg(target_arch = "arm")]
         14 => unsafe { asm!(".fpu neon", "vmov.i32 q0, #0") },
         // SAFETY: none, as above.
+        #[cfg(target_arch = "aarch64")]
+        14 => unsafe { asm!(".arch_extension simd", "movi v0.4s, #0") },
+        // SAFETY: none, as above.
+        #[cfg(target_arch = "arm")]
         15 => unsafe { asm!("mcr p15, 0, {}, c3, c0, 0", in(reg) !0u32) },
+        // SAFETY: none, as above.
+        #[cfg(target_arch = "aarch64")]
+        15 => unsafe { asm!("msr ttbr0_el1, xzr") },
         16 => abi::exit("finished"),
         17 => loop {
             abi::log!("noise noise noise noise noise noise noise noise noise noise");
@@ -117,8 +142,16 @@ fn main(env: Env) -> ! {
             }
         }
         // SAFETY: none, as above. TEEHBR, a register that no process owns.
+        #[cfg(target_arch = "arm")]
         20 => unsafe { asm!("mcr p14, 6, {}, c1, c0, 0", in(reg) 1) },
+        // SAFETY: none, as above. A timer, which could carry a number to others.
+        #[cfg(target_arch = "aarch64")]
+        20 => unsafe { asm!("msr cntv_cval_el0, xzr") },
         // SAFETY: none, as above. The debug channel's status.
+        #[cfg(target_arch = "aarch64")]
+        21 => unsafe { asm!("mrs {}, mdccsr_el0", out(reg) _) },
+        // SAFETY: none, as above.
+        #[cfg(target_arch = "arm")]
         21 => unsafe { asm!("mrc p14, 0, {}, c0, c1, 0", out(reg) _) },
         22 => burst(),
         // Save up CPU time, then compete with `burst`.

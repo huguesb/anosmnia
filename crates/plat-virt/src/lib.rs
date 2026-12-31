@@ -5,17 +5,17 @@
 #![no_std]
 #![warn(missing_docs, clippy::undocumented_unsafe_blocks)]
 
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 pub mod blk;
 #[cfg(target_arch = "arm")]
 pub mod pci;
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 pub mod timer;
 #[cfg(target_arch = "arm")]
 pub mod wdt;
 
 /// Make earlier memory accesses visible to devices before later ones.
-#[cfg(target_arch = "arm")]
+#[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
 fn barrier() {
     arch::cpu::dsb();
 }

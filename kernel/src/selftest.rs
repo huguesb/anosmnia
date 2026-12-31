@@ -28,7 +28,12 @@ enum Fault {
 }
 
 static CHOSEN: Lock<Option<Fault>> = Lock::new(None);
-static mut CODE: u32 = 0xe12f_ff1e; // bx lr
+/// Returns at once.
+static mut CODE: u32 = if cfg!(target_arch = "arm") {
+    0xe12f_ff1e
+} else {
+    0xd65f_03c0
+};
 
 /// A failed attempt must not release the lock of whoever has it.
 pub fn check_lock() {
@@ -76,7 +81,15 @@ fn poke(addr: usize) {
 
 fn jump(addr: usize) {
     // SAFETY: none, as above.
-    unsafe { asm!("blx {}", in(reg) addr, out("lr") _) }
+    #[cfg(target_arch = "arm")]
+    unsafe {
+        asm!("blx {}", in(reg) addr, out("lr") _)
+    }
+    // SAFETY: none, as above.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!("blr {}", in(reg) addr, out("lr") _)
+    }
 }
 
 #[allow(unconditional_recursion)]

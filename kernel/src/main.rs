@@ -30,7 +30,10 @@ use core::cell::UnsafeCell;
 use process::Kernel;
 use sync::Once;
 
+#[cfg(target_arch = "arm")]
 global_asm!(include_str!("armv7.s"), options(raw));
+#[cfg(target_arch = "aarch64")]
+global_asm!(include_str!("armv8.s"), options(raw));
 
 #[unsafe(link_section = ".late")]
 static QUEUE_STORAGE: Once<[u8; services::QUEUE_STORAGE]> = Once::new([0; services::QUEUE_STORAGE]);

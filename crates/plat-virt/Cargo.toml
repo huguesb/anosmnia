@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 description = "Devices of QEMU's virt machine: virtio disk, PCI, watchdog"
 
-[target.'cfg(target_arch = "arm")'.dependencies]
+[target.'cfg(any(target_arch = "arm", target_arch = "aarch64"))'.dependencies]
 arch = { path = "../arch" }
 store = { path = "../store" }
 

@@ -84,6 +84,7 @@ flowchart TB
 
 - **W^X.** Text is read-only and executable, rodata read-only, everything else non-executable. Mappings are fixed at boot and the kernel has no path to change them afterwards.
 - **Limits of the CPU.** The Cortex-A9 has no privileged-execute-never bit: Linux enables it only when `ID_MMFR0` reports 4 or more ([mmu.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mm/mmu.c)), and QEMU's A9 model reports 3 ([cpu32.c](https://github.com/qemu/qemu/blob/v9.2.0/target/arm/tcg/cpu32.c)). This matters only once user mode exists. Ordinary execute-never is available.
+- **64-bit CPUs.** The kernel also builds for ARMv8-A, so far only for QEMU's `virt` machine (`tools/build virt64`). What differs is in the crate `arch`, in `kernel/src/armv7.s` and `kernel/src/armv8.s`, and in the runtime of the services. Processes have the same 32 MiB of addresses on both, so their system calls are the same too. The kernel is in the top 4 GiB. The Cortex-A53 has no way to forbid the kernel all access to user memory, so on each entry the kernel takes away the whole page table of the process. Floating point and NEON are for the kernel alone, and `SCTLR.WXN` makes the CPU itself refuse to execute what can be written. Encryption there uses the portable code.
 - **Guard pages** below each stack, and address zero left unmapped.
 - **DMA.** There is no general IOMMU **[assumption]**, but each Ethernet controller has its own address windows with base, size and access protection ([mvneta.c](https://github.com/torvalds/linux/blob/v6.12/drivers/net/ethernet/marvell/mvneta.c)), as does the eMMC controller ([sdhci-pxav3.c](https://github.com/torvalds/linux/blob/v6.12/drivers/mmc/host/sdhci-pxav3.c)). Linux opens them to all of RAM. We open those of Ethernet only to the packet pool, in 64 KiB units, so a wrong descriptor cannot overwrite the kernel. Those of the eMMC controller stay closed: its driver copies data with the CPU.
 - **Devices.** Only the registers of drivers we use are mapped. PCIe and USB stay unconfigured.
@@ -1225,7 +1226,7 @@ This applies only when neither slot holds a correctly signed image. The loader l
 | Fuzzing | Everything that reads what others send or what is on the disk, guided by coverage, against simple models; section 11.1 |
 | Miri and sanitizers | The unsafe code that can run on a PC, the threads, and all host tests; section 11.1 |
 | System calls | In QEMU, services with every right make random calls, beside others that must not notice |
-| QEMU, single router | Boot, W^X faults, storage, A/B logic, panic and reset paths |
+| QEMU, single router | Boot, W^X faults, storage, A/B logic, panic and reset paths. Without storage and A/B logic also on a 64-bit CPU, as the tests with two routers |
 | QEMU network | Two routers, a hub and LAN clients, joined by QEMU [socket networking](https://www.qemu.org/docs/master/system/invocation.html), which needs no host privileges |
 | Hardware | Drivers, coherency, second core, watchdog, throughput, long runs. A flood from the LAN port must not make a service late (`tools/test-kernel --hardware a flood`): the emulator cannot tell, as its cores wait for each other at every access to a device |
 

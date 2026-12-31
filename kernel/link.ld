@@ -56,5 +56,6 @@ SECTIONS
         __tables_end = .;
     }
     __kernel_end = .;
-    /DISCARD/ : { *(.ARM.exidx .ARM.exidx.* .ARM.extab .ARM.extab.*) }
+    __kernel_size = . - __text_start;
+    /DISCARD/ : { *(.ARM.exidx .ARM.exidx.* .ARM.extab .ARM.extab.* .eh_frame) }
 }

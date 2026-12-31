@@ -31,5 +31,5 @@ SECTIONS
         . = ALIGN(16);
         __bss_end = .;
     }
-    /DISCARD/ : { *(.ARM.exidx .ARM.exidx.* .ARM.extab .ARM.extab.*) }
+    /DISCARD/ : { *(.ARM.exidx .ARM.exidx.* .ARM.extab .ARM.extab.* .eh_frame) }
 }
