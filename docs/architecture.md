@@ -740,7 +740,7 @@ He can also take the time from us for as long as he is on the line, as anybody t
 
 **Politeness.** Each server gets a question every 60 to 90 minutes, by chance. TimeNL asks for one an hour at most, and not at the full hour. After failures the pauses grow from ten seconds to four hours, or to 15 minutes if the server never heard of it. RFC 8915, section 4.2, allows up to five days, but then we would stay without the time for days after a long failure. Answers bring new cookies, so TLS is rare.
 
-**The lab** (`tools/lab`) has servers under the same five names, with an authority whose key is in the source code. Only the program `timed-lab` believes it, which `tools/build` puts into an image if `TIME_ROOT` is set, and never into a release. `tools/test-router time_of_day` lets servers lie, one or all, and be silent, and shows that the tunnels work with a wrong time and without any.
+**The lab** (`tools/lab`) has servers under the same five names, with an authority whose key is in the source code. Only the programs `timed-lab` and `telemetryd-lab` believe it, which `tools/build` puts into an image if `TIME_ROOT` is set, and never into a release. For them it stands for every public authority. `tools/test-router time_of_day` lets servers lie, one or all, and be silent, and shows that the tunnels work with a wrong time and without any.
 
 **A slow handshake fails.** Measured on 2026-12-20 with a client that waits before it goes on after the server's first bytes: with one second all five servers accept it. With two or more, Cloudflare, PTB and TimeNL hang up, while Netnod and Meta wait even ten. This is one reason to check certificates only afterwards, as that work is not under this limit.
 

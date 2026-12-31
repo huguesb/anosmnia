@@ -14,7 +14,8 @@
 #   CONFIG=FILE.toml    see crates/config
 #   TUNNEL_KEY=FILE     WireGuard private key in base64, as from "wg genkey"
 #   ADMIN_KEY=FILE      32 random bytes in base64, the secret of the admin interface
-# TIME_ROOT=FILE makes the time service trust this root and no other, for the lab.
+# TIME_ROOT=FILE makes the time and telemetry services trust this root and no other, for the lab.
+# It stands for all public authorities. A server with a `ca` or `key` in the config is as always.
 # NEXT_SCHEMA=1 pretends that there is a newer config schema, to test the way back from one.
 # BUILD_TIME, in seconds since 1970, is now unless set, or for a release that of the commit. The tunnel's handshakes
 # need it, so an image with an old one is only good for tests.
@@ -92,15 +93,15 @@ export CARGO_TARGET_DIR="$dir"
 # One cargo run for all: it builds them at the same time. Only those for admin, time and
 # telemetry have a heap, and cargo would give the crates that they share with the others the
 # features that need one. So they have runs of their own, with one folder for all variants.
-others=(); admind=; timed=timed; lab=()
-[ -z "${TIME_ROOT:-}" ] || { timed=timed-lab; lab=(--features lab); }
+others=(); admind=; timed=timed; telemetryd=telemetryd; lab=()
+[ -z "${TIME_ROOT:-}" ] || { timed=timed-lab; telemetryd=telemetryd-lab; lab=(--features lab); }
 for package in "${packages[@]}"; do
   case "$package" in admind|timed|telemetryd) ;; *) others+=("$package") ;; esac
 done
 if [ "${packages[-1]}" = timed ]; then
   (export CARGO_TARGET_DIR=$admin_dir CARGO_PROFILE_RELEASE_DEBUG=line-tables-only
    cargo build --release -p admind --target "$target"
-   cargo build --release -p telemetryd --target "$target"
+   cargo build --release -p telemetryd --bin "$telemetryd" "${lab[@]}" --target "$target"
    cargo build --release -p timed --bin "$timed" "${lab[@]}" --target "$target") & admind=$!
 fi
 cargo build --release "${others[@]/#/-p}" --target "$target"
@@ -113,7 +114,8 @@ for package in "${packages[@]}"; do
     [ "$bin" != main ] || bin=$package
     from=$dir/$target/release/$bin
     case "$bin" in
-      admind|telemetryd) from=$admin_dir/$target/release/$bin ;;
+      admind) from=$admin_dir/$target/release/$bin ;;
+      telemetryd) from=$admin_dir/$target/release/$telemetryd ;;
       timed) from=$admin_dir/$target/release/$timed ;;
     esac
     "$objcopy" -O binary "$from" "$new/$bin.bin"
