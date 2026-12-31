@@ -832,7 +832,7 @@ impl Host {
         unsafe { platform::start_second_core() };
         let deadline = platform::now_us() + 100_000;
         while ROUNDS.load(Ordering::Acquire) == 0 && platform::now_us() < deadline {
-            core::hint::spin_loop();
+            cpu::relax();
         }
         // Whoever takes the forwarder out runs it, so this cannot go wrong if
         // the second core shows up at the last moment.
@@ -931,7 +931,7 @@ impl Host {
             #[cfg(feature = "dev")]
             if HANG_IN_JOB.load(Ordering::Relaxed) && helper.abandon() {
                 loop {
-                    core::hint::spin_loop();
+                    cpu::relax();
                 }
             }
             if helper.help() {
@@ -1134,7 +1134,7 @@ impl Host {
             assert!(platform::now_us() < deadline, "the forwarder is stuck");
             match &mut self.local {
                 Some(forwarder) => _ = forwarder.poll(),
-                None => core::hint::spin_loop(),
+                None => cpu::relax(),
             }
         }
         if CHANGE.load(Ordering::Acquire) != CHANGE_DONE {

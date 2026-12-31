@@ -1,7 +1,8 @@
 // Entry, exception vectors and the way to and from user mode.
 //
 // The boot loader follows the Linux arm64 protocol: MMU and D-cache off, x0 = DTB. The
-// header lets U-Boot start this directly with booti. This runs at EL1.
+// header lets U-Boot start this directly with booti. The kernel runs at EL1. Where the
+// firmware starts it at EL2, it leaves that for good.
 //
 // Until the MMU is on, this runs at its physical address, so nothing here may
 // use an absolute address before subtracting the offset in x22.
@@ -34,6 +35,34 @@ secondary_start:
     ldr     x0, =0x30d00800             // SCTLR: caches and MMU off, what must be 1
     msr     sctlr_el1, x0
     isb
+    mrs     x0, CurrentEL
+    cmp     x0, #8
+    cset    x24, eq                     // x24 = whether this began at EL2
+    b.ne    at_el1
+    // EL1 gets the real numbers of the CPU, the counter without an offset, its own page
+    // tables only, and nothing that it does leads back here: HVC is undefined.
+    ldr     x0, =0xa0000000             // HCR: EL1 has 64 bits, HCD
+    msr     hcr_el2, x0
+    mrs     x0, midr_el1
+    msr     vpidr_el2, x0
+    mrs     x0, mpidr_el1
+    msr     vmpidr_el2, x0
+    msr     vttbr_el2, xzr
+    msr     cntvoff_el2, xzr
+    mov     x0, #3                      // no traps for timers,
+    msr     cnthctl_el2, x0
+    mov     x0, #0x33ff                 // floating point and NEON,
+    msr     cptr_el2, x0
+    msr     hstr_el2, xzr
+    mrs     x0, pmcr_el0                // and performance counters: all are for EL1
+    ubfx    x0, x0, #11, #5
+    msr     mdcr_el2, x0
+    mov     x0, #0x3c5                  // EL1 with its own stack, all interrupts masked
+    msr     spsr_el2, x0
+    adr     x0, at_el1
+    msr     elr_el2, x0
+    eret
+at_el1:
     ic      iallu
     tlbi    vmalle1
     dsb     nsh
@@ -145,6 +174,8 @@ high:
 
     ldr     x0, =__stack0_top
     mov     sp, x0
+    ldr     x0, =FIRMWARE_BY_SMC
+    str     w24, [x0]
     mov     x0, x19
     mov     x1, x20
     bl      kmain

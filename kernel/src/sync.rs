@@ -34,7 +34,7 @@ impl<T> Lock<T> {
                 return guard;
             }
             while self.taken.load(Ordering::Relaxed) {
-                core::hint::spin_loop();
+                arch::cpu::relax();
             }
         }
     }

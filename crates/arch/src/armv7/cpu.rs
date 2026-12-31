@@ -50,6 +50,14 @@ pub fn dsb() {
     unsafe { asm!("dsb", options(nostack, preserves_flags)) }
 }
 
+/// For loops that wait for the other core. An emulator that runs one core at a time gives the
+/// turn to the other. `core::hint::spin_loop` does not tell it so on every CPU.
+#[inline(always)]
+pub fn relax() {
+    // SAFETY: a hint has no effect on program state.
+    unsafe { asm!("yield", options(nomem, nostack, preserves_flags)) }
+}
+
 /// What follows sees earlier changes of system registers and page tables.
 #[inline(always)]
 pub fn isb() {

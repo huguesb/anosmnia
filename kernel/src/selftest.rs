@@ -107,7 +107,7 @@ pub fn run(now: u64) {
             crate::log!("selftest: hanging the kernel");
             while crate::log::flush() {}
             loop {
-                core::hint::spin_loop();
+                arch::cpu::relax();
             }
         }
         _ => crate::log!("selftest: failing now"),
@@ -134,7 +134,7 @@ pub fn run_second_core() {
     match due(platform::now_us()) {
         Some(Fault::PanicSecond) => panic!("deliberate panic on the second core"),
         Some(Fault::HangSecond) => loop {
-            core::hint::spin_loop();
+            arch::cpu::relax();
         },
         _ => {}
     }

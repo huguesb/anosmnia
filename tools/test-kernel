@@ -105,7 +105,8 @@ def use_64_bits():
     global IMAGE, CALLS_IMAGE, LOGS, MACHINE
     IMAGE, CALLS_IMAGE = (path.replace("virt", "virt64") for path in (IMAGE, CALLS_IMAGE))
     LOGS += "-64"
-    MACHINE = ["qemu-system-aarch64", "-M", "virt,gic-version=2", "-cpu", "cortex-a53"]
+    # It starts at EL2 there, as on real routers. In tools/test-router it is EL1.
+    MACHINE = ["qemu-system-aarch64", "-M", "virt,gic-version=2,virtualization=on", "-cpu", "cortex-a53"]
     FAILURES["write-kernel"] = "permission denied, writing 0xffffffff80020000"
     for fault, text in KERNEL_FAULTS.items():
         KERNEL_FAULTS[fault] = text.replace("ing 0x8", "ing 0xffffffff8")
