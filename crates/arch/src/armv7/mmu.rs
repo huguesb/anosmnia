@@ -8,7 +8,10 @@
 
 pub const PAGE: usize = 4096;
 const LARGE: usize = 64 << 10;
-const SECTION: usize = 1 << 20;
+/// The largest page, and what one second-level table covers.
+pub const SECTION: usize = 1 << 20;
+/// Where the kernel sees device registers: this much above their physical address.
+pub const DEVICES_AT: usize = 0;
 
 /// TTBCR value for the split described above.
 pub const TTBCR: u32 = 7;
@@ -26,13 +29,40 @@ pub const TTBR_FLAGS: u32 = 0x6a;
 /// First-level table for the kernel half.
 #[repr(C, align(16384))]
 pub struct KernelL1(pub [u32; 4096]);
+
+impl KernelL1 {
+    pub const NEW: Self = Self([0; 4096]);
+
+    /// To be called with its physical address before the CPU uses it.
+    pub fn link(&mut self, _phys: usize) {}
+
+    /// For [`map`].
+    pub fn entries(&mut self) -> &mut [u32] {
+        &mut self.0
+    }
+
+    /// Whether nothing is mapped in the section at `virt`.
+    pub fn is_free(&self, virt: usize) -> bool {
+        self.0[virt / SECTION] == 0
+    }
+}
+
 /// First-level table for one process.
 #[repr(C, align(128))]
 pub struct UserL1(pub [u32; 32]);
+
+impl UserL1 {
+    pub const NEW: Self = Self([0; 32]);
+}
+
 /// Second-level table: 1 MiB in 4 KiB pages.
 #[derive(Clone)]
 #[repr(C, align(1024))]
 pub struct L2(pub [u32; 256]);
+
+impl L2 {
+    pub const NEW: Self = Self([0; 256]);
+}
 
 /// What a mapping may be used for. There is deliberately no writable and
 /// executable kind.

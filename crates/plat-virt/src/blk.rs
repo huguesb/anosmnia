@@ -8,7 +8,7 @@ use store::{BLOCK, Block, BlockDev, Request, StepDev};
 use crate::barrier;
 use crate::timer::now_us;
 
-const SLOTS: usize = 0x0a00_0000;
+const SLOTS: usize = arch::mmu::DEVICES_AT + 0x0a00_0000;
 const SLOT_SIZE: usize = 0x200;
 const SLOT_COUNT: usize = 32;
 

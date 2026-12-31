@@ -16,7 +16,7 @@ Install the compiler once, for this user only:
 where NIGHTLY is the version below. The product and tools/check do not need it.
 
 None of these reaches the code for the router's CPU, which is most of the unsafe
-code: page tables, caches, exceptions, system calls (crates/arch-armv7, kernel,
+code: page tables, caches, exceptions, system calls (crates/arch, kernel,
 loader, crates/abi) and assembly (crates/aead has a test of its own for that,
 crates/aead/test-arm). The drivers run here against made-up devices: the Ethernet
 controller of the Turris Omnia against the one in crates/plat-omnia/src/model.rs, its

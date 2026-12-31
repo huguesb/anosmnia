@@ -10,9 +10,9 @@ use crate::{
 use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 
-// The kernel enters here with the stack pointer set, r0 = heap start,
-// r1 = heap length and r2 = the argument from the service table. Nothing leads to
-// the endless loop at BUSY_LOOP, except a kernel for tests.
+// The kernel enters here with the stack pointer set and the arguments of
+// `__service_main`: heap start, heap length, and the argument from the service table.
+// Nothing leads to the endless loop at BUSY_LOOP, except a kernel for tests.
 global_asm!(
     ".section .text._start, \"ax\"",
     ".arm",
@@ -57,10 +57,13 @@ macro_rules! entry {
     };
 }
 
+/// Make any system call. The memory of a service is below 32 MiB, so an address has 32 bits
+/// on every CPU.
+///
 /// # Safety
 /// Pointers among the arguments must be valid for what the call does with them.
 #[inline(always)]
-unsafe fn call(number: u32, a: [u32; 4]) -> (u32, u32) {
+pub unsafe fn call(number: u32, a: [u32; 4]) -> (u32, u32) {
     let (r0, r1);
     // SAFETY: the kernel only changes r0, r1 and memory the caller passed.
     unsafe {

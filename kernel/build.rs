@@ -24,6 +24,6 @@ fn main() {
     }
     println!("cargo:rustc-link-arg=-T{dir}/link.ld");
     println!("cargo:rerun-if-changed=link.ld");
-    println!("cargo:rerun-if-changed=src/boot.s");
+    println!("cargo:rerun-if-changed=src/armv7.s");
     println!("cargo:rerun-if-env-changed=SERVICE_DIR");
 }

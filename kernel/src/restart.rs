@@ -163,7 +163,7 @@ fn write(kind: Kind, why: fmt::Arguments) {
     }
     set(SUM, sum());
     set(MAGIC, VALID);
-    arch_armv7::cpu::dsb();
+    arch::cpu::dsb();
 }
 
 /// Restart the machine on request.

@@ -5,7 +5,6 @@
 #![no_main]
 
 use abi::{Env, sys};
-use core::arch::asm;
 use hosts::{Block, Command, Text};
 
 abi::entry!(main);
@@ -39,14 +38,9 @@ impl Random {
 }
 
 fn call(number: u32, args: [u32; 4]) -> (u32, u32) {
-    let (a, b);
     // SAFETY: none. The kernel must only touch what these arguments allow, and that is
     // the buffer below or memory that nobody uses.
-    unsafe {
-        asm!("svc #0", in("r12") number, inout("r0") args[0] => a,
-             inout("r1") args[1] => b, in("r2") args[2], in("r3") args[3]);
-    }
-    (a, b)
+    unsafe { abi::call(number, args) }
 }
 
 struct Caller<'m> {

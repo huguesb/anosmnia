@@ -23,13 +23,14 @@ mod space;
 mod storage;
 mod sync;
 
-use arch_armv7::cpu;
+use arch::cpu;
+use arch::trap::{Fault, Frame, Trap};
 use core::arch::global_asm;
 use core::cell::UnsafeCell;
-use process::{Fault, Frame, Kernel, Trap};
+use process::Kernel;
 use sync::Once;
 
-global_asm!(include_str!("boot.s"), options(raw));
+global_asm!(include_str!("armv7.s"), options(raw));
 
 #[unsafe(link_section = ".late")]
 static QUEUE_STORAGE: Once<[u8; services::QUEUE_STORAGE]> = Once::new([0; services::QUEUE_STORAGE]);
@@ -44,7 +45,7 @@ unsafe impl Sync for KernelCell {}
 static KERNEL: KernelCell = KernelCell(UnsafeCell::new(None));
 
 /// # Safety
-/// Only for the entry points from boot.s on the first core. As the kernel is
+/// Only for the entry points from start-up code on the first core. As the kernel is
 /// never entered while it runs, the reference is unique until they return.
 unsafe fn kernel() -> &'static mut Kernel {
     // SAFETY: promised by the caller.
@@ -142,7 +143,7 @@ extern "C" fn kmain(dtb: usize, started: usize) {
 /// Fill in the registers of the first process to run.
 #[unsafe(no_mangle)]
 extern "C" fn first_process(frame: &mut Frame) {
-    // SAFETY: called once by boot.s after `kmain`.
+    // SAFETY: called once by start-up code after `kmain`.
     unsafe { kernel() }.schedule(frame);
 }
 
@@ -151,7 +152,7 @@ extern "C" fn first_process(frame: &mut Frame) {
 extern "C" fn trap(frame: &mut Frame, kind: u32) {
     // SAFETY: called by the exception vectors on the first core, the only one
     // that runs user mode.
-    unsafe { kernel() }.trap(frame, Trap::from_vector(kind));
+    unsafe { kernel() }.trap(frame, Trap::current(kind));
 }
 
 /// The second core starts here, on the boot page table.
@@ -167,7 +168,7 @@ extern "C" fn kmain_secondary() -> ! {
 /// An exception in the kernel itself, which is always a bug.
 #[unsafe(no_mangle)]
 extern "C" fn kernel_fault(frame: &Frame, kind: u32) -> ! {
-    let fault = Fault::current(Trap::from_vector(kind), frame.pc);
+    let fault = Fault::current(Trap::current(kind), frame.pc());
     let what = if mem::in_guard_page(fault.addr()) {
         "stack overflow: "
     } else {
@@ -175,19 +176,13 @@ extern "C" fn kernel_fault(frame: &Frame, kind: u32) -> ! {
     };
     restart::note(
         restart::Kind::Failed,
-        format_args!("{what}{fault}, pc={:#010x}", frame.pc),
+        format_args!("{what}{fault}, pc={:#010x}", frame.pc()),
     );
-    // They may hold parts of keys, so only development builds show them.
-    let registers = cfg!(feature = "dev").then_some(frame.r);
     log::emergency(format_args!(
-        "KERNEL FAULT on core {}: {what}{fault}\r\n  \
-         pc={:#010x} lr={:#010x} sp={:#010x} cpsr={:#010x}\r\n  r0-r12 {:08x?}",
+        "KERNEL FAULT on core {}: {what}{fault}\r\n  {}",
         cpu::core_id(),
-        frame.pc,
-        frame.lr,
-        frame.sp,
-        frame.cpsr,
-        registers.as_ref().map_or(&[][..], |r| &r[..]),
+        // Only development builds show them all.
+        frame.show(cfg!(feature = "dev")),
     ));
     platform::reset()
 }

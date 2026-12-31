@@ -19,7 +19,8 @@ use abi::{
     ConfigChange, Error, Lease, MAX_LOG, MAX_RANDOM, REASON_LEN, ServiceState, ServiceStatus,
     Uplink, sys,
 };
-use arch_armv7::{cpu, mmu};
+use arch::cpu;
+use arch::trap::{Fault, Frame, Trap};
 use core::fmt::Write;
 use storage::Area;
 use storage::keyring::Kind;
@@ -48,42 +49,6 @@ const DISCARD_AFTER: u32 = 3;
 const CLEAR_STEP: usize = 64 << 10;
 const LOG_BURST: u32 = 4096;
 const LOG_PER_PERIOD: u32 = 1024 * PERIOD_US as u32 / 1_000_000;
-
-/// CPSR for user mode: ARM state, FIQ masked, interrupts enabled.
-const USER_CPSR: u32 = 0x50;
-
-/// The registers of a user program, in the order boot.s saves them.
-#[derive(Clone, Copy, Default)]
-#[repr(C)]
-pub struct Frame {
-    pub r: [u32; 13],
-    pub sp: u32,
-    pub lr: u32,
-    pub pc: u32,
-    pub cpsr: u32,
-}
-
-/// Why the kernel was entered; the numbers are used in boot.s.
-#[derive(Clone, Copy, Debug)]
-pub enum Trap {
-    Undefined,
-    Call,
-    Fetch,
-    Data,
-    Interrupt,
-}
-
-impl Trap {
-    pub fn from_vector(kind: u32) -> Self {
-        match kind {
-            1 => Trap::Undefined,
-            2 => Trap::Call,
-            3 => Trap::Fetch,
-            4 => Trap::Data,
-            _ => Trap::Interrupt,
-        }
-    }
-}
 
 enum State {
     /// Memory is cleared up to the given offset.
@@ -272,17 +237,9 @@ impl Process {
         }
         space.stack.fill(0);
         space.ram[..space.data.len()].copy_from_slice(space.data);
-        let mut r = [0; 13];
-        r[0] = (space.ram_base() + space.heap) as u32;
-        r[1] = (space.ram.len() - space.heap) as u32;
-        r[2] = self.service.arg;
-        self.frame = Frame {
-            r,
-            sp: STACK_TOP as u32,
-            lr: 0,
-            pc: space.entry as u32,
-            cpsr: USER_CPSR,
-        };
+        let heap = (space.ram_base() + space.heap) as u32;
+        let len = (space.ram.len() - space.heap) as u32;
+        self.frame = Frame::new(space.entry, STACK_TOP, [heap, len, self.service.arg]);
         #[cfg(feature = "dev")]
         {
             self.busy = None;
@@ -299,7 +256,7 @@ impl Process {
     fn keep_busy(&mut self) {
         let running = matches!(self.state, State::Ready | State::Waiting(..));
         if let (true, Some(space)) = (running, &self.space) {
-            self.frame.pc = space.entry as u32 + abi::BUSY_LOOP;
+            self.frame.set_pc(space.entry + abi::BUSY_LOOP as usize);
             self.state = State::Ready;
             self.busy = Some(Busy {
                 periods: None,
@@ -342,7 +299,7 @@ impl Process {
         self.state = State::Failed(now + delay * 1000);
 
         let name = self.service.name;
-        let pc = self.frame.pc;
+        let pc = self.frame.pc();
         self.reason = Reason([0; REASON_LEN], 0);
         let _ = match failure {
             Failure::Exit(reason) => {
@@ -369,52 +326,9 @@ impl Process {
     }
 }
 
-/// A fault as described by the CPU's fault registers.
-pub struct Fault {
-    trap: Trap,
-    status: u32,
-    addr: u32,
-}
-
-impl Fault {
-    /// Read the registers that belong to `trap`, right after it happened.
-    pub fn current(trap: Trap, pc: u32) -> Self {
-        let (status, addr) = match trap {
-            Trap::Data => (cpu::dfsr(), cpu::dfar()),
-            Trap::Fetch => (cpu::ifsr(), cpu::ifar()),
-            _ => (0, pc),
-        };
-        Self { trap, status, addr }
-    }
-
-    pub fn addr(&self) -> usize {
-        self.addr as usize
-    }
-
-    /// An error reported by a device some time after the access. It does not
-    /// belong to the code that happens to be running.
-    fn is_asynchronous(&self) -> bool {
-        matches!(self.trap, Trap::Data) && self.status & 0x40f == 0x406
-    }
-}
-
-impl core::fmt::Display for Fault {
-    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
-        let action = match self.trap {
-            Trap::Undefined => return write!(f, "undefined instruction at {:#010x}", self.addr),
-            Trap::Data if self.status & 1 << 11 != 0 => "writing",
-            Trap::Data => "reading",
-            Trap::Fetch => "executing",
-            other => return write!(f, "unexpected {other:?}"),
-        };
-        let name = mmu::fault_name(self.status);
-        write!(f, "{name}, {action} {:#010x}", self.addr)
-    }
-}
-
 /// What a system call leaves behind.
 enum Outcome {
-    /// Continue the caller with this in r0.
+    /// Continue the caller with this as the result.
     Return(u32),
     /// The registers and state are already set.
     Done,
@@ -484,12 +398,13 @@ impl Kernel {
     /// Handle an entry from user mode. On return, `frame` holds the registers
     /// of whoever runs next.
     pub fn trap(&mut self, frame: &mut Frame, trap: Trap) {
-        if matches!(trap, Trap::Call) && frame.r[12] == sys::NOW {
+        if matches!(trap, Trap::Call) && frame.call() == sys::NOW {
             // Services ask often, and nothing else can come of it. The timer still runs, and
             // what is due waits for it as if the service had not called. The time that this
             // takes is charged with the rest of the service's turn.
             let now = platform::now_us();
-            (frame.r[0], frame.r[1]) = (now as u32, (now >> 32) as u32);
+            frame.set_result(now as u32);
+            frame.set_second_result((now >> 32) as u32);
             return;
         }
         self.called = matches!(trap, Trap::Call);
@@ -499,7 +414,7 @@ impl Kernel {
             Trap::Call => self.call(current),
             Trap::Interrupt => self.interrupts(),
             Trap::Undefined | Trap::Fetch | Trap::Data => {
-                let fault = Fault::current(trap, frame.pc);
+                let fault = Fault::current(trap, frame.pc());
                 if fault.is_asynchronous() {
                     log!("asynchronous external abort, status {:#x}", fault.status);
                 } else {
@@ -640,7 +555,7 @@ impl Kernel {
                 State::Waiting(mask, deadline) => {
                     let ready = ready_ports(p.service, &self.queues, mask);
                     if ready != 0 || deadline <= now {
-                        p.frame.r[0] = ready;
+                        p.frame.set_result(ready);
                         p.state = State::Ready;
                         p.last_ran = now;
                         p.queue_up(&mut self.tickets);
@@ -843,9 +758,9 @@ impl Kernel {
     fn call(&mut self, current: usize) {
         let now = platform::now_us();
         let frame = &self.processes[current].frame;
-        let number = frame.r[12];
+        let number = frame.call();
         let status = match number {
-            sys::SERVICE => self.processes.get(frame.r[0] as usize),
+            sys::SERVICE => self.processes.get(frame.args()[0] as usize),
             _ => None,
         };
         let status = status.map(|p| p.status(now));
@@ -860,7 +775,7 @@ impl Kernel {
             status,
             now,
         ) {
-            Ok(Outcome::Return(value)) => p.frame.r[0] = value,
+            Ok(Outcome::Return(value)) => p.frame.set_result(value),
             Ok(Outcome::Done) => {}
             Err(what) => p.fail(Failure::Forbidden(what), now),
         }
@@ -896,7 +811,7 @@ fn system_call(
     now: u64,
 ) -> Result<Outcome, &'static str> {
     const BAD_POINTER: &str = "pointer";
-    let [a0, a1, a2, a3] = [p.frame.r[0], p.frame.r[1], p.frame.r[2], p.frame.r[3]];
+    let [a0, a1, a2, a3] = p.frame.args();
     let space = p.space.as_mut().ok_or("call without memory")?;
     let port = p.service.ports.get(a0 as usize).copied();
     let error = |e: Error| Ok(Outcome::Return(e as i32 as u32));
@@ -905,7 +820,7 @@ fn system_call(
         Ok(Outcome::Return(code))
     };
 
-    let number = p.frame.r[12];
+    let number = p.frame.call();
     match number {
         sys::LOG => {
             let len = a1.min(MAX_LOG as u32);
@@ -1123,8 +1038,8 @@ fn system_call(
         sys::UPDATE if p.service.admin => {
             let data = space.readable(a1, a2).ok_or(BAD_POINTER)?;
             let (answer, taken) = keeper.update(a0, data);
-            p.frame.r[0] = answer as u32;
-            p.frame.r[1] = taken as u32;
+            p.frame.set_result(answer as u32);
+            p.frame.set_second_result(taken as u32);
             Ok(Outcome::Done)
         }
         sys::KEY if let Some(which) = p.service.key => {

@@ -165,7 +165,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "arch-armv7"
+name = "arch"
 version = "0.1.0"
 
 [[package]]
@@ -260,7 +260,7 @@ dependencies = [
 name = "bringup"
 version = "0.1.0"
 dependencies = [
- "arch-armv7",
+ "arch",
  "fdt",
  "hal",
  "plat-omnia",
@@ -1014,7 +1014,7 @@ name = "kernel"
 version = "0.1.0"
 dependencies = [
  "abi",
- "arch-armv7",
+ "arch",
  "base64ct",
  "config",
  "dhcp",
@@ -1458,6 +1458,7 @@ dependencies = [
 name = "plat-virt"
 version = "0.1.0"
 dependencies = [
+ "arch",
  "store",
 ]
 

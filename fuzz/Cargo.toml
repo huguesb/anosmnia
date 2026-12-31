@@ -17,7 +17,7 @@ fuzz = ["dep:libfuzzer-sys"]
 [dependencies]
 abi = { path = "../crates/abi" }
 admin = { path = "../crates/admin" }
-arch-armv7 = { path = "../crates/arch-armv7" }
+arch = { path = "../crates/arch" }
 aead = { package = "omnia-aead", path = "../crates/aead" }
 blake2 = "0.11"
 config = { path = "../crates/config" }

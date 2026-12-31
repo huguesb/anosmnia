@@ -160,7 +160,7 @@ Starting the second core means writing its entry address to the power management
        mvneta, mv88e6xxx, sdhci,          virtio-blk,
        mcu, wdt                           PCI, watchdog, timer
             |                                 |
-            +------- arch-armv7 (MMU, GIC, caches, SMP)
+            +------- arch (MMU, GIC, caches, SMP)
 ```
 
 The kernel and loader each choose one platform crate at build time, as the current feature flags do. Control and packet crates never depend on a platform crate.
@@ -175,7 +175,7 @@ The kernel and loader each choose one platform crate at build time, as the curre
 | `config`, `image`, `store` | Schema and validation; image format and slot logic; power-safe records | forbidden |
 | `lists` | The file with blocklists, and how to search it | forbidden |
 | `hal` | The trait `NetDev`, packet buffers, the rings between the cores | small, reviewed |
-| `arch-armv7`, `plat-*` | Registers, page tables, DMA rings | allowed, documented |
+| `arch`, `plat-*` | Registers, page tables, DMA rings | allowed, documented |
 
 There are few traits: `NetDev` in `hal` (receive batch, transmit batch, link state), and `BlockDev` and `StepDev` in `store` (read, write, flush; waiting or in steps). The rest has no traits: each module in `kernel/src/platform` exports the same small set of functions, for time, watchdog, randomness, console and reset, and connects the kernel to its `plat-*` crate. A new platform supplies these, a memory map and start-up code.
 

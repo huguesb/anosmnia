@@ -1,20 +1,23 @@
-//! ARMv7-A support shared by all platforms: page tables, system registers, the
-//! GICv2 interrupt controller, and the Cortex-A9 private peripherals.
+//! All that depends on the kind of CPU: page tables, system registers, and the registers
+//! of a process. The rest of the kernel uses `cpu`, `mmu` and `trap`, which are those of
+//! the CPU that it is built for. The interrupt controller is the same for all.
 #![cfg_attr(not(test), no_std)]
 #![warn(clippy::undocumented_unsafe_blocks)]
 
-pub mod mmu;
+pub mod armv7;
 
 #[cfg(target_arch = "arm")]
-pub mod a9;
-#[cfg(target_arch = "arm")]
-pub mod cpu;
+pub use armv7::{cpu, mmu, psci, timer, trap};
 /// What drivers need of it when tests run them on a PC.
 #[cfg(not(target_arch = "arm"))]
 pub mod cpu {
     pub fn dmb() {
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
     }
+}
+#[cfg(not(target_arch = "arm"))]
+pub mod mmu {
+    pub const DEVICES_AT: usize = 0;
 }
 #[cfg(target_arch = "arm")]
 pub mod gic;

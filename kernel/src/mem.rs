@@ -8,31 +8,28 @@ use crate::services::{self, SERVICES, Service};
 pub use crate::space::Space;
 use crate::sync::Once;
 use abi::image::{BASE, Header, MAGIC, STACK_TOP};
-use arch_armv7::cpu;
-use arch_armv7::mmu::{KernelL1, Kind, L2, PAGE, TablePool, UserL1, map};
+use arch::cpu;
+use arch::mmu::{DEVICES_AT, KernelL1, Kind, L2, PAGE, SECTION, TablePool, UserL1, map};
 use core::mem::MaybeUninit;
 use core::ops::Range;
 
-/// Tables for the parts of the kernel that are not whole MiB, and for devices.
+/// Tables for the parts of the kernel that are not whole sections, and for devices.
 const KERNEL_TABLES: usize = 32;
-const SECTION: usize = 1 << 20;
 
 #[unsafe(no_mangle)]
 #[unsafe(link_section = ".tables")]
-static BOOT_L1: Once<KernelL1> = Once::new(KernelL1([0; 4096]));
+static BOOT_L1: Once<KernelL1> = Once::new(KernelL1::NEW);
 #[unsafe(link_section = ".tables")]
-static KERNEL_L1: Once<KernelL1> = Once::new(KernelL1([0; 4096]));
+static KERNEL_L1: Once<KernelL1> = Once::new(KernelL1::NEW);
 /// For when no process runs: nothing is mapped.
 #[unsafe(link_section = ".tables")]
-static EMPTY_L1: UserL1 = UserL1([0; 32]);
+static EMPTY_L1: UserL1 = UserL1::NEW;
 #[unsafe(link_section = ".tables")]
-static USER_L1: Once<[UserL1; SERVICES.len()]> =
-    Once::new([const { UserL1([0; 32]) }; SERVICES.len()]);
+static USER_L1: Once<[UserL1; SERVICES.len()]> = Once::new([UserL1::NEW; SERVICES.len()]);
 #[unsafe(link_section = ".tables")]
-static KERNEL_L2: Once<[L2; KERNEL_TABLES]> = Once::new([const { L2([0; 256]) }; KERNEL_TABLES]);
+static KERNEL_L2: Once<[L2; KERNEL_TABLES]> = Once::new([L2::NEW; KERNEL_TABLES]);
 #[unsafe(link_section = ".tables")]
-static USER_L2: Once<[L2; services::TABLES]> =
-    Once::new([const { L2([0; 256]) }; services::TABLES]);
+static USER_L2: Once<[L2; services::TABLES]> = Once::new([L2::NEW; services::TABLES]);
 
 #[repr(C, align(65536))]
 struct Ram([u8; services::RAM]);
@@ -88,8 +85,9 @@ pub unsafe fn map_devices_for_boot() {
     let table = unsafe { &mut *(&raw const BOOT_L1).cast_mut().cast::<KernelL1>() };
     for &(addr, len) in platform::DEVICES {
         for section in addr / SECTION..(addr + len).div_ceil(SECTION) {
-            if table.0[section] == 0 {
-                boot_section(table, section, section * SECTION, Kind::Registers);
+            let at = section * SECTION;
+            if table.is_free(at) {
+                boot_section(table, at, at - DEVICES_AT, Kind::Registers);
             }
         }
     }
@@ -97,10 +95,10 @@ pub unsafe fn map_devices_for_boot() {
 }
 
 /// Where the note for the next start is visible, uncached; see `restart`.
-pub const NOTE_WINDOW: usize = 0xe010_0000;
+pub const NOTE_WINDOW: usize = DEVICES_AT + 0xe010_0000;
 
 /// Where the device tree is visible until `build`.
-const DTB_WINDOW: usize = 0xe020_0000;
+const DTB_WINDOW: usize = DEVICES_AT + 0xe020_0000;
 
 /// Make the device tree readable. The result is valid until [`activate`].
 ///
@@ -111,23 +109,17 @@ pub unsafe fn map_dtb_for_boot(phys: usize) -> *const u8 {
     let table = unsafe { &mut *(&raw const BOOT_L1).cast_mut().cast::<KernelL1>() };
     for i in 0..3 {
         if let Some(at) = (phys & !(SECTION - 1)).checked_add(i * SECTION) {
-            boot_section(table, DTB_WINDOW / SECTION + i, at, Kind::KernelRodata);
+            boot_section(table, DTB_WINDOW + i * SECTION, at, Kind::KernelRodata);
         }
     }
     cpu::dsb();
     (DTB_WINDOW + phys % SECTION) as *const u8
 }
 
-fn boot_section(table: &mut KernelL1, section: usize, phys: usize, kind: Kind) {
-    let mut none = [];
-    map(
-        &mut table.0,
-        &mut TablePool::new(&mut none, 0),
-        section * SECTION,
-        phys,
-        SECTION,
-        kind,
-    );
+fn boot_section(table: &mut KernelL1, virt: usize, phys: usize, kind: Kind) {
+    let (mut none, table) = ([], table.entries());
+    let mut pool = TablePool::new(&mut none, 0);
+    map(table, &mut pool, virt, phys, SECTION, kind);
 }
 
 /// Build all final page tables. Returns the address space of each service, or
@@ -146,10 +138,12 @@ pub unsafe fn build() -> [Result<Space, &'static str>; SERVICES.len()] {
             RAM.take(),
         )
     };
+    l1.link(phys((&raw const KERNEL_L1).addr()));
+    let l1 = l1.entries();
     let mut pool = TablePool::new(l2, phys((&raw const KERNEL_L2).addr()));
 
     let mut add = |from: usize, to: usize, kind| {
-        map(&mut l1.0, &mut pool, from, phys(from), to - from, kind);
+        map(l1, &mut pool, from, phys(from), to - from, kind);
     };
     let (text, rodata) = (symbol!(__text_start), symbol!(__rodata_start));
     let (data, stacks) = (symbol!(__data_start), symbol!(__stacks_start));
@@ -167,18 +161,12 @@ pub unsafe fn build() -> [Result<Space, &'static str>; SERVICES.len()] {
     }
     add(tables, tables_end, Kind::KernelRodata);
     for &(addr, len) in platform::DEVICES {
-        map(&mut l1.0, &mut pool, addr, addr, len, Kind::Registers);
+        let phys = addr - DEVICES_AT;
+        map(l1, &mut pool, addr, phys, len, Kind::Registers);
     }
     let note = platform::NOTE;
     assert!(!footprint().contains(&note), "the kernel covers the note");
-    map(
-        &mut l1.0,
-        &mut pool,
-        NOTE_WINDOW,
-        note,
-        PAGE,
-        Kind::Registers,
-    );
+    map(l1, &mut pool, NOTE_WINDOW, note, PAGE, Kind::Registers);
 
     let mut pool = TablePool::new(user_l2, phys((&raw const USER_L2).addr()));
     // SAFETY: any bytes are valid. Processes only get to see them once

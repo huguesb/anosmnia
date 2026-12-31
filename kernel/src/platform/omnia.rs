@@ -3,9 +3,9 @@
 use crate::mem::phys;
 use crate::net::{BUFFERS, POOL, RESERVE, pool_memory};
 use crate::sync::{Lock, Once};
-use arch_armv7::a9::{self, Timers};
-use arch_armv7::gic::Gic;
-use arch_armv7::{cpu, read, write};
+use arch::armv7::a9::{self, Timers};
+use arch::gic::Gic;
+use arch::{cpu, read, write};
 use core::mem::MaybeUninit;
 use hal::{Buf, NetDev, Traffic};
 use plat_omnia::emmc::{self, Emmc};

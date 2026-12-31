@@ -21,7 +21,7 @@ mod network;
 
 /// What the drivers find in the kernel and in plat-virt.
 pub fn barrier() {
-    arch_armv7::cpu::dmb();
+    arch::cpu::dmb();
 }
 
 pub mod timer {

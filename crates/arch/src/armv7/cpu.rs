@@ -1,6 +1,6 @@
 //! Barriers, system registers and address space switching.
 
-use crate::mmu;
+use super::mmu;
 use core::arch::asm;
 
 macro_rules! read_reg {

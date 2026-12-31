@@ -51,7 +51,7 @@ pub unsafe fn make_tunnels(tunnel: &Tunnel, place: usize) -> Option<&'static Tun
         peer(&tunnel.hub, &tunnel.hub6),
         peer(&tunnel.site, &tunnel.site6),
     ];
-    // SAFETY: boot.s has switched NEON on for the kernel alone, the MMU is on,
+    // SAFETY: start-up has switched NEON on for the kernel alone, the MMU is on,
     // alignment checks are off, and the kernel is never interrupted or
     // preempted. Its stacks are large.
     let cipher = unsafe { Neon::new() };

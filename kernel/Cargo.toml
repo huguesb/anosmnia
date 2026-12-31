@@ -21,7 +21,7 @@ calls = ["selftest"]
 [dependencies]
 abi = { path = "../crates/abi" }
 aead = { package = "omnia-aead", path = "../crates/aead" }
-arch-armv7 = { path = "../crates/arch-armv7" }
+arch = { path = "../crates/arch" }
 config = { path = "../crates/config" }
 dhcp = { path = "../crates/dhcp" }
 dhcp6 = { path = "../crates/dhcp6" }

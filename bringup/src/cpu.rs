@@ -99,7 +99,7 @@ pub unsafe fn start(mode: Mode, dma: core::ops::Range<usize>) {
         );
         if mode.l2 {
             // The kernel's own code, so that its settings are the ones tested.
-            println!("l2 aux {:#010x}", arch_armv7::a9::enable_l2(L2));
+            println!("l2 aux {:#010x}", arch::armv7::a9::enable_l2(L2));
         }
         // Count CPU cycles.
         asm!("mcr p15, 0, {}, c9, c12, 0", in(reg) 5);

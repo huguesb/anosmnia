@@ -2,9 +2,9 @@
 
 use crate::mem::phys;
 use crate::sync::{Lock, Once};
-use arch_armv7::gic::Gic;
-use arch_armv7::{read, write};
-use core::arch::asm;
+use arch::gic::Gic;
+use arch::mmu::DEVICES_AT;
+use arch::{psci, read, timer, write};
 use core::task::Poll;
 use plat_virt::blk::{self, VirtioBlk};
 use zeroize::Zeroizing;
@@ -13,10 +13,10 @@ pub use super::virtio::NetDevice;
 
 pub const NAME: &str = "virt";
 
-const GIC_DIST: usize = 0x0800_0000;
-const GIC_CPU: usize = 0x0801_0000;
-const UART0: usize = 0x0900_0000; // PL011
-const VIRTIO: usize = 0x0a00_0000;
+const GIC_DIST: usize = DEVICES_AT + 0x0800_0000;
+const GIC_CPU: usize = DEVICES_AT + 0x0801_0000;
+const UART0: usize = DEVICES_AT + 0x0900_0000; // PL011
+const VIRTIO: usize = DEVICES_AT + 0x0a00_0000;
 const VIRTIO_STRIDE: usize = 0x200;
 const VIRTIO_SLOTS: usize = 32;
 const VIRTIO_IRQ: u32 = 32 + 16;
@@ -35,7 +35,7 @@ pub const NOTE: usize = 0x43f0_1000;
 pub static GIC: Gic = unsafe { Gic::new(GIC_DIST, GIC_CPU) };
 
 /// The virtual timer.
-pub const TIMER_IRQ: u32 = 27;
+pub const TIMER_IRQ: u32 = timer::IRQ;
 
 pub fn init() {}
 
@@ -70,34 +70,21 @@ impl Entropy {
 }
 
 fn timer_khz() -> u32 {
-    let hz: u32;
-    // SAFETY: read of the architected timer frequency.
-    unsafe { asm!("mrc p15, 0, {}, c14, c0, 0", out(reg) hz, options(nomem, nostack)) };
-    (hz / 1000).max(1)
+    (timer::frequency() / 1000).max(1)
 }
 
 pub fn now_us() -> u64 {
-    let (lo, hi): (u32, u32);
-    // SAFETY: read of the virtual counter.
-    unsafe {
-        asm!("isb", "mrrc p15, 1, {}, {}, c14", out(reg) lo, out(reg) hi, options(nomem, nostack));
-    }
-    (u64::from(hi) << 32 | u64::from(lo)) * 1000 / u64::from(timer_khz())
+    timer::counter() * 1000 / u64::from(timer_khz())
 }
 
 /// Interrupt this core once, in `us` microseconds or somewhat earlier.
 pub fn timer_start(us: u64) {
     let ticks = us.min(1_000_000) as u32 * (timer_khz() / 100) / 10;
-    // SAFETY: virtual timer value and control: enabled, not masked.
-    unsafe {
-        asm!("mcr p15, 0, {}, c14, c3, 0", "mcr p15, 0, {}, c14, c3, 1", "isb",
-             in(reg) ticks.max(1), in(reg) 1, options(nomem, nostack));
-    }
+    timer::start(ticks.max(1));
 }
 
 pub fn timer_stop() {
-    // SAFETY: virtual timer control.
-    unsafe { asm!("mcr p15, 0, {}, c14, c3, 1", "isb", in(reg) 0, options(nomem, nostack)) }
+    timer::stop();
 }
 
 pub fn uart_write(bytes: &[u8]) -> usize {
@@ -125,18 +112,9 @@ pub fn uart_read() -> Option<u8> {
 /// This machine has no watchdog.
 pub fn watchdog_service() {}
 
-/// Call the firmware (PSCI).
-fn firmware(function: u32, a: [usize; 3]) {
-    // SAFETY: standard calls that do not touch this kernel's memory.
-    unsafe {
-        asm!(".arch_extension virt", "hvc #0",
-             inout("r0") function => _, inout("r1") a[0] => _,
-             inout("r2") a[1] => _, inout("r3") a[2] => _, options(nostack));
-    }
-}
-
 pub fn reset() -> ! {
-    firmware(0x8400_0009, [0; 3]);
+    // SAFETY: nothing here goes on after that.
+    unsafe { psci::call(psci::SYSTEM_RESET, [0; 3]) };
     loop {
         core::hint::spin_loop();
     }
@@ -145,7 +123,8 @@ pub fn reset() -> ! {
 /// # Safety
 /// Must be called once, when everything the second core uses is ready.
 pub unsafe fn start_second_core() {
-    firmware(0x8400_0003, [1, super::second_core_entry(), 0]);
+    // SAFETY: promised by the caller.
+    unsafe { psci::call(psci::CPU_ON, [1, super::second_core_entry(), 0]) };
 }
 
 pub type Disk = VirtioBlk;

@@ -10,7 +10,7 @@ use crate::queue::Queue;
 use crate::services::{Configured, Endpoint, Filter, Kind, Net, QUEUES};
 use crate::sync::{Lock, Once};
 use abi::{Error, PACKET_HEADER};
-use arch_armv7::cpu;
+use arch::cpu;
 use core::net::{IpAddr, Ipv4Addr, SocketAddr};
 use core::sync::atomic::{
     AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering, fence,

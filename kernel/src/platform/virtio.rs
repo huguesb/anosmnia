@@ -3,8 +3,8 @@
 use crate::mem::phys;
 use crate::net::{DEVICES, receive_buffer};
 use crate::sync::Once;
-use arch_armv7::cpu::dmb;
-use arch_armv7::{read, write};
+use arch::cpu::dmb;
+use arch::{read, write};
 use hal::{Buf, MAX_FRAME, MIN_FRAME, NetDev, Traffic};
 
 const MAGIC: usize = 0x00;

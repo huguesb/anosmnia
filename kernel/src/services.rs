@@ -3,6 +3,7 @@
 
 use crate::queue;
 use crate::storage::Key;
+use arch::mmu::SECTION;
 use core::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use router::Settings;
 use storage::Area;
@@ -309,11 +310,11 @@ pub const SAVED: usize = {
 };
 
 /// Second-level page tables needed by all processes together: for each, the
-/// memory in whole MiB, plus one for each place that can straddle a boundary.
+/// memory in whole sections, plus one for each place that can straddle a boundary.
 pub const TABLES: usize = {
     let (mut sum, mut i) = (0, 0);
     while i < SERVICES.len() {
-        sum += (SERVICES[i].ram >> 20) + (SERVICES[i].stack >> 20) + 5;
+        sum += SERVICES[i].ram / SECTION + SERVICES[i].stack / SECTION + 5;
         i += 1;
     }
     sum

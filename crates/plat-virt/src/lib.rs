@@ -17,6 +17,5 @@ pub mod wdt;
 /// Make earlier memory accesses visible to devices before later ones.
 #[cfg(target_arch = "arm")]
 fn barrier() {
-    // SAFETY: a barrier has no effect on program state.
-    unsafe { core::arch::asm!("dsb", options(nostack, preserves_flags)) }
+    arch::cpu::dsb();
 }

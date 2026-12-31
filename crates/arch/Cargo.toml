@@ -1,5 +1,5 @@
 [package]
-name = "arch-armv7"
+name = "arch"
 version.workspace = true
 edition.workspace = true
 
