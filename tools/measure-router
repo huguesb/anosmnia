@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Measure routing and WireGuard on a real router.
 
-  tools/measure-router a|b [--seconds N] [--admin | --ipv6 | --load]
+  tools/measure-router a|b [--seconds N] [--admin | --ipv6 | --load | --attack [PART...]]
 
 The image runs from RAM (tools/hwboot). Everything goes through the WAN port,
 which takes traffic both ways: this machine plays the internet, the other site,
@@ -17,11 +17,18 @@ router must run the good one but refuse to keep it.
 --ipv6 checks and measures IPv6 instead, with a stand-in for the ISP and an ordinary
 client on the LAN. This one needs the LAN port on the same network.
 
+--attack does what strangers on the internet and in the LAN can do, one after the other and
+then all at once: floods of handshakes, half logins that leave holes in the memory of the
+admin service, and one address that takes all connections it can get. Meanwhile the tunnel
+to the other site changes between IPv4 and IPv6. Whoever is not a stranger must not notice.
+PART is one of strangers, forged, logins, hoard, ways and all.
+
 --load fills the tunnel both ways, twice. The host on the LAN is a second machine then, so
 that each has a wire of its own and the router is the limit. It runs OpenWrt with iperf3 on
 the same network, has the address 172.31.77.2, offers no DHCP, and knows ~/.ssh/bench_owrt.
 """
 import argparse
+import base64
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -243,6 +250,348 @@ def attack(router):
         root("ip", "addr", "del", f"10.1.0.{n}/32", "dev", "eth0", ns=LAN)
 
 
+# Runs on a LAN host without a key, but with 20 addresses. Each connection gets as far as chance
+# has it: silent, half a first message, a whole one, or a long list of certificates with or
+# without its end. They end in any order, so that what the router keeps for them has holes.
+HALF_LOGINS = r"""
+import collections, os, random, select, socket, ssl, struct, sys, time
+router, chains, stop = sys.argv[1], sys.argv[2:-1], sys.argv[-1]
+sources, held, came = [f"10.1.0.{n}" for n in range(200, 220)], {}, collections.Counter()
+STAGES = ["silent", "half a hello", "hello", "cut short", "all certificates"]
+
+
+class Login:
+    def __init__(self):
+        context = ssl.create_default_context()
+        context.check_hostname, context.verify_mode = False, ssl.CERT_NONE
+        self.stage = random.choice(STAGES)
+        context.load_cert_chain(random.choice(chains))
+        self.end = time.monotonic() + random.choice((0.02, 0.1, 0.5, 2, 6))
+        self.to, self.out = ssl.MemoryBIO(), ssl.MemoryBIO()
+        self.tls = context.wrap_bio(self.to, self.out)
+        self.waiting = self.step() if self.stage != "silent" else b""
+        self.said_hello = False
+        if self.stage == "half a hello":
+            self.waiting = self.waiting[:random.randrange(6, len(self.waiting))]
+        self.socket = s = socket.socket()
+        s.setblocking(False)
+        # Half of them end without a word, the others in order.
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", random.randrange(2), 0))
+        s.bind((random.choice(sources), 0))
+        s.connect_ex((router, 443))
+
+    def step(self):
+        try:
+            self.tls.do_handshake()
+        except ssl.SSLWantReadError:
+            pass
+        return self.out.read()
+
+    def work(self, can_read, can_write):
+        if can_write and self.waiting:
+            self.waiting = self.waiting[self.socket.send(self.waiting[:random.choice((100, 1460, 20000))]):]
+            if not self.waiting and self.stage in STAGES[:3]:
+                came[self.stage] += 1
+        if can_read:
+            data = self.socket.recv(20000)
+            if not data:
+                raise OSError("closed")
+            if self.stage in STAGES[3:] and not self.said_hello:
+                self.to.write(data)
+                if answer := self.step():
+                    self.said_hello = True
+                    came[self.stage] += 1
+                    cut = random.randrange(80, 400) if self.stage == "cut short" else 0
+                    self.waiting += answer[:len(answer) - cut]
+
+
+while not os.path.exists(stop):
+    while len(held) < 60:
+        login = Login()
+        held[login.socket] = login
+    writes = [s for s, l in held.items() if l.waiting]
+    readable, writable, _ = select.select(list(held), writes, [], 0.01)
+    for s, login in list(held.items()):
+        try:
+            login.work(s in readable, s in writable)
+            over = time.monotonic() > login.end
+        except (OSError, ssl.SSLError):
+            over = True
+        if over:
+            s.close()
+            del held[s]
+print(", ".join(f"{came[s]} {s}" for s in STAGES if came[s]))
+"""
+
+# Takes and holds connections from ADDRESS, as many as it can get, and goes on trying.
+HOARD = r"""
+import os, resource, select, socket, sys, time
+to, port, source, stop = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
+resource.setrlimit(resource.RLIMIT_NOFILE, (30000, 30000))
+good, new, wait = [], {}, select.poll()
+def give_up(s):
+    wait.unregister(s); del new[s.fileno()]; s.close()
+while not os.path.exists(stop):
+    for _ in range(100):
+        if len(new) < 2000 and len(good) < 20000:
+            s = socket.socket(); s.setblocking(False)
+            s.setsockopt(socket.IPPROTO_IP, 24, 1); s.bind((source, 0)); s.connect_ex((to, port))
+            new[s.fileno()] = (s, time.monotonic()); wait.register(s, select.POLLOUT)
+    for fd, event in wait.poll(20):
+        s = new[fd][0]
+        if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) == 0:
+            wait.unregister(s); del new[fd]; good.append(s)
+        else:
+            give_up(s)
+    for s, since in list(new.values()):
+        if time.monotonic() > since + 3:
+            give_up(s)
+print(len(good))
+"""
+
+# Answers whatever is sent, for as many as want.
+ECHO = r"""
+import asyncio, resource
+resource.setrlimit(resource.RLIMIT_NOFILE, (30000, 30000))
+async def one(reader, writer):
+    try:
+        while data := await reader.read(100):
+            writer.write(data)
+    except OSError:
+        pass
+    writer.close()
+async def main():
+    server = await asyncio.start_server(one, "0.0.0.0", 8000, backlog=4096)
+    print("ready", flush=True)
+    await server.serve_forever()
+asyncio.run(main())
+"""
+
+# Whether visitors from these addresses reach the server, and how long the slowest waits.
+VISIT = r"""
+import socket, sys, time
+to, port, good, worst = sys.argv[1], int(sys.argv[2]), 0, 0
+for source in sys.argv[3:]:
+    began = time.monotonic()
+    try:
+        with socket.create_connection((to, port), timeout=3, source_address=(source, 0)) as s:
+            s.sendall(b"x")
+            good += s.recv(1) == b"x"
+            worst = max(worst, time.monotonic() - began)
+    except OSError:
+        pass
+print(good, round(worst, 2))
+"""
+
+FORWARD = '''
+[[nat.forward]]
+name = "attacked"
+protocol = "tcp"
+ports = "8000"
+to = "10.1.0.20"
+'''
+
+
+def longest_gap(times, first, last):
+    """The longest time without an answer, and when it began. Also before the first one, and
+    from the last one until nobody asked any more."""
+    ends = (first, *(t for t in times if t < last), last)
+    return max((b - a, a) for a, b in zip(ends, ends[1:]))
+
+
+class Attackers:
+    """Programs that go on until they are told to stop."""
+
+    def __init__(self):
+        self.file, self.running = f"{OUT}/attack-ends", {}
+        if os.path.exists(self.file):
+            os.unlink(self.file)
+
+    def start(self, name, *command, ns=None):
+        enter = ("ip", "netns", "exec", ns) if ns else ()
+        self.running[name] = subprocess.Popen(["sudo", *enter, *map(str, command)], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+    def check(self):
+        for name, program in self.running.items():
+            if program.poll() is not None:
+                raise test.Failed(f"the attack has ended: {name}: {program.communicate()[1][-500:]}")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, kind, *_):
+        open(self.file, "w").close()
+        for name, program in self.running.items():
+            if name.startswith("handshakes"):
+                sh("sudo", "pkill", "-f", f"^{TUN} ")
+            try:
+                said = program.communicate(timeout=20)[0].strip()
+            except subprocess.TimeoutExpired:
+                sh("sudo", "pkill", "-P", str(program.pid))
+                said = "did not stop"
+            if not kind:
+                print(f"  {name}: {said or 'done'}", flush=True)
+        os.unlink(self.file)
+
+
+TUN = f"{ROOT}/target/release/examples/tun"
+STRANGERS = [f"203.0.113.{n}" for n in range(100, 200)]
+
+
+def attacks(name, router, chosen):
+    """Each attack alone, then all of them. The router has IPv6 too."""
+    for a in (*STRANGERS, "203.0.113.99"):
+        root("ip", "addr", "add", f"{a}/32", "dev", "lo")
+    for n in range(200, 220):
+        root("ip", "addr", "add", f"10.1.0.{n}/32", "dev", "eth0", ns=LAN)
+    host(PC, "10.1.0.21/24")
+    host(HUB, "10.77.0.4/24")
+    with open(f"{OUT}/a.pub") as f:
+        public = f.read().strip()
+    hexed = base64.b64decode(public).hex()
+
+    # The provider, for IPv6.
+    with open(f"{OUT}/state.json", "w") as f:
+        json.dump({"six": {"a": {"mode": "ok", "network": NETWORK6, "preferred": 3600, "valid": 7200, "router": 1800}}}, f)
+    for dev in ("lo", "eth0"):
+        root("sysctl", "-qw", f"net.ipv6.conf.{dev}.disable_ipv6=0", ns=HOST)
+    root("ip", "link", "set", "lo", "up", ns=HOST)
+    root("sysctl", "-qw", "net.ipv6.conf.eth0.accept_ra=0", "net.ipv6.conf.eth0.accept_dad=0", "net.ipv6.conf.eth0.addr_gen_mode=1", ns=HOST)
+    root("ip", "addr", "add", f"{GATEWAY6}/64", "dev", "eth0", "nodad", ns=HOST)
+    six = [f"2001:db8:{n:x}::80" for n in range(0x100, 0x120)]
+    for a in (SERVER6, *six):
+        root("ip", "addr", "add", f"{a}/128", "dev", "lo", ns=HOST)
+    provider = subprocess.Popen(["sudo", "ip", "netns", "exec", HOST, sys.executable, "-B", f"{ROOT}/tools/lab/services.py", "isp6", OUT, "eth0", "a"])
+    own6 = "2001:db8:a::1"
+    test.until("the router has IPv6", 60, lambda: ping6(HOST, own6, 2))
+
+    # The other site may come over both. Its messages leave through the host that has both.
+    root("ip", "link", "del", "wg0", ns=SITE)
+    ways = {"IPv4": f"{router}:51900", "IPv6": f"[{own6}]:51900"}
+    wireguard(SITE, "wg0", 51901, "b", "a", ways["IPv4"], "0.0.0.0/0", "10.2.0.20/32", 1420, HOST)
+    root("ip", "route", "add", "10.1.0.0/24", "dev", "wg0", ns=SITE)
+    wireguard(HUB, "wg0", 51820, "hub", "a", ways["IPv4"], "10.99.0.2/32", "10.99.0.1/24", 1420)
+    reaches = lambda ns, to: sh("sudo", "ip", "netns", "exec", ns, "ping", "-c1", "-W1", to).returncode == 0
+    test.until("the other site is there", 30, lambda: reaches(SITE, "10.1.0.20"))
+    test.until("the hub is there", 30, lambda: reaches(HUB, "10.99.0.2"))
+    echo = subprocess.Popen(["sudo", "ip", "netns", "exec", LAN, sys.executable, "-c", ECHO], stdout=subprocess.PIPE, text=True)
+    echo.stdout.readline()
+    chains = []
+    for number in (1, 5, 12):  # up to about what the router reads from a stranger
+        sh("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-subj", f"/CN={'x' * 60}",
+           "-keyout", f"{OUT}/stranger.key", "-out", f"{OUT}/stranger.crt")
+        chains.append(f"{OUT}/strangers-{number}.pem")
+        with open(chains[-1], "w") as f:
+            f.write(open(f"{OUT}/stranger.key").read() + open(f"{OUT}/stranger.crt").read() * number)
+    services = lambda: int(re.search(r"^omnia_uptime_seconds(?:\{[^}]*\})? (\d+)", omniactl("metrics", wait=5)[1], re.M)[1])
+    path, since = console_of(name), os.path.getsize(console_of(name))
+
+    def crashes():
+        with open(path, "rb") as f:
+            f.seek(since)
+            return re.findall(r"service \S+ (?:failed|cannot run)[^\r\n]*|PANIC[^\r\n]*|EXCEPTION[^\r\n]*|U-Boot SPL", f.read().decode(errors="replace"))
+
+    def new_session():
+        """How long the hub, which has forgotten everything, has to wait for the router. If it
+        has to begin the session, because somebody forges the hub's address, that is 15 s after
+        it has sent something, and it may have nothing to send but a keepalive every 25 s."""
+        root("wg", "set", "wg0", "peer", public, "remove", ns=HUB)
+        root("wg", "set", "wg0", "peer", public, "allowed-ips", "10.99.0.2/32", "endpoint", ways["IPv4"], ns=HUB)
+        began = time.monotonic()
+        while not reaches(HUB, "10.99.0.2"):
+            if time.monotonic() > began + 40:
+                return 99
+        return time.monotonic() - began
+
+    def handshakes(attackers, how):
+        rate = 20000
+        if how == "forged":
+            attackers.start("handshakes from the hub's own address", TUN, "flood", ways["IPv4"], hexed, rate, 300, ns=HUB)
+        elif how == "IPv6":
+            attackers.start("handshakes from 32 networks with IPv6", TUN, "pester", ways["IPv6"], hexed, rate, 300, *six, ns=HOST)
+        else:
+            attackers.start("handshakes from 100 addresses", TUN, "pester", ways["IPv4"], hexed, rate, 300, *STRANGERS)
+
+    def half_logins(attackers):
+        attackers.start("half logins", sys.executable, "-c", HALF_LOGINS, "10.1.0.1", *chains, attackers.file, ns=LAN)
+
+    def hoard(attackers):
+        attackers.start("connections that one address got", sys.executable, "-c", HOARD, router, 8000, "203.0.113.99", attackers.file)
+
+    def victims(what, seconds, forged=False, changes=False):
+        """What everybody else notices."""
+        # Into a file: it would wait once a pipe is full.
+        with open(f"{OUT}/pings", "w") as f:
+            pings = subprocess.Popen(["sudo", "ip", "netns", "exec", SITE, "ping", "-n", "-D", "-i", "0.05", "-w", str(seconds), "10.1.0.20"], stdout=f)
+        clock = time.time()
+        began, waits, logins, visits, tries, way = time.monotonic(), [], [], [], 0, "IPv4"
+        while time.monotonic() < began + seconds - 1:
+            if changes:
+                way = "IPv6" if way == "IPv4" else "IPv4"
+                root("wg", "set", "wg0", "peer", public, "endpoint", ways[way], ns=SITE)
+            if len(waits) < 4 or changes:
+                waits.append(new_session())
+            start, tries = time.monotonic(), tries + 1
+            # From the LAN, as the attackers are, but with an address that they do not use.
+            ok, out = omniactl("status", ns=PC, wait=10)
+            if ok:
+                logins.append(time.monotonic() - start)
+            else:
+                print(f"  {time.ctime()}: no login after {time.monotonic() - start:.2f} s: {' '.join(out.split())[-300:]}", flush=True)
+            good, slowest = root(sys.executable, "-c", VISIT, router, 8000, *STRANGERS[:20]).split()
+            visits.append((int(good), float(slowest)))
+        pings.wait()
+        with open(f"{OUT}/pings") as f:
+            times = [float(t) for t in re.findall(r"^\[([\d.]+)\] \d+ bytes", f.read(), re.M)]
+        gap, gone = longest_gap(times, clock, clock + seconds)
+        found = crashes()
+        print(f"{what}: the hub has a new session after {max(waits):.1f} s at most, {len(waits)} times; an administrator gets in {len(logins)} of {tries} times, "
+              f"{max(logins, default=99):.2f} s at most; {sum(g for g, _ in visits)} of {20 * len(visits)} visitors get through, {max(w for _, w in visits):.2f} s at most; "
+              f"the other site is away for {gap:.2f} s at most, {len(times)} answers"
+              f"{f', from {time.ctime(gone)}' if gap > 1 else ''}", flush=True)
+        test.check(not found, f"nothing fails{': ' + '; '.join(found[:5]) if found else ''}")
+        bad = [text for wrong, text in (
+            (max(waits) > (45 if forged else 11), "the hub waits too long"), (len(logins) < tries, "the administrator is kept out"),
+            (sum(g for g, _ in visits) < 19 * len(visits), "visitors are kept out"), (gap > (6 if changes else 1), "the site tunnel stops")) if wrong]
+        if bad:
+            print(f"  BAD: {', '.join(bad)}", flush=True)
+        return bad
+
+    def under(what, seconds, *how, pause=2, **more):
+        with Attackers() as attackers:
+            for start in how:
+                start(attackers)
+            time.sleep(pause)
+            attackers.check()
+            found = victims(what, seconds, **more)
+            attackers.check()
+            return found
+
+    flood = lambda how: lambda attackers: handshakes(attackers, how)
+    parts = {
+        "strangers": lambda: under("handshakes, IPv4", 40, flood("IPv4")) + under("handshakes, IPv6", 40, flood("IPv6")),
+        "forged": lambda: under("handshakes, forged", 60, flood("forged"), forged=True),
+        "logins": lambda: under("half logins", 60, half_logins),
+        "hoard": lambda: under("one address with all the connections it can get", 25, hoard, pause=5),
+        "ways": lambda: victims("the tunnel changes its way, no attack", 25, changes=True),
+        "all": lambda: under("everything at once, and the tunnel changes its way", 90, flood("IPv4"), flood("IPv6"), half_logins, hoard, pause=5, changes=True),
+    }
+    bad = []
+    try:
+        bad += victims("no attack", 8)
+        for part in chosen or parts:
+            bad += parts[part]()
+            # At once: what the attackers have left behind must not matter either.
+            bad += victims("afterwards", 15)
+        print("router up for", services(), "s")
+        print(omniactl("status")[1])
+        test.check(not crashes(), "and nothing has failed")
+        test.check(not bad, f"nobody noticed{': ' + ', '.join(bad) if bad else ''}")
+    finally:
+        sh("sudo", "pkill", "-P", str(echo.pid))
+        sh("sudo", "pkill", "-P", str(provider.pid))
+
+
 def administration(name, router):
     test.OUT, tool = OUT, omniactl  # OUT is where its helpers find and leave configs
 
@@ -400,7 +749,8 @@ def lan(router):
 def ping6(ns, to, count=20):
     """How many answers come."""
     out = sh("sudo", "ip", "netns", "exec", ns, "ping", "-6", "-q", f"-c{count}", "-i0.05", "-W1", to).stdout
-    return int(re.search(r"(\d+) received", out)[1])
+    found = re.search(r"(\d+) received", out)
+    return int(found[1]) if found else 0  # there may be no route yet
 
 
 def ipv6(name, router, seconds):
@@ -500,7 +850,7 @@ def ipv6(name, router, seconds):
             r.wait()
 
 
-def inside(name, since, seconds, admin, six, load):
+def inside(name, since, seconds, admin, six, load, attacked):
     """Runs in the namespace that has the interface."""
     router = lease(console_of(name), since)
     if six:
@@ -508,13 +858,15 @@ def inside(name, since, seconds, admin, six, load):
     with network(router):
         print(root("ping", "-c20", "-i0.05", "-q", router, ns=HOST).splitlines()[-1])
         print(root("ping", "-c20", "-i0.05", "-q", "10.1.0.1", ns=SITE).splitlines()[-1], "in the tunnel")
-        if not admin and not load:
+        if not admin and not load and attacked is None:
             show("NAT", HOST, FAR, seconds)
             show("WireGuard and NAT", SITE, FAR, seconds)
             show_both("NAT", HOST, FAR, seconds)
             show_both("WireGuard and NAT", SITE, FAR, seconds)
         if not lan(router):
             print("no LAN port on this network")
+        elif attacked is not None:
+            attacks(name, router, attacked)
         elif admin:
             administration(name, router)
         elif load:
@@ -537,20 +889,23 @@ def main():
     p.add_argument("--admin", action="store_true")
     p.add_argument("--ipv6", action="store_true")
     p.add_argument("--load", action="store_true", help="only how much of the cores the tunnel takes")
+    p.add_argument("--attack", nargs="*", choices=["strangers", "forged", "logins", "hoard", "ways", "all"], help="only these, in this order")
     p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.inside is not None:
-        return inside(args.router, args.inside, args.seconds, args.admin, args.ipv6, args.load)
+        return inside(args.router, args.inside, args.seconds, args.admin, args.ipv6, args.load, args.attack)
     os.makedirs(OUT, exist_ok=True)
-    build(more=test.with_ipv6("a") if args.ipv6 else "")
+    if args.attack is not None and sh("cargo", "build", "--release", "-p", "wg", "--example", "tun", cwd=ROOT).returncode:
+        sys.exit("the example tun does not build")
+    build(more=(test.with_ipv6("a") if args.ipv6 or args.attack is not None else "") + FORWARD * (args.attack is not None))
     since = os.path.getsize(console_of(args.router))
     # The router first: the network interface is shared with others.
     return subprocess.run([
         f"{ROOT}/tools/hwboot", args.router, f"{OUT}/router.bin", "--via", "tftp", "--lock-wait", "1800",
         "--wait", "handled by core", "--",
-        f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "600", "--",
+        f"{ROOT}/tools/lab/lab", "hw", "run", "--wait", "300", "--timeout", "1200", "--",
         sys.executable, "-B", os.path.abspath(__file__), args.router,
-        "--seconds", str(args.seconds), "--inside", str(since), *["--admin"] * args.admin, *["--ipv6"] * args.ipv6, *["--load"] * args.load]).returncode
+        "--seconds", str(args.seconds), "--inside", str(since), *["--admin"] * args.admin, *["--ipv6"] * args.ipv6, *["--load"] * args.load, *(["--attack", *args.attack] if args.attack is not None else [])]).returncode
 
 
 if __name__ == "__main__":

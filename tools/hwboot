@@ -87,8 +87,23 @@ class Console:
             raise Failure(4, f"no console for router {router}: run tools/console start")
         if probe.stdout.strip() == b"1":  # scrolled back: keys would not reach the port
             self.tmux("send-keys", "-t", self.target, "-X", "cancel")
+        self.wait_for_port()
         self.pos = os.path.getsize(self.path)
         self.seen = b""
+
+    def wait_for_port(self):
+        """After a restart of this machine the console first stores the speed of the port, for
+        up to a minute. A Ctrl-C would end it then, instead of reaching the router."""
+        port = f"/dev/bench/{self.router}"
+        is_open = lambda: subprocess.run(["pgrep", "-f", f"^picocom .*{port}$"], capture_output=True).returncode == 0
+        if is_open():
+            return
+        limit = time.monotonic() + 90
+        while not is_open():
+            if time.monotonic() > limit:
+                raise Failure(4, f"the console for router {self.router} does not open {port}")
+            time.sleep(0.5)
+        time.sleep(1)
 
     def tmux(self, *args, check=True, data=None):
         done = subprocess.run(["tmux", *args], input=data, capture_output=True)
