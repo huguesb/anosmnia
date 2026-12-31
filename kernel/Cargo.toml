@@ -7,7 +7,7 @@ edition.workspace = true
 # Exactly one platform must be selected.
 omnia = ["dep:plat-omnia"]
 virt = ["dep:plat-virt"]
-e8450 = ["dep:store"]
+e8450 = ["dep:plat-mt7622", "dep:store"]
 # Contain code that writes to the disk. Without it a router cannot change what is
 # on its eMMC. tools/build adds it only on request; tools/check looks for it.
 disk-write = ["plat-omnia?/emmc-write"]
@@ -35,6 +35,7 @@ heapless = { version = "0.9", default-features = false }
 noise = { path = "../crates/noise" }
 image = { path = "../crates/image" }
 lists = { path = "../crates/lists" }
+plat-mt7622 = { path = "../crates/plat-mt7622", optional = true }
 plat-omnia = { path = "../crates/plat-omnia", optional = true }
 plat-virt = { path = "../crates/plat-virt", optional = true }
 store = { path = "../crates/store", optional = true }

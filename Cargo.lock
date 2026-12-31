@@ -1029,6 +1029,7 @@ dependencies = [
  "lists",
  "noise",
  "omnia-aead",
+ "plat-mt7622",
  "plat-omnia",
  "plat-virt",
  "route",
@@ -1445,6 +1446,13 @@ dependencies = [
  "pkcs5",
  "rand_core",
  "spki",
+]
+
+[[package]]
+name = "plat-mt7622"
+version = "0.1.0"
+dependencies = [
+ "hal",
 ]
 
 [[package]]

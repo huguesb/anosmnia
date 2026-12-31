@@ -54,6 +54,7 @@ MIRI = [
     (["-p", "hal"], True),
     (["-p", "hal", "--target", ARM], True),
     (["-p", "plat-omnia", "--lib", "mvneta"], True),
+    (["-p", "plat-mt7622", "--lib", "eth"], False),
     (["-p", "wg", "--lib"], True),
     (["-p", "wg", "--test", "tunnel", "frantic"], True),
     (["-p", "router", "helpers"], True),

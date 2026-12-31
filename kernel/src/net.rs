@@ -175,7 +175,7 @@ const _: () = assert!(abi::COUNTERS.len() == OTHERS + DEVICES);
 static ROUNDS: AtomicU32 = AtomicU32::new(0);
 
 /// Address and size of the packet buffers.
-#[cfg(feature = "omnia")]
+#[cfg(not(feature = "virt"))]
 pub fn pool_memory() -> (usize, usize) {
     ((&raw const MEMORY).addr(), size_of::<PoolMemory<BUFFERS>>())
 }

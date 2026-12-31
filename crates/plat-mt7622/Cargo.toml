@@ -1,0 +1,11 @@
+[package]
+name = "plat-mt7622"
+version.workspace = true
+edition.workspace = true
+description = "MediaTek MT7622 devices: Ethernet and the MT7531 switch"
+
+[dependencies]
+hal = { path = "../hal" }
+
+[lints]
+workspace = true

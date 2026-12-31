@@ -1,5 +1,5 @@
 //! Linksys E8450 (MediaTek MT7622, two Cortex-A53 cores), so far only started from RAM. It
-//! has no driver for the flash, the switch or the radios, and their registers are not mapped.
+//! has no driver for the flash or the radios, and their registers are not mapped.
 //!
 //! Register addresses are those of Linux's `mt7622.dtsi`.
 
@@ -9,7 +9,10 @@ use arch::mmu::DEVICES_AT;
 use arch::{cpu, psci, read, timer, write};
 use core::task::Poll;
 
-pub use super::none::{Disk, NetDevice};
+pub use super::none::Disk;
+pub use net::{NetDevice, net_device};
+
+mod net;
 
 pub const NAME: &str = "e8450";
 
@@ -19,6 +22,9 @@ const WATCHDOG: usize = DEVICES_AT + 0x1021_2000;
 const GIC_DIST: usize = DEVICES_AT + 0x1031_0000;
 const GIC_CPU: usize = DEVICES_AT + 0x1032_f000;
 const UART0: usize = DEVICES_AT + 0x1100_2000; // 16550, 4-byte stride, baud set by U-Boot
+const NETWORK_SYSTEM: usize = DEVICES_AT + 0x1b00_0000;
+const ETHERNET: usize = DEVICES_AT + 0x1b10_0000;
+const SERDES: usize = DEVICES_AT + 0x1b12_8000;
 /// OpenWrt and U-Boot reserve this memory for the messages of a crash.
 const RAM_LOG: usize = DEVICES_AT + 0x42ff_0000;
 
@@ -29,6 +35,9 @@ pub const DEVICES: &[(usize, usize)] = &[
     (GIC_DIST, 0x1000),
     (GIC_CPU, 0x1000),
     (UART0, 0x1000),
+    (NETWORK_SYSTEM, 0x1000),
+    (ETHERNET, 0x2_0000),
+    (SERDES, 0x3000),
     (RAM_LOG, ram_log::SIZE),
 ];
 
@@ -194,12 +203,6 @@ pub const CAN_WRITE: bool = false;
 /// # Safety
 /// None is needed.
 pub unsafe fn disk() -> Option<Disk> {
-    None
-}
-
-/// # Safety
-/// None is needed.
-pub unsafe fn net_device(_: usize) -> Option<(NetDevice, Option<u32>)> {
     None
 }
 
