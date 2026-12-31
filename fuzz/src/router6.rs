@@ -106,8 +106,8 @@ impl World {
         network.is_some_and(|n| inside(a, &n.0.to_string(), 64))
     }
 
-    fn check_lan(&self, ip: &Ipv6, next: u8) {
-        let (src, dst) = (ip.src(), ip.dst());
+    fn check_lan(&self, packet: &Ipv6, next: u8) {
+        let (src, dst) = (packet.src(), packet.dst());
         if src.is_unicast_link_local() {
             return;
         }
@@ -120,9 +120,13 @@ impl World {
         if self.is_public_lan(src) || inside(src, "fd00:0:0:a::", 64) {
             return assert!(self.from == LAN, "{src} got in from outside");
         }
+        // The router's own address in the tunnels, which only the LAN can have asked here.
+        if src == ip("fd00::10.99.0.2") {
+            return assert!(self.from == LAN, "{src} got in from outside");
+        }
         // The router refuses a connection from the LAN in the name of the other side, and ends
         // one that it does not know, as after a restart.
-        let reset = next == proto::TCP && matches!(ip.payload()[13], 0x14 | 0x04);
+        let reset = next == proto::TCP && matches!(packet.payload()[13], 0x14 | 0x04);
         if reset && self.from == LAN {
             return;
         }
@@ -133,8 +137,9 @@ impl World {
         }
         // An error may come from anybody on the way. Some providers' routers have private
         // addresses.
-        let error = Icmpv6::parse(ip.payload()).filter(|m| next == proto::ICMPV6 && m.is_error());
-        let about = error.and_then(|_| Ipv6::parse_quoted(ip.payload().get(8..)?));
+        let error =
+            Icmpv6::parse(packet.payload()).filter(|m| next == proto::ICMPV6 && m.is_error());
+        let about = error.and_then(|_| Ipv6::parse_quoted(packet.payload().get(8..)?));
         let known =
             about.is_some_and(|q| q.src() == dst && self.spoken.contains(&(q.src(), q.dst())));
         assert!(known, "{src} reaches {dst}, which never asked for it");
