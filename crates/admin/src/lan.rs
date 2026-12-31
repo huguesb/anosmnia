@@ -288,6 +288,7 @@ fn seconds(now_ms: u64) -> u32 {
 pub fn list(context: &Context, router: &mut impl Router) -> Result<Answer, Refusal> {
     /// By how much the text about a host may get longer between two looks.
     const GROWTH: usize = 16;
+    const TRIES: u8 = 4;
     let access = router.access();
     let mut sources = Sources {
         now_secs: seconds(context.now_ms),
@@ -295,22 +296,34 @@ pub fn list(context: &Context, router: &mut impl Router) -> Result<Answer, Refus
         router,
     };
     let text = |host: &Host| serde_json::to_vec(host).unwrap_or_default();
-    // The memory is taken at once, or it would be moved again and again.
-    let mut len = 8usize;
-    sources.each(|host| {
-        let more = text(host).len().saturating_add(GROWTH);
-        len = len.saturating_add(more);
-    });
-    fits(len, context.room)?;
-    let mut body = Vec::with_capacity(len);
-    sources.each(|host| {
-        let text = text(host);
-        let before: &[u8] = if body.is_empty() { b"[\n" } else { b",\n" };
-        if body.len().saturating_add(text.len()).saturating_add(8) <= len {
-            body.extend_from_slice(before);
-            body.extend_from_slice(&text);
+    let mut tries = 0u8;
+    let mut body = loop {
+        // The memory is taken at once, or it would be moved again and again.
+        let mut len = 8usize;
+        sources.each(|host| {
+            let more = text(host).len().saturating_add(GROWTH);
+            len = len.saturating_add(more);
+        });
+        fits(len, context.room)?;
+        let mut body = Vec::with_capacity(len);
+        let mut complete = true;
+        sources.each(|host| {
+            let text = text(host);
+            let before: &[u8] = if body.is_empty() { b"[\n" } else { b",\n" };
+            if body.len().saturating_add(text.len()).saturating_add(8) <= len {
+                body.extend_from_slice(before);
+                body.extend_from_slice(&text);
+            } else {
+                complete = false;
+            }
+        });
+        // A host that begins to talk between the two looks needs more than that. If hosts
+        // keep doing so, as with somebody who invents them, most are better than none.
+        tries = tries.saturating_add(1);
+        if complete || tries == TRIES {
+            break body;
         }
-    });
+    };
     body.extend_from_slice(if body.is_empty() { b"[]\n" } else { b"\n]\n" });
     let mut answer = Answer::text(body);
     answer.json = true;

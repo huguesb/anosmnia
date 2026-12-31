@@ -127,6 +127,8 @@ pub struct Fake {
     pub lines: Vec<String>,
     pub leases: usize,
     pub hosts: Vec<Report>,
+    /// So many times, `host` finds none yet.
+    pub silent_looks: usize,
     pub blocks: Vec<hosts::Block>,
     pub preshared: Vec<(config::Name, Vec<u8>)>,
     pub logins: Vec<(config::Name, Vec<u8>)>,
@@ -167,6 +169,7 @@ impl Default for Fake {
             lines: vec![],
             leases: 2,
             hosts: vec![],
+            silent_looks: 0,
             blocks: vec![],
             preshared: ["hub-1", "site-1"]
                 .map(|n| (n.try_into().unwrap(), vec![1; 32]))
@@ -282,6 +285,10 @@ impl Router for Fake {
         found
     }
     fn host(&mut self, n: usize) -> Option<Report> {
+        if self.silent_looks > 0 {
+            self.silent_looks -= 1;
+            return None;
+        }
         self.hosts.get(n).copied()
     }
     fn blocks(&mut self) -> Blocks {

@@ -2949,6 +2949,8 @@ def hosts():
 
     def every():
         ended, code, out = curl("hub", hub, "/hosts")
+        if code != 200:
+            print(f"  no list of the hosts: curl {ended}, HTTP {code}: {out.strip()[-300:]}")
         return json.loads(out) if code == 200 else []
 
     def host(wanted):
@@ -4108,13 +4110,16 @@ def handshake_flood():
             time.sleep(2)
             check(flood.poll() is None, "the flood goes on")
             times = [new_session(f"{address}:51900") for _ in range(3)]
+            print("  " + ", ".join(f"{t:.1f} s" for t in times))
         finally:
             flood.terminate()
             flood.wait()
         whom = f"{len(sources)} strangers" if sources else "the hub's address"
         # The hub sends its first message again after 5 s, with the cookie that it gets. If
         # it does not get through, the router begins one once it has heard nothing for 15 s.
-        check(max(times) < (11 if sources else 21), f"20,000 handshakes/s from {whom} at {where}: the hub has a new session after {max(times):.1f} s at most")
+        # That one may get lost as well, and each further try takes 5 s. Most do not.
+        usual, most = (7, 11) if sources else (17, 28)
+        check(sorted(times)[1] < usual and max(times) < most, f"20,000 handshakes/s from {whom} at {where}: the hub has a new session after {max(times):.1f} s at most")
 
 
 def scenario(name):

@@ -1213,6 +1213,25 @@ fn hosts_are_listed_once_with_all_there_is_to_know() {
     assert_eq!(all[3].name.as_ref().unwrap().len(), 63);
 }
 
+/// The kernel goes on counting while the list is made.
+#[test]
+fn a_host_that_begins_to_talk_meanwhile_is_listed() {
+    let mut b = Bench::new();
+    b.router.leases = 0;
+    let nas = b.router.access().fixed[0].clone();
+    for looks in 0..4 {
+        b.router.hosts = vec![hosts::Report {
+            mac: Some(nas.mac.0),
+            up: [u64::MAX >> 20; 4],
+            down: [u64::MAX >> 20; 4],
+            ..report(0, nas.address)
+        }];
+        b.router.silent_looks = looks * hosts::Census::HOSTS;
+        let all = hosts_of(&mut b);
+        assert_eq!((all.len(), all[0].mac), (1, Some(nas.mac)), "{looks}");
+    }
+}
+
 #[test]
 fn a_full_list_of_hosts_fits() {
     let mut b = Bench::new();
