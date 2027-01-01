@@ -20,6 +20,10 @@ pub const NAME: &str = "e8450";
 const INFRACFG: usize = DEVICES_AT + 0x1000_0000;
 const RNG: usize = DEVICES_AT + 0x1020_f000;
 const WATCHDOG: usize = DEVICES_AT + 0x1021_2000;
+const POWER: usize = DEVICES_AT + 0x1000_6000;
+const PLLS: usize = DEVICES_AT + 0x1020_9000;
+const CLOCKS: usize = DEVICES_AT + 0x1021_0000;
+const PINS: usize = DEVICES_AT + 0x1021_1000;
 const GIC_DIST: usize = DEVICES_AT + 0x1031_0000;
 const GIC_CPU: usize = DEVICES_AT + 0x1032_f000;
 const PERIPHERALS: usize = DEVICES_AT + 0x1000_2000;
@@ -36,6 +40,10 @@ pub const DEVICES: &[(usize, usize)] = &[
     (INFRACFG, 0x1000),
     (RNG, 0x1000),
     (WATCHDOG, 0x1000),
+    (POWER, 0x1000),
+    (PLLS, 0x1000),
+    (CLOCKS, 0x1000),
+    (PINS, 0x1000),
     (GIC_DIST, 0x1000),
     (GIC_CPU, 0x1000),
     (UART0, 0x1000),

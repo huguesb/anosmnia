@@ -1,6 +1,6 @@
 //! WAN and LAN: two devices for the kernel, but one link to one switch.
 
-use super::{ETHERNET, NETWORK_SYSTEM, SERDES, now_us};
+use super::{CLOCKS, ETHERNET, INFRACFG, NETWORK_SYSTEM, PINS, PLLS, POWER, SERDES, now_us};
 use crate::mem::phys;
 use crate::net::{BUFFERS, POOL, RESERVE, pool_memory};
 use crate::sync::{Lock, Once};
@@ -9,6 +9,7 @@ use hal::{Buf, NetDev, Traffic};
 use heapless::Deque;
 use plat_mt7622::eth::{Bases, Ethernet, RX_RING, Rings};
 use plat_mt7622::mdio::Mdio;
+use plat_mt7622::power;
 use plat_mt7622::switch::{LAN_PORTS, Switch, WAN_PORT};
 
 /// Frames of each side that wait for the kernel. All that has come in is sorted into these at
@@ -111,6 +112,19 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
 /// Must be called once, on the first core, with the final page tables.
 unsafe fn start() -> Option<Shared> {
     let macs = super::flash::addresses().unwrap_or(MADE_UP);
+    let places = power::Places {
+        clocks: CLOCKS,
+        plls: PLLS,
+        power: POWER,
+        bus: INFRACFG,
+        pins: PINS,
+        system: NETWORK_SYSTEM,
+    };
+    // SAFETY: the registers are part of DEVICES, and only this uses them.
+    if let Err(e) = unsafe { power::on(places, now_us) } {
+        crate::log!("net: no power: {e:?}");
+        return None;
+    }
     let (memory, _) = pool_memory();
     let bases = Bases {
         system: NETWORK_SYSTEM,

@@ -9,6 +9,7 @@ pub mod flash_disk;
 pub mod mdio;
 mod mmio;
 pub mod nand;
+pub mod power;
 pub mod switch;
 pub mod tag;
 

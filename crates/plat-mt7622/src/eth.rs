@@ -47,6 +47,7 @@ const MAC_2: usize = 0x1_0200;
 const SERDES_CONTROL: usize = 0x00;
 const SERDES_MODE: usize = 0x20;
 const SERDES_RESET: usize = 0x34;
+const SERDES_GATES: usize = 0xe4;
 const SERDES_POWER: usize = 0xe8;
 const SERDES_SPEED: usize = 0x2028;
 
@@ -220,6 +221,7 @@ impl<const N: usize> Ethernet<N> {
         system.modify(COHERENT, 0, 1);
         // The first MAC uses the SerDes, at 2.5 Gbit/s and without negotiation.
         system.modify(MODES, 3 << 8 | 3 << 12, 1 << 9);
+        serdes.modify(SERDES_GATES, 0, 15 << 2);
         serdes.modify(SERDES_POWER, 0, 1 << 4);
         serdes.modify(SERDES_RESET, 0, 1);
         serdes.modify(SERDES_SPEED, 3 << 2, 1 << 2);
