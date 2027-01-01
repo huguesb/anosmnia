@@ -7,13 +7,15 @@ use crate::sync::{Lock, Once};
 use core::mem::MaybeUninit;
 use hal::{Buf, NetDev, Traffic};
 use heapless::Deque;
-use plat_mt7622::eth::{Bases, Ethernet, Rings};
+use plat_mt7622::eth::{Bases, Ethernet, RX_RING, Rings};
 use plat_mt7622::mdio::Mdio;
 use plat_mt7622::switch::{LAN_PORTS, Switch, WAN_PORT};
 
-/// Frames that came in while we looked for those of the other device. A flood from the
-/// internet fills its own queue and no more.
-const WAITING: usize = 128;
+/// Frames of each side that wait for the kernel. All that has come in is sorted into these at
+/// every look, as the controller has only one ring and drops frames of both sides when that is
+/// full. It takes far less time to drop a frame than to route one, so a flood from the internet
+/// fills its own queue and no more.
+const WAITING: usize = 256;
 /// Until there is a driver for the flash, where the real ones are. The second bit says that
 /// nobody has assigned them.
 const MACS: [[u8; 6]; 2] = [[2, 0xe8, 0x45, 0, 0, 1], [2, 0xe8, 0x45, 0, 0, 2]];
@@ -33,6 +35,48 @@ struct Shared {
     waiting: [Deque<Buf, WAITING>; 2],
     received: [Traffic; 2],
     sent: [Traffic; 2],
+}
+
+impl Shared {
+    /// Empties the ring.
+    fn sort(&mut self) {
+        let Self {
+            ethernet,
+            waiting,
+            received,
+            ..
+        } = self;
+        let mut rooms = [0, 1].map(|n: usize| WAITING - waiting[n].len());
+        let mut dropped = [0; 2];
+        ethernet.receive(
+            RX_RING,
+            |port, frame| {
+                let Some(index) = device_of(port, frame) else {
+                    return false;
+                };
+                if rooms[index] == 0 {
+                    dropped[index] += 1;
+                    return false;
+                }
+                rooms[index] -= 1;
+                true
+            },
+            |port, frame| {
+                let Some(index) = device_of(port, &frame) else {
+                    return;
+                };
+                let len = frame.len() as u64;
+                // There is room, as was seen before.
+                if waiting[index].push_back(frame).is_ok() {
+                    received[index].frames += 1;
+                    received[index].bytes += len;
+                }
+            },
+        );
+        for (counts, dropped) in received.iter_mut().zip(dropped) {
+            counts.dropped += dropped;
+        }
+    }
 }
 
 pub struct NetDevice {
@@ -95,7 +139,7 @@ unsafe fn start() -> Option<Shared> {
 
 /// Which device a frame is for. The switch passes on more than what is for us: what it sends
 /// everywhere, as it does not know the destination yet.
-fn device_of(port: u8, frame: &Buf) -> Option<usize> {
+fn device_of(port: u8, frame: &[u8]) -> Option<usize> {
     let index = match port {
         0..LAN_PORTS => LAN,
         WAN_PORT => WAN,
@@ -144,36 +188,15 @@ impl NetDev for NetDevice {
     /// The switch passes on all of them.
     fn set_groups(&mut self, _: impl IntoIterator<Item = [u8; 6]>) {}
 
-    fn receive(&mut self, budget: usize, mut sink: impl FnMut(Buf)) -> usize {
+    fn receive(&mut self, budget: usize, sink: impl FnMut(Buf)) -> usize {
         let mut shared = SHARED.lock();
         let Some(shared) = &mut *shared else { return 0 };
-        let mut count = 0;
-        while count < budget {
-            let Some(frame) = shared.waiting[self.index].pop_front() else {
-                break;
-            };
-            sink(frame);
-            count += 1;
-        }
-        let Shared {
-            ethernet,
-            waiting,
-            received,
-            ..
-        } = shared;
-        ethernet.receive(budget - count, |port, frame| {
-            let Some(index) = device_of(port, &frame) else {
-                return;
-            };
-            received[index].frames += 1;
-            received[index].bytes += frame.len() as u64;
-            if index == self.index {
-                sink(frame);
-                count += 1;
-            } else if waiting[index].push_back(frame).is_err() {
-                received[index].dropped += 1;
-            }
-        });
+        shared.sort();
+        let waiting = &mut shared.waiting[self.index];
+        let count = waiting.len().min(budget);
+        (0..count)
+            .filter_map(|_| waiting.pop_front())
+            .for_each(sink);
         count
     }
 

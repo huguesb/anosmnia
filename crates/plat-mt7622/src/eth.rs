@@ -302,9 +302,22 @@ impl<const N: usize> Ethernet<N> {
         self.rx_bufs[index] = Some(buf);
     }
 
+    /// Gives a buffer back whose frame nobody wants.
+    fn restore(&mut self, index: usize, mut buf: Buf) {
+        // It was there before.
+        let _ = buf.grow_front(GAP);
+        self.arm(index, buf);
+    }
+
     /// Passes up to `budget` frames to `sink`, each with the port of the switch where it came
-    /// in. Returns how many descriptors were used.
-    pub fn receive(&mut self, budget: usize, mut sink: impl FnMut(u8, Buf)) -> usize {
+    /// in. Those that `is_wanted` refuses, by the port and the frame with its tag, cost
+    /// little: their buffers stay in the ring. Returns how many descriptors were used.
+    pub fn receive(
+        &mut self,
+        budget: usize,
+        mut is_wanted: impl FnMut(u8, &[u8]) -> bool,
+        mut sink: impl FnMut(u8, Buf),
+    ) -> usize {
         let mut count = 0;
         while count < budget.min(RX_RING - 1) {
             let index = self.rx_next;
@@ -327,19 +340,27 @@ impl<const N: usize> Ethernet<N> {
                 self.arm(index, buf);
                 continue;
             }
+            let framed = buf
+                .set_len(GAP + len)
+                .and_then(|()| buf.trim_front(GAP))
+                .and_then(|()| tag::port(&buf));
+            let Some(port) = framed else {
+                self.stats.bad += 1;
+                self.restore(index, buf);
+                continue;
+            };
+            if !is_wanted(port, &buf) {
+                self.restore(index, buf);
+                continue;
+            }
             let Some(empty) = self.pool.alloc(self.reserve) else {
                 self.stats.no_buffer += 1;
-                self.arm(index, buf);
+                self.restore(index, buf);
                 continue;
             };
             self.arm(index, empty);
-            let port = buf
-                .set_len(GAP + len)
-                .and_then(|()| buf.trim_front(GAP))
-                .and_then(|()| tag::take(&mut buf));
-            match port {
-                Some(port) => sink(port, buf),
-                None => self.stats.bad += 1,
+            if tag::take(&mut buf).is_some() {
+                sink(port, buf);
             }
         }
         if count > 0 {
@@ -582,13 +603,17 @@ mod tests {
                     bad += u64::from(device.deliver(&frame, state));
                 }
                 4 => {
-                    ethernet.receive(1 + random(&mut seed) % 40, |port, frame| {
-                        let (from, plain) = coming.pop_front().unwrap();
-                        assert_eq!((port, &*frame), (from, &*plain));
-                        assert_eq!((frame.as_ptr().addr() + 14) % 4, 0);
-                        held.push(frame);
-                        received += 1;
-                    });
+                    ethernet.receive(
+                        1 + random(&mut seed) % 40,
+                        |_, _| true,
+                        |port, frame| {
+                            let (from, plain) = coming.pop_front().unwrap();
+                            assert_eq!((port, &*frame), (from, &*plain));
+                            assert_eq!((frame.as_ptr().addr() + 14) % 4, 0);
+                            held.push(frame);
+                            received += 1;
+                        },
+                    );
                 }
                 5 => {
                     for mut frame in held.drain(..) {
@@ -611,9 +636,13 @@ mod tests {
                 }
             }
         }
-        while ethernet.receive(64, |_, _| {
-            coming.pop_front().unwrap();
-        }) > 0
+        while ethernet.receive(
+            64,
+            |_, _| true,
+            |_, _| {
+                coming.pop_front().unwrap();
+            },
+        ) > 0
         {}
         assert!(coming.is_empty());
         let least = if cfg!(miri) { 50 } else { 15_000 };
@@ -635,14 +664,40 @@ mod tests {
         frame.splice(12..12, [0, 2, 0, 0]);
         for _ in 0..2 * RX_RING {
             assert!(device.deliver(&frame, DONE | LAST));
-            assert_eq!(ethernet.receive(8, |_, _| panic!("no buffer")), 1);
+            let count = ethernet.receive(8, |_, _| true, |_, _| panic!("no buffer"));
+            assert_eq!(count, 1);
         }
         assert_eq!(ethernet.stats().no_buffer, 2 * RX_RING as u64);
         drop(held);
         let mut count = 0;
         assert!(device.deliver(&frame, DONE | LAST));
-        ethernet.receive(8, |port, _| count += u32::from(port));
+        ethernet.receive(8, |_, _| true, |port, _| count += u32::from(port));
         assert_eq!(count, 2);
+    }
+
+    /// Those of one port are refused while the others come through, and no buffer moves.
+    #[test]
+    fn what_nobody_wants_stays_in_the_ring() {
+        let (mut ethernet, mut device, pool) = bench();
+        let free = pool.available();
+        for n in 0..3 * RX_RING as u32 {
+            let plain = numbered(n, 60 + n as usize % 1000);
+            let mut frame = plain.clone();
+            let port = (n % 3) as u8;
+            frame.splice(12..12, [0, port, 0, 0]);
+            assert!(device.deliver(&frame, DONE | LAST));
+            let mut came = None;
+            let count = ethernet.receive(
+                8,
+                |from, tagged| {
+                    assert_eq!((from, tagged), (port, &*frame));
+                    from != 1
+                },
+                |_, frame| came = Some(frame.to_vec()),
+            );
+            assert_eq!((count, came), (1, (port != 1).then_some(plain)));
+            assert_eq!(pool.available(), free);
+        }
     }
 
     #[test]

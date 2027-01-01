@@ -15,6 +15,12 @@ const SHORTEST: usize = 60;
 const VLAN: u8 = 1;
 const SERVICE_VLAN: u8 = 2;
 
+/// The port where the frame came in. `None`: this is no frame of the switch.
+pub fn port(frame: &[u8]) -> Option<u8> {
+    let [.., kind, port, _, _] = frame.first_chunk::<{ ADDRESSES + LEN }>()?;
+    (*kind <= SERVICE_VLAN).then_some(port & 7)
+}
+
 /// Takes the tag off. Returns the port. `None`: this is no frame of the switch.
 pub fn take(frame: &mut Buf) -> Option<u8> {
     let head = frame.first_chunk_mut::<{ ADDRESSES + LEN }>()?;
@@ -108,6 +114,7 @@ mod tests {
             for port in 0..5 {
                 let plain = ethernet(kind, 80);
                 let mut buf = frame(&mark(&plain, port));
+                assert_eq!(super::port(&buf), Some(port));
                 assert_eq!(take(&mut buf), Some(port));
                 assert_eq!(*buf, *plain);
                 assert_eq!(put(&mut buf, 1 << port), Some(()));
@@ -134,7 +141,7 @@ mod tests {
     fn what_is_no_frame_is_refused() {
         for len in 0..16 {
             let mut buf = frame(&vec![0; len]);
-            assert_eq!(take(&mut buf), None);
+            assert_eq!((port(&buf), take(&mut buf)), (None, None));
         }
         for len in 0..14 {
             assert_eq!(put(&mut frame(&vec![0; len]), 1), None);
