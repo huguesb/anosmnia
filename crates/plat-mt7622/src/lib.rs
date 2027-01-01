@@ -5,6 +5,7 @@
 #![cfg_attr(not(test), no_std)]
 
 pub mod eth;
+pub mod flash_disk;
 pub mod mdio;
 mod mmio;
 pub mod nand;

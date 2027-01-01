@@ -43,6 +43,22 @@ pub trait BlockDev {
     fn flush(&mut self) -> Result<(), Self::Error>;
 }
 
+impl<D: BlockDev> BlockDev for &mut D {
+    type Error = D::Error;
+
+    fn read(&mut self, first: u32, data: &mut [u8]) -> Result<(), Self::Error> {
+        (**self).read(first, data)
+    }
+
+    fn write(&mut self, first: u32, data: &[u8]) -> Result<(), Self::Error> {
+        (**self).write(first, data)
+    }
+
+    fn flush(&mut self) -> Result<(), Self::Error> {
+        (**self).flush()
+    }
+}
+
 /// One step of a longer job, for callers that must not wait. It concerns one
 /// block. The caller fills a buffer before a write and finds the result of a read
 /// there.
@@ -75,6 +91,18 @@ pub trait StepDev {
     /// Moves on as far as possible without waiting. `block` holds the data to
     /// write until this is ready, or receives what was read.
     fn poll(&mut self, block: &mut Block) -> Poll<Result<(), Self::Error>>;
+}
+
+impl<D: StepDev> StepDev for &mut D {
+    type Error = D::Error;
+
+    fn start(&mut self, request: Request) {
+        (**self).start(request);
+    }
+
+    fn poll(&mut self, block: &mut Block) -> Poll<Result<(), Self::Error>> {
+        (**self).poll(block)
+    }
 }
 
 /// A range of blocks.

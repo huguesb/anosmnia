@@ -1,5 +1,5 @@
 //! Linksys E8450 (MediaTek MT7622, two Cortex-A53 cores), so far only started from RAM. It
-//! has no driver for the radios, and their registers are not mapped, and it only reads the flash.
+//! has no driver for the radios, and their registers are not mapped.
 //!
 //! Register addresses are those of Linux's `mt7622.dtsi`.
 
@@ -9,7 +9,7 @@ use arch::mmu::DEVICES_AT;
 use arch::{cpu, psci, read, timer, write};
 use core::task::Poll;
 
-pub use super::none::Disk;
+pub use flash::{CAN_WRITE, Disk, disk};
 pub use net::{NetDevice, net_device};
 
 mod flash;
@@ -203,14 +203,6 @@ pub unsafe fn start_second_core() {
     if result != 0 {
         crate::log!("the firmware does not start core 1: {result}");
     }
-}
-
-pub const CAN_WRITE: bool = false;
-
-/// # Safety
-/// None is needed.
-pub unsafe fn disk() -> Option<Disk> {
-    None
 }
 
 /// The console in memory: 16 records of 4 KiB, whose headers say that there is no message of

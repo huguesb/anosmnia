@@ -7,12 +7,18 @@
 //! - `start_network`: what the network needs long before the system can use it
 //! - `feed`: restart the countdown of the watchdog
 //! - `reset`: restart the machine
+//! - `MESSAGE`, `RESCUE`: where to ask for a rescue system, and how
 //! - `Disk`, `disk`: the disk driver; an instance of it, to be used once
 
 #[cfg(feature = "omnia")]
 mod omnia;
 #[cfg(feature = "omnia")]
 pub use omnia::*;
+
+#[cfg(feature = "e8450")]
+mod e8450;
+#[cfg(feature = "e8450")]
+pub use e8450::*;
 
 #[cfg(feature = "virt")]
 mod virt;
@@ -23,6 +29,7 @@ pub use virt::*;
 pub const SYSTEM_SIZE: usize = layout::SLOT_SIZE;
 /// Placed at `MESSAGE` before a reset, this makes the boot script start the rescue
 /// system: "RESC", and the same with all bits inverted.
+#[cfg(not(feature = "e8450"))]
 pub const RESCUE: [u32; 2] = [0x4353_4552, !0x4353_4552];
 
 /// What was typed on the console last.

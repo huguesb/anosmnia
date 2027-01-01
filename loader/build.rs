@@ -4,13 +4,12 @@ mod keys;
 fn main() {
     let dir = std::env::var("CARGO_MANIFEST_DIR").unwrap();
     // Where the system is loaded, and where the loader moves to make room.
-    let (system, loader) = match (
-        std::env::var_os("CARGO_FEATURE_OMNIA").is_some(),
-        std::env::var_os("CARGO_FEATURE_VIRT").is_some(),
-    ) {
-        (true, false) => (0x0100_0000u32, 0x0400_0000u32),
-        (false, true) => (0x4001_0000, 0x4400_0000),
-        _ => panic!("select exactly one platform feature: omnia or virt"),
+    let is_chosen = |p: &str| std::env::var_os(format!("CARGO_FEATURE_{p}")).is_some();
+    let (system, loader) = match ["OMNIA", "VIRT", "E8450"].map(is_chosen) {
+        [true, false, false] => (0x0100_0000u32, 0x0400_0000u32),
+        [false, true, false] => (0x4001_0000, 0x4400_0000),
+        [false, false, true] => (0x4401_0000, 0x4800_0000),
+        _ => panic!("select exactly one platform feature: omnia, virt or e8450"),
     };
     for (bin, address) in [
         ("loader", loader),

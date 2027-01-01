@@ -3,7 +3,7 @@
 use core::arch::asm;
 use core::cell::UnsafeCell;
 
-use crate::platform::{DEVICES, MEMORY, SYSTEM};
+use crate::platform::{DEVICES, MEMORY, SYSTEM, UNCACHED};
 
 const GIB: usize = 1 << 30;
 const SECTION: usize = 2 << 20;
@@ -61,6 +61,9 @@ pub unsafe fn on() {
     first[MEMORY.start / GIB] = (&raw const *second).addr() as u64 | TABLE;
     for at in MEMORY.step_by(SECTION) {
         second[at % GIB / SECTION] = at as u64 | CACHED | level;
+    }
+    for at in UNCACHED {
+        second[at % GIB / SECTION] = *at as u64 | DEVICE | level;
     }
     let table = (&raw const *first).addr();
     let bits = MMU | DATA_CACHE | INSTRUCTION_CACHE;

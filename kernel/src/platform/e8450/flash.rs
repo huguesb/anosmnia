@@ -1,27 +1,59 @@
-//! What the router's maker has left on the flash. It is only read.
+//! The flash: our volume on it is the disk, and another one has what the router's maker left
+//! there for this one router.
 
 use super::{CORRECTION, FLASH, PERIPHERALS, now_us};
 use crate::mem::phys;
-use crate::sync::Once;
+use crate::sync::{Lock, Once};
 use arch::{cpu, write};
-use plat_mt7622::nand::{BLOCKS, Buffer, Nand, Places};
-use ubi::{Area, PAGE};
+use core::mem::MaybeUninit;
+use plat_mt7622::flash_disk::{self, AREA, FlashDisk};
+use plat_mt7622::nand::{Buffer, Nand, Places};
+use ubi::PAGE;
+
+pub type Disk = &'static mut FlashDisk;
+pub const CAN_WRITE: bool = cfg!(feature = "disk-write");
 
 static BUFFER: Once<Buffer> = Once::new(Buffer::new());
-
-/// Behind the first boot loader.
-const AREA: Area = Area {
-    first: 4,
-    count: BLOCKS - 4,
-};
-/// In the volume with the data for this one router: that of the LAN, then that of the WAN.
+/// Filled by [`disk`].
+#[unsafe(link_section = ".late")]
+static DISK: Once<MaybeUninit<FlashDisk>> = Once::new(MaybeUninit::uninit());
+/// In the volume `factory`: that of the LAN, then that of the WAN.
 const ADDRESSES: u32 = 0x7_fff4;
+static FOUND: Lock<Option<[[u8; 6]; 2]>> = Lock::new(None);
 
-/// The router's addresses for the WAN and the LAN, as OpenWrt has them too.
+/// The router's addresses for the WAN and the LAN, as OpenWrt has them too, once [`disk`] has
+/// looked for them.
+pub fn addresses() -> Option<[[u8; 6]; 2]> {
+    *FOUND.lock()
+}
+
+/// Opens the flash. `None`: it does not work, or has no volume of ours, as with OpenWrt.
 ///
 /// # Safety
 /// Must be called at most once, with the final page tables.
-pub unsafe fn addresses() -> Option<[[u8; 6]; 2]> {
+pub unsafe fn disk() -> Option<Disk> {
+    // SAFETY: passed on.
+    let Some(mut nand) = (unsafe { open() }) else {
+        crate::log!("flash: no answer, or an unknown chip");
+        return None;
+    };
+    *FOUND.lock() = read_addresses(&mut nand);
+    let Ok(volume) = flash_disk::volume(&mut nand) else {
+        crate::log!("flash: it has no volume {:?}", flash_disk::VOLUME);
+        return None;
+    };
+    // SAFETY: called once, as the caller promises.
+    let place = unsafe { DISK.take() };
+    let disk = place.write(FlashDisk::new(nand, AREA, volume, flash_disk::PIECES));
+    disk.open()
+        .inspect_err(|e| crate::log!("flash: our volume cannot be used: {e:?}"))
+        .ok()?;
+    Some(disk)
+}
+
+/// # Safety
+/// As for [`disk`].
+unsafe fn open() -> Option<Nand> {
     const CLOCKS_ON: usize = PERIPHERALS + 0x10;
     // SAFETY: gives the controller and its helper their clocks. Mapped as part of DEVICES.
     unsafe {
@@ -38,17 +70,16 @@ pub unsafe fn addresses() -> Option<[[u8; 6]; 2]> {
     };
     // SAFETY: the registers are part of DEVICES and have their clocks. All memory of the
     // kernel is mapped at one distance, and this runs once.
-    let nand = unsafe { Nand::new(places, buffer, now_us, cpu::flush) };
-    let Some(mut nand) = nand else {
-        crate::log!("flash: no answer, or an unknown chip");
-        return None;
-    };
+    unsafe { Nand::new(places, buffer, now_us, cpu::flush) }
+}
+
+fn read_addresses(nand: &mut Nand) -> Option<[[u8; 6]; 2]> {
     let mut page = [0; PAGE];
     let mut found = [[0; 6]; 2];
-    let volume = ubi::find(&mut nand, AREA, "factory", &mut page);
+    let volume = ubi::find(nand, AREA, "factory", &mut page);
     let done = volume.and_then(|volume| {
         let out = found.as_flattened_mut();
-        ubi::read(&mut nand, AREA, volume, ADDRESSES, out, &mut page)
+        ubi::read(nand, AREA, volume, ADDRESSES, out, &mut page)
     });
     let (corrected, lost) = nand.errors();
     if corrected + lost > 0 {

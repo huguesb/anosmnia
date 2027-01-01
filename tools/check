@@ -137,16 +137,19 @@ def host_tests(packages):
 
 
 def cannot_write():
-    """The kernel for a router has no code to write to its eMMC, unless built for that."""
+    """The kernels for routers have no code to write to eMMC or flash, unless built for that."""
     tools = subprocess.run(["rustc", "--print", "sysroot"], capture_output=True, text=True).stdout.strip()
     [nm] = glob.glob(f"{tools}/lib/rustlib/*/bin/llvm-nm")
     found = {}
-    # The second is made for writing. It shows that the function can be found.
-    for name in ("kernel-omnia", "kernel-omnia-write"):
-        listing = subprocess.run([nm, f"{ROOT}/target/{name}.elf"], check=True, capture_output=True, text=True).stdout
-        found[name] = [s.split()[-1] for s in listing.splitlines() if "emmc" in s and "put_block" in s]
+    good = True
+    for name, words in {"kernel-omnia": ("emmc", "put_block"), "kernel-e8450": ("4Nand5store",)}.items():
+        # The second is made for writing. It shows that the function can be found.
+        for variant in (name, f"{name}-write"):
+            listing = subprocess.run([nm, f"{ROOT}/target/{variant}.elf"], check=True, capture_output=True, text=True).stdout
+            found[variant] = [s.split()[-1] for s in listing.splitlines() if all(w in s for w in words)]
+        good &= not found[name] and bool(found[f"{name}-write"])
     print(found)
-    return not found["kernel-omnia"] and bool(found["kernel-omnia-write"])
+    return good
 
 
 def make_room():
@@ -286,13 +289,18 @@ def main():
          ("host tests, writing to eMMC", ["cargo", "test", "-p", "plat-omnia", "--features", "emmc-write"])],
         [lint("loader omnia", "loader", "-p", "loader", "--features", "omnia"),
          lint("loader omnia, writing", "loader", "-p", "loader", "--features", "omnia,write"),
-         lint("loader virt", "loader", "-p", "loader", "--features", "virt,write", **keys)],
+         lint("loader virt", "loader", "-p", "loader", "--features", "virt,write", **keys),
+         lint("loader virt, 64 bits", "loader", "-p", "loader", "--features", "virt,write", target=ARM64, **keys),
+         lint("loader e8450", "loader", "-p", "loader", "--lib", "--bin", "loader", "--features", "e8450,write", target=ARM64, **keys)],
         [[[build("omnia"),
            lint("kernel omnia", "omnia", "-p", "kernel", "--features", "omnia"),
            lint("services", "omnia", *programs)],
           [build("omnia", DISK_WRITE="1"),
-           lint("kernel omnia, writing", "omnia-write", "-p", "kernel", "--features", "omnia,disk-write,dev")]],
-         ("kernel omnia cannot write", ["tools/check", "--cannot-write"])],
+           lint("kernel omnia, writing", "omnia-write", "-p", "kernel", "--features", "omnia,disk-write,dev")],
+          # It only runs on a router so far, so here it is only built.
+          [build("e8450"), build("e8450", DISK_WRITE="1", **keys),
+           lint("kernel e8450", "e8450-write", "-p", "kernel", "--features", "e8450,disk-write,dev", target=ARM64, **keys)]],
+         ("kernels for routers cannot write", ["tools/check", "--cannot-write"])],
         [build("virt"),
          [[lint("kernel virt", "virt", "-p", "kernel", "--features", "virt,disk-write,dev", **keys)],
           # Alone, as in tools/build.
@@ -301,9 +309,6 @@ def main():
           [("loader tests, short", ["tools/test-loader", "--short", "--no-build"])]]],
         [build("virt selftest"),
          ("kernel tests, short", ["tools/test-kernel", "--short", "--no-build"])],
-        # It only runs from the RAM of a router so far, so here it is only built.
-        [build("e8450"),
-         lint("kernel e8450", "e8450", "-p", "kernel", "--features", "e8450,disk-write,dev", target=ARM64, **keys)],
         [build("virt64 selftest"),
          [[lint("kernel, 64 bits", "virt64-selftest", "-p", "kernel", "--features", "virt,disk-write,dev,selftest", target=ARM64, **keys),
            lint("test services, 64 bits", "virt64-selftest", "-p", "selftest", target=ARM64)],

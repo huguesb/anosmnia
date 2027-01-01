@@ -110,8 +110,7 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
 /// # Safety
 /// Must be called once, on the first core, with the final page tables.
 unsafe fn start() -> Option<Shared> {
-    // SAFETY: this runs once, as the caller promises.
-    let macs = unsafe { super::flash::addresses() }.unwrap_or(MADE_UP);
+    let macs = super::flash::addresses().unwrap_or(MADE_UP);
     let (memory, _) = pool_memory();
     let bases = Bases {
         system: NETWORK_SYSTEM,

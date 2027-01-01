@@ -170,7 +170,11 @@ fn request_rescue() {
     // The reset would discard what is only in the cache.
     cache::off();
     // SAFETY: free memory, as `prepare` says about the memory for the system.
-    unsafe { (platform::MESSAGE as *mut [u32; 2]).write_volatile(platform::RESCUE) };
+    unsafe {
+        for (n, word) in platform::RESCUE.into_iter().enumerate() {
+            (platform::MESSAGE as *mut u32).add(n).write_volatile(word);
+        }
+    };
 }
 
 fn restart(reason: &str) -> ! {

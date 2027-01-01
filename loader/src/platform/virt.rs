@@ -19,6 +19,9 @@ pub const SYSTEM: usize = 0x4001_0000;
 /// The smallest size that the tests use.
 pub const MEMORY: Range<usize> = 0x4000_0000..0x5000_0000;
 pub const DEVICES: Range<usize> = 0..0x4000_0000;
+/// Sections of 2 MiB in the same GiB that are mapped like devices.
+#[cfg(target_arch = "aarch64")]
+pub const UNCACHED: &[usize] = &[];
 /// Memory for the message to a boot script. There is none here; tests look at it.
 pub const MESSAGE: usize = 0x43f0_0000;
 /// The test system finds updates on a second disk.
