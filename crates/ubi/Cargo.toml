@@ -1,0 +1,8 @@
+[package]
+name = "ubi"
+version.workspace = true
+edition.workspace = true
+description = "Reads volumes of UBI, in which OpenWrt keeps everything on raw NAND flash"
+
+[lints]
+workspace = true

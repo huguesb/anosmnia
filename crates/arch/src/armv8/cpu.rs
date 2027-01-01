@@ -48,6 +48,19 @@ pub fn relax() {
     unsafe { asm!("yield", options(nomem, nostack, preserves_flags)) }
 }
 
+/// Writes back what the caches have of this memory and forgets it, for devices that do not take
+/// part in coherency.
+pub fn flush(start: *const u8, len: usize) {
+    /// That of all Cortex-A5x and A7x. A smaller one would only cost time.
+    const LINE: usize = 64;
+    let from = start.addr() & !(LINE - 1);
+    for line in (from..start.addr() + len).step_by(LINE) {
+        // SAFETY: this changes no contents, and an address that is not mapped faults.
+        unsafe { asm!("dc civac, {}", in(reg) line, options(nostack, preserves_flags)) }
+    }
+    dsb();
+}
+
 /// What follows sees earlier changes of system registers and page tables.
 #[inline(always)]
 pub fn isb() {

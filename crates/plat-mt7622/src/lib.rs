@@ -7,6 +7,7 @@
 pub mod eth;
 pub mod mdio;
 mod mmio;
+pub mod nand;
 pub mod switch;
 pub mod tag;
 

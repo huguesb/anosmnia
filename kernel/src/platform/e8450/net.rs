@@ -16,9 +16,8 @@ use plat_mt7622::switch::{LAN_PORTS, Switch, WAN_PORT};
 /// full. It takes far less time to drop a frame than to route one, so a flood from the internet
 /// fills its own queue and no more.
 const WAITING: usize = 256;
-/// Until there is a driver for the flash, where the real ones are. The second bit says that
-/// nobody has assigned them.
-const MACS: [[u8; 6]; 2] = [[2, 0xe8, 0x45, 0, 0, 1], [2, 0xe8, 0x45, 0, 0, 2]];
+/// If those on the flash cannot be read. The second bit says that nobody has assigned them.
+const MADE_UP: [[u8; 6]; 2] = [[2, 0xe8, 0x45, 0, 0, 1], [2, 0xe8, 0x45, 0, 0, 2]];
 const WAN: usize = 0;
 const LAN: usize = 1;
 
@@ -29,6 +28,7 @@ static PLACE: Once<MaybeUninit<Ethernet<BUFFERS>>> = Once::new(MaybeUninit::unin
 static SHARED: Lock<Option<Shared>> = Lock::new(None);
 
 struct Shared {
+    macs: [[u8; 6]; 2],
     ethernet: &'static mut Ethernet<BUFFERS>,
     mdio: Mdio,
     switch: Switch,
@@ -41,6 +41,7 @@ impl Shared {
     /// Empties the ring.
     fn sort(&mut self) {
         let Self {
+            macs,
             ethernet,
             waiting,
             received,
@@ -51,7 +52,7 @@ impl Shared {
         ethernet.receive(
             RX_RING,
             |port, frame| {
-                let Some(index) = device_of(port, frame) else {
+                let Some(index) = device_of(macs, port, frame) else {
                     return false;
                 };
                 if rooms[index] == 0 {
@@ -62,7 +63,7 @@ impl Shared {
                 true
             },
             |port, frame| {
-                let Some(index) = device_of(port, &frame) else {
+                let Some(index) = device_of(macs, port, &frame) else {
                     return;
                 };
                 let len = frame.len() as u64;
@@ -81,6 +82,7 @@ impl Shared {
 
 pub struct NetDevice {
     index: usize,
+    mac: [u8; 6],
     speeds: [u16; LAN_PORTS as usize],
     /// The socket whose link is looked at next.
     next: u8,
@@ -96,9 +98,9 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
         // SAFETY: passed on.
         *shared = unsafe { start() };
     }
-    shared.as_ref()?;
     let device = NetDevice {
         index,
+        mac: shared.as_ref()?.macs[index],
         speeds: [0; _],
         next: 0,
     };
@@ -108,6 +110,8 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
 /// # Safety
 /// Must be called once, on the first core, with the final page tables.
 unsafe fn start() -> Option<Shared> {
+    // SAFETY: this runs once, as the caller promises.
+    let macs = unsafe { super::flash::addresses() }.unwrap_or(MADE_UP);
     let (memory, _) = pool_memory();
     let bases = Bases {
         system: NETWORK_SYSTEM,
@@ -123,11 +127,12 @@ unsafe fn start() -> Option<Shared> {
     let ethernet = unsafe { PLACE.take() }.write(ethernet);
     // SAFETY: as above.
     let mut mdio = unsafe { Mdio::new(ETHERNET, now_us) };
-    let switch = Switch::new(&mut mdio, MACS)
+    let switch = Switch::new(&mut mdio, macs)
         .inspect_err(|e| crate::log!("net: switch: {e:?}"))
         .ok()?;
     ethernet.set_link(true);
     Some(Shared {
+        macs,
         ethernet,
         mdio,
         switch,
@@ -139,19 +144,19 @@ unsafe fn start() -> Option<Shared> {
 
 /// Which device a frame is for. The switch passes on more than what is for us: what it sends
 /// everywhere, as it does not know the destination yet.
-fn device_of(port: u8, frame: &[u8]) -> Option<usize> {
+fn device_of(macs: &[[u8; 6]; 2], port: u8, frame: &[u8]) -> Option<usize> {
     let index = match port {
         0..LAN_PORTS => LAN,
         WAN_PORT => WAN,
         _ => return None,
     };
     let to = frame.first_chunk::<6>()?;
-    (to[0] & 1 != 0 || *to == MACS[index]).then_some(index)
+    (to[0] & 1 != 0 || *to == macs[index]).then_some(index)
 }
 
 impl NetDev for NetDevice {
     fn mac(&self) -> [u8; 6] {
-        MACS[self.index]
+        self.mac
     }
 
     fn link_up(&mut self) -> bool {

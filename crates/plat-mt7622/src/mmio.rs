@@ -34,6 +34,17 @@ impl Regs {
         }
     }
 
+    /// For registers that only take 16 bits.
+    pub(crate) fn write_half(self, offset: usize, value: u16) {
+        #[cfg(test)]
+        return model::write(self.0 + offset, value.into());
+        #[cfg(not(test))]
+        // SAFETY: as for `read`.
+        unsafe {
+            ((self.0 + offset) as *mut u16).write_volatile(value)
+        }
+    }
+
     pub(crate) fn modify(self, offset: usize, clear: u32, set: u32) {
         self.write(offset, self.read(offset) & !clear | set);
     }

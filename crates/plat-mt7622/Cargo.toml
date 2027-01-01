@@ -6,6 +6,7 @@ description = "MediaTek MT7622 devices: Ethernet and the MT7531 switch"
 
 [dependencies]
 hal = { path = "../hal" }
+ubi = { path = "../ubi" }
 
 [lints]
 workspace = true

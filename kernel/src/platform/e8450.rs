@@ -1,5 +1,5 @@
 //! Linksys E8450 (MediaTek MT7622, two Cortex-A53 cores), so far only started from RAM. It
-//! has no driver for the flash or the radios, and their registers are not mapped.
+//! has no driver for the radios, and their registers are not mapped, and it only reads the flash.
 //!
 //! Register addresses are those of Linux's `mt7622.dtsi`.
 
@@ -12,6 +12,7 @@ use core::task::Poll;
 pub use super::none::Disk;
 pub use net::{NetDevice, net_device};
 
+mod flash;
 mod net;
 
 pub const NAME: &str = "e8450";
@@ -21,6 +22,9 @@ const RNG: usize = DEVICES_AT + 0x1020_f000;
 const WATCHDOG: usize = DEVICES_AT + 0x1021_2000;
 const GIC_DIST: usize = DEVICES_AT + 0x1031_0000;
 const GIC_CPU: usize = DEVICES_AT + 0x1032_f000;
+const PERIPHERALS: usize = DEVICES_AT + 0x1000_2000;
+const FLASH: usize = DEVICES_AT + 0x1100_d000;
+const CORRECTION: usize = DEVICES_AT + 0x1100_e000;
 const UART0: usize = DEVICES_AT + 0x1100_2000; // 16550, 4-byte stride, baud set by U-Boot
 const NETWORK_SYSTEM: usize = DEVICES_AT + 0x1b00_0000;
 const ETHERNET: usize = DEVICES_AT + 0x1b10_0000;
@@ -35,6 +39,9 @@ pub const DEVICES: &[(usize, usize)] = &[
     (GIC_DIST, 0x1000),
     (GIC_CPU, 0x1000),
     (UART0, 0x1000),
+    (PERIPHERALS, 0x1000),
+    (FLASH, 0x1000),
+    (CORRECTION, 0x1000),
     (NETWORK_SYSTEM, 0x1000),
     (ETHERNET, 0x2_0000),
     (SERDES, 0x3000),
