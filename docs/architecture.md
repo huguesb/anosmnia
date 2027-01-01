@@ -302,6 +302,8 @@ The case `hosts` in `tools/test-router` tries this with 180 answered addresses a
 
 **What is not seen.** Traffic between two devices in the LAN goes through the switch and never reaches the CPU. It is not counted, and blocking does not stop it. The help of `omniactl hosts` says so too.
 
+**Finding a device.** `omniactl hosts --active` shows only those with traffic now, the busiest first, and `--recent 10m` those seen in the last ten minutes, the last seen first. With `--watch` the table comes again every two seconds, so playing a video on a device is enough to see which one it is. Blocked devices are in each of these lists, so that nobody forgets one. A `*` marks a MAC address that was made up, as phones do for each network: it says nothing about the maker. `--json` is for scripts.
+
 **Blocking** is by MAC address, on the LAN port, before everything else including DHCP. All frames from that address are dropped, whatever IP address they use, and so is all that the router would send to it. This ends open connections at once, and there is no lease, no DNS and no way to the router. The firewall forgets its connections within two seconds. The DHCP service ends the lease, but gives the address to nobody else for as long as the block lasts: the host may go on using it, and the router could not tell, as it does not hear it any more. Giving a lease and dropping by IP address would be weaker: the device could take another address, or somebody else's.
 
 The blocked host stays in the list, with who blocked it, how long ago, the time left, the number of frames dropped and where its last one was going.

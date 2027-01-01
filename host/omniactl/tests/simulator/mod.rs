@@ -53,6 +53,8 @@ impl BlockDev for Disk {
 
 /// What survives a restart, and what the tests can change from outside.
 pub struct Shared {
+    /// How many connections there were.
+    pub connections: usize,
     disk: Disk,
     trust: Trust,
     /// Added to the clock.
@@ -123,6 +125,7 @@ impl Simulator {
             arrival: Arrival::None,
             off: [0; 4],
             blocks: hosts::Blocks::default(),
+            connections: 0,
             preshared: ["hub-1", "site-1"].map(|n| (n.into(), vec![1; 32])).into(),
             logins: vec![("metrics-1".into(), b"Bearer x".into())],
             tunnel_keys: vec![("a-tunnel-1".into(), vec![8; 32])],
@@ -670,6 +673,7 @@ fn serve(
             return "not confirmed";
         }
         while let Ok((stream, _)) = listener.accept() {
+            shared.lock().unwrap().connections += 1;
             if let Some(id) = server
                 .connect(now, [127, 0, 0, 1].into())
                 .filter(|_| kernel.reachable())

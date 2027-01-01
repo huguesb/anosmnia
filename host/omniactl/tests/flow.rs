@@ -687,7 +687,7 @@ fn a_device_is_blocked_after_a_question() {
     let b = Bench::new();
     let list = b.good(&["hosts", "--split"]);
     for line in [
-        "10.1.0.77       02:00:00:00:00:07 printer              16m40s",
+        "10.1.0.77       02:00:00:00:00:07 * printer              16m40s",
         "1.0k    1.5k    2.0M",
         "down internet 2.0M, other site 0, hub 3.0k, router 0",
     ] {
@@ -717,6 +717,60 @@ fn a_device_is_blocked_after_a_question() {
     b.good(&["unblock", "02:00:00:00:00:07", "--yes"]);
     b.good(&["unblock", "nas", "--yes"]);
     assert!(!b.good(&["hosts"]).contains("BLOCKED"));
+}
+
+#[test]
+fn a_device_is_found_by_what_it_does() {
+    let b = Bench::new();
+    let count = |arguments: &[&str]| b.good(arguments).matches("10.1.0.").count();
+    assert!(count(&["hosts"]) > 1);
+    assert_eq!(count(&["hosts", "--active"]), 1);
+    let recent = b.good(&["hosts", "--recent"]);
+    assert!(recent.contains("10.1.0.78") && !recent.contains("nas"));
+    b.good(&["block", "nas", "--yes"]);
+    assert!(b.good(&["hosts", "--recent", "1h"]).contains("BLOCKED"));
+
+    let (code, text) = b.json(&["hosts", "--active", "--json"]);
+    let hosts: Vec<admin::Host> = serde_json::from_str(&text).unwrap();
+    assert_eq!((code, hosts.len()), (0, 2));
+    assert!(hosts[0].traffic.unwrap().down_per_second == 1000 && hosts[1].blocked.is_some());
+
+    for wrong in [
+        &["hosts", "--active", "--recent"][..],
+        &["hosts", "--watch", "--json"],
+        &["hosts", "--recent", "10"],
+    ] {
+        assert_eq!(b.code(wrong), 2, "{wrong:?}");
+    }
+}
+
+#[test]
+fn devices_are_watched_over_one_connection() {
+    let b = Bench::new();
+    let before = b.router.shared.lock().unwrap().connections;
+    let mut program = Command::new(env!("CARGO_BIN_EXE_omniactl"))
+        .args(["hosts", "--watch", "--active"])
+        .env("XDG_CONFIG_HOME", "/nonexistent")
+        .env("HOME", "/nonexistent")
+        .envs(b.environment.iter().cloned())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut out = program.stdout.take().unwrap();
+    let mut text = String::new();
+    while text.matches("10.1.0.78").count() < 5 {
+        assert!(text.len() < 10_000, "{text}");
+        let mut part = [0; 1000];
+        let count = out.read(&mut part).unwrap();
+        assert!(count > 0, "it ended: {text}");
+        text += std::str::from_utf8(&part[..count]).unwrap();
+    }
+    assert!(!text.contains('\x1b'), "no terminal reads this: {text}");
+    // Nobody reads any more, as with "head".
+    drop(out);
+    assert!(program.wait().unwrap().success());
+    let count = b.router.shared.lock().unwrap().connections - before;
+    assert_eq!(count, 1);
 }
 
 #[test]

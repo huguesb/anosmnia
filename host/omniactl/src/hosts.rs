@@ -1,14 +1,33 @@
 //! The devices on the LAN, as text, and which of them somebody means.
 
+use std::cmp::Reverse;
 use std::fmt::Write as _;
-use std::io::Write as _;
+use std::io::{ErrorKind, IsTerminal, Write as _};
+use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use admin::{Host, LeaseKind, Stored};
 use config::Mac;
 
 use crate::client::{self, Client, Refused};
 use crate::show::time;
+use crate::time::sleep;
 use crate::{Error, Result};
+
+/// Between two looks of --watch.
+const PAUSE: Duration = Duration::from_secs(2);
+
+/// Which devices to show, and in which order. Blocked ones are always there, so that
+/// nobody forgets one.
+#[derive(Clone, Copy)]
+pub enum Choice {
+    /// All, and the sum of those that the router does not know, by address.
+    All,
+    /// Those with traffic now, the busiest first.
+    Active,
+    /// The last seen first, and only those seen in the last so many seconds.
+    Recent(Option<u32>),
+}
 
 /// Devices choose their own names. Nothing in them may control the terminal.
 fn clean(text: &str) -> String {
@@ -26,6 +45,11 @@ fn address(host: &Host) -> String {
 
 fn mac(host: &Host) -> String {
     host.mac.map_or("others".into(), |m| m.to_string())
+}
+
+/// Whether somebody has made the address up, and not the maker of the device.
+fn is_made_up(host: &Host) -> bool {
+    host.mac.is_some_and(|m| m.0[0] & 2 != 0)
 }
 
 /// In the largest unit that leaves a number of at least 1.
@@ -54,28 +78,53 @@ fn lease(host: &Host) -> String {
     }
 }
 
-pub fn table(hosts: &mut [Host], split: bool) -> String {
-    // The sum of all others comes last.
+fn per_second(host: &Host) -> u64 {
+    let traffic = host.traffic.unwrap_or_default();
+    u64::from(traffic.up_per_second) + u64::from(traffic.down_per_second)
+}
+
+fn choose(mut hosts: Vec<Host>, choice: Choice) -> Vec<Host> {
+    let is_wanted = |h: &Host| match choice {
+        Choice::All => true,
+        Choice::Active => per_second(h) > 0,
+        Choice::Recent(limit) => h.seen_secs_ago.is_some_and(|s| s <= limit.unwrap_or(s)),
+    };
+    if !matches!(choice, Choice::All) {
+        hosts.retain(|h| h.mac.is_some() && (is_wanted(h) || h.blocked.is_some()));
+    }
     hosts.sort_by_key(|h| {
+        let first = match choice {
+            Choice::All => 0,
+            Choice::Active => per_second(h),
+            // The last seen has the highest. Those that were never seen have none.
+            Choice::Recent(_) => h.seen_secs_ago.map_or(0, |s| u64::MAX - u64::from(s)),
+        };
+        // Of all, the sum of the others comes last, and of some, what is only there because
+        // it is blocked.
         (
-            h.mac.is_none(),
+            h.mac.is_none() || !is_wanted(h),
+            Reverse(first),
             h.address.is_none(),
             h.address,
             h.mac.map(|m| m.0),
         )
     });
+    hosts
+}
+
+fn table(hosts: &[Host], split: bool) -> String {
     let mut out = format!(
-        "{:15} {:17} {:20} {:7} {:7} {:>7} {:>7} {:>7} {:>7}\n",
+        "{:15} {:19} {:20} {:7} {:7} {:>7} {:>7} {:>7} {:>7}\n",
         "ADDRESS", "MAC", "NAME", "LEASE", "SEEN", "UP/s", "DOWN/s", "UP", "DOWN"
     );
-    for host in &*hosts {
+    for host in hosts {
         let seen = host.seen_secs_ago.map_or("-".into(), time);
         let traffic = host.traffic.unwrap_or_default();
         let _ = writeln!(
             out,
-            "{:15} {:17} {:20} {:7} {:7} {:>7} {:>7} {:>7} {:>7}",
+            "{:15} {:19} {:20} {:7} {:7} {:>7} {:>7} {:>7} {:>7}",
             address(host),
-            mac(host),
+            mac(host) + if is_made_up(host) { " *" } else { "" },
             name(host),
             lease(host),
             seen,
@@ -114,6 +163,89 @@ pub fn table(hosts: &mut [Host], split: bool) -> String {
                 b.dropped,
             );
         }
+    }
+    if hosts.iter().any(is_made_up) {
+        out += "* A private address, which says nothing about the maker of the device.\n";
+    }
+    out
+}
+
+/// For programs. Names can contain anything, and may end up in a terminal from there.
+fn json(hosts: &[Host]) -> Result<String> {
+    let mut out = String::new();
+    for c in serde_json::to_string(hosts)?.chars() {
+        if matches!(c, ' '..='~') {
+            out.push(c);
+        } else {
+            // This can only be inside a string.
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                let _ = write!(out, "\\u{unit:04x}");
+            }
+        }
+    }
+    Ok(out + "\n")
+}
+
+pub fn show(client: &mut Client, choice: Choice, split: bool, as_json: bool) -> Result<()> {
+    let hosts = choose(list(client)?, choice);
+    print!(
+        "{}",
+        if as_json {
+            json(&hosts)?
+        } else {
+            table(&hosts, split)
+        }
+    );
+    Ok(())
+}
+
+/// Shows the table again and again, until somebody ends the program.
+pub fn watch(client: &mut Client, choice: Choice, split: bool) -> Result<()> {
+    let mut out = std::io::stdout();
+    loop {
+        let text = table(&choose(list(client)?, choice), split);
+        let text = if out.is_terminal() {
+            // From the top, and without what was there before.
+            format!("\x1b[H\x1b[2J{}", cut(&text, size()))
+        } else {
+            text + "\n"
+        };
+        match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
+            // Whoever read it has seen enough.
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => return Ok(()),
+            done => done?,
+        }
+        sleep(PAUSE);
+    }
+}
+
+/// Lines and columns of the terminal, if anybody knows.
+fn size() -> Option<(usize, usize)> {
+    let mut stty = Command::new("stty");
+    let stty = stty.arg("size").stdin(Stdio::inherit()).output().ok()?;
+    let text = String::from_utf8(stty.stdout).ok()?;
+    let (lines, columns) = text.trim().split_once(' ')?;
+    let size = (lines.parse().ok()?, columns.parse().ok()?);
+    // Some do not know, and say 0.
+    (size.0 > 2 && size.1 > 0).then_some(size)
+}
+
+/// What fits on one page: otherwise the top, which matters most, would be gone.
+fn cut(text: &str, size: Option<(usize, usize)>) -> String {
+    let Some((lines, columns)) = size else {
+        return text.into();
+    };
+    let count = text.lines().count();
+    // The cursor needs the last line.
+    let room = lines - 1;
+    let shown = if count > room { room - 1 } else { count };
+    let mut out = String::new();
+    for line in text.lines().take(shown) {
+        out.extend(line.chars().take(columns));
+        out.push('\n');
+    }
+    if shown < count {
+        let _ = writeln!(out, "... and {} more lines", count - shown);
     }
     out
 }
@@ -282,10 +414,78 @@ mod tests {
 
     #[test]
     fn names_cannot_control_the_terminal() {
-        let mut hosts = [host(1, "\x1b[2Jé x", None)];
-        let text = table(&mut hosts, false);
-        assert!(text.contains(" ?[2J??x "), "{text}");
+        let name = "\x1b[2Jé x\u{9b}2J\u{7f}";
+        let hosts = [host(1, name, None)];
+        let text = table(&hosts, false);
+        assert!(text.contains(" ?[2J??x?2J? "), "{text}");
         assert!(!text.contains('\x1b') && !describe(&hosts[0]).contains('\x1b'));
+        let text = json(&hosts).unwrap();
+        assert!(text.trim_end().chars().all(|c| matches!(c, ' '..='~')));
+        assert_eq!(client::parse::<Vec<Host>>(text.as_bytes()).unwrap(), hosts);
+    }
+
+    fn busy(n: u8, rates: [u32; 2], seen: Option<u32>) -> Host {
+        Host {
+            seen_secs_ago: seen,
+            traffic: Some(admin::Traffic {
+                up_per_second: rates[0],
+                down_per_second: rates[1],
+                ..Default::default()
+            }),
+            ..host(n, "x", Some([10, 1, 0, 100 - n]))
+        }
+    }
+
+    fn blocked(host: Host) -> Host {
+        let blocked = serde_json::json!({"by": "me", "secs_ago": 1, "dropped": 0});
+        let blocked = serde_json::from_value(blocked).unwrap();
+        Host { blocked, ..host }
+    }
+
+    #[test]
+    fn some_devices_in_the_order_that_was_asked_for() {
+        let others = Host {
+            mac: None,
+            ..busy(0, [9, 9], Some(0))
+        };
+        let hosts = vec![
+            others,
+            busy(1, [0, 5], Some(3)),
+            busy(2, [u32::MAX, u32::MAX], Some(600)),
+            busy(3, [0, 0], Some(601)),
+            blocked(busy(4, [0, 0], None)),
+            busy(5, [6, 0], Some(0)),
+            busy(6, [0, 0], None),
+            blocked(busy(7, [0, 0], Some(7000))),
+        ];
+        let chosen = |choice| {
+            let chosen = choose(hosts.clone(), choice);
+            let numbers = chosen.iter().map(|h| h.mac.map_or(0, |m| m.0[5]));
+            numbers.collect::<Vec<u8>>()
+        };
+        // By address, which goes the other way round here.
+        assert_eq!(chosen(Choice::All), [7, 6, 5, 4, 3, 2, 1, 0]);
+        assert_eq!(chosen(Choice::Active), [2, 5, 1, 7, 4]);
+        assert_eq!(chosen(Choice::Recent(None)), [5, 1, 2, 3, 7, 4]);
+        assert_eq!(chosen(Choice::Recent(Some(600))), [5, 1, 2, 7, 4]);
+        assert_eq!(chosen(Choice::Recent(Some(0))), [5, 7, 4]);
+    }
+
+    #[test]
+    fn made_up_addresses_have_a_mark() {
+        let mut one = host(1, "phone", None);
+        assert!(table(&[one.clone()], false).contains("00:01 * phone"));
+        one.mac = Some(Mac([0xa8, 0, 0, 0, 0, 1]));
+        assert!(!table(&[one], false).contains('*'));
+        assert!(!table(&[Host::default()], false).contains('*'));
+    }
+
+    #[test]
+    fn a_page_has_the_top_of_a_long_table() {
+        let text = "title\none\ntwo\nthree\n";
+        assert_eq!(cut(text, None), text);
+        assert_eq!(cut(text, Some((5, 5))), text);
+        assert_eq!(cut(text, Some((4, 3))), "tit\none\n... and 2 more lines\n");
     }
 
     #[test]

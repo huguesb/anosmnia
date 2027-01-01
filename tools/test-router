@@ -2984,7 +2984,7 @@ def hosts():
           f"and with what it sent: {traffic['up']}")
     check((nas["name"], nas["lease"]) == ("nas", "fixed"), "the NAS has a fixed address")
     ok, out = admin("hub", hub, "hosts", "--split")
-    check(ok and re.search(rf"{address} +{pc_mac} +pc ", out), "omniactl shows the same")
+    check(ok and re.search(rf"{address} +{pc_mac}( \*)? +pc ", out), "omniactl shows the same")
 
     # Mistakes.
     for node, router, args, why in (("a-nas", lan, (nas_mac, "--yes"), "that you are using"), ("hub", hub, ("nas",), "nothing was changed"),

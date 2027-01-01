@@ -261,11 +261,25 @@ enum Command {
     Leases,
     /// List the devices on the LAN with what they sent and received through the router,
     /// in bytes since it started. Traffic between two devices on the LAN does not pass
-    /// through the router, so it is not seen.
+    /// through the router, so it is not seen. A "*" marks a private address, which phones
+    /// make up for each network.
     Hosts {
         /// Show what went to the internet, the other site, the hub and the router itself.
         #[arg(long)]
         split: bool,
+        /// Only those with traffic now, the busiest first. Blocked devices are always shown.
+        #[arg(long, conflicts_with = "recent")]
+        active: bool,
+        /// The last seen first. With a time such as 10m, only those seen since then.
+        /// Blocked devices are always shown.
+        #[arg(long, value_name = "TIME", value_parser = hosts::seconds)]
+        recent: Option<Option<u32>>,
+        /// Show it again every 2 seconds, until Ctrl-C.
+        #[arg(long, conflicts_with = "json")]
+        watch: bool,
+        /// For programs: times in seconds and amounts in bytes.
+        #[arg(long)]
+        json: bool,
     },
     /// Cut a device off: no address, no DNS, no way through the router, also for what is
     /// open now. It still reaches others on the LAN, and can come back under another MAC
@@ -860,9 +874,23 @@ fn run(cli: Cli) -> Result<()> {
                 println!("{ip:15} {mac} {left:6} s {}", lease.name);
             }
         }
-        Command::Hosts { split } => {
-            let mut all = hosts::list(&mut target.connect()?)?;
-            print!("{}", hosts::table(&mut all, split));
+        Command::Hosts {
+            split,
+            active,
+            recent,
+            watch,
+            json,
+        } => {
+            let choice = match recent {
+                Some(time) => hosts::Choice::Recent(time),
+                None if active => hosts::Choice::Active,
+                None => hosts::Choice::All,
+            };
+            let mut client = target.connect()?;
+            match watch {
+                true => hosts::watch(&mut client, choice, split)?,
+                false => hosts::show(&mut client, choice, split, json)?,
+            }
         }
         Command::Block { host, time, yes } => {
             hosts::block(&mut target.connect()?, &host, time, yes)?;
