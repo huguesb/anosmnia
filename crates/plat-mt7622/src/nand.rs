@@ -1,14 +1,15 @@
 //! The flash chip: SPI NAND with 1024 blocks of 64 pages, behind the SoC's own controller,
 //! which corrects errors of up to 4 bits in 512 bytes.
 //!
-//! This only reads. There is no command in here that changes anything on the chip.
+//! The commands that change something on the chip are only there with the feature
+//! `nand-write`, and never for the blocks with the first boot loader.
 //!
 //! A page is there in four parts of 512 bytes, each with 8 bytes for the system and 8 for the
 //! correction of errors. The controller takes them apart and writes only the data to memory.
 
 use core::ptr::NonNull;
 
-use ubi::{Flash, PAGE, PAGES, Page};
+use ubi::{Chip, Failure, Flash, PAGE, PAGES, Page};
 
 use crate::Clock;
 use crate::mmio::{Regs, dma_barrier};
@@ -26,6 +27,21 @@ const BUSY: u8 = 1;
 const LOAD_PAGE: u8 = 0x13;
 /// From the buffer, on four lines.
 const READ_BUFFER: u32 = 0x6b;
+#[cfg(feature = "nand-write")]
+mod change {
+    pub const SET_FEATURE: u8 = 0x1f;
+    pub const PROTECTION: u8 = 0xa0;
+    pub const ALLOW: u8 = 0x06;
+    pub const ERASE: u8 = 0xd8;
+    /// Into the chip's buffer, on four lines.
+    pub const FILL_BUFFER: u32 = 0x32;
+    /// From there into the cells.
+    pub const STORE_PAGE: u8 = 0x10;
+    pub const ERASE_FAILED: u8 = 1 << 2;
+    pub const STORE_FAILED: u8 = 1 << 3;
+    /// The chip's first boot loader, without which the router does not start at all.
+    pub const FORBIDDEN: u32 = 4;
+}
 /// Winbond W25N01GV.
 const IDENTITY: [u8; 3] = [0xef, 0xaa, 0x21];
 
@@ -40,6 +56,7 @@ const STATE: usize = 0x060;
 const FIFO: usize = 0x064;
 const MEMORY: usize = 0x080;
 const COUNT: usize = 0x084;
+const SYSTEM_BYTES: usize = 0x0a0;
 const MASTER: usize = 0x224;
 const MAC_CONTROL: usize = 0x500;
 const MAC_OUT: usize = 0x504;
@@ -113,6 +130,8 @@ pub struct Nand {
     /// Bits that were corrected so far, and pages that could not be.
     corrected: u32,
     lost: u32,
+    /// The same for the worst part of the last page.
+    flips: u8,
 }
 
 // SAFETY: the buffer is only used by this value.
@@ -145,6 +164,7 @@ impl Nand {
             flush,
             corrected: 0,
             lost: 0,
+            flips: 0,
         };
         correction.write_half(ENCODER, 0);
         correction.write(DECODER, 0);
@@ -201,6 +221,28 @@ impl Nand {
             .copied()
     }
 
+    /// Waits for the cells. Returns what the chip says about its last operation.
+    fn settle(&mut self) -> Option<u8> {
+        let start = (self.clock)();
+        loop {
+            let [status, ..] = self.command([GET_FEATURE, STATUS, 0, 0], 2, 1)?;
+            if status & BUSY == 0 {
+                return Some(status);
+            }
+            if (self.clock)().saturating_sub(start) > LIMIT_US {
+                return None;
+            }
+        }
+    }
+
+    /// Brings a page into the chip's buffer.
+    fn load(&mut self, block: u32, page: u32) -> Option<()> {
+        (block < BLOCKS && page < PAGES).then_some(())?;
+        let [_, high, middle, low] = (block * PAGES + page).to_be_bytes();
+        self.command([LOAD_PAGE, high, middle, low], 4, 0)?;
+        self.settle().map(|_| ())
+    }
+
     /// The four parts of a page from the chip's buffer.
     fn fetch(&mut self) -> Option<()> {
         self.reset()?;
@@ -239,6 +281,7 @@ impl Nand {
         done?;
         // The caches may have loaded what was there before.
         (self.flush)(self.buffer.as_ptr().cast(), PAGE);
+        self.flips = 0;
         if empty {
             return Some(());
         }
@@ -248,7 +291,10 @@ impl Nand {
                     self.lost = self.lost.saturating_add(1);
                     return None;
                 }
-                bits => self.corrected = self.corrected.saturating_add(bits),
+                bits => {
+                    self.corrected = self.corrected.saturating_add(bits);
+                    self.flips = self.flips.max(bits as u8);
+                }
             }
         }
         Some(())
@@ -257,19 +303,145 @@ impl Nand {
 
 impl Flash for Nand {
     fn read(&mut self, block: u32, page: u32, out: &mut Page) -> Option<()> {
-        (block < BLOCKS && page < PAGES).then_some(())?;
-        let [_, high, middle, low] = (block * PAGES + page).to_be_bytes();
-        self.command([LOAD_PAGE, high, middle, low], 4, 0)?;
-        let start = (self.clock)();
-        // The cells take up to 60 us.
-        while self.command([GET_FEATURE, STATUS, 0, 0], 2, 1)?[0] & BUSY != 0 {
-            if (self.clock)().saturating_sub(start) > LIMIT_US {
-                return None;
-            }
-        }
+        self.load(block, page)?;
         self.fetch()?;
         // SAFETY: the buffer is ours, and the controller is done with it.
         out.copy_from_slice(unsafe { self.buffer.as_ref() });
         Some(())
+    }
+}
+
+#[cfg(feature = "nand-write")]
+impl Nand {
+    /// Sends a command that changes the cells, and waits for its end.
+    fn change(&mut self, command: u8, block: u32, page: u32, failed: u8) -> Result<(), Failure> {
+        use change::*;
+        if !(FORBIDDEN..BLOCKS).contains(&block) || page >= PAGES {
+            return Err(Failure::Range);
+        }
+        let [_, high, middle, low] = (block * PAGES + page).to_be_bytes();
+        let status = self
+            .command([command, high, middle, low], 4, 0)
+            .and_then(|_| self.settle())
+            .ok_or(Failure::Chip)?;
+        if status & failed == 0 {
+            Ok(())
+        } else {
+            Err(Failure::Chip)
+        }
+    }
+
+    /// The chip forgets this after each change, and may protect all blocks when it gets power.
+    fn allow(&mut self) -> Result<(), Failure> {
+        use change::*;
+        let [protection, ..] = self
+            .command([GET_FEATURE, PROTECTION, 0, 0], 2, 1)
+            .ok_or(Failure::Chip)?;
+        if protection != 0 {
+            self.command([SET_FEATURE, PROTECTION, 0, 0], 3, 0)
+                .ok_or(Failure::Chip)?;
+        }
+        self.command([ALLOW, 0, 0, 0], 1, 0)
+            .ok_or(Failure::Chip)
+            .map(|_| ())
+    }
+
+    /// Fills the chip's buffer, with what the engine adds for the correction of errors. The
+    /// first byte for the system says whether the block is good.
+    fn fill(&mut self, data: &Page, good: u8) -> Option<()> {
+        const MODE_FILL: u16 = 3 << 12 | 1 << 9 | 1 << 8 | 1 << 2 | 1;
+        const FILL_COMMAND: usize = 0x524;
+        const FILL_ADDRESS: usize = 0x528;
+        const SENT: usize = 0x070;
+        const ENCODER_CONFIG: usize = 0x004;
+        const ENCODER_IDLE: usize = 0x00c;
+        const ENCODE: u32 = (513 * 8) << 16 | 1 << 4;
+        const FILL_DONE: u32 = 1 << 28;
+        self.reset()?;
+        // SAFETY: the buffer is ours, and the controller does not use it now.
+        unsafe { self.buffer.as_mut() }.copy_from_slice(data);
+        (self.flush)(self.buffer.as_ptr().cast(), PAGE);
+        let (r, e) = (self.regs, self.correction);
+        for n in 0..2 * SECTORS as usize {
+            let first = if n == 0 { u32::from(good) } else { 0xff };
+            r.write(SYSTEM_BYTES + 4 * n, 0xffff_ff00 | first);
+        }
+        r.write(FILL_COMMAND, change::FILL_BUFFER << 8);
+        r.write(FILL_ADDRESS, 0);
+        r.modify(MODE, 0, 1 << 20 | 1 << 7);
+        r.write(LENGTH, WHOLE << 16 | WHOLE);
+        r.write_half(CONFIG, MODE_FILL);
+        r.write(CONTROL, SECTORS << 12);
+        r.write(MEMORY, self.memory);
+        self.wait(e, ENCODER_IDLE, |v| v & 1 != 0)?;
+        e.write(ENCODER_CONFIG, ENCODE);
+        e.write_half(ENCODER, 1);
+        dma_barrier();
+        r.write_half(COMMAND, 0x80);
+        r.modify(CONTROL, 0, 1 << 9);
+        r.write_half(START, 1);
+        let done = self
+            .wait(r, SPI_STATE, |v| v & FILL_DONE != 0)
+            .and_then(|()| self.wait(r, SENT, |v| v >> 12 & 31 >= SECTORS));
+        let _ = self.wait(e, ENCODER_IDLE, |v| v & 1 != 0);
+        e.write_half(ENCODER, 0);
+        r.write(CONTROL, 0);
+        r.write_half(CONFIG, 0);
+        r.modify(SPI_STATE, 0, FILL_DONE);
+        r.write(SPI_STATE, 0);
+        r.modify(MODE, 1 << 7, 0);
+        done
+    }
+
+    fn store(&mut self, block: u32, page: u32, data: &Page, good: u8) -> Result<(), Failure> {
+        self.allow()?;
+        self.fill(data, good).ok_or(Failure::Chip)?;
+        self.change(change::STORE_PAGE, block, page, change::STORE_FAILED)
+    }
+}
+
+impl Chip for Nand {
+    #[cfg(feature = "nand-write")]
+    fn program(&mut self, block: u32, page: u32, data: &Page) -> Result<(), Failure> {
+        self.store(block, page, data, 0xff)
+    }
+
+    #[cfg(not(feature = "nand-write"))]
+    fn program(&mut self, _: u32, _: u32, _: &Page) -> Result<(), Failure> {
+        Err(Failure::Chip)
+    }
+
+    #[cfg(feature = "nand-write")]
+    fn erase(&mut self, block: u32) -> Result<(), Failure> {
+        self.allow()?;
+        self.change(change::ERASE, block, 0, change::ERASE_FAILED)
+    }
+
+    #[cfg(not(feature = "nand-write"))]
+    fn erase(&mut self, _: u32) -> Result<(), Failure> {
+        Err(Failure::Chip)
+    }
+
+    /// The maker of the chip, Linux and we mark such a block in its first page, with zeroes. A
+    /// few wrong bits are from a write that lost its power, which hurts nobody.
+    fn is_bad(&mut self, block: u32) -> bool {
+        // The mark counts even if the rest of the page makes no sense.
+        self.load(block, 0).is_none() || {
+            let _ = self.fetch();
+            (self.regs.read(SYSTEM_BYTES) & 0xff).count_ones() < 4
+        }
+    }
+
+    #[cfg(feature = "nand-write")]
+    fn mark_bad(&mut self, block: u32) {
+        let _ = self.erase(block);
+        let _ = self.store(block, 0, &[0xff; PAGE], 0);
+    }
+
+    #[cfg(not(feature = "nand-write"))]
+    fn mark_bad(&mut self, _: u32) {}
+
+    fn flips(&self) -> u8 {
+        self.flips
     }
 }

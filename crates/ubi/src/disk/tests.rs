@@ -463,3 +463,17 @@ fn the_plain_reader_agrees() {
         assert_eq!(out, block(at + 6));
     }
 }
+
+/// If much cannot be read, it is not for a loss of power, and nothing may be erased.
+#[test]
+fn a_chip_that_cannot_be_read_is_left_alone() {
+    let mut image = Sim::new();
+    image.foreign = 0..COUNT;
+    for block in 0..3 {
+        image.pages[((block + 2) * PAGES) as usize..][..PAGES as usize].fill(None);
+    }
+    let sim = share(image);
+    let mut disk = Disk::new(sim.clone(), AREA, Volume(VOLUME), PIECES);
+    assert_eq!(disk.open(), Err(Failure::Lost));
+    assert_eq!(sim.borrow().operations, 0);
+}

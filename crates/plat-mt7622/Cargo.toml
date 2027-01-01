@@ -4,6 +4,11 @@ version.workspace = true
 edition.workspace = true
 description = "MediaTek MT7622 devices: Ethernet and the MT7531 switch"
 
+[features]
+# Lets the flash driver write. Without it, the driver contains no command that changes what
+# the chip stores.
+nand-write = []
+
 [dependencies]
 hal = { path = "../hal" }
 ubi = { path = "../ubi" }

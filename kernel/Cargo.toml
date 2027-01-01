@@ -10,7 +10,7 @@ virt = ["dep:plat-virt"]
 e8450 = ["dep:plat-mt7622", "dep:store", "dep:ubi"]
 # Contain code that writes to the disk. Without it a router cannot change what is
 # on its eMMC. tools/build adds it only on request; tools/check looks for it.
-disk-write = ["plat-omnia?/emmc-write"]
+disk-write = ["plat-mt7622?/nand-write", "plat-omnia?/emmc-write"]
 # Restart the machine when the line "reboot" arrives on the console, as
 # tools/hwboot expects. Not for production.
 dev = ["storage/fetch"]

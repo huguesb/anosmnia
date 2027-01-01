@@ -23,6 +23,10 @@ use crate::{Area, Erased, Flash, HEAD, Header, PAGE, PIECE, Page, Volume, crc, i
 /// Blocks on the largest chip.
 const MAX: usize = 1024;
 const SECTORS: u32 = PIECE / BLOCK as u32;
+/// Blocks that cannot be read at all. A loss of power leaves one behind. If there are more, it
+/// is rather the chip or its driver that fails, and then nothing may be erased: these blocks
+/// could be anybody's, also those that the router needs to start.
+const MOST_UNREADABLE: u32 = 2;
 /// Blocks that are tried for one piece.
 const TRIES: u8 = 8;
 const NONE: u16 = u16::MAX;
@@ -146,6 +150,7 @@ impl<C: Chip> Disk<C> {
         // The newest block of ours may not be whole: all others were finished before it.
         let mut newest: Option<(u32, Header)> = None;
         let (mut total, mut known) = (0u64, 0u64);
+        let mut unreadable = 0;
         for block in self.blocks() {
             let n = block as usize;
             if self.chip.is_bad(block) {
@@ -165,8 +170,11 @@ impl<C: Chip> Disk<C> {
                 let untitled = title.is_some_and(|p| is_blank(&p));
                 self.state[n] = if untitled && erased.is_some() {
                     State::Free
-                } else if self.look(block, HEAD).is_none_or(is_blank) {
+                } else if self.look(block, HEAD).is_some_and(is_blank) {
                     // An erasure, or the first page of a copy, did not come to its end.
+                    State::Old
+                } else if title.is_none() && self.look(block, HEAD).is_none() {
+                    unreadable += 1;
                     State::Old
                 } else {
                     State::Used // whoever's it is
@@ -184,7 +192,7 @@ impl<C: Chip> Disk<C> {
                 self.choose(block, header)?;
             }
         }
-        if known == 0 {
+        if known == 0 || unreadable > MOST_UNREADABLE {
             return Err(Failure::Lost);
         }
         // Whoever has lost his count is as worn as the others.
