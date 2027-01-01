@@ -54,7 +54,7 @@ const GATES: usize = 0x30;
 const OPEN: u32 = 0b1111 << 6;
 
 /// Gives all that the drivers of this crate need for the network, in the order that Linux has.
-/// What is on already stays on.
+/// What is on already stays on, and the switch starts anew.
 ///
 /// # Safety
 /// The registers must be mapped as device memory, and nothing else may use them meanwhile.
@@ -109,15 +109,17 @@ pub unsafe fn on(places: Places, clock: Clock) -> Result<(), NoPower> {
 
     // Pins 23 and 24 are the bus to the switch.
     pins.modify(0x300, 0xf << 24, 0);
-    // Pin 54 resets the switch while it is low. This only lets it go: with a new reset its
-    // sockets would be one network until we come to it.
+    // Pin 54 resets the switch while it is low. It keeps its state when only the SoC starts
+    // again, and its link to us does not survive that: it seems to be there, but no frame gets
+    // through. After a reset its sockets are one network until it is set up. But they have
+    // lost their links, too, and a new one takes more than a second, so they are off long
+    // before they can carry anything.
     const RESET: u32 = 1 << (54 - 32);
-    let was_high = pins.read(0x110) & pins.read(0x010) & RESET != 0;
-    pins.modify(0x110, 0, RESET);
+    pins.modify(0x110, RESET, 0);
     pins.modify(0x010, 0, RESET);
     pins.modify(0x330, 0xf << 16, 1 << 16);
-    if !was_high {
-        pause(clock, 50_000);
-    }
+    pause(clock, 5_000);
+    pins.modify(0x110, 0, RESET);
+    pause(clock, 20_000);
     Ok(())
 }

@@ -67,6 +67,7 @@ const STATUS: u16 = 0x3008;
 const LENGTH: u16 = 0x30e0;
 const SERDES_CONTROL: u16 = 0x6000;
 const SERDES_MODE: u16 = 0x6020;
+const SERDES_RESET: u16 = 0x6034;
 const SERDES_POWER: u16 = 0x60e8;
 const SERDES_SPEED: u16 = 0x6128;
 const RESET: u16 = 0x7000;
@@ -112,10 +113,7 @@ impl Switch {
     /// LAN. The sockets have power only if all has worked.
     pub fn new(bus: &mut impl Bus, own: [[u8; 6]; 2]) -> Result<Self> {
         let mut switch = Self(());
-        let revision = switch.read(bus, REVISION)?;
-        if revision >> 16 != 0x7531 {
-            return Err(Error::Identity(revision));
-        }
+        switch.awake(bus)?;
         switch.power_sockets(bus, false)?;
         for port in 0..PORTS {
             switch.write(bus, of_port(MAC, port), FORCED_DOWN)?;
@@ -140,6 +138,20 @@ impl Switch {
         }
         switch.power_sockets(bus, true)?;
         Ok(switch)
+    }
+
+    /// After its reset, it takes a while until it answers.
+    fn awake(&mut self, bus: &mut impl Bus) -> Result<()> {
+        let mut answer = Err(Error::Timeout);
+        for _ in 0..100 {
+            answer = match self.read(bus, REVISION) {
+                Ok(revision) if revision >> 16 == 0x7531 => return Ok(()),
+                Ok(other) => Err(Error::Identity(other)),
+                Err(e) => Err(e),
+            };
+            bus.pause(1_000);
+        }
+        answer
     }
 
     fn separate(&mut self, bus: &mut impl Bus, own: [[u8; 6]; 2]) -> Result<()> {
@@ -242,10 +254,15 @@ impl Switch {
 
     /// The link to the SoC: 2.5 Gbit/s, without negotiation.
     fn connect_soc(&mut self, bus: &mut impl Bus) -> Result<()> {
+        self.modify(bus, SERDES_POWER, 0, 1 << 4)?;
+        self.modify(bus, SERDES_RESET, 0, 1)?;
         self.modify(bus, SERDES_SPEED, 3 << 2, 1 << 2)?;
         self.modify(bus, SERDES_CONTROL, 1 << 12, 0)?;
         self.write(bus, SERDES_MODE, 0x3112_0019)?;
-        self.modify(bus, SERDES_POWER, 1 << 4, 0)
+        // All of it, as on the other side.
+        self.write(bus, SERDES_POWER, 0)?;
+        bus.pause(100);
+        Ok(())
     }
 
     fn power_sockets(&mut self, bus: &mut impl Bus, on: bool) -> Result<()> {
