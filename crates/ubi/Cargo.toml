@@ -2,7 +2,10 @@
 name = "ubi"
 version.workspace = true
 edition.workspace = true
-description = "Reads volumes of UBI, in which OpenWrt keeps everything on raw NAND flash"
+description = "Volumes of UBI on raw NAND flash: reads them, and uses one as a disk"
+
+[dependencies]
+store = { path = "../store" }
 
 [lints]
 workspace = true

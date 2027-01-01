@@ -2,11 +2,16 @@
 //!
 //! Every block says in its first two pages which block of which volume it holds, and a volume
 //! of its own has the names. Blocks move around, and a loss of power can leave two with the
-//! same number, of which the newer one counts if it is whole. There is no code to write, and
-//! nothing is kept in memory: a search looks at all blocks, which takes a good part of a
-//! second. What is on the flash is not trusted to be sensible.
+//! same number, of which the newer one counts if it is whole.
+//!
+//! [`find`] and [`read`] only read, and keep nothing in memory: a search looks at all blocks,
+//! which takes a good part of a second. [`Disk`] makes one volume a disk that can be written.
+//! What is on the flash is not trusted to be sensible.
 #![cfg_attr(not(test), no_std)]
 #![forbid(unsafe_code)]
+
+mod disk;
+pub use disk::{Chip, Disk, Failure};
 
 /// Bytes in a page, without what the controller keeps for itself.
 pub const PAGE: usize = 2048;
@@ -44,12 +49,25 @@ pub struct Area {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Volume(u32);
 
+const TABLE: [u32; 256] = {
+    let mut table = [0; 256];
+    let mut n = 0;
+    while n < 256 {
+        let (mut c, mut bit) = (n as u32, 0);
+        while bit < 8 {
+            c = c >> 1 ^ if c & 1 != 0 { 0xedb8_8320 } else { 0 };
+            bit += 1;
+        }
+        table[n] = c;
+        n += 1;
+    }
+    table
+};
+
 /// The checksum of UBI: the usual CRC-32 without the last inversion.
 fn crc(sum: u32, data: &[u8]) -> u32 {
     data.iter().fold(sum, |sum, byte| {
-        (0..8).fold(sum ^ u32::from(*byte), |c, _| {
-            c >> 1 ^ if c & 1 != 0 { 0xedb8_8320 } else { 0 }
-        })
+        sum >> 8 ^ TABLE[usize::from(sum as u8 ^ byte)]
     })
 }
 
@@ -62,6 +80,7 @@ fn word(bytes: &[u8], at: usize) -> Option<u32> {
 }
 
 /// What a block says about itself.
+#[derive(Clone, Copy)]
 struct Header {
     volume: u32,
     piece: u32,
@@ -87,6 +106,84 @@ impl Header {
             sealed: (kind == STATIC || copied != 0).then_some(data),
         })
     }
+
+    /// For a block of a volume whose pieces can change, as if it was a copy of another: then
+    /// its checksum counts.
+    fn write(volume: u32, piece: u32, age: u64, len: u32, sum: u32) -> Page {
+        const CHANGING: u8 = 1;
+        let mut page = [0xff; PAGE];
+        let fields = [
+            (0, 4, u64::from(u32::from_be_bytes(HEADER_MAGIC))),
+            (4, 4, u64::from(u32::from_be_bytes([1, CHANGING, 1, 0]))),
+            (8, 4, volume.into()),
+            (12, 4, piece.into()),
+            (20, 4, len.into()),
+            (32, 4, sum.into()),
+            (40, 8, age),
+        ];
+        fill(&mut page, &fields);
+        page
+    }
+}
+
+/// The first page of a block: how often it was erased, and where the others are.
+#[derive(Clone, Copy)]
+struct Erased {
+    count: u64,
+    /// The same in all blocks.
+    image: u32,
+}
+
+impl Erased {
+    const MAGIC: [u8; 4] = *b"UBI#";
+
+    fn parse(page: &Page) -> Option<Self> {
+        let header = page.first_chunk::<64>()?;
+        let (body, sum) = header.split_last_chunk::<4>()?;
+        let good = body.first_chunk() == Some(&Self::MAGIC)
+            && crc(!0, body) == u32::from_be_bytes(*sum)
+            && word(body, 16)? as usize == PAGE
+            && word(body, 20)? as usize == HEAD as usize * PAGE;
+        good.then_some(())?;
+        Some(Self {
+            count: u64::from_be_bytes(number(body, 8)?),
+            image: word(body, 24)?,
+        })
+    }
+
+    fn write(self) -> Page {
+        let mut page = [0xff; PAGE];
+        let fields = [
+            (0, 4, u64::from(u32::from_be_bytes(Self::MAGIC))),
+            (4, 4, 1 << 24),
+            (8, 8, self.count),
+            (16, 4, PAGE as u64),
+            (20, 4, u64::from(HEAD) * PAGE as u64),
+            (24, 4, self.image.into()),
+        ];
+        fill(&mut page, &fields);
+        page
+    }
+}
+
+/// Writes a header: numbers at their places, each with its length, and the checksum.
+fn fill(page: &mut Page, fields: &[(usize, usize, u64)]) {
+    let Some((body, sum)) = page
+        .first_chunk_mut::<64>()
+        .and_then(|h| h.split_last_chunk_mut::<4>())
+    else {
+        return;
+    };
+    body.fill(0);
+    for &(at, len, value) in fields {
+        let bytes = value.to_be_bytes();
+        let from = bytes.iter().skip(8 - len);
+        body.iter_mut()
+            .skip(at)
+            .zip(from)
+            .for_each(|(to, b)| *to = *b);
+    }
+    *sum = crc(!0, body).to_be_bytes();
 }
 
 /// Whether all data of the block is as it was written.
