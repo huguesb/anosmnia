@@ -12,7 +12,9 @@
 //!   unused, so that there are many to choose from: nothing moves what never changes.
 //! - A block that fails is marked as bad, and another one takes its place.
 //!
-//! What was never written is all ones, as everywhere on erased flash.
+//! What was never written has only zeros, as on a new card. Erased flash has only ones there, so
+//! all data is stored with each bit inverted. Then a piece that was never written needs no
+//! block, and the rest of one needs no writing.
 
 use core::task::Poll;
 
@@ -438,13 +440,13 @@ impl<C: Chip> Disk<C> {
             Request::Read(at) => {
                 if self.held == Some(at / SECTORS) {
                     if let Some(part) = self.part(at) {
-                        *data = *part;
+                        *data = part.map(|b| !b);
                     }
                     return Poll::Ready(Ok(()));
                 }
                 let block = self.map[(at / SECTORS) as usize];
                 if block == NONE {
-                    data.fill(0xff);
+                    data.fill(0);
                     return Poll::Ready(Ok(()));
                 }
                 let inside = (at % SECTORS) as usize * BLOCK;
@@ -453,7 +455,7 @@ impl<C: Chip> Disk<C> {
                     return Poll::Ready(Err(Failure::Lost));
                 };
                 if let Some(part) = page.as_chunks::<BLOCK>().0.get(inside % PAGE / BLOCK) {
-                    *data = *part;
+                    *data = part.map(|b| !b);
                 }
                 if fresh && self.chip.flips() >= WEAK {
                     self.weak = Some(at);
@@ -464,10 +466,11 @@ impl<C: Chip> Disk<C> {
                 if !self.hold(at) {
                     return Poll::Pending;
                 }
+                let data = data.map(|b| !b);
                 if let Some(part) = self.part(at)
-                    && *part != *data
+                    && *part != data
                 {
-                    *part = *data;
+                    *part = data;
                     self.changed = true;
                 }
                 Poll::Ready(Ok(()))

@@ -185,7 +185,7 @@ const NEVER: u32 = 0;
 
 fn block(value: u32) -> Block {
     if value == NEVER {
-        return [0xff; BLOCK];
+        return [0; BLOCK];
     }
     let mut out = [value as u8; BLOCK];
     out[..4].copy_from_slice(&value.to_be_bytes());
@@ -389,7 +389,7 @@ fn nothing_is_left_of_what_was_removed() {
         sim.pages
             .iter()
             .flatten()
-            .any(|p| p.as_chunks::<BLOCK>().0.contains(&secret))
+            .any(|p| p.as_chunks::<BLOCK>().0.contains(&secret.map(|b| !b)))
     };
     disk.write(300, &secret).unwrap();
     disk.flush().unwrap();
@@ -442,7 +442,7 @@ fn steps_are_small() {
     assert!(steps > 10);
 }
 
-/// The reader for a loader without memory finds the same.
+/// The plain reader finds the same, as it is on the flash.
 #[test]
 fn the_plain_reader_agrees() {
     let sim = share(Sim::new());
@@ -460,7 +460,7 @@ fn the_plain_reader_agrees() {
         // It does not know which blocks are bad.
         sim.borrow_mut().bad[9] = false;
         crate::read(&mut chip, AREA, Volume(VOLUME), offset, &mut out, &mut page).unwrap();
-        assert_eq!(out, block(at + 6));
+        assert_eq!(out.map(|b| !b), block(at + 6));
     }
 }
 
@@ -476,4 +476,67 @@ fn a_chip_that_cannot_be_read_is_left_alone() {
     let mut disk = Disk::new(sim.clone(), AREA, Volume(VOLUME), PIECES);
     assert_eq!(disk.open(), Err(Failure::Lost));
     assert_eq!(sim.borrow().operations, 0);
+}
+
+/// A dump of a chip whose volume was written by Linux.
+struct Dump(Vec<u8>);
+
+impl Flash for Dump {
+    fn read(&mut self, block: u32, page: u32, out: &mut Page) -> Option<()> {
+        let at = (block * PAGES + page) as usize * PAGE;
+        out.copy_from_slice(self.0.get(at..at + PAGE)?);
+        Some(())
+    }
+}
+
+impl Chip for Dump {
+    fn program(&mut self, block: u32, page: u32, data: &Page) -> Result<(), Failure> {
+        let at = (block * PAGES + page) as usize * PAGE;
+        let to = &mut self.0[at..at + PAGE];
+        assert!(to.iter().all(|b| *b == 0xff));
+        to.copy_from_slice(data);
+        Ok(())
+    }
+
+    fn erase(&mut self, block: u32) -> Result<(), Failure> {
+        let size = PAGE * PAGES as usize;
+        self.0[block as usize * size..][..size].fill(0xff);
+        Ok(())
+    }
+
+    fn is_bad(&mut self, _: u32) -> bool {
+        false
+    }
+
+    fn mark_bad(&mut self, _: u32) {
+        unreachable!()
+    }
+
+    fn flips(&self) -> u8 {
+        0
+    }
+}
+
+/// UBI_DUMP=FILE is such a dump, and UBI_DISK=FILE what Linux wrote, with each bit inverted. A change is made, and the
+/// dump with it goes to UBI_OUT=FILE, for Linux to read.
+#[test]
+fn a_disk_from_linux() {
+    let Ok(path) = std::env::var("UBI_DUMP") else {
+        return;
+    };
+    let file = |name| std::env::var(name).unwrap();
+    let mut dump = Dump(std::fs::read(path).unwrap());
+    let count = (dump.0.len() / PAGE / PAGES as usize) as u32;
+    let area = Area { first: 0, count };
+    let volume = crate::find(&mut dump, area, "anosmnia", &mut [0; PAGE]).unwrap();
+    let mut disk = Box::new(Disk::new(dump, area, volume, 712));
+    disk.open().unwrap();
+    let expected = std::fs::read(file("UBI_DISK")).unwrap();
+    let mut found = vec![0; expected.len()];
+    disk.read(0, &mut found).unwrap();
+    assert!(found.iter().zip(&expected).all(|(a, b)| *a == !b));
+    disk.write(170_000, &[0xab; 3 * BLOCK]).unwrap();
+    disk.write(1, &[0xcd; BLOCK]).unwrap();
+    disk.flush().unwrap();
+    std::fs::write(file("UBI_OUT"), &disk.chip().0).unwrap();
 }
