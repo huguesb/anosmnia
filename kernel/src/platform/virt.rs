@@ -144,7 +144,7 @@ pub unsafe fn disk() -> Option<Disk> {
     let address = core::ptr::from_ref(memory).addr();
     // SAFETY: the slots are mapped as part of DEVICES, and all memory of the
     // kernel at the same distance.
-    unsafe { VirtioBlk::new(0, memory, address - phys(address)) }
+    unsafe { VirtioBlk::new(0, memory, address - phys(address), arch::mmu::DEVICES_AT) }
 }
 
 /// Set up the network device of the `index`th `-device` option of QEMU.

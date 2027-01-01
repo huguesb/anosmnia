@@ -1174,6 +1174,8 @@ U-Boot could choose the slot in a script, but this build has neither signature c
 
 It moves itself out of the way, then loads the image to the address where U-Boot would have put it. It uses the data cache, because hashing without it runs at about 1 MB/s, and turns it and the MMU off again before the kernel starts. It passes the slot, and whether it is on trial, to the kernel in register r1 (`image::Started`).
 
+On a 64-bit CPU the same loader runs with its own start-up code and page tables (`loader/src/boot64.s`, `loader/src/cache/armv8.rs`), and uses register x1. It stays at the level where it was started, EL2 on the MT7622, and so does the start of the kernel, which learns from that how to call the firmware. So far it runs only in QEMU: `tools/test-loader --64` has the same cases as without.
+
 ### 10.3 Images
 
 An image is a header of 6 KiB, then the kernel. The header has platform, version, length and hash, and two signatures of them: Ed25519 and ML-DSA-65 (FIPS 204). `crates/image` has the exact format.

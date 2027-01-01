@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Build the loader and its test programs: tools/build-loader omnia|virt
+# Build the loader and its test programs: tools/build-loader omnia|virt|virt64
+# virt64 is the virtual machine with a 64-bit CPU.
 # IMAGE_KEYS holds the two public keys that may sign images, separated by a
 # comma, as printed by "omniactl pubkey". For virt the default is the output of
 # tools/test-keys.
@@ -12,12 +13,13 @@
 # Produces target/{loader,testsystem,ramboot,disktest}-<platform>[-release].{elf,bin}
 set -euo pipefail
 cd "$(dirname "$(readlink -f "$0")")/.."
-p="${1:?usage: tools/build-loader omnia|virt}"
+p="${1:?usage: tools/build-loader omnia|virt|virt64}"
 target=armv7a-none-eabi
+name_end=$p
+if [ "$p" = virt64 ]; then p=virt; target=aarch64-unknown-none-softfloat; fi
 features="$p"
 if [ "$p" = virt ]; then export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}"; fi
 if [ "$p" = virt ] || [ -n "${DISK_WRITE:-}" ]; then features+=",write"; fi
-name_end=$p
 if [ -n "${RELEASE:-}" ]; then
   if [ -z "${IMAGE_KEYS:-}" ] || [ -z "${DISK_WRITE:-}" ]; then
     echo "a release needs IMAGE_KEYS and DISK_WRITE=1" >&2; exit 2
@@ -33,12 +35,17 @@ objcopy="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-objcopy"
 export CARGO_TARGET_DIR=target/loader${RELEASE:+-release}
 # Tests build this at the same time. One after the other, and each file appears complete.
 mkdir -p target
+if [ "$target" != armv7a-none-eabi ]; then
+  # As in tools/build: two errata of the Cortex-A53.
+  export CARGO_ENCODED_RUSTFLAGS="${CARGO_ENCODED_RUSTFLAGS:+$CARGO_ENCODED_RUSTFLAGS"$'\x1f'"}-Ctarget-cpu=cortex-a53"$'\x1f'"-Ctarget-feature=+fix-cortex-a53-835769"
+fi
 exec 9> target/build-loader.lock
 flock 9
 cargo build --release -p loader --target "$target" --features "$features"
 programs="loader testsystem ramboot disktest"
 [[ "$features" != *write* ]] || programs+=" writetest"
 for name in $programs; do
+  [ "$target" = armv7a-none-eabi ] || tools/find-a53-erratum "${objcopy%objcopy}objdump" "$CARGO_TARGET_DIR/$target/release/$name"
   cp "$CARGO_TARGET_DIR/$target/release/$name" "target/$name-$name_end.elf.new"
   "$objcopy" -O binary "target/$name-$name_end.elf.new" "target/$name-$name_end.bin.new"
   mv "target/$name-$name_end.elf.new" "target/$name-$name_end.elf"

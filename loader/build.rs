@@ -22,8 +22,13 @@ fn main() {
         println!("cargo:rustc-link-arg-bin={bin}=--defsym=LINK_ADDR={address:#x}");
     }
     println!("cargo:rustc-link-arg-bins=-T{dir}/link.ld");
+    if std::env::var("CARGO_CFG_TARGET_ARCH").unwrap() == "aarch64" {
+        // See services/link.rs.
+        println!("cargo:rustc-link-arg-bins=--fix-cortex-a53-843419");
+    }
     println!("cargo:rerun-if-changed=link.ld");
     println!("cargo:rerun-if-changed=src/boot.s");
+    println!("cargo:rerun-if-changed=src/boot64.s");
 
     keys::write();
 

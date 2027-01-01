@@ -246,7 +246,7 @@ pub fn run(mut input: Input) {
         &mut *memory
     };
     // SAFETY: the registers are there, and all memory is in the arena.
-    let disk = unsafe { VirtioBlk::new(index, memory, start) };
+    let disk = unsafe { VirtioBlk::new(index, memory, start, 0) };
     let mut disk = disk.expect("nothing is wrong");
     assert_eq!(disk.blocks(), BLOCKS as u64);
     if mode == 255 {

@@ -73,7 +73,21 @@ pub fn getc() -> Option<u8> {
 }
 
 pub fn reset() -> ! {
-    // SAFETY: the firmware call that resets the machine.
+    // SAFETY: the firmware call that resets the machine. QEMU wants it by another way from EL2.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        asm!(
+            "mrs x1, CurrentEL",
+            "cmp x1, #8",
+            "b.eq 2f",
+            "hvc #0",
+            "2: smc #0",
+            in("x0") 0x8400_0009u64,
+            options(noreturn),
+        );
+    }
+    // SAFETY: as above.
+    #[cfg(target_arch = "arm")]
     unsafe {
         asm!(".arch_extension virt", "hvc #0", in("r0") 0x8400_0009u32, options(noreturn));
     }
@@ -127,7 +141,7 @@ pub unsafe fn disk(index: usize) -> Result<Disk, Error> {
             let index = index - usize::from(controller.is_some());
             let memory = QUEUES.get(index).ok_or(Error::None)?;
             // SAFETY: as above, so this is the only reference to the memory.
-            unsafe { VirtioBlk::new(index, &mut *memory.0.get(), 0) }
+            unsafe { VirtioBlk::new(index, &mut *memory.0.get(), 0, 0) }
                 .map(Disk::Virtio)
                 .ok_or(Error::None)
         }

@@ -1,7 +1,4 @@
-//! The data cache, which makes hashing an image many times faster.
-//!
-//! It needs the MMU, so there is a table that maps every address to itself. Only
-//! the cache inside the core is used. The level 2 cache stays off, as U-Boot
+//! On ARMv7. Only the cache inside the core is used. The level 2 cache stays off, as U-Boot
 //! leaves it.
 
 use core::arch::asm;

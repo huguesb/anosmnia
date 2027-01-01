@@ -308,6 +308,8 @@ def main():
          [[lint("kernel, 64 bits", "virt64-selftest", "-p", "kernel", "--features", "virt,disk-write,dev,selftest", target=ARM64, **keys),
            lint("test services, 64 bits", "virt64-selftest", "-p", "selftest", target=ARM64)],
           [("kernel tests, short, 64 bits", ["tools/test-kernel", "--64", "--short", "--no-build"])]]],
+        [build("virt64"),
+         ("loader tests, short, 64 bits", ["tools/test-loader", "--64", "--short", "--no-build"])],
         [orders("owner_and_one_worker")],
         # The way back from a newer schema, as crate config shows it.
         [("config with the next schema", ["cargo", "clippy", "-p", "config", "--all-targets", *STRICT],
@@ -342,6 +344,8 @@ def main():
                   ("a hang while encrypting", ["tools/test-tunnel", "qemu", "hang"], None,
                    inputs.files(system, *inputs.tools("test-tunnel"))),
                   ("loader and updates", ["tools/test-loader", "--no-build"], None,
+                   inputs.files(system | inputs.built_from("mkdisk"), *inputs.tools("test-loader"))),
+                  ("loader and updates, 64 bits", ["tools/test-loader", "--64", "--no-build"], None,
                    inputs.files(system | inputs.built_from("mkdisk"), *inputs.tools("test-loader"))),
                   # With stand-ins for all of our programs.
                   ("the example playbook", ["tools/test-playbook"], None,

@@ -12,7 +12,7 @@ SECTIONS
     .bss (NOLOAD) : ALIGN(16) {
         __bss_start = .;
         *(.bss .bss.* COMMON)
-        . = ALIGN(4);
+        . = ALIGN(16);
         __bss_end = .;
     }
     .stack (NOLOAD) : ALIGN(16) {
@@ -22,6 +22,8 @@ SECTIONS
         . += 0x80000;
         __stack_top = .;
     }
+    . = ALIGN(64);
     __image_end = .;
+    __memory_size = . - __image_start;
     /DISCARD/ : { *(.ARM.exidx .ARM.exidx.* .ARM.extab .ARM.extab.*) }
 }

@@ -8,7 +8,7 @@ use store::{BLOCK, Block, BlockDev, Request, StepDev};
 use crate::barrier;
 use crate::timer::now_us;
 
-const SLOTS: usize = arch::mmu::DEVICES_AT + 0x0a00_0000;
+const SLOTS: usize = 0x0a00_0000;
 const SLOT_SIZE: usize = 0x200;
 const SLOT_COUNT: usize = 32;
 
@@ -170,13 +170,18 @@ impl VirtioBlk {
     /// and for all data passed to the driver.
     ///
     /// # Safety
-    /// The virtio slots must be mapped as registers, all memory must have the
+    /// The virtio slots must be mapped as registers `devices` above where they are, all memory must have the
     /// stated offset, and only one driver may use a disk.
-    pub unsafe fn new(index: usize, memory: &'static mut Memory, offset: usize) -> Option<Self> {
+    pub unsafe fn new(
+        index: usize,
+        memory: &'static mut Memory,
+        offset: usize,
+        devices: usize,
+    ) -> Option<Self> {
         // QEMU fills the slots from the last to the first.
         let base = (0..SLOT_COUNT)
             .rev()
-            .map(|slot| SLOTS + slot * SLOT_SIZE)
+            .map(|slot| devices + SLOTS + slot * SLOT_SIZE)
             .filter(|&base| {
                 read(base + MAGIC) == 0x7472_6976
                     && read(base + VERSION) == 2
