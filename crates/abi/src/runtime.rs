@@ -536,7 +536,7 @@ pub fn read_log(out: &mut [u8]) -> &[u8] {
 }
 
 /// Copies the log from byte `from` on, or from the oldest one that is still there, behind the
-/// 8 bytes with that place, which is returned with the text. Only for the service that sends it.
+/// 8 bytes with that place, which is returned with the text. Only for the services that send and show it.
 pub fn follow_log(from: u64, out: &mut [u8]) -> (u64, &[u8]) {
     let (low, high) = (from as u32, (from >> 32) as u32);
     let args = [out.as_mut_ptr() as u32, out.len() as u32, low, high];

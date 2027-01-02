@@ -43,6 +43,7 @@ dependencies = [
  "hosts",
  "image",
  "linked_list_allocator",
+ "logs",
  "numbers",
  "p384",
  "primeorder",

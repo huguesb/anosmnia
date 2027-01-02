@@ -1155,7 +1155,7 @@ fn system_call(
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))
         }
-        sys::FOLLOW_LOG if p.service.follows => {
+        sys::FOLLOW_LOG if p.service.follows || p.service.admin => {
             let from = u64::from(a3) << 32 | u64::from(a2);
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             // The start of what is copied comes first, and tells what was overwritten.

@@ -40,6 +40,9 @@ pub trait Router {
     fn log(&mut self, line: core::fmt::Arguments<'_>);
     /// Recent entries of the log.
     fn logs(&mut self) -> &[u8];
+    /// A part of the log from this byte on, or from the oldest one that is still there, and
+    /// where that is. Empty at the end.
+    fn logs_from(&mut self, from: u64) -> (u64, &[u8]);
     /// All numbers about the router, as text for Prometheus.
     fn metrics(&mut self) -> &[u8];
     /// Calls this for each lease of the LAN.
@@ -271,7 +274,14 @@ impl Work {
                 return Ok(Answer::json(200, &stored));
             }
             Request::Unblock(mac) => return Ok(Answer::json(200, &lan::unblock(*mac, router)?)),
-            Request::Logs => {
+            Request::Logs(Some(from)) => {
+                let (at, log) = router.logs_from(*from);
+                fits(log.len(), context.room)?;
+                let mut answer = Answer::text(log.to_vec());
+                answer.log_position = Some(at);
+                return Ok(answer);
+            }
+            Request::Logs(None) => {
                 let log = router.logs();
                 fits(log.len(), context.room)?;
                 return Ok(Answer::text(log.to_vec()));

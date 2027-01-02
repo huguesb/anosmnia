@@ -302,7 +302,11 @@ enum Command {
         yes: bool,
     },
     /// Show the router's recent log.
-    Logs,
+    Logs {
+        /// All that the router still has, which can be 32 MiB.
+        #[arg(long)]
+        all: bool,
+    },
     /// Print numbers about the router, in the format of Prometheus.
     Metrics,
     /// Install an image, restart, and confirm it once everything works again. Does nothing
@@ -900,18 +904,21 @@ fn run(cli: Cli) -> Result<()> {
             let metrics = target.connect()?.get("/metrics")?.body;
             print!("{}", String::from_utf8_lossy(&metrics).replace('\x1b', "?"));
         }
-        Command::Logs => {
+        Command::Logs { all } => {
             let mut router = target.connect()?;
             let status = router.status()?;
-            let log = router.get("/logs")?.body;
-            let log = String::from_utf8_lossy(&log).replace('\x1b', "?");
             let born = status
                 .time
                 .unix_ms
                 .and_then(|now| now.checked_sub(u64::from(status.uptime_secs) * 1000));
-            match born {
-                Some(born) => print!("{}", show::dated(&log, born)),
-                None => print!("{log}"),
+            let print = |log: &[u8]| -> std::io::Result<()> {
+                let log = String::from_utf8_lossy(log).replace('\x1b', "?");
+                let log = born.map_or(log.clone(), |born| show::dated(&log, born));
+                std::io::stdout().write_all(log.as_bytes())
+            };
+            match all {
+                true => show::whole_log(&mut router, print)?,
+                false => print(&router.get("/logs")?.body)?,
             }
         }
         Command::Flash {

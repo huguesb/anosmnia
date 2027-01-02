@@ -138,7 +138,8 @@ pub enum Request {
     Leases,
     Hosts,
     Keys,
-    Logs,
+    /// From this place on, or else the end.
+    Logs(Option<u64>),
     Metrics,
     Config,
     /// Shuts a host out of the LAN port, for a time or for good. `force` accepts one that
@@ -199,7 +200,7 @@ impl Request {
             | Self::Leases
             | Self::Hosts
             | Self::Keys
-            | Self::Logs
+            | Self::Logs(_)
             | Self::Metrics
             | Self::Config
             | Self::WhyListed(_) => reads,
@@ -216,7 +217,7 @@ impl Request {
             | Self::Leases
             | Self::Hosts
             | Self::Keys
-            | Self::Logs
+            | Self::Logs(_)
             | Self::Metrics
             | Self::Config
             | Self::Lists
@@ -274,7 +275,7 @@ pub fn route(head: &Head) -> Result<Request, Refusal> {
         (Get, "/leases") => Request::Leases,
         (Get, "/hosts") => Request::Hosts,
         (Get, "/keys") => Request::Keys,
-        (Get, "/logs") => Request::Logs,
+        (Get, "/logs") => Request::Logs(fields.number("from")?),
         (Get, "/metrics") => Request::Metrics,
         (Get, "/config") => Request::Config,
         (Put, "/config") => Request::Apply {
@@ -431,6 +432,8 @@ pub struct Answer {
     pub json: bool,
     /// The generation and hash of the config in the body.
     pub config: Option<(u32, Hash)>,
+    /// Where in the log the body begins.
+    pub log_position: Option<u64>,
     pub body: Vec<u8>,
 }
 
@@ -445,6 +448,7 @@ impl Answer {
             code,
             json: true,
             config: None,
+            log_position: None,
             body,
         }
     }
@@ -454,6 +458,7 @@ impl Answer {
             code: 200,
             json: false,
             config: None,
+            log_position: None,
             body,
         }
     }
@@ -474,6 +479,9 @@ impl Answer {
             reason(self.code),
             self.body.len()
         );
+        if let Some(at) = self.log_position {
+            let _ = write!(head, "Log-Position: {at}\r\n");
+        }
         if let Some((generation, hash)) = &self.config {
             let hash = HashText(*hash);
             let _ = write!(

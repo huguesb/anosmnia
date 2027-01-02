@@ -15,6 +15,7 @@ hosts = { path = "../../crates/hosts" }
 image = { path = "../../crates/image" }
 critical-section = "1"
 linked_list_allocator = "0.10.6"
+logs = { path = "../../crates/logs" }
 numbers = { path = "../numbers" }
 # Only for the features: tables that halve the time for a signature with P-384, in 57 KB.
 p384 = { version = "0.14", default-features = false, features = ["precomputed-tables"] }

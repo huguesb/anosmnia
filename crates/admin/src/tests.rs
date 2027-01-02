@@ -505,6 +505,24 @@ fn preshared_keys_are_stored_under_a_name_that_the_config_may_use() {
     assert_eq!(b.fails(&mut c, "POST /psk/hub-2", b"").0, 405);
 }
 
+/// A reader goes through the log from any place, and learns where the answer begins.
+#[test]
+fn the_log_comes_in_parts() {
+    let mut b = Bench::new();
+    let mut c = b.connect(READER).unwrap();
+    for (from, at, body) in [(0, 100, "log text"), (104, 104, "text"), (500, 108, "")] {
+        let request = format!("GET /logs?from={from} HTTP/1.1\r\n{HOST}\r\n");
+        let answer = b.say(&mut c, request.as_bytes());
+        let (head, got) = answer.split_once("\r\n\r\n").unwrap();
+        assert!(
+            head.lines().any(|l| l == format!("Log-Position: {at}")),
+            "{head}"
+        );
+        assert_eq!(got, body);
+    }
+    assert_eq!(b.fails(&mut c, "GET /logs?from=x", b"").0, 400);
+}
+
 /// The same for a login, which is text and not base64.
 #[test]
 fn a_login_is_stored_and_never_repeated() {

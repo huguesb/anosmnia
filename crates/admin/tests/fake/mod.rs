@@ -266,6 +266,12 @@ impl Router for Fake {
     fn logs(&mut self) -> &[u8] {
         &self.log
     }
+    fn logs_from(&mut self, from: u64) -> (u64, &[u8]) {
+        // The first hundred bytes are gone, and a part is small.
+        let at = from.clamp(100, 100 + self.log.len() as u64);
+        let rest = &self.log[(at - 100) as usize..];
+        (at, &rest[..rest.len().min(1000)])
+    }
     fn metrics(&mut self) -> &[u8] {
         b"omnia_uptime_seconds 1\n"
     }

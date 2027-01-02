@@ -5,6 +5,8 @@ use std::fmt::Write;
 use abi::time::Date;
 use admin::{Disk, Health, Status, Time, TunnelStatus};
 
+use crate::client::Client;
+
 pub fn status(s: &Status) -> String {
     let mut out = String::new();
     let mut line = |name: &str, value: String| {
@@ -257,6 +259,41 @@ fn time_of_day(t: &Time) -> String {
         few
     };
     format!("{known}, {state}")
+}
+
+/// Fetches all of the log in parts, and prints whole lines of it.
+pub fn whole_log(
+    router: &mut Client,
+    print: impl Fn(&[u8]) -> std::io::Result<()>,
+) -> crate::Result<()> {
+    let (mut from, mut line) = (0, Vec::new());
+    loop {
+        let part = router.get(&format!("/logs?from={from}"))?;
+        let at: u64 = part
+            .header("Log-Position")
+            .and_then(|at| at.parse().ok())
+            .ok_or("an incomplete answer")?;
+        if at != from {
+            // What is left of a line whose rest or beginning was overwritten.
+            line.clear();
+            print(
+                format!(
+                    "({} KiB before this are gone)\n",
+                    (at - from).div_ceil(1024)
+                )
+                .as_bytes(),
+            )?;
+        }
+        if part.body.is_empty() {
+            return Ok(print(&line)?);
+        }
+        from = at + part.body.len() as u64;
+        line.extend_from_slice(&part.body);
+        if let Some(end) = line.iter().rposition(|b| *b == b'\n') {
+            print(&line[..=end])?;
+            line.drain(..=end);
+        }
+    }
 }
 
 /// Puts the date before each line of the log, which counts seconds since the start.

@@ -220,6 +220,11 @@ fn a_config_is_applied_confirmed_and_read_back() {
         "{text}"
     );
     assert_eq!(b.good(&["logs"]).lines().count(), 700);
+    // In many parts, none of which ends with a line.
+    let all = b.good(&["logs", "--all"]);
+    let (first, rest) = all.split_once('\n').unwrap();
+    assert_eq!(first, "(1 KiB before this are gone)");
+    assert_eq!(rest, "a line of log\n".repeat(700));
     let leases = b.good(&["leases"]);
     assert!(
         leases.contains("10.1.0.77       02:00:00:00:00:07   1000 s printer"),

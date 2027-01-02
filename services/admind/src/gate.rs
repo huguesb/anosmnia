@@ -18,6 +18,7 @@ use core::net::Ipv4Addr;
 use heapless::{String, Vec};
 use hosts::{Blocks, Command, Report};
 use image::{Reject, Slot, Version};
+use logs::Mark;
 use numbers::{Format, HUB, SITE, report};
 use tls::{HostKeys, Pins};
 use zeroize::Zeroizing;
@@ -397,6 +398,18 @@ impl Router for Gate {
 
     fn logs(&mut self) -> &[u8] {
         abi::read_log(self.log)
+    }
+
+    fn logs_from(&mut self, from: u64) -> (u64, &[u8]) {
+        let (at, text) = abi::follow_log(from, self.log);
+        let len = text.len();
+        let text = &mut self.log[8..][..len];
+        for b in &mut *text {
+            if Mark::from_byte(*b).is_some() {
+                *b = b'\r';
+            }
+        }
+        (at, text)
     }
 
     fn metrics(&mut self) -> &[u8] {

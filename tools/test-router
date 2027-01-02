@@ -3300,7 +3300,7 @@ def sites_without_hub():
         info = json.loads(lab("info"))
         ROUTERS["b"] = start("b", info)
         until("router b looks up router a's name", 60, lambda: has_log("b", f"the name of the other site stands for {moved}"))
-        check(has_log("b", f"trying the other site at {moved}:{port}"), "and goes there")
+        until("and goes there", 5, lambda: has_log("b", f"trying the other site at {moved}:{port}"))
         ROUTERS["a"] = start("a", info)
         until("router a has its new address", 60, lambda: wan("a") == moved)
         until("after both started again, the site tunnel works", 60, both_ways)
@@ -4317,6 +4317,9 @@ def log_server():
         check(ok, f"a config with a server for the log{'' if ok else ': ' + out}")
         same("from the start on")
 
+        ok, out = admin("a-pc", lan, "logs", "--all")
+        shown = re.findall(r"^\S+ \S+ \[ *\d+\.\d{6}\] (.*?)\r?$", out, re.M)
+        check(ok and len(shown) > 20 and shown == said()[:len(shown)], f"omniactl shows the same {len(shown)} lines")
         lines = stored()
         check(whole(lines[0]).startswith("kernel ") and abs(time.time() - datetime.datetime.fromisoformat(lines[0]["_time"]).timestamp()) < 600,
               f"the first line has its time, from before the clock was set: {lines[0]['_time']}")
