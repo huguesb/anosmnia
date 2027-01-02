@@ -12,6 +12,10 @@ virt = ["dep:plat-virt"]
 # Lets the loader write to the disk of a router. Off by default, so that a build
 # for tests from RAM cannot change anything. tools/build-loader sets it for QEMU.
 write = ["plat-omnia/emmc-write", "plat-mt7622?/nand-write"]
+# For the E8450: each start leaves the record of a crash, so the next one is that of OpenWrt's
+# recovery system, unless the kernel removes it. For a first installation without a cable at
+# the serial port.
+guard = []
 
 [dependencies]
 image = { path = "../crates/image" }

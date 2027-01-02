@@ -130,6 +130,10 @@ fn prepare(start: u64) -> Result<Machine, &'static str> {
 fn main(_: u32, dtb: usize) -> ! {
     let start = platform::now_us();
     println!("\nloader {}", env!("CARGO_PKG_VERSION"));
+    if cfg!(feature = "guard") {
+        leave_message();
+        println!("unless somebody confirms this system, the recovery system comes next");
+    }
     platform::start_network();
     if !platform::CAN_WRITE {
         println!("this build cannot write to the disk");
@@ -169,6 +173,10 @@ fn main(_: u32, dtb: usize) -> ! {
 fn request_rescue() {
     // The reset would discard what is only in the cache.
     cache::off();
+    leave_message();
+}
+
+fn leave_message() {
     // SAFETY: free memory, as `prepare` says about the memory for the system.
     unsafe {
         for (n, word) in platform::RESCUE.into_iter().enumerate() {

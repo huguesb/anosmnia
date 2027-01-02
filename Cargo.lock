@@ -1166,6 +1166,7 @@ dependencies = [
  "clap",
  "config",
  "fatfs",
+ "fdt",
  "image",
  "keys",
  "layout",
@@ -1173,6 +1174,7 @@ dependencies = [
  "store",
  "tempfile",
  "toml",
+ "ubi",
  "usable",
  "zeroize",
 ]

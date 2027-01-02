@@ -2,7 +2,7 @@
 
 Status: carried out twice on 2026-12-19. On the test router on serial line b, next to a fresh OpenWrt 25.12.6; `tools/test-storage` tests updates, rollback, damaged images, rescue and resets during writes there. And on the one on line a, in place of OpenWrt (next section). Any other router needs the owner's approval first.
 
-The steps around it, for replacing a router at a site, are in [migration.md](migration.md).
+The steps around it, for replacing a router at a site, are in [migration.md](migration.md). The Linksys E8450 has [a page of its own](install-e8450.md).
 
 Block numbers count 512-byte blocks from the start of the eMMC. They hold for OpenWrt's official image; check each router before relying on them.
 

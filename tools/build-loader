@@ -6,6 +6,7 @@
 # tools/test-keys.
 # DISK_WRITE=1 lets a build for omnia or e8450 write to the eMMC or flash. Without it, that code is
 # not compiled at all.
+# GUARD=1 is for e8450: see tools/build.
 # RELEASE=1 gives the files names of their own, which no test replaces, and needs
 # IMAGE_KEYS and DISK_WRITE=1. It makes the same files of the same commit on every machine:
 # see tools/reproducible.
@@ -21,6 +22,7 @@ if [ "$p" = virt64 ]; then p=virt; target=aarch64-unknown-none-softfloat; fi
 features="$p"
 if [ "$p" = virt ]; then export IMAGE_KEYS="${IMAGE_KEYS:-$(tools/test-keys)}"; fi
 if [ "$p" = virt ] || [ -n "${DISK_WRITE:-}" ]; then features+=",write"; fi
+if [ "$p" = e8450 ] && [ -n "${GUARD:-}" ]; then features+=",guard"; fi
 if [ -n "${RELEASE:-}" ]; then
   if [ -z "${IMAGE_KEYS:-}" ] || [ -z "${DISK_WRITE:-}" ]; then
     echo "a release needs IMAGE_KEYS and DISK_WRITE=1" >&2; exit 2

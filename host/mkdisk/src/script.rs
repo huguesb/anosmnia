@@ -24,7 +24,7 @@ pub fn boot_script() -> Vec<u8> {
     [&header[..], &data].concat()
 }
 
-fn crc32(data: &[u8]) -> u32 {
+pub fn crc32(data: &[u8]) -> u32 {
     !data.iter().fold(!0, |crc, byte| {
         (0..8).fold(crc ^ u32::from(*byte), |crc, _| {
             crc >> 1 ^ if crc & 1 != 0 { 0xedb8_8320 } else { 0 }

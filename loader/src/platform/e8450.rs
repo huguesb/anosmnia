@@ -31,7 +31,13 @@ pub const MESSAGE: usize = RECORDS;
 pub const RESCUE: [u32; 11] = {
     const TEXT: &[u8; 32] = b"====0.0-D\nno system can start  \n";
     let mut words = [0; 11];
-    (words[0], words[1], words[2]) = (0x4347_4244, 32, 32);
+    // With `guard`, the whole record: the kernel has the beginning of its log there.
+    let len = if cfg!(feature = "guard") {
+        RECORD as u32 - HEADER
+    } else {
+        32
+    };
+    (words[0], words[1], words[2]) = (CRASH, len, len);
     let mut n = 0;
     while n < 8 {
         let at = 4 * n;
@@ -40,9 +46,14 @@ pub const RESCUE: [u32; 11] = {
     }
     words
 };
-/// The last record is ours. Its header says that there is no crash.
-const LOG: usize = RECORDS + 0xf040;
-const LOG_SIZE: usize = 0xfc0;
+const RECORD: usize = 0x1000;
+const CRASH: u32 = 0x4347_4244;
+const HEADER: u32 = 12;
+/// The last record is ours. Its header says that there is no crash, or with `guard`, that
+/// there is one. Then the recovery system shows our text like Linux's own.
+const LOG_RECORD: usize = RECORDS + 15 * RECORD;
+const LOG: usize = LOG_RECORD + 0x40;
+const LOG_SIZE: usize = RECORD - 0x40;
 
 const UART: usize = 0x1100_2000; // 16550, 4-byte stride
 const LINE_STATUS: usize = UART + 0x14;
@@ -98,11 +109,33 @@ pub fn putc(b: u8) {
     if len < LOG_SIZE {
         // SAFETY: inside our record. Nothing else uses it.
         unsafe { ((LOG + len) as *mut u8).write_volatile(b) }
+        if cfg!(feature = "guard") {
+            show(len as u32 + 1);
+        }
     }
     // SAFETY: the UART's line status and transmit registers.
     unsafe {
         while (LINE_STATUS as *const u32).read_volatile() & 1 << 5 == 0 {}
         write(UART, b.into());
+    }
+}
+
+/// Makes our record one that Linux shows, with so much of our text.
+fn show(len: u32) {
+    const TITLE: &[u8; 0x40 - HEADER as usize] =
+        b"====0.0-D\nthe loader:                               ";
+    if len == 1 {
+        for (n, b) in TITLE.iter().enumerate() {
+            // SAFETY: in our record, between its header and the text.
+            unsafe { ((LOG_RECORD + HEADER as usize + n) as *mut u8).write_volatile(*b) }
+        }
+    }
+    let len = TITLE.len() as u32 + len;
+    // SAFETY: the header of our record: where the text ends, and how long it is.
+    unsafe {
+        write(LOG_RECORD + 4, len);
+        write(LOG_RECORD + 8, len);
+        write(LOG_RECORD, CRASH);
     }
 }
 

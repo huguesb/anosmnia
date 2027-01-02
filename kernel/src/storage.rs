@@ -174,10 +174,13 @@ impl Keeper {
             }
             if let (Some(version), Some(other)) = (status.version, status.other)
                 && let Some(s) = started
+                && !s.trial
                 && matches!(status.boot.get(s.slot.other()), SlotState::Confirmed { .. })
                 && other > version
             {
-                log!("THIS IS THE OLDER SYSTEM: {other} was confirmed, but failed to start");
+                log!(
+                    "THIS IS THE OLDER SYSTEM: {other} was confirmed. Unless somebody went back, it failed to start"
+                );
             }
             for area in [
                 Area::Boot,
@@ -636,6 +639,8 @@ impl Keeper {
                 (_, Err(refusal)) => (answer(refusal), 0),
             },
             CONFIRM => {
+                #[cfg(feature = "guard")]
+                platform::end_guard();
                 if !storage.on_trial() {
                     return (UpdateAnswer::Done, 0);
                 }
@@ -704,6 +709,10 @@ impl Keeper {
 
     /// Whether this system goes away unless somebody confirms it.
     fn on_trial(&self) -> bool {
+        #[cfg(feature = "guard")]
+        if platform::is_guarded() {
+            return true;
+        }
         match &self.storage {
             Some(storage) => storage.on_trial(),
             None => self.started.is_some_and(|s| s.trial),

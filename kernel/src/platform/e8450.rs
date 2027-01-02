@@ -7,6 +7,8 @@ use crate::sync::Lock;
 use arch::gic::Gic;
 use arch::mmu::DEVICES_AT;
 use arch::{cpu, psci, read, timer, write};
+#[cfg(feature = "guard")]
+use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
 pub use flash::{CAN_WRITE, Disk, disk};
@@ -175,14 +177,40 @@ pub fn uart_read() -> Option<u8> {
 }
 
 /// Restart the countdown of the watchdog that the boot loader started, about 30 seconds. A
-/// development build stops that after a minute, which leads back to the installed system.
+/// development build stops that after a minute, which leads back to the installed system. One
+/// with `guard` is that system.
 pub fn watchdog_service() {
     const RELOAD: usize = WATCHDOG + 0x08;
-    if cfg!(feature = "dev") && now_since_start() > 60_000_000 {
+    let is_visitor = cfg!(feature = "dev") && !cfg!(feature = "guard");
+    if is_visitor && now_since_start() > 60_000_000 {
         return;
     }
     // SAFETY: the watchdog's register, with the value that it takes for this.
     unsafe { write(RELOAD, 0x1971) }
+}
+
+#[cfg(feature = "guard")]
+static GUARDED: AtomicBool = AtomicBool::new(true);
+
+/// Whether the next start is that of the recovery system, as nobody has confirmed this one.
+#[cfg(feature = "guard")]
+pub fn is_guarded() -> bool {
+    GUARDED.load(Ordering::Relaxed)
+}
+
+/// The loader has left two records of a crash, after which U-Boot starts the recovery system.
+#[cfg(feature = "guard")]
+pub fn end_guard() {
+    if GUARDED.swap(false, Ordering::Relaxed) {
+        for record in [RAM_LOG, RAM_LOG + 0xf000] {
+            // SAFETY: how long that is and where it starts, mapped as part of DEVICES.
+            unsafe {
+                write(record + 0x08, 0);
+                write(record + 0x04, 0);
+            }
+        }
+        crate::log!("the next start is not that of the recovery system");
+    }
 }
 
 /// The counter goes on from what ran before.

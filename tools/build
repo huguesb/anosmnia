@@ -7,6 +7,9 @@
 # of the same commit on every machine: see tools/reproducible. tools/release uses this.
 # DISK_WRITE=1 lets a kernel for omnia or e8450 write to the eMMC or flash. Without it there is no code
 # for that in the image, which must stay so for a router with a system we keep.
+# GUARD=1, for e8450: unless an administrator confirms the system (omniactl flash-confirm) within
+# ten minutes, the router starts OpenWrt's recovery system. For a first installation without a
+# serial cable. The loader needs it, too.
 # IMAGE_KEYS holds the keys that may sign updates; see tools/build-loader. For virt
 # the default is the output of tools/test-keys.
 # An image normally has no config and no keys, and fits every router: the config is
@@ -54,7 +57,9 @@ case "$p" in
     # The tests wait for this build, and all of the debug info makes it take 1.7 times
     # as long. It also changes the code a little, so a router's image keeps it.
     export CARGO_PROFILE_RELEASE_DEBUG=line-tables-only ;;
-  omnia|e8450) [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;
+  omnia|e8450)
+    [ "$p" != e8450 ] || [ -z "${GUARD:-}" ] || { features+=",guard"; name+=-guard; }
+    [ -z "${DISK_WRITE:-}" ] || { features+=",disk-write"; name+=-write; } ;;
 esac
 packages=(dhcpc wan6 dhcpd dnsd tunnel ntpd telemetryd admind timed) # add the packages of real services here
 case "${2:-}" in

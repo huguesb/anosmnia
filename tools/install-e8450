@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+"""Put our system on a Linksys E8450 that runs the recovery system of OpenWrt.
+
+  tools/install-e8450 VOLUME UBOOT_IMAGE [--host root@192.168.1.1]
+  tools/install-e8450 --restore FOLDER [--host ...]
+
+THIS ERASES THE SETTINGS OF OPENWRT. The files are those of
+"mkdisk VOLUME --uboot-image UBOOT_IMAGE". The boot loaders, the data of this one router and the
+recovery system stay as they are, and nothing is written if they are not there. All that was
+written is read back and compared.
+
+U-Boot starts what is in the volume "fit". Ours is written to another one, and the last step
+exchanges the two names at once. So U-Boot finds one or the other whenever this is interrupted:
+do it again then. OpenWrt's system stays on the flash as "openwrt".
+
+--restore changes the names back and erases our system. It takes two runs, each followed by a
+restart: after the first one OpenWrt starts without settings, and after the second one with those
+in FOLDER, where ubi-rootfs_data.bin is a copy of that volume.
+
+To get to the recovery system without a serial cable, crash OpenWrt: "echo c >/proc/sysrq-trigger".
+The record of a crash stays until the power goes, and until then U-Boot starts nothing else. This
+removes it at the end.
+"""
+import argparse
+import hashlib
+import os
+import subprocess
+import sys
+
+BOARD = "linksys,e8450-ubi"
+STAYS = ("fip", "factory", "ubootenv", "ubootenv2", "recovery")
+OURS, PIECES = "anosmnia", 712  # as in crates/plat-mt7622/src/flash_disk.rs
+PIECE = 126976
+# What U-Boot starts, and its name when it is not that.
+FIT, NEW, OLD = "fit", "anosmnia-loader", "openwrt"
+FIT_PIECES = 3
+SETTINGS, SETTINGS_PIECES = "rootfs_data", 718
+
+
+class Failure(Exception):
+    pass
+
+
+class Router:
+    def __init__(self, host):
+        self.command = ["sudo", "sh", "-c"] if host == "here" else [
+            "ssh", "-o", "ConnectTimeout=5", "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "LogLevel=ERROR", host]
+        self.is_test = host == "here"  # with a simulated chip
+
+    def __call__(self, text, given=None, limit=300):
+        done = subprocess.run([*self.command, text], stdin=given or subprocess.DEVNULL, capture_output=True, timeout=limit)
+        if done.returncode:
+            raise Failure(f"{text[:100]}: {done.stderr.decode(errors='replace').strip() or done.returncode}")
+        return done.stdout.decode(errors="replace").strip()
+
+    def volumes(self):
+        """Name: number and pieces."""
+        text = self("for v in /sys/class/ubi/ubi0_*; do echo ${v##*_} $(cat $v/reserved_ebs) $(cat $v/corrupted) $(cat $v/name); done")
+        return {name: (int(n), int(size)) for n, size, _, name in map(str.split, text.splitlines())}
+
+
+def check(router):
+    if not router.is_test:
+        if router("cat /tmp/sysinfo/board_name") != BOARD:
+            raise Failure(f"this is not {BOARD}")
+        # Its root is in memory. The installed system would lose its floor.
+        if "overlayfs" in router("cat /proc/mounts"):
+            raise Failure("this is not the recovery system")
+    if int(router("cat /sys/class/ubi/ubi0/eraseblock_size")) != PIECE:
+        raise Failure("the flash is not as expected")
+    volumes = router.volumes()
+    if missing := [v for v in (*STAYS, FIT) if v not in volumes]:
+        raise Failure(f"no volume {', '.join(missing)}")
+    return volumes
+
+
+def sums(router, volumes):
+    """Of what must not change."""
+    names = [*STAYS, *(["bl2"] if not router.is_test else [])]
+    path = {"bl2": "/dev/mtd0ro"}
+    return {n: router(f"sha256sum {path.get(n) or f'/dev/ubi0_{volumes[n][0]}'}").split()[0] for n in names}
+
+
+def put(router, name, path):
+    """Writes a file to a volume and compares."""
+    number, pieces = router.volumes()[name]
+    size = os.path.getsize(path)
+    if size > pieces * PIECE:
+        raise Failure(f"{path} is too large for the volume {name}")
+    with open(path, "rb") as f:
+        expected = hashlib.sha256(f.read()).hexdigest()
+        f.seek(0)
+        router(f"umask 077; cat >/tmp/new-{name}", f)
+    try:
+        if router(f"sha256sum /tmp/new-{name}").split()[0] != expected:
+            raise Failure("it did not arrive as it was")
+        router(f"ubiupdatevol /dev/ubi0_{number} /tmp/new-{name}")
+    finally:
+        router(f"rm -f /tmp/new-{name}")
+    if router(f"head -c {size} /dev/ubi0_{number} | sha256sum").split()[0] != expected:
+        raise Failure(f"THE VOLUME {name} IS NOT AS IT SHOULD BE")
+    print(f"{name}: {size} bytes written and compared", flush=True)
+
+
+def remove(router, volumes, *names):
+    for name in names:
+        if name in volumes:
+            router(f"ubirmvol /dev/ubi0 -N {name}")
+
+
+def install(router, volume, image):
+    volumes = check(router)
+    with open(volume, "rb") as f:
+        first = f.read(512)
+    with open(image, "rb") as f:
+        magic = f.read(4)
+    if first[510:] != b"\xaa\x55" or os.path.getsize(volume) % PIECE or magic != b"\xd0\x0d\xfe\xed":
+        # In the first one, each bit is inverted.
+        raise Failure("these are not the files of mkdisk --uboot-image")
+    before = sums(router, volumes)
+    is_new = OLD not in volumes
+    if volumes.get(OURS, (0, 0))[1] != PIECES or is_new and NEW not in volumes:
+        remove(router, volumes, NEW, SETTINGS)
+        if volumes.get(OURS, (0, 0))[1] != PIECES:
+            remove(router, volumes, OURS)
+            router(f"ubimkvol /dev/ubi0 -N {OURS} -S {PIECES}")
+        if is_new:
+            router(f"ubimkvol /dev/ubi0 -N {NEW} -S {FIT_PIECES}")
+    # U-Boot would make one.
+    if SETTINGS not in router.volumes():
+        router(f"ubimkvol /dev/ubi0 -N {SETTINGS} -m")
+    put(router, OURS, volume)
+    if is_new:
+        put(router, NEW, image)
+        router(f"ubirename /dev/ubi0 {FIT} {OLD} {NEW} {FIT}")
+    else:
+        # A loader of ours is there already. If this is interrupted, U-Boot finds it damaged and
+        # starts the recovery system.
+        size = os.path.getsize(image)
+        with open(image, "rb") as f:
+            expected = hashlib.sha256(f.read()).hexdigest()
+        if router(f"head -c {size} /dev/ubi0_{volumes[FIT][0]} | sha256sum").split()[0] != expected:
+            put(router, FIT, image)
+    finish(router, before)
+
+
+def restore(router, folder):
+    volumes = check(router)
+    before = sums(router, volumes)
+    if OLD in volumes:
+        router(f"ubirename /dev/ubi0 {FIT} {NEW} {OLD} {FIT}")
+        # With the few pieces that our system leaves for its settings, OpenWrt starts and then
+        # answers nobody. Our loader may be open as a disk, so it goes only the next time.
+        remove(router, volumes, OURS, SETTINGS)
+        router(f"ubimkvol /dev/ubi0 -N {SETTINGS} -m")
+        print("U-Boot starts OpenWrt again, without settings. They come back if you do this again in a recovery system started anew")
+    else:
+        remove(router, volumes, OURS, NEW)
+        if volumes.get(SETTINGS, (0, 0))[1] != SETTINGS_PIECES:
+            remove(router, volumes, SETTINGS)
+            router(f"ubimkvol /dev/ubi0 -N {SETTINGS} -S {SETTINGS_PIECES}")
+        put(router, SETTINGS, f"{folder}/ubi-{SETTINGS}.bin")
+    finish(router, before)
+
+
+def finish(router, before):
+    if sums(router, router.volumes()) != before:
+        raise Failure("SOMETHING ELSE HAS CHANGED, WHICH MUST NOT BE: do not restart, and look at the volumes")
+    router("sync; rm -f /sys/fs/pstore/* 2>/dev/null; true")
+    print("done, and nothing else has changed: restart it with \"reboot\"")
+
+
+def main():
+    p = argparse.ArgumentParser(usage=__doc__)
+    p.add_argument("files", nargs="*")
+    p.add_argument("--restore", metavar="FOLDER")
+    p.add_argument("--host", default="root@192.168.1.1")
+    args = p.parse_args()
+    if len(args.files) != (0 if args.restore else 2):
+        p.error("VOLUME and UBOOT_IMAGE, or --restore")
+    try:
+        router = Router(args.host)
+        if args.restore:
+            restore(router, args.restore)
+        else:
+            install(router, *args.files)
+    except (Failure, OSError, subprocess.TimeoutExpired) as e:
+        sys.exit(f"install-e8450: {e}")
+
+
+if __name__ == "__main__":
+    main()

@@ -14,6 +14,9 @@ disk-write = ["plat-mt7622?/nand-write", "plat-omnia?/emmc-write"]
 # Restart the machine when the line "reboot" arrives on the console, as
 # tools/hwboot expects. Not for production.
 dev = ["storage/fetch"]
+# For the E8450: unless an administrator says "omniactl flash-confirm" within ten minutes, the
+# router starts OpenWrt's recovery system. See `guard` of the loader, which needs it, too.
+guard = []
 # Replace the services with the isolation test set; see tools/test-kernel.
 selftest = []
 # The same with services that make random system calls.

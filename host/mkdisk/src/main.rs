@@ -2,8 +2,12 @@
 //!
 //! The first partition has the place and size that OpenWrt gives it, and the
 //! space of OpenWrt's second partition stays free. Ours is the third entry.
+//!
+//! For the Linksys E8450, which has raw flash, the disk is the contents of a volume of UBI, and
+//! the loader goes into another one: see `--uboot-image`.
 #![forbid(unsafe_code)]
 
+mod fit;
 mod script;
 mod secrets;
 
@@ -31,6 +35,11 @@ const OURS: Region = Region {
     first: 262_144,
     blocks: layout::BLOCKS,
 };
+/// On the E8450 it begins with the second piece of the volume, and has no room for blocklists.
+const ON_FLASH: Region = Region {
+    first: ubi::PIECE / BLOCK as u32,
+    blocks: layout::LEAST,
+};
 const FAT16_LBA: u8 = 0x0e;
 const BOOTABLE: u8 = 0x80;
 
@@ -54,6 +63,10 @@ struct Options {
     config: Option<PathBuf>,
     #[command(flatten)]
     secrets: secrets::Files,
+    /// Make the disk for a Linksys E8450: the contents of the volume "anosmnia", and this file
+    /// with the loader for the volume "fit", which its U-Boot starts.
+    #[arg(long)]
+    uboot_image: Option<PathBuf>,
     /// Size of the disk in MiB; larger than needed is fine. Only what is used takes up
     /// space. QEMU's cards must have a power of two.
     #[arg(long, default_value_t = 2048)]
@@ -84,19 +97,20 @@ fn offset(block: u32) -> u64 {
     u64::from(block) * BLOCK as u64
 }
 
-fn partition_table() -> Block {
+fn partition_table(boot: Option<Region>, ours: Region) -> Block {
     let mut block = [0; BLOCK];
+    let unused = (
+        0,
+        0,
+        Region {
+            first: 0,
+            blocks: 0,
+        },
+    );
     let entries = [
-        (BOOTABLE, FAT16_LBA, BOOT),
-        (
-            0,
-            0,
-            Region {
-                first: 0,
-                blocks: 0,
-            },
-        ),
-        (0, layout::KIND, OURS),
+        boot.map_or(unused, |region| (BOOTABLE, FAT16_LBA, region)),
+        unused,
+        (0, layout::KIND, ours),
     ];
     for (i, (flag, kind, region)) in entries.into_iter().enumerate() {
         // The old cylinder numbers say "use the block numbers instead".
@@ -156,16 +170,23 @@ fn first_config(path: &Path) -> Result<(Config, Vec<u8>)> {
 }
 
 fn build(options: &Options) -> Result<()> {
-    let size = options.size << 20;
-    if size < offset(OURS.first + OURS.blocks) {
+    let on_flash = options.uboot_image.is_some();
+    let ours = if on_flash { ON_FLASH } else { OURS };
+    let end = offset(ours.first + ours.blocks);
+    let size = if on_flash { end } else { options.size << 20 };
+    if size < end {
         return Err("the disk is too small".into());
     }
     let read = |path: &Path| {
         std::fs::read(path).map_err(|e| io::Error::other(format!("{}: {e}", path.display())))
     };
     let loader = read(&options.loader)?;
-    let script = script::boot_script();
-    let files = boot_files(&[("boot.scr", &script), ("loader.bin", &loader)])?;
+    let files = if on_flash {
+        vec![]
+    } else {
+        let script = script::boot_script();
+        boot_files(&[("boot.scr", &script), ("loader.bin", &loader)])?
+    };
 
     let config = options.config.as_deref();
     let config =
@@ -180,7 +201,7 @@ fn build(options: &Options) -> Result<()> {
         eprintln!("warning: the config names the {missing}, which is not on this disk");
     }
 
-    let layout = Layout::new(OURS).ok_or("the partition is too small")?;
+    let layout = Layout::new(ours).ok_or("the partition is too small")?;
     let slot = |slot, path: &Path| -> Result<(Region, Vec<u8>)> {
         let (image, region) = (read(path)?, layout.slot(slot));
         if image.len() as u64 > offset(region.blocks) {
@@ -208,8 +229,12 @@ fn build(options: &Options) -> Result<()> {
     };
     file.set_len(size)?;
     let mut disk = Disk(file);
-    disk.write(0, &partition_table())?;
-    disk.write(BOOT.first, &files)?;
+    if on_flash {
+        disk.write(0, &partition_table(None, ours))?;
+    } else {
+        disk.write(0, &partition_table(Some(BOOT), ours))?;
+        disk.write(BOOT.first, &files)?;
+    }
 
     let full = SlotState::Confirmed { tries: TRIES };
     let mut state = BootState {
@@ -232,6 +257,11 @@ fn build(options: &Options) -> Result<()> {
             .map_err(|e| format!("config: {e:?}"))?;
     }
     secrets.write(&mut disk, &layout)?;
+    if let Some(path) = &options.uboot_image {
+        let blocks = invert(&mut disk, size)?;
+        disk.0.set_len(offset(blocks))?;
+        std::fs::write(path, fit::image(&loader))?;
+    }
     if !secrets.are_none() {
         print!("{}", secrets.public);
         eprintln!(
@@ -241,6 +271,21 @@ fn build(options: &Options) -> Result<()> {
         );
     }
     Ok(())
+}
+
+/// Turns each bit around, as `ubi::Disk` has it on the flash: pieces without anything need no
+/// place there. Returns where the last one with something ends.
+fn invert(disk: &mut Disk, size: u64) -> io::Result<u32> {
+    let mut all = vec![0; size as usize];
+    disk.read(0, &mut all)?;
+    all.iter_mut().for_each(|b| *b = !*b);
+    disk.write(0, &all)?;
+    let piece = ubi::PIECE as usize;
+    let used = all
+        .chunks(piece)
+        .rposition(|p| p.iter().any(|b| *b != 0xff));
+    let end = used.map_or(0, |n| (n + 1) * piece).min(all.len());
+    Ok((end / BLOCK) as u32)
 }
 
 fn main() -> ExitCode {
@@ -274,6 +319,7 @@ mod tests {
             slot_b: None,
             config: Some("../../crates/config/example.toml".into()),
             secrets: secrets::Files::default(),
+            uboot_image: None,
             size: 2048,
         };
         build(&options).unwrap();
@@ -310,6 +356,41 @@ mod tests {
         let mut file = system.root_dir().open_file("loader.bin").unwrap();
         file.read_to_end(&mut found).unwrap();
         assert!(found == [7; 70_000]);
+    }
+
+    #[test]
+    fn a_disk_for_raw_flash_is_short_and_empty_where_nothing_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name| dir.path().join(name);
+        std::fs::write(path("loader"), [7; 70_000]).unwrap();
+        std::fs::write(path("image"), [9; 200_000]).unwrap();
+        let options = Options {
+            disk: path("disk"),
+            loader: path("loader"),
+            slot_a: path("image"),
+            slot_b: None,
+            config: Some("../../crates/config/example.toml".into()),
+            secrets: secrets::Files::default(),
+            uboot_image: Some(path("fit")),
+            size: 2048,
+        };
+        build(&options).unwrap();
+        let mut bytes = std::fs::read(path("disk")).unwrap();
+        let (pieces, rest) = bytes.as_chunks::<{ ubi::PIECE as usize }>();
+        assert!(rest.is_empty());
+        // The table, the boot state, the config, and two or three of the image.
+        let used = pieces.iter().filter(|p| p.iter().any(|b| *b != 0xff));
+        assert!((5..=8).contains(&used.count()));
+        let count = pieces.len();
+        bytes.iter_mut().for_each(|b| *b = !*b);
+        let layout = Layout::find(bytes.first_chunk().unwrap()).unwrap();
+        assert!(layout.lists.is_none());
+        let at = offset(layout.slot_a.first) as usize;
+        assert!(bytes[at..at + 200_000] == [9; 200_000]);
+        assert_eq!(count, (at + 200_000).div_ceil(ubi::PIECE as usize));
+        let end = offset(ON_FLASH.first + ON_FLASH.blocks);
+        assert!(end <= 712 * u64::from(ubi::PIECE));
+        assert!(std::fs::read(path("fit")).unwrap().len() > 70_000);
     }
 
     #[test]
@@ -373,6 +454,7 @@ mod tests {
                 login: vec![login.parse().unwrap()],
                 ..secrets::Files::default()
             },
+            uboot_image: None,
             size: 2048,
         };
         mode("disk", 0o644);

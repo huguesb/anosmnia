@@ -236,8 +236,8 @@ impl<const N: usize> Ethernet<N> {
     }
 
     /// Connects to the switch, which must be ready, and says how often that had to be tried.
-    /// About one time in forty there is no link and nothing gets through, for as long as one
-    /// waits. The next try works.
+    /// Now and then there is no link and nothing gets through, for as long as one waits. Trying
+    /// again helps: of 100 starts after a loss of power, 92 needed one try and one needed seven.
     pub fn connect(&mut self, clock: Clock) -> Option<u32> {
         (1..=20).find(|_| {
             self.restart_link(clock);
