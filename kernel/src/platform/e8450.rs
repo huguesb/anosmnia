@@ -58,9 +58,11 @@ pub const DEVICES: &[(usize, usize)] = &[
     (RAM_LOG, ram_log::SIZE),
 ];
 
-/// In front of the kernel. OpenWrt uses this memory, so a note only lasts from one start of
-/// ours to the next.
-pub const NOTE: usize = 0x4400_0000;
+/// Behind all that the loader uses. U-Boot is at the end of the memory, and puts the loader to
+/// where the kernel will be. Not at 0x5000_0000, in the middle of the memory: a note does not
+/// outlast a restart there. OpenWrt uses this memory, so it only lasts from one start of ours
+/// to the next.
+pub const NOTE: usize = 0x5230_1000;
 
 /// The firmware's own memory, which it does not let us touch, and the log.
 const RESERVED: core::ops::Range<usize> = 0x42ff_0000..0x4303_0000;
@@ -178,10 +180,10 @@ pub fn uart_read() -> Option<u8> {
 
 /// Restart the countdown of the watchdog that the boot loader started, about 30 seconds. A
 /// development build stops that after a minute, which leads back to the installed system. One
-/// with `guard` is that system.
+/// with `guard`, or that may write to the flash, is that system.
 pub fn watchdog_service() {
     const RELOAD: usize = WATCHDOG + 0x08;
-    let is_visitor = cfg!(feature = "dev") && !cfg!(feature = "guard");
+    let is_visitor = cfg!(feature = "dev") && !cfg!(any(feature = "guard", feature = "disk-write"));
     if is_visitor && now_since_start() > 60_000_000 {
         return;
     }
