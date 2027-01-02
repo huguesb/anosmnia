@@ -143,6 +143,11 @@ unsafe fn start() -> Option<Shared> {
     let switch = Switch::new(&mut mdio, macs)
         .inspect_err(|e| crate::log!("net: switch: {e:?}"))
         .ok()?;
+    match ethernet.connect(now_us) {
+        Some(1) => {}
+        Some(n) => crate::log!("net: the switch was heard after {n} tries"),
+        None => crate::log!("net: THE SWITCH IS NOT HEARD"),
+    }
     ethernet.set_link(true);
     Some(Shared {
         macs,
@@ -174,7 +179,13 @@ impl NetDev for NetDevice {
 
     fn link_up(&mut self) -> bool {
         let mut shared = SHARED.lock();
-        let Some(Shared { mdio, switch, .. }) = &mut *shared else {
+        let Some(Shared {
+            mdio,
+            switch,
+            ethernet,
+            ..
+        }) = &mut *shared
+        else {
             return false;
         };
         if self.index == WAN {
@@ -184,7 +195,12 @@ impl NetDev for NetDevice {
         // One per call: each takes about 0.1 ms, and packets wait.
         self.speeds[usize::from(self.next)] = switch.speed(mdio, self.next).unwrap_or(0);
         self.next = (self.next + 1) % LAN_PORTS;
-        true // that to the switch
+        // That to the switch, which both sides need.
+        let linked = ethernet.is_linked();
+        if !linked {
+            ethernet.restart_link(now_us);
+        }
+        linked
     }
 
     fn speeds(&self) -> impl Iterator<Item = u16> {

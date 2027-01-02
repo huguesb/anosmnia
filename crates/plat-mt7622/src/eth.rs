@@ -45,6 +45,7 @@ const MAC: usize = 0x1_0100;
 const MAC_2: usize = 0x1_0200;
 
 const SERDES_CONTROL: usize = 0x00;
+const SERDES_LINKED: u32 = 1 << 18; // in the register above
 const SERDES_MODE: usize = 0x20;
 const SERDES_RESET: usize = 0x34;
 const SERDES_GATES: usize = 0xe4;
@@ -141,6 +142,7 @@ pub struct Stats {
 /// The controller. The value takes about 16 KiB, so mind the stack.
 pub struct Ethernet<const N: usize> {
     regs: Regs,
+    serdes: Regs,
     pool: &'static Pool<N>,
     /// Buffers to leave in the pool for others.
     reserve: usize,
@@ -194,6 +196,7 @@ impl<const N: usize> Ethernet<N> {
         let (rx, tx) = unsafe { (&raw mut (*memory).rx, &raw mut (*memory).tx) };
         let mut new = Self {
             regs,
+            serdes,
             pool,
             reserve,
             offset,
@@ -219,8 +222,33 @@ impl<const N: usize> Ethernet<N> {
         regs.write(MAC_2, MAC_DOWN);
         new.stop(clock)?;
         system.modify(COHERENT, 0, 1);
-        // The first MAC uses the SerDes, at 2.5 Gbit/s and without negotiation.
+        // The first MAC uses the SerDes.
         system.modify(MODES, 3 << 8 | 3 << 12, 1 << 9);
+        regs.write(DMA_INTERRUPTS, 0);
+        regs.write(DMA_DELAY, 0);
+        // All frames as they are to the CPU, without checksum; none from the second MAC.
+        regs.write(FORWARD, 1 << 16);
+        regs.write(FORWARD_2, 0x7777);
+        regs.modify(FROM_CPU_TAGS, 0, 1);
+        regs.write(TO_CPU_TAGS, 0); // VLAN tags stay in the frame
+        new.fill()?;
+        Ok(new)
+    }
+
+    /// Connects to the switch, which must be ready, and says how often that had to be tried.
+    /// About one time in forty there is no link and nothing gets through, for as long as one
+    /// waits. The next try works.
+    pub fn connect(&mut self, clock: Clock) -> Option<u32> {
+        (1..=20).find(|_| {
+            self.restart_link(clock);
+            pause(clock, 2_000);
+            self.is_linked()
+        })
+    }
+
+    /// Starts our side of the link to the switch: 2.5 Gbit/s, without negotiation.
+    pub fn restart_link(&mut self, clock: Clock) {
+        let serdes = &self.serdes;
         serdes.modify(SERDES_GATES, 0, 15 << 2);
         serdes.modify(SERDES_POWER, 0, 1 << 4);
         serdes.modify(SERDES_RESET, 0, 1);
@@ -231,16 +259,14 @@ impl<const N: usize> Ethernet<N> {
         // gets through. It needs a moment then. Both are known from Linux.
         serdes.write(SERDES_POWER, 0);
         pause(clock, 100);
+    }
 
-        regs.write(DMA_INTERRUPTS, 0);
-        regs.write(DMA_DELAY, 0);
-        // All frames as they are to the CPU, without checksum; none from the second MAC.
-        regs.write(FORWARD, 1 << 16);
-        regs.write(FORWARD_2, 0x7777);
-        regs.modify(FROM_CPU_TAGS, 0, 1);
-        regs.write(TO_CPU_TAGS, 0); // VLAN tags stay in the frame
-        new.fill()?;
-        Ok(new)
+    /// Whether our side hears the switch. The switch may say that there is a link when this
+    /// does not.
+    pub fn is_linked(&self) -> bool {
+        // The first answer may be about a moment in the past.
+        self.serdes.read(SERDES_CONTROL);
+        self.serdes.read(SERDES_CONTROL) & SERDES_LINKED != 0
     }
 
     fn stop(&self, clock: Clock) -> Result<(), InitError> {
