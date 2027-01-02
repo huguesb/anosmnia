@@ -720,8 +720,10 @@ impl Kernel {
             }
         }
         for (i, q) in self.queues.iter_mut().enumerate() {
-            let refused = core::mem::take(&mut q.refused);
-            if refused > 0 {
+            // Not each second while that goes on: a flood would push all else out of the log.
+            if q.refused > 0 && now >= q.complain_us {
+                let refused = core::mem::take(&mut q.refused);
+                q.complain_us = now + 60_000_000;
                 log!("queue {i}: full, refused {refused} messages");
             }
         }

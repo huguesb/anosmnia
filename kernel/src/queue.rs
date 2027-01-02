@@ -20,6 +20,8 @@ pub struct Queue {
     count: usize,
     /// Messages refused because the queue was full.
     pub refused: u32,
+    /// From when on that may be said again.
+    pub complain_us: u64,
 }
 
 impl Queue {
@@ -31,6 +33,7 @@ impl Queue {
             head: 0,
             count: 0,
             refused: 0,
+            complain_us: 0,
         }
     }
 

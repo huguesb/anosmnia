@@ -62,13 +62,13 @@ const BUILD_TIME: u32 = match u32::from_str_radix(env!("BUILD_TIME"), 10) {
 const WAN: usize = 0;
 const LAN: usize = 1;
 
-const FROM_WAN: u8 = 1 << Interface::Wan as u8;
-const FROM_LAN: u8 = 1 << Interface::Lan as u8;
-const FROM_HUB: u8 = 1 << Interface::Hub as u8;
-const FROM_SITE: u8 = 1 << Interface::Site as u8;
+const WAN_SIDE: u8 = 1 << Interface::Wan as u8;
+const LAN_SIDE: u8 = 1 << Interface::Lan as u8;
+const HUB_SIDE: u8 = 1 << Interface::Hub as u8;
+const SITE_SIDE: u8 = 1 << Interface::Site as u8;
 /// What is meant for the router's users is never reachable from the WAN,
 /// whatever the firewall rules say.
-const FROM_INSIDE: u8 = FROM_LAN | FROM_HUB | FROM_SITE;
+const INSIDE: u8 = LAN_SIDE | HUB_SIDE | SITE_SIDE;
 
 /// Where answers to peer lookups arrive.
 const LOOKUP: Endpoint = Endpoint::Udp(5454);
@@ -99,8 +99,13 @@ const fn receive(slots: usize, size: usize, at: Endpoint, from: u8) -> QueueSpec
     queue(slots, size, Net::Receive { at, from })
 }
 
-const fn send(slots: usize, size: usize, from: Endpoint, per_second: u32) -> QueueSpec {
-    queue(slots, size, Net::Send { from, per_second })
+const fn send(slots: usize, size: usize, from: Endpoint, to: u8, per_second: u32) -> QueueSpec {
+    let net = Net::Send {
+        from,
+        to,
+        per_second,
+    };
+    queue(slots, size, net)
 }
 
 const fn frames_from(dev: usize, port: u16) -> QueueSpec {
@@ -126,28 +131,40 @@ const fn frames_to(dev: usize) -> QueueSpec {
 
 pub const QUEUES: &[QueueSpec] = &[
     queue(8, wg::REPORT_LEN, Net::Reports),
-    receive(64, SMALL, Endpoint::Tunnel, FROM_WAN),
-    send(16, SMALL, Endpoint::Tunnel, 1_000),
-    receive(4, SMALL, LOOKUP, FROM_HUB),
-    send(4, SMALL, LOOKUP, 10),
+    receive(64, SMALL, Endpoint::Tunnel, WAN_SIDE),
+    send(16, SMALL, Endpoint::Tunnel, WAN_SIDE | LAN_SIDE, 1_000),
+    receive(4, SMALL, LOOKUP, HUB_SIDE),
+    send(4, SMALL, LOOKUP, HUB_SIDE, 10),
     frames_from(WAN, dhcp::CLIENT_PORT),
     probe_answers(WAN),
     frames_to(WAN),
-    send(2, DHCP_FRAME, Endpoint::Udp(dhcp::CLIENT_PORT), 10),
+    send(
+        2,
+        DHCP_FRAME,
+        Endpoint::Udp(dhcp::CLIENT_PORT),
+        WAN_SIDE,
+        10,
+    ),
     frames_from(LAN, dhcp::SERVER_PORT),
     probe_answers(LAN),
     frames_to(LAN),
-    receive(32, 600, Endpoint::Udp(53), FROM_INSIDE),
-    receive(32, PACKET, Endpoint::Tcp(53), FROM_INSIDE),
+    receive(32, 600, Endpoint::Udp(53), INSIDE),
+    receive(32, PACKET, Endpoint::Tcp(53), INSIDE),
     receive(
         32,
         PACKET,
         Endpoint::DnsClient,
-        FROM_WAN | FROM_HUB | FROM_SITE,
+        WAN_SIDE | HUB_SIDE | SITE_SIDE,
     ),
-    send(32, PACKET, Endpoint::Udp(53), 10_000),
-    send(32, PACKET, Endpoint::Tcp(53), 5_000),
-    send(32, PACKET, Endpoint::DnsClient, 2_000),
+    send(32, PACKET, Endpoint::Udp(53), INSIDE, 10_000),
+    send(32, PACKET, Endpoint::Tcp(53), INSIDE, 5_000),
+    send(
+        32,
+        PACKET,
+        Endpoint::DnsClient,
+        WAN_SIDE | HUB_SIDE | SITE_SIDE,
+        2_000,
+    ),
     between(32, LEASE),
     between(1, 1),
     // For the hub and for the other site: who, and the address.
@@ -155,29 +172,35 @@ pub const QUEUES: &[QueueSpec] = &[
     between(2, 5),
     between(32, LEASE),
     between(1, 1),
-    receive(32, PACKET, Endpoint::Admin, FROM_LAN),
-    receive(32, PACKET, Endpoint::Admin, FROM_HUB),
-    receive(32, PACKET, Endpoint::Admin, FROM_SITE),
-    send(32, PACKET, Endpoint::Admin, 5_000),
-    send(32, PACKET, Endpoint::Admin, 5_000),
-    send(32, PACKET, Endpoint::Admin, 5_000),
+    receive(32, PACKET, Endpoint::Admin, LAN_SIDE),
+    receive(32, PACKET, Endpoint::Admin, HUB_SIDE),
+    receive(32, PACKET, Endpoint::Admin, SITE_SIDE),
+    send(32, PACKET, Endpoint::Admin, LAN_SIDE, 5_000),
+    send(32, PACKET, Endpoint::Admin, HUB_SIDE, 5_000),
+    send(32, PACKET, Endpoint::Admin, SITE_SIDE, 5_000),
     queue(2, size_of::<hosts::Mac>() * hosts::BLOCKED, Net::Blocked),
-    receive(16, PACKET, Endpoint::Telemetry, FROM_INSIDE),
-    send(16, PACKET, Endpoint::Telemetry, 1_000),
-    receive(16, PACKET, Endpoint::Time, FROM_WAN),
-    send(16, PACKET, Endpoint::Time, 100),
+    receive(16, PACKET, Endpoint::Telemetry, INSIDE),
+    send(16, PACKET, Endpoint::Telemetry, INSIDE, 1_000),
+    receive(16, PACKET, Endpoint::Time, WAN_SIDE),
+    send(16, PACKET, Endpoint::Time, WAN_SIDE, 100),
     between(4, abi::time::NAME_LEN),
     between(4, abi::time::ADDRESS_LEN),
     // Never from the WAN. The service answers only where the config says.
-    receive(32, 600, Endpoint::Udp(abi::time::TIME_PORT), FROM_INSIDE),
-    send(32, SMALL, Endpoint::Udp(abi::time::TIME_PORT), 1_000),
+    receive(32, 600, Endpoint::Udp(abi::time::TIME_PORT), INSIDE),
+    send(
+        32,
+        SMALL,
+        Endpoint::Udp(abi::time::TIME_PORT),
+        INSIDE,
+        1_000,
+    ),
     setup6_from(WAN, dhcp6::CLIENT_PORT, dhcp6::advert::ADVERTISEMENT),
     frames_to(WAN),
     setup6_from(LAN, dhcp6::SERVER_PORT, dhcp6::advert::SOLICITATION),
     // What the provider had given us before the start, and its length.
     between(1, 17),
-    receive(16, SMALL, Endpoint::TunnelPeers, FROM_WAN),
-    receive(8, SMALL, Endpoint::TunnelAnswers, FROM_WAN),
+    receive(16, SMALL, Endpoint::TunnelPeers, WAN_SIDE),
+    receive(8, SMALL, Endpoint::TunnelAnswers, WAN_SIDE),
 ];
 
 pub const SERVICES: &[Service] = &[

@@ -1358,6 +1358,12 @@ def ipv6():
     check(ask("AAAA", "nas.b.home.arpa") == [own["b-nas"]] and ask("-x", own["b-nas"]) == ["nas.b.home.arpa."], "and at the other site")
     check(ask("AAAA", "www.example.net") == [web6], "names of the internet have theirs")
 
+    # The service for the ISP's network hears nobody from further away.
+    flood = "import socket\ns = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)\nfor _ in range(3000): s.sendto(bytes(60), (%r, 546))"
+    check(on("inet", sys.executable, "-c", flood % public("a-pc", old_net)) is not None, "somebody on the internet sends 3000 messages to the port for DHCPv6")
+    time.sleep(2)
+    check("queue 39: full" not in open(log, errors="replace").read(), "they do not take the place of the ISP's")
+
     # Services come and go, and nobody notices.
     for name in ("wan6", "dhcpd"):
         stop_service("a", name)

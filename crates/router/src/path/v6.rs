@@ -4,7 +4,8 @@
 //! The tunnels carry IPv6 as they do IPv4, and themselves run over either.
 
 use super::{
-    ANSWERS, HUB_PEER, Held, Io, NEIGHBOUR_SETS, Router, SITE_PEER, WG_DATA, put_udp_header, side,
+    ANSWERS, HUB_PEER, Held, Io, NEIGHBOUR_SETS, Router, SITE_PEER, WG_DATA, allows,
+    put_udp_header, side,
 };
 use crate::settings::Settings;
 use crate::{HUB, LAN, SITE, WAN};
@@ -450,7 +451,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
 
     /// Sends a datagram of the tunnel service, the only one that has IPv6. An unspecified
     /// source address stands for ours on the internet.
-    pub(super) fn send6(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
+    pub(super) fn send6(&mut self, io: &mut impl Io, mut packet: Buf, to: u8, now: u64) {
         let Some(own) = self.v6.as_deref().and_then(Path6::public) else {
             return;
         };
@@ -461,7 +462,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         let is_plain = |u: ipv6::Upper| u.proto == proto::UDP && u.at == ipv6::HEADER_LEN;
         if !ip.upper().is_some_and(is_plain)
             || !src.is_unspecified() && src != own
-            || !self.is_outside(dst)
+            || !self.is_outside(dst, to)
         {
             return;
         }
@@ -478,12 +479,12 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
 
     /// Whether packets for this address leave through a real interface. An endpoint inside a
     /// tunnel would send them round in circles.
-    fn is_outside(&self, to: Ipv6Addr) -> bool {
+    fn is_outside(&self, to: Ipv6Addr, mask: u8) -> bool {
         let hop = self.v6.as_deref().and_then(|v6| {
             let target = v6.fw.routes().lookup(to)?;
             target.hop(to)
         });
-        hop.is_some_and(|h| h.iface == WAN || h.iface == LAN)
+        hop.is_some_and(|h| (h.iface == WAN || h.iface == LAN) && allows(mask, h.iface))
     }
 
     /// As [`Router::send_sealed`]. IPv6 demands a checksum.
@@ -497,7 +498,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     ) {
         let (dst, port, mut packet) = (*to.ip(), self.tunnel_port, message);
         let own = self.v6.as_deref().and_then(Path6::public);
-        let Some(own) = own.filter(|_| self.is_outside(dst)) else {
+        let Some(own) = own.filter(|_| self.is_outside(dst, u8::MAX)) else {
             return;
         };
         let len = packet.len().saturating_add(udp::HEADER_LEN);

@@ -36,10 +36,12 @@ pub const QUEUES: &[QueueSpec] = &[
     }),
     queue(Net::Send {
         from: Endpoint::Udp(dhcp::CLIENT_PORT),
+        to: u8::MAX,
         per_second: 10_000,
     }),
     queue(Net::Send {
         from: Endpoint::Tunnel,
+        to: u8::MAX,
         per_second: 10_000,
     }),
     queue(Net::To {
@@ -52,6 +54,7 @@ pub const QUEUES: &[QueueSpec] = &[
     }),
     queue(Net::Send {
         from: Endpoint::DnsClient,
+        to: u8::MAX,
         per_second: 1_000,
     }),
     QueueSpec {

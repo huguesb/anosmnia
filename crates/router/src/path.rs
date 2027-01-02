@@ -635,10 +635,18 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
     }
 
     /// Sends a packet of one of the router's services. An unspecified source
-    /// address stands for the one of the interface it leaves through.
-    pub fn send(&mut self, io: &mut impl Io, mut packet: Buf, now: u64) {
+    /// address stands for the one of the interface it leaves through. That must be one in
+    /// the mask `to`, where bit n stands for interface n.
+    pub fn send(&mut self, io: &mut impl Io, mut packet: Buf, to: u8, now: u64) {
         if packet.first().is_some_and(|b| b >> 4 == 6) {
-            return self.send6(io, packet, now);
+            return self.send6(io, packet, to, now);
+        }
+        let way = Ipv4::parse(&packet).and_then(|ip| {
+            let target = self.fw.routes().lookup(ip.dst())?;
+            target.hop(ip.dst())
+        });
+        if !way.is_some_and(|hop| allows(to, hop.iface)) {
+            return;
         }
         if let Some(ip) = Ipv4::parse(&packet)
             && ip.proto() == proto::UDP
@@ -650,6 +658,7 @@ impl<'a, A: Aead, const FLOWS: usize, const LINES: usize> Router<'a, A, FLOWS, L
         }
     }
 
+    /// An unspecified one becomes that of the interface it leaves through.
     fn fill_source(&self, packet: &mut Buf) -> Option<()> {
         let mut ip = Ipv4Mut::parse(packet)?;
         let (src, dst, proto) = (ip.view().src(), ip.view().dst(), ip.view().proto());
@@ -1286,4 +1295,10 @@ fn put_udp_header(packet: &mut Buf, src: u16, dst: u16) -> Option<()> {
     [h[4], h[5]] = u16::try_from(len).ok()?.to_be_bytes();
     [h[6], h[7]] = [0, 0];
     Some(())
+}
+
+/// Whether a mask of interfaces has this one.
+fn allows(mask: u8, iface: Iface) -> bool {
+    1u8.checked_shl(iface.0.into())
+        .is_some_and(|bit| mask & bit != 0)
 }

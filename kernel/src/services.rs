@@ -93,8 +93,13 @@ pub enum Net {
     /// others, nobody is there.
     Receive { at: Endpoint, from: u8 },
     /// Packets put in here are sent by the router, if they come from the given
-    /// endpoint. The rate is limited as for frames.
-    Send { from: Endpoint, per_second: u32 },
+    /// endpoint, and leave towards an `abi::Interface` in this mask: whoever has taken over
+    /// a service cannot use it to send elsewhere. The rate is limited as for frames.
+    Send {
+        from: Endpoint,
+        to: u8,
+        per_second: u32,
+    },
     /// Receives `wg::PeerReport`s.
     Reports,
     /// Receives the MAC addresses of all blocked hosts, one after the other, when that
@@ -211,7 +216,8 @@ pub struct Kind {
     ether_type: u16,
     /// Destination port of an unfragmented UDP packet, else 0.
     udp_port: u16,
-    /// The protocol of an IPv6 packet and its destination port or kind of message, else 0.
+    /// The protocol of an IPv6 packet to a group or an address of this link, and its
+    /// destination port or kind of message, else 0.
     upper6: u32,
 }
 
@@ -238,9 +244,17 @@ impl Kind {
             }
             _ => 0,
         };
+        // Everything that sets up addresses goes to a group or to an address of this link. With
+        // others, somebody on the internet could fill the queue that the provider needs.
+        let is_near = || {
+            let to = frame.get(IP + 24..IP + 26);
+            to.is_some_and(|to| to[0] == 0xff || to[0] == 0xfe && to[1] & 0xc0 == 0x80)
+        };
         let upper6 = match (be16(12), head[IP + 6], frame.get(IP + 40..IP + 44)) {
-            (0x86dd, 17, Some(&[_, _, a, b])) => upper6(17, u16::from_be_bytes([a, b])),
-            (0x86dd, 58, Some(&[kind, ..])) => upper6(58, kind.into()),
+            (0x86dd, 17, Some(&[_, _, a, b])) if is_near() => {
+                upper6(17, u16::from_be_bytes([a, b]))
+            }
+            (0x86dd, 58, Some(&[kind, ..])) if is_near() => upper6(58, kind.into()),
             _ => 0,
         };
         Self {

@@ -619,7 +619,7 @@ fn handshakes_over_ipv6() {
         let packet = datagram((src, 51900), (dst, 51900), &[1; 148]);
         buf.set_len(packet.len()).unwrap();
         buf.copy_from_slice(&packet);
-        s.router.send(&mut s.io, buf, s.now);
+        s.router.send(&mut s.io, buf, u8::MAX, s.now);
         s.everybody();
         s.output()
     };
@@ -635,6 +635,6 @@ fn handshakes_over_ipv6() {
     let packet = datagram(("::", 51900), peer, &[1; 148]);
     buf.set_len(packet.len()).unwrap();
     buf.copy_from_slice(&packet);
-    s.router.send(&mut s.io, buf, s.now);
+    s.router.send(&mut s.io, buf, u8::MAX, s.now);
     assert_eq!(s.output(), []);
 }

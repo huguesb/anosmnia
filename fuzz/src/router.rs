@@ -609,7 +609,7 @@ fn step(s: &mut Site, i: &mut Input, fixed: &Fixed) {
             if buf.set_len(p.len()).is_some() {
                 buf.copy_from_slice(&p);
                 s.io.own = true;
-                s.router.send(&mut s.io, buf, now);
+                s.router.send(&mut s.io, buf, u8::MAX, now);
                 s.finish();
                 s.io.own = false;
             }

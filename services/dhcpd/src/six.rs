@@ -47,6 +47,8 @@ pub struct Six<'c> {
     gone: Vec<(Ipv6Addr, u64), 2>,
     /// Who has its private address, and until when, in milliseconds.
     holders: Vec<(HwAddr, u64), { MAX_POOL + FIXED }>,
+    /// From when on the log may say again that an address is taken.
+    complain: u64,
     /// Changes with what is to be stored or told.
     pub revision: u32,
 }
@@ -68,6 +70,7 @@ impl<'c> Six<'c> {
             known: None,
             gone: Vec::new(),
             holders: Vec::new(),
+            complain: 0,
             revision: 0,
         };
         for (kind, data) in dhcp::server::extras(saved) {
@@ -246,7 +249,11 @@ impl<'c> Six<'c> {
                 let _ = self.holders.push((mac, now + u64::from(secs) * 1000));
             }
             Some(Change::Taken) => {
-                abi::log!("another device has the IPv6 address for {:02x?}", mac);
+                // Whoever says so again and again would leave no room for anything else.
+                if now >= self.complain {
+                    self.complain = now + 60_000;
+                    abi::log!("another device has the IPv6 address for {:02x?}", mac);
+                }
             }
             _ => {}
         }

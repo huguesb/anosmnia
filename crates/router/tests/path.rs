@@ -111,6 +111,8 @@ struct Site {
     tunnels: &'static Tunnel,
     io: World,
     now: u64,
+    /// Where the services may send to; see `Router::send`.
+    to: u8,
     hosts: &'static hosts::Table,
 }
 
@@ -182,6 +184,7 @@ fn build(n: u8, config: &Config) -> Site {
         tunnels,
         io,
         now,
+        to: u8::MAX,
         hosts,
     }
 }
@@ -251,7 +254,7 @@ impl Site {
         let mut buf = self.io.alloc().unwrap();
         buf.set_len(packet.len()).unwrap();
         buf.copy_from_slice(packet);
-        self.router.send(&mut self.io, buf, self.now);
+        self.router.send(&mut self.io, buf, self.to, self.now);
         self.answer_arp();
     }
 
@@ -586,6 +589,15 @@ fn services_get_what_they_listen_for() {
     let query = udp(&format!("{HOST}:5000"), "10.1.0.1:53", b"query");
     a.input(LAN, &query);
     assert_eq!(a.io.delivered.pop(), Some((LAN, query)));
+    // A service sends where it may and nowhere else, whatever source it writes.
+    for source in ["0.0.0.0:53", "10.1.0.1:53"] {
+        a.to = !(1 << LAN.0);
+        a.send(&udp(source, &format!("{HOST}:5000"), b"out"));
+        assert!(a.io.sent.is_empty());
+    }
+    a.to = 1 << LAN.0;
+    a.send(&udp("0.0.0.0:53", &format!("{INTERNET}:5000"), b"out"));
+    assert!(a.io.sent.is_empty());
     // The answer goes through the firewall like any packet.
     a.send(&udp("0.0.0.0:53", &format!("{HOST}:5000"), b"answer"));
     let answer = a.output(LAN);

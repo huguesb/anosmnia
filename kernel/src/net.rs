@@ -59,8 +59,8 @@ type Incoming = (usize, Buf);
 enum Outgoing {
     /// For a device, past the router.
     Frame(usize, Buf),
-    /// From one of the services, through the router.
-    Packet(Buf),
+    /// From one of the services, through the router, to an interface in this mask.
+    Packet(Buf, u8),
     /// A WireGuard message to a peer.
     Sealed(Buf, SocketAddr),
 }
@@ -412,8 +412,8 @@ impl Forwarder {
             busy = true;
             match (outgoing, &mut self.router) {
                 (Outgoing::Frame(i, frame), _) => self.ports.transmit(i, frame, FORWARD_SLOTS),
-                (Outgoing::Packet(packet), Some(router)) => {
-                    router.send(&mut self.ports, packet, now);
+                (Outgoing::Packet(packet, to), Some(router)) => {
+                    router.send(&mut self.ports, packet, to, now);
                 }
                 (Outgoing::Sealed(message, to), Some(router)) => {
                     router.send_sealed(&mut self.ports, message, to, now);
@@ -1264,7 +1264,8 @@ impl Host {
                     frame.copy_from_slice(message);
                     let outgoing = match net {
                         Net::To { dev, .. } => Outgoing::Frame(dev, frame),
-                        _ => Outgoing::Packet(frame),
+                        Net::Send { to, .. } => Outgoing::Packet(frame, to),
+                        _ => break,
                     };
                     if self.to_forwarder.push(outgoing).is_err() {
                         blocked = true;
