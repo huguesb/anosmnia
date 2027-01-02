@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use wire::icmp::kind;
 use wire::tcp::flags::{ACK, SYN};
 
-type Real = Firewall<'static, 16384, 8192>;
+type Real = Firewall<'static, { fw::policy::FLOWS }, { fw::policy::FLOWS / 2 }>;
 
 /// Users with connections, and somebody who begins new ones, beside a flood.
 struct Site {
@@ -24,7 +24,8 @@ const USERS: u16 = 300;
 
 impl Site {
     fn new() -> Self {
-        let table = Box::leak(Box::<Table<16384, 8192>>::default());
+        let table =
+            Box::leak(Box::<Table<{ fw::policy::FLOWS }, { fw::policy::FLOWS / 2 }>>::default());
         let mut f = Box::new(Real::new(table, [0x1234_5678, 1]));
         configure(&mut f, 1);
         let mut p = policy(1);

@@ -29,11 +29,11 @@ SECTIONS
     /* What Ethernet controllers may access. Aligned to the size of the packet
        buffers, so that one address window covers those. */
     .dma (NOLOAD) : ALIGN(0x1000000) { *(.dma.pool) *(.dma) . = ALIGN(4096); }
-    /* One byte more in front of the buffers would cost 16 MiB, which the virtual machines
-       of the tests do not have. The stacks in kernel/src/table.rs are the most of it. */
-    ASSERT(ADDR(.dma) == __phys_offset + (LOAD_ADDR & 0xff000000) + 0x1000000, "the memory in front of the packet buffers is full")
-    /* 22 MiB of blocklists, and the queues. In front of the buffers, they could cost 16 MiB
-       more. Not zeroed at boot either. */
+    /* On the Omnia, loader/boot.cmd puts the device tree 16 MiB behind the start of the kernel.
+       Zeroing .bss must not erase it. No update changes that script, so this is not ours to
+       choose any more. What is not zeroed may be there: the tree is read before it is used. */
+    ASSERT(__noinit_start <= __phys_offset + (LOAD_ADDR & 0xff000000) + 0x1000000, "the zeroed memory would reach the device tree")
+    /* 22 MiB of blocklists, 32 MiB of log, and the queues. Not zeroed at boot either. */
     .lists (NOLOAD) : { *(.lists) *(.late) . = ALIGN(4096); }
     /* Each stack grows down towards an unmapped page. The first is large because
        start-up builds large values on it. */

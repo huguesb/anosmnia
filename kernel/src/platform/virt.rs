@@ -28,8 +28,8 @@ pub const DEVICES: &[(usize, usize)] = &[
     (VIRTIO, VIRTIO_SLOTS * VIRTIO_STRIDE),
 ];
 
-/// Next to the loader's message to a boot script.
-pub const NOTE: usize = 0x43f0_1000;
+/// Behind the kernel, and in front of where QEMU puts the device tree.
+pub const NOTE: usize = 0x47f0_1000;
 
 // SAFETY: where the machine has its GICv2; mapped as part of DEVICES.
 pub static GIC: Gic = unsafe { Gic::new(GIC_DIST, GIC_CPU) };

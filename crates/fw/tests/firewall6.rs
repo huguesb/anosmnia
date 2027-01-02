@@ -750,7 +750,9 @@ fn an_empty_table_is_all_zeros() {
 /// Whoever has a small network of addresses pings the router from each of them.
 #[test]
 fn pings_from_the_internet_do_not_fill_the_table() {
-    let table = Box::leak(Box::<Table6<8192, 4096>>::default());
+    let table = Box::leak(Box::<
+        Table6<{ fw::policy::FLOWS6 }, { fw::policy::FLOWS6 / 2 }>,
+    >::default());
     let mut fw = Firewall6::new(table, [1, 2]);
     configure(&mut fw, &policy());
     let mut opened = [0; 2];

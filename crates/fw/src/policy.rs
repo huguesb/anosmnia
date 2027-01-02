@@ -293,6 +293,10 @@ pub struct Policy {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Invalid;
 
+/// Places in the table for IPv4, and in that for IPv6.
+pub const FLOWS: usize = 64 << 10;
+pub const FLOWS6: usize = 32 << 10;
+
 /// Limits for a table with so many places. Nobody on the internet, at the other site or
 /// behind the hub can take those that the LAN needs, under however many addresses.
 const fn limits(places: u32) -> [u32; MAX_ZONES] {
@@ -307,8 +311,15 @@ const fn limits(places: u32) -> [u32; MAX_ZONES] {
 }
 
 /// Limits for one source. Whoever is alone in his zone leaves most of its part to others.
+/// It takes 16 devices in the LAN to fill the table. That many are also needed to use up the
+/// ports that connections to one server can have, some 60,000 with one address on the WAN.
 const fn each(places: u32) -> [u32; MAX_ZONES] {
-    limits(places / 4)
+    let mut limits = limits(places / 4);
+    #[expect(clippy::indexing_slicing)] // a number below MAX_ZONES
+    {
+        limits[Zone::LAN.0 as usize] = places / 16;
+    }
+    limits
 }
 
 impl Default for Policy {
@@ -332,8 +343,8 @@ impl Policy {
             public_except: Vec::new(),
             listed_except: Vec::new(),
             reserved_ports: Vec::new(),
-            source_limits: each(16384),
-            zone_limits: limits(16384),
+            source_limits: each(FLOWS as u32),
+            zone_limits: limits(FLOWS as u32),
         }
     }
 
@@ -436,8 +447,8 @@ impl Policy6 {
             port_sets: Vec::new(),
             public: Zones::of(&[]),
             public_except: Vec::new(),
-            source_limits: each(8192),
-            zone_limits: limits(8192),
+            source_limits: each(FLOWS6 as u32),
+            zone_limits: limits(FLOWS6 as u32),
         }
     }
 

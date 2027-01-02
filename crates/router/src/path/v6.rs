@@ -24,7 +24,7 @@ use wire::udp::{self, Udp};
 use wire::{proto, tcp};
 
 /// Connections at a time.
-pub const FLOWS6: usize = 8192;
+pub use fw::policy::FLOWS6;
 const LINES6: usize = FLOWS6 / 2;
 /// Its flows. It is large, and all zeros at first.
 pub type Flows6 = Table6<FLOWS6, LINES6>;

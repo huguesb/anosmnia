@@ -62,7 +62,7 @@ SHAPED_MBIT = {True: 500, False: 20}  # on a router, and in QEMU
 NAMES = 1_500_000
 # What kernel/src/table.rs lets the DNS service send, so that it cannot flood a network.
 OUR_LIMIT, HUB_LIMIT = "router, which sends 10,000 answers/s at most", "router, which asks 2,000 questions/s at most"
-TABLE = 16384
+TABLE = 65536
 rows = []
 
 
@@ -415,30 +415,30 @@ def packets(bench, address, seconds, most):
 # Connections
 
 ECHO = """import resource, selectors, socket, sys
-resource.setrlimit(resource.RLIMIT_NOFILE, (40000, 40000))
-s = socket.create_server((sys.argv[1], 7), backlog=4096); s.setblocking(False)
-wait = selectors.DefaultSelector(); wait.register(s, selectors.EVENT_READ)
+resource.setrlimit(resource.RLIMIT_NOFILE, (80000, 80000))
+wait = selectors.DefaultSelector(); servers = [socket.create_server((sys.argv[1], port), backlog=4096) for port in (7, 9)]
+for s in servers: s.setblocking(False); wait.register(s, selectors.EVENT_READ)
 print("ready", flush=True)
 while True:
     for key, _ in wait.select():
         try:
-            if key.fileobj is s:
-                c = s.accept()[0]; c.setblocking(False); wait.register(c, selectors.EVENT_READ)
+            if key.fileobj in servers:
+                c = key.fileobj.accept()[0]; c.setblocking(False); wait.register(c, selectors.EVENT_READ)
             elif data := key.fileobj.recv(100): key.fileobj.send(data)
             else: wait.unregister(key.fileobj); key.fileobj.close()
         except OSError:
-            if key.fileobj is not s: wait.unregister(key.fileobj); key.fileobj.close()
+            if key.fileobj not in servers: wait.unregister(key.fileobj); key.fileobj.close()
 """
 # Opens connections, up to 256 at once. For each line on its input it sends a byte through
 # all of them, and says how many came back.
 HOLD = """import resource, selectors, socket, sys, time
-resource.setrlimit(resource.RLIMIT_NOFILE, (40000, 40000))
+resource.setrlimit(resource.RLIMIT_NOFILE, (80000, 80000))
 to, each, patience, sources = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4:]
 todo = [a for _ in range(each) for a in sources]; good = []; wait = selectors.DefaultSelector()
 began = last = time.monotonic()
 while (todo or wait.get_map()) and time.monotonic() < last + patience:
     while todo and len(wait.get_map()) < 256:
-        s = socket.socket(); s.setblocking(False); s.setsockopt(socket.IPPROTO_IP, 24, 1); s.bind((todo.pop(), 0)); s.connect_ex((to, 7))
+        s = socket.socket(); s.setblocking(False); s.setsockopt(socket.IPPROTO_IP, 24, 1); s.bind((todo.pop(), 0)); s.connect_ex((to, (7, 9)[len(todo) % 2]))  # so that there are ports for all
         wait.register(s, selectors.EVENT_WRITE)
     for key, _ in wait.select(0.1):
         s = key.fileobj; wait.unregister(s)
@@ -536,7 +536,7 @@ def refuse(path, rate, sources):
         busy = [100 * (1 - (b - a) / seconds) for a, b in zip(before[1], after[1])]
         dropped = {k: (n - before[2].get(k, 0)) / seconds for k, n in after[2].items()}
         reason = max(dropped, key=dropped.get)
-        row(f"full table: {speed:,.0f} SYNs/s of the five hosts", f"{dropped[reason]:,.0f} per second refused ({reason}), {came} of {sent} get through; "
+        row(f"full table: {speed:,.0f} SYNs/s of the 16 hosts", f"{dropped[reason]:,.0f} per second refused ({reason}), {came} of {sent} get through; "
             f"core 0 is busy for {busy[0]:.0f} %, core 1 for {busy[1]:.0f} %; all else works: {'yes' if works else 'NO'}")
 
 
@@ -577,8 +577,8 @@ def connections(bench, address, seconds, most):
         recovers(what, ended)
 
     print("a table full of real connections:")
-    many = Held(m.LAN, TABLE // 4, *sources[:5])
-    row("real connections that five hosts open", f"{many.count}, {many.count / many.seconds:,.0f} per second", f"the table has {TABLE} places")
+    many = Held(m.LAN, TABLE // 16, *sources[:16])
+    row("real connections that 16 hosts open", f"{many.count}, {many.count / many.seconds:,.0f} per second", f"the table has {TABLE} places")
     new = Held(m.PC, 20, PC, patience=2)
     row("full table: new connections of another host", f"{new.count} of 20")
     check(new.count == 20, "another host gets all of its connections")
@@ -589,11 +589,11 @@ def connections(bench, address, seconds, most):
         f"from the hub: {'yes' if m.omniactl('status', ns=m.HUB, to='10.99.0.2', wait=5)[0] else 'NO'}")
     alive = held.alive(), many.alive()
     row("full table: connections that existed", f"{alive[0]} of 500 and {alive[1]} of {many.count} still work")
-    refuse(out, most["64 bytes"], sources[:5])
+    refuse(out, most["64 bytes"], sources[:16])
     many.close()
     recovers("the full table", time.monotonic())
     check(alive[0] == 500, "no host with few connections lost one")
-    check(many.count - alive[1] < 300, "the five lost no more than the others needed")
+    check(many.count - alive[1] < 300, "the 16 lost no more than the others needed")
     held.close()
 
     server = start(None, *tool("netserver", "-D", "-L", FAR))

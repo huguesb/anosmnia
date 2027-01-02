@@ -10,7 +10,7 @@ use wire::ipv4::Ipv4;
 const DNS_PORT: u16 = 53;
 /// Connections at one time. One address gets half of them at most, and if all are taken, the
 /// oldest of the address with the most makes room for a new one.
-const CONNECTIONS: usize = 16;
+const CONNECTIONS: usize = 64;
 /// A message with its length in front.
 const FRAME: usize = 2 + MAX_MESSAGE;
 /// Connections are closed after this long without a whole message. Whoever only shows that he

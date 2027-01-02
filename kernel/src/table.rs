@@ -295,8 +295,9 @@ pub const SERVICES: &[Service] = &[
         image: service_image!("dnsd"),
         arg: 0,
         // The cache gets what is left of this.
-        ram: 640 << 10,
-        stack: 896 << 10,
+        ram: 4 << 20,
+        // The connections are on it, 520 KiB of them, and twice while it starts.
+        stack: 3 << 20,
         cpu_us: 25_000,
         reboot: false,
         lease: false,

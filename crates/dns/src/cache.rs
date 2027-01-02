@@ -5,14 +5,13 @@
 
 use crate::wire::{HEADER_LEN, Question, record_count, set_ttls};
 
-const SLOTS: usize = 512;
+const SLOTS: usize = 2048;
 
 #[derive(Clone, Copy)]
 struct Slot {
     start: usize,
     /// Zero if unused.
     len: usize,
-    hash: u32,
     /// Query flags that change the answer.
     variant: u8,
     public: bool,
@@ -25,7 +24,6 @@ impl Slot {
     const EMPTY: Self = Self {
         start: 0,
         len: 0,
-        hash: 0,
         variant: 0,
         public: false,
         rcode: 0,
@@ -43,6 +41,8 @@ pub(crate) struct Cache<'a> {
     /// Where the next message goes.
     head: usize,
     slots: [Slot; SLOTS],
+    /// The hash of the question in each slot, and no more: what every question looks through.
+    hashes: [u32; SLOTS],
 }
 
 /// FNV-1a. Collisions cost time only: the full question is compared.
@@ -58,6 +58,7 @@ impl<'a> Cache<'a> {
             ring,
             head: 0,
             slots: [Slot::EMPTY; SLOTS],
+            hashes: [0; SLOTS],
         }
     }
 
@@ -71,9 +72,10 @@ impl<'a> Cache<'a> {
         out: &mut [u8],
     ) -> Option<(usize, u16)> {
         let hash = hash(question);
-        self.slots
-            .iter()
-            .filter(|s| s.len != 0 && s.hash == hash && s.variant == variant)
+        let same = self.hashes.iter().zip(&self.slots);
+        same.filter(|(h, _)| **h == hash)
+            .map(|(_, s)| s)
+            .filter(|s| s.len != 0 && s.variant == variant)
             .find_map(|s| {
                 let left = s.expiry_ms.checked_sub(now_ms)? / 1000;
                 let ttl = u32::try_from(left).ok().filter(|&t| t > 0)?;
@@ -101,10 +103,14 @@ impl<'a> Cache<'a> {
         public: bool,
     ) {
         let hash = hash(question);
-        for s in &mut self.slots {
+        for (_, s) in self
+            .hashes
+            .iter()
+            .zip(&mut self.slots)
+            .filter(|(h, _)| **h == hash)
+        {
             let stored = self.ring.get(s.start..s.end()).unwrap_or_default();
-            if s.hash == hash
-                && s.variant == variant
+            if s.variant == variant
                 && stored.get(HEADER_LEN..question.end()) == Some(question.wire())
             {
                 s.len = 0;
@@ -124,19 +130,20 @@ impl<'a> Cache<'a> {
             }
         }
         // An unused slot, else the oldest message.
-        let Some(slot) = self
+        let Some((slot, its_hash)) = self
             .slots
             .iter_mut()
-            .min_by_key(|s| (s.len != 0, s.stored_ms))
+            .zip(&mut self.hashes)
+            .min_by_key(|(s, _)| (s.len != 0, s.stored_ms))
         else {
             return;
         };
         place.copy_from_slice(message);
         self.head = end;
+        *its_hash = hash;
         *slot = Slot {
             start,
             len: message.len(),
-            hash,
             variant,
             public,
             rcode,

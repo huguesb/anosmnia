@@ -1,15 +1,20 @@
 //! The kernel log.
 //!
-//! Lines go into a ring, which the scheduler empties into the UART as fast as
-//! that accepts them. Nobody ever waits for the serial line. When the ring is
-//! full, new lines are dropped and counted. Services are cut off before the
+//! Every line goes into a long history, from which the oldest disappear, and into a
+//! small ring, which the scheduler empties into the UART as fast as that accepts it.
+//! Nobody ever waits for the serial line. When the ring is full, new lines are only in
+//! the history, and the serial line says how many. Services are cut off there before the
 //! kernel, so they cannot crowd out its messages.
 
 use crate::platform;
 use crate::sync::Lock;
+use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
 
+/// What waits for the UART.
 const SIZE: usize = 32 << 10;
+/// What is kept: at the rate that services may have, hours of nothing but noise.
+const HISTORY: usize = 32 << 20;
 /// Longest line, including the time and name in front.
 const LINE: usize = 256;
 /// Space that only kernel messages may use.
@@ -19,41 +24,57 @@ struct Ring {
     buf: [u8; SIZE],
     head: usize,
     len: usize,
-    /// Whether every byte of `buf` has been used.
-    full: bool,
     lost: u32,
+    /// Whether the line that is being written goes to the UART, too.
+    printed: bool,
+    /// How many bytes the history has ever had.
+    written: u64,
 }
+
+/// Only used with the lock of `RING`. Not zeroed at boot: `written` says what is valid.
+#[repr(transparent)]
+struct History(UnsafeCell<[u8; HISTORY]>);
+// SAFETY: see above.
+unsafe impl Sync for History {}
+#[unsafe(link_section = ".late")]
+static KEPT: History = History(UnsafeCell::new([0; HISTORY]));
 
 static RING: Lock<Ring> = Lock::new(Ring {
     buf: [0; SIZE],
     head: 0,
     len: 0,
-    full: false,
     lost: 0,
+    printed: false,
+    written: 0,
 });
 
 impl Ring {
     fn push(&mut self, b: u8) {
-        if self.len < SIZE {
+        self.keep(b);
+        if self.printed && self.len < SIZE {
             self.buf[(self.head + self.len) % SIZE] = b;
             self.len += 1;
-            self.full |= self.head + self.len >= SIZE;
         }
     }
 
-    /// Start a line, if there is space for a whole one.
-    fn begin(&mut self, reserve: usize) -> bool {
-        if SIZE - self.len < reserve + 2 * LINE {
+    fn keep(&mut self, b: u8) {
+        let at = (self.written % HISTORY as u64) as usize;
+        // SAFETY: the index is inside. We are behind the lock, and no reference to it exists.
+        unsafe { KEPT.0.get().cast::<u8>().add(at).write(b) };
+        self.written += 1;
+    }
+
+    /// Starts a line. It only goes to the UART if there is space for a whole one.
+    fn begin(&mut self, reserve: usize) {
+        self.printed = SIZE - self.len >= reserve + 2 * LINE;
+        if !self.printed {
             self.lost += 1;
-            return false;
-        }
-        let lost = core::mem::take(&mut self.lost);
-        if lost > 0 {
+        } else if self.lost > 0 {
+            let lost = core::mem::take(&mut self.lost);
             self.stamp();
-            let _ = write!(self, "{lost} log lines lost\r\n");
+            let _ = write!(self, "{lost} log lines lost here, not in the history\r\n");
         }
         self.stamp();
-        true
     }
 
     fn stamp(&mut self) {
@@ -80,39 +101,48 @@ impl Write for Ring {
 /// Used by `log!`.
 pub fn kernel_line(args: fmt::Arguments) {
     let mut ring = RING.lock();
-    if ring.begin(0) {
-        let _ = ring.write_fmt(args);
-        let _ = ring.write_str("\r\n");
-    }
+    ring.begin(0);
+    let _ = ring.write_fmt(args);
+    let _ = ring.write_str("\r\n");
 }
 
 /// Log a line from a service. Anything but printable ASCII is replaced, so that
 /// a service cannot forge lines or send control sequences to a terminal.
 pub fn service_line(name: &str, text: &[u8]) {
     let mut ring = RING.lock();
-    if ring.begin(KERNEL_RESERVE) {
-        let _ = write!(ring, "{name}: ");
-        for &b in text {
-            ring.push(match b {
-                b' '..=b'~' => b,
-                b'\n' => b' ',
-                _ => b'?',
-            });
-        }
-        let _ = ring.write_str("\r\n");
+    ring.begin(KERNEL_RESERVE);
+    let _ = write!(ring, "{name}: ");
+    for &b in text {
+        ring.push(match b {
+            b' '..=b'~' => b,
+            b'\n' => b' ',
+            _ => b'?',
+        });
     }
+    let _ = ring.write_str("\r\n");
 }
 
 /// Copy the end of the log, whether it has been printed or not. Returns the
 /// length.
 pub fn copy(out: &mut [u8]) -> usize {
+    let most = out.len() as u64;
+    let written = RING.lock().written;
+    read(written.saturating_sub(most), out).1
+}
+
+/// Copies what was written from byte `from` on, or from the oldest one that is still there.
+/// Returns where that is, and how many bytes.
+pub fn read(from: u64, out: &mut [u8]) -> (u64, usize) {
     let ring = RING.lock();
-    let end = ring.head + ring.len;
-    let len = if ring.full { SIZE } else { end }.min(out.len());
-    for (i, b) in out[..len].iter_mut().enumerate() {
-        *b = ring.buf[(end + SIZE - len + i) % SIZE];
+    let oldest = ring.written.saturating_sub(HISTORY as u64);
+    let from = from.clamp(oldest, ring.written);
+    let len = out.len().min((ring.written - from) as usize);
+    for (at, b) in (from..).zip(&mut out[..len]) {
+        let at = (at % HISTORY as u64) as usize;
+        // SAFETY: as in `keep`. Everything from `oldest` on was written.
+        *b = unsafe { KEPT.0.get().cast::<u8>().add(at).read() };
     }
-    len
+    (from, len)
 }
 
 /// Move a small amount to the UART, if it has space. Returns true if something

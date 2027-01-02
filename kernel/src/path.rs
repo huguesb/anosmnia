@@ -10,7 +10,7 @@ use router::{Flows6, JOBS, Jobs, PEERS, Path6, Queues, Router, Settings, Tunnel}
 use wg::PeerRoutes;
 
 /// Connections at a time, 144 bytes each.
-const FLOWS: usize = 16 << 10;
+use fw::policy::FLOWS;
 const LINES: usize = FLOWS / 2;
 /// Most packet buffers that the router keeps: in the shaper, for tunnels, and
 /// one for each neighbour of either family, and on their way through the cipher.
