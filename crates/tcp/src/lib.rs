@@ -53,6 +53,9 @@ pub trait Io {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Id(u32);
 
+/// The tag of connections that we have opened with a [`Stack::ranked`]. Callers use others.
+const OURS: u8 = u8::MAX;
+
 /// What a connection is worth to a [`Stack::ranked`]. The worthless ones make room
 /// first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -203,7 +206,8 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
     }
 
     /// Connects to a server. The local address is left to the caller's router:
-    /// packets have the source 0.0.0.0. `None` if there is no room.
+    /// packets have the source 0.0.0.0. `None` if there is no room. With [`Stack::ranked`],
+    /// others make room for up to half of the places.
     pub fn connect(
         &mut self,
         now_ms: u64,
@@ -213,8 +217,19 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
     ) -> Option<Id> {
         let local = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, port);
         let id = self.next_id()?;
-        let slot = self.sockets.iter_mut().find(|s| s.is_none())?;
+        let place = match self.ranked {
+            true => self.place_for_ours()?,
+            false => self.sockets.iter().position(Option::is_none)?,
+        };
+        let slot = self.sockets.get_mut(place)?;
+        if let Some(old) = slot.take() {
+            old.reset(io);
+        }
         let mut socket = Socket::connect(id, now_ms, local, remote, io.random());
+        if self.ranked {
+            socket.tag = OURS;
+            socket.rank = Rank::Essential;
+        }
         socket.transmit(now_ms, io);
         *slot = Some(socket);
         Some(Id(id))
@@ -410,6 +425,15 @@ impl<const N: usize, const RX: usize, const TX: usize> Stack<N, RX, TX> {
             )
         });
         place.map(|(i, _)| i)
+    }
+
+    /// The same for a connection that we open with a [`Stack::ranked`].
+    fn place_for_ours(&self) -> Option<usize> {
+        let ours = self.sockets.iter().flatten().filter(|s| s.tag == OURS);
+        if ours.count() >= N / 2 {
+            return None;
+        }
+        self.ranked_place_for(Ipv4Addr::UNSPECIFIED, OURS)
     }
 
     /// When `poll` has something to do.

@@ -8,15 +8,19 @@ use tcp::{Id, Stack};
 use wire::ipv4::Ipv4;
 
 const DNS_PORT: u16 = 53;
-/// Connections at one time. One address gets half of them at most.
+/// Connections at one time. One address gets half of them at most, and if all are taken, the
+/// oldest of the address with the most makes room for a new one.
 const CONNECTIONS: usize = 16;
 /// A message with its length in front.
 const FRAME: usize = 2 + MAX_MESSAGE;
-/// Connections are closed after this long without a message.
+/// Connections are closed after this long without a whole message. Whoever only shows that he
+/// is still there does not count.
 const IDLE_MS: u64 = 10_000;
 
 pub struct Net {
     tcp: Stack<CONNECTIONS, FRAME, FRAME>,
+    /// The connection in each place, and when it began or its last whole message arrived.
+    heard: [Option<(Id, u64)>; CONNECTIONS],
     /// The hub's resolver, which may listen on another port.
     hub: Option<SocketAddrV4>,
     site: Option<Ipv4Addr>,
@@ -45,7 +49,8 @@ impl tcp::Io for Segments {
 impl Net {
     pub fn new(hub: Option<SocketAddrV4>, site: Option<Ipv4Addr>, from_hub: bool) -> Self {
         Self {
-            tcp: Stack::new(),
+            tcp: Stack::ranked(),
+            heard: [None; CONNECTIONS],
             hub,
             site,
             from_hub,
@@ -67,18 +72,27 @@ impl Net {
     }
 
     pub fn deadline(&self) -> u64 {
-        let idle = self.connections().map(|id| self.idle_at(id)).min();
+        let idle = self.heard.iter().flatten().map(|(_, t)| t + IDLE_MS).min();
         let timers = self.tcp.deadline();
         idle.into_iter().chain(timers).min().unwrap_or(u64::MAX)
     }
 
     pub fn poll(&mut self, now: u64) {
         self.tcp.poll(now, &mut Segments);
-        for place in 0..CONNECTIONS {
-            if let Some(id) = self.tcp.at(place)
-                && self.idle_at(id) <= now
-            {
+        for (id, heard) in self.heard.into_iter().flatten() {
+            if heard + IDLE_MS <= now {
                 self.tcp.abort(id, &mut Segments);
+            }
+        }
+        self.look(now);
+    }
+
+    /// Notes which connections are new and which are over.
+    fn look(&mut self, now: u64) {
+        for (place, heard) in self.heard.iter_mut().enumerate() {
+            let id = self.tcp.at(place);
+            if heard.map(|(known, _)| known) != id {
+                *heard = id.map(|id| (id, now));
             }
         }
     }
@@ -90,10 +104,6 @@ impl Net {
 
     fn connections(&self) -> impl Iterator<Item = Id> {
         (0..CONNECTIONS).filter_map(|place| self.tcp.at(place))
-    }
-
-    fn idle_at(&self, id: Id) -> u64 {
-        self.tcp.last_receive_ms(id).unwrap_or(0) + IDLE_MS
     }
 
     /// Take a message from the router that has a TCP segment.
@@ -108,6 +118,7 @@ impl Net {
             .filter(|&from| self.answers(from));
         let tag = accept.map(|from| from as u8);
         self.tcp.receive(now, packet, tag, &mut Segments);
+        self.look(now);
     }
 
     /// Pass on the messages that have arrived on connections.
@@ -119,6 +130,7 @@ impl Net {
             let mut message = [0; MAX_MESSAGE];
             while let Some(len) = self.next(id, &mut message) {
                 let message = &message[..len];
+                self.heard[place] = Some((id, now));
                 let ends = self.tcp.local(id).zip(self.tcp.remote(id));
                 let Some((local, remote)) = ends else { break };
                 if local.port() == DNS_PORT {

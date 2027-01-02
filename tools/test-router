@@ -406,6 +406,58 @@ def monitoring():
         check(tcp(node, to, 53) == "open", f"{node}: {to} answers DNS over TCP")
 
 
+# Runs on a LAN host as root: holds as many connections to the DNS port as it gets, from two
+# addresses, without a question. Its kernel says every second that they are still there.
+HOLD = """
+import socket, sys, time
+held, ends = [], time.monotonic() + 25
+print("there", flush=True)
+while time.monotonic() < ends:
+    for source in sys.argv[2:]:
+        s = socket.socket()
+        s.settimeout(0.5)
+        for option, value in ((socket.TCP_KEEPIDLE, 1), (socket.TCP_KEEPINTVL, 1), (socket.TCP_KEEPCNT, 100)):
+            s.setsockopt(socket.IPPROTO_TCP, option, value)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        try:
+            s.bind((source, 0))
+            s.connect((sys.argv[1], 53))
+            held.append((s, time.monotonic()))
+        except OSError:
+            pass
+    time.sleep(0.05 if len(held) < 40 else 1)
+# How long the last one was there, of those that nobody made leave: at the most that, and a bit.
+s, began = held[-1]
+s.settimeout(30)
+try:
+    s.recv(1)
+except OSError:
+    pass
+print(time.monotonic() - began, flush=True)
+"""
+
+
+def dns_connections():
+    """A LAN host takes all connections for DNS that it can get. Others still get theirs."""
+    lan, more = "10.1.0.1", "10.1.0.201"
+    dev = json.loads(on("a-pc", "ip", "-j", "route", "get", lan))[0]["dev"]
+    own = pc("a")
+    on("a-pc", "ip", "addr", "add", f"{more}/32", "dev", dev, root=True)
+    host = subprocess.Popen([*LAB, "exec", "--root", "a-pc", sys.executable, "-c", HOLD, lan, own, more],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True)
+    check(host.stdout.readline() == "there\n", "a host on the LAN begins to take connections")
+    time.sleep(4)
+    good = 0
+    for _ in range(10):
+        good += (on("hub", "dig", "@10.99.0.2", "+tcp", "+short", "+time=2", "+tries=1", "nas.a.home.arpa") or "").strip() == "10.1.0.10"
+        time.sleep(1)
+    check(good == 10, f"another client gets {good} of 10 answers over TCP meanwhile")
+    lasted = float(host.stdout.readline() or "inf")
+    check(lasted < 13, f"a connection without a question ends after {lasted:.1f} s")
+    host.wait()
+    on("a-pc", "ip", "addr", "del", f"{more}/32", "dev", dev, root=True)
+
+
 def wan_closed():
     for s, own in SITES.items():
         address = wan(s)
@@ -4134,12 +4186,12 @@ def scenario(name):
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, without_ipv4, handshake_flood, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
+         (internet, monitoring, dns_connections, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, without_ipv4, handshake_flood, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
 GROUPS = (
-    ("internet", "monitoring", "policy", "throughput", "lossy_tunnel", "baseline", "bad_line", "small_mtu", "wan_closed"),
+    ("internet", "monitoring", "dns_connections", "policy", "throughput", "lossy_tunnel", "baseline", "bad_line", "small_mtu", "wan_closed"),
     ("services_fail", "one_address", "both_addresses", "new_addresses"),
     ("both_addresses_without_hub", "hub_down", "hub_dns_down"),
     ("tunnel_load", "shaping"),

@@ -225,6 +225,34 @@ fn refuses_and_limits() {
     assert_eq!(open, 2);
 }
 
+/// However many connections others hold, our own find a place, up to half of all.
+#[test]
+fn others_make_room_for_ours() {
+    let mut io = wire(4);
+    let (mut a, mut b) = (Box::new(End::new()), Box::new(End::ranked()));
+    for port in 1..=8 {
+        let _ = a.connect(0, port, server(), &mut io);
+        for _ in 0..3 {
+            for (n, p) in std::mem::take(&mut io.out).into_iter().enumerate() {
+                let p = with_source(p);
+                let tag = Some((port % 3) as u8);
+                match p[16..20] == CLIENT {
+                    true => a.receive(n as u64, &p, None, &mut io),
+                    false => b.receive(n as u64, &p, tag, &mut io),
+                }
+            }
+        }
+        io.out.clear();
+    }
+    let there = |b: &End| (0..4).filter(|i| b.at(*i).is_some()).count();
+    assert!(there(&b) >= 2);
+    let upstream = "9.9.9.9:53".parse().unwrap();
+    let first = b.connect(1, 20_001, upstream, &mut io).unwrap();
+    let second = b.connect(1, 20_002, upstream, &mut io).unwrap();
+    assert!(b.connect(1, 20_003, upstream, &mut io).is_none());
+    assert!(b.exists(first) && b.exists(second) && there(&b) <= 2);
+}
+
 #[test]
 fn two_ends_that_disagree_do_not_answer_for_ever() {
     let (mut a, mut b) = (Box::new(End::new()), Box::new(End::new()));
