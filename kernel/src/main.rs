@@ -38,7 +38,7 @@ global_asm!(include_str!("armv8.s"), options(raw));
 #[unsafe(link_section = ".late")]
 static QUEUE_STORAGE: Once<[u8; services::QUEUE_STORAGE]> = Once::new([0; services::QUEUE_STORAGE]);
 
-#[unsafe(link_section = ".noinit")]
+#[unsafe(link_section = ".late")]
 static SAVED: Once<[u8; services::SAVED]> = Once::new([0; services::SAVED]);
 
 /// The state of the first core's event loop.

@@ -80,7 +80,8 @@ def copy(to):
             shutil.copy2(f"{ROOT}/{name}", f"{to}/{name}", follow_symlinks=False)
     env = os.environ | {f"GIT_{who}_{what}": value for who in ("AUTHOR", "COMMITTER")
                         for what, value in (("NAME", "test"), ("EMAIL", "test@example.com"), ("DATE", "1790000000 +0000"))}
-    for args in (["init", "-q"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-qm", "test"]):
+    # As this one is. With some settings git makes another kind, whose commits have longer numbers.
+    for args in (["init", "-q", "--object-format=sha1"], ["add", "-A"], ["-c", "commit.gpgsign=false", "commit", "-qm", "test"]):
         sh("git", *args, cwd=to, env=env)
 
 
