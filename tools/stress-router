@@ -381,15 +381,16 @@ def recovers(what, since):
 
 
 def packets(bench, address, seconds, most):
-    here = paths(address)
     best = {}
-    for path in here:
+    names = [path.name for path in paths(address)]
+    for n, name in enumerate(names):
         for mix in SIZES:
-            print(f"{path.name}, {mix}:")
-            best[path.name, mix], limited = search(path, mix, most[mix], seconds)
-            share = 100 * best[path.name, mix] / line_rate(mix, "tunnel" in path.name)
-            row(f"{path.name}, {mix}, without loss", f"{best[path.name, mix]:,.0f} packets/s, {share:.0f} % of a gigabit", limited)
-    for n in range(len(here)):
+            print(f"{name}, {mix}:")
+            path = paths(address)[n]  # with new connections: the router forgets those without packets
+            best[name, mix], limited = search(path, mix, most[mix], seconds)
+            share = 100 * best[name, mix] / line_rate(mix, "tunnel" in name)
+            row(f"{name}, {mix}, without loss", f"{best[name, mix]:,.0f} packets/s, {share:.0f} % of a gigabit", limited)
+    for n in range(len(names)):
         path = paths(address)[n]  # the connections from before may have expired
         what, config, lasting = f"flood, {path.name}", path.config("64 bytes"), 8
         print(f"{what}:")
@@ -768,6 +769,10 @@ def main():
     p.add_argument("--shaped", action="store_true", help=argparse.SUPPRESS)
     args = p.parse_args()
     items = args.items or list(ITEMS)
+    # Else the kernel makes each pause up to 50 us longer, and trafgen's are far shorter. The
+    # programs that this starts inherit it.
+    PR_SET_TIMERSLACK = 29
+    ctypes.CDLL(None).prctl(PR_SET_TIMERSLACK, 1, 0, 0, 0)
     if set(items) - set(ITEMS):
         p.error(f"choose from {', '.join(ITEMS)}")
     if not os.path.exists(f"{TOOLS}/bin/trafgen"):

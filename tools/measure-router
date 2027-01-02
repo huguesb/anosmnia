@@ -19,9 +19,10 @@ client on the LAN. This one needs the LAN port on the same network.
 
 --attack does what strangers on the internet and in the LAN can do, one after the other and
 then all at once: floods of handshakes, half logins that leave holes in the memory of the
-admin service, and one address that takes all connections it can get. Meanwhile the tunnel
+admin service, one address that takes all connections it can get, 20 that do so with the DNS
+service, and a flood of the port for the provider's DHCPv6. Meanwhile the tunnel
 to the other site changes between IPv4 and IPv6. Whoever is not a stranger must not notice.
-PART is one of strangers, forged, logins, hoard, ways and all.
+PART is one of strangers, forged, logins, hoard, dns, provider, ways and all.
 
 --load fills the tunnel both ways, twice. The host on the LAN is a second machine then, so
 that each has a wire of its own and the router is the limit. It runs OpenWrt with iperf3 on
@@ -349,6 +350,39 @@ while not os.path.exists(stop):
 print(len(good))
 """
 
+# Takes connections to the DNS port from 20 addresses, as fast as it can, and never asks. Its
+# kernel says every second that each is still there.
+HOLD_DNS = r"""
+import os, select, socket, sys, time
+to, stop = sys.argv[1], sys.argv[2]
+held, count = [], 0
+while not os.path.exists(stop):
+    for n in range(200, 220):
+        s = socket.socket(); s.setblocking(False)
+        for option, value in ((socket.TCP_KEEPIDLE, 1), (socket.TCP_KEEPINTVL, 1)):
+            s.setsockopt(socket.IPPROTO_TCP, option, value)
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        s.bind((f"10.1.0.{n}", 0)); s.connect_ex((to, 53)); held.append(s); count += 1
+    while len(held) > 400:
+        held.pop(0).close()
+    time.sleep(0.02)
+print(count)
+"""
+
+# Messages for the port where the provider's DHCPv6 answers arrive, to many addresses.
+FLOOD_546 = r"""
+import os, socket, sys
+s, n = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM), 0
+while not os.path.exists(sys.argv[2]):
+    for _ in range(1000):
+        n += 1
+        try:
+            s.sendto(bytes(60), (f"{sys.argv[1]}{n % 50 + 1:x}", 546))
+        except OSError:
+            pass
+print(n)
+"""
+
 # Answers whatever is sent, for as many as want.
 ECHO = r"""
 import asyncio, resource
@@ -389,6 +423,10 @@ name = "attacked"
 protocol = "tcp"
 ports = "8000"
 to = "10.1.0.20"
+
+[[dns.record]]
+name = "printer"
+address = "10.1.0.77"
 '''
 
 
@@ -491,6 +529,12 @@ def attacks(name, router, chosen):
             f.seek(since)
             return re.findall(r"service \S+ (?:failed|cannot run)[^\r\n]*|PANIC[^\r\n]*|EXCEPTION[^\r\n]*|U-Boot SPL", f.read().decode(errors="replace"))
 
+    def provider_lost():
+        """Whether the queue for them was ever full."""
+        with open(path, "rb") as f:
+            f.seek(since)
+            return b"queue 39: full" in f.read()
+
     def new_session():
         """How long the hub, which has forgotten everything, has to wait for the router. If it
         has to begin the session, because somebody forges the hub's address, that is 15 s after
@@ -518,6 +562,16 @@ def attacks(name, router, chosen):
     def hoard(attackers):
         attackers.start("connections that one address got", sys.executable, "-c", HOARD, router, 8000, "203.0.113.99", attackers.file)
 
+    def hold_dns(attackers):
+        attackers.start("connections for DNS from 20 addresses", sys.executable, "-c", HOLD_DNS, "10.1.0.1", attackers.file, ns=LAN)
+
+    def flood_546(attackers):
+        attackers.start("messages for the DHCPv6 port", sys.executable, "-c", FLOOD_546, "2001:db8:a::", attackers.file, ns=HOST)
+
+    def asks(ns, to, *how):
+        """Whether the router answers a question for a name of its own."""
+        return bool(sh("sudo", "ip", "netns", "exec", ns, "dig", f"@{to}", *how, "+short", "+time=2", "+tries=1", "printer.a.home.arpa").stdout.strip())
+
     def victims(what, seconds, forged=False, changes=False):
         """What everybody else notices."""
         # Into a file: it would wait once a pipe is full.
@@ -525,6 +579,7 @@ def attacks(name, router, chosen):
             pings = subprocess.Popen(["sudo", "ip", "netns", "exec", SITE, "ping", "-n", "-D", "-i", "0.05", "-w", str(seconds), "10.1.0.20"], stdout=f)
         clock = time.time()
         began, waits, logins, visits, tries, way = time.monotonic(), [], [], [], 0, "IPv4"
+        names = []
         while time.monotonic() < began + seconds - 1:
             if changes:
                 way = "IPv6" if way == "IPv4" else "IPv4"
@@ -538,6 +593,7 @@ def attacks(name, router, chosen):
                 logins.append(time.monotonic() - start)
             else:
                 print(f"  {time.ctime()}: no login after {time.monotonic() - start:.2f} s: {' '.join(out.split())[-300:]}", flush=True)
+            names += [asks(PC, "10.1.0.1", "+tcp"), asks(HUB, "10.99.0.2", "+tcp") or forged or changes, asks(PC, "10.1.0.1")]
             good, slowest = root(sys.executable, "-c", VISIT, router, 8000, *STRANGERS[:20]).split()
             visits.append((int(good), float(slowest)))
         pings.wait()
@@ -547,12 +603,16 @@ def attacks(name, router, chosen):
         found = crashes()
         print(f"{what}: the hub has a new session after {max(waits):.1f} s at most, {len(waits)} times; an administrator gets in {len(logins)} of {tries} times, "
               f"{max(logins, default=99):.2f} s at most; {sum(g for g, _ in visits)} of {20 * len(visits)} visitors get through, {max(w for _, w in visits):.2f} s at most; "
+              f"{sum(names)} of {len(names)} questions for DNS, two of three over TCP, have an answer; "
               f"the other site is away for {gap:.2f} s at most, {len(times)} answers"
               f"{f', from {time.ctime(gone)}' if gap > 1 else ''}", flush=True)
         test.check(not found, f"nothing fails{': ' + '; '.join(found[:5]) if found else ''}")
+        # A handshake that gets lost in a flood is repeated after 5 s, and two in a row do get
+        # lost: the hub waits 10 s in most runs of everything at once, the other site in one of ten.
         bad = [text for wrong, text in (
             (max(waits) > (45 if forged else 11), "the hub waits too long"), (len(logins) < tries, "the administrator is kept out"),
-            (sum(g for g, _ in visits) < 19 * len(visits), "visitors are kept out"), (gap > (6 if changes else 1), "the site tunnel stops")) if wrong]
+            (sum(g for g, _ in visits) < 19 * len(visits), "visitors are kept out"), (gap > (11 if changes else 1), "the site tunnel stops"),
+            (sum(names) < 0.95 * len(names), "DNS does not answer"), (provider_lost(), "the provider's messages were lost")) if wrong]
         if bad:
             print(f"  BAD: {', '.join(bad)}", flush=True)
         return bad
@@ -573,8 +633,10 @@ def attacks(name, router, chosen):
         "forged": lambda: under("handshakes, forged", 60, flood("forged"), forged=True),
         "logins": lambda: under("half logins", 60, half_logins),
         "hoard": lambda: under("one address with all the connections it can get", 25, hoard, pause=5),
+        "dns": lambda: under("all connections for DNS", 30, hold_dns, pause=3),
+        "provider": lambda: under("a flood of the DHCPv6 port", 25, flood_546, pause=3),
         "ways": lambda: victims("the tunnel changes its way, no attack", 25, changes=True),
-        "all": lambda: under("everything at once, and the tunnel changes its way", 90, flood("IPv4"), flood("IPv6"), half_logins, hoard, pause=5, changes=True),
+        "all": lambda: under("everything at once, and the tunnel changes its way", 90, flood("IPv4"), flood("IPv6"), half_logins, hoard, hold_dns, flood_546, pause=5, changes=True),
     }
     bad = []
     try:
@@ -889,7 +951,7 @@ def main():
     p.add_argument("--admin", action="store_true")
     p.add_argument("--ipv6", action="store_true")
     p.add_argument("--load", action="store_true", help="only how much of the cores the tunnel takes")
-    p.add_argument("--attack", nargs="*", choices=["strangers", "forged", "logins", "hoard", "ways", "all"], help="only these, in this order")
+    p.add_argument("--attack", nargs="*", choices=["strangers", "forged", "logins", "hoard", "dns", "provider", "ways", "all"], help="only these, in this order")
     p.add_argument("--inside", type=int, help=argparse.SUPPRESS)
     args = p.parse_args()
     if args.inside is not None:
