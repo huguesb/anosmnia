@@ -41,6 +41,8 @@ Tested on router a: five restarts, a config changed and confirmed, an update to 
 
 U-Boot is in a separate chip (SPI NOR), with its environment and the rescue system.
 
+**An old rescue system does not start any more.** What Turris delivered with the first routers is a bare `zImage`, which their old U-Boot could start, and newer ones refuse ("Wrong Image Type"). A router with a new U-Boot and such a rescue system has no way back but the serial console if neither slot has a good image. `tools/install-router` looks, and warns. We never write that chip.
+
 ## What installing writes
 
 In this order, so that OpenWrt boots until the last step:

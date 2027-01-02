@@ -43,6 +43,8 @@ PIECE = 1 << 20
 CHUNK = 16 << 20
 HEAD = PIECE // BLOCK  # blocks to erase at the start of each copy
 FILES, ZEROS = 0x10000000, 0x20000000
+# Where SPI NOR has the rescue system, and what an old one, a zImage, has at byte 0x24.
+RESCUE, ZIMAGE = 0x100000, 0x016F2818
 KIND = 0xDA
 
 
@@ -81,6 +83,20 @@ class Card:
 
     def crc(self, ram, size):
         return int(re.search(r"==> (\w{8})", self(f"crc32 {ram:#x} {size:#x}"))[1], 16)
+
+
+def look_at_rescue(card):
+    """With both slots damaged, the router starts the rescue system that Turris has put into
+    SPI NOR. Old ones are a bare zImage, which newer versions of U-Boot refuse. Only reads."""
+    year = re.search(r"U-Boot (20\d\d)\.", card("version"))
+    card("sf probe")
+    card(f"sf read {FILES:#x} {RESCUE:#x} 0x40")
+    magic = re.search(r"^\w+: (\w{8})", card(f"md.l {FILES + 0x24:#x} 1"), re.M)
+    if not year or not magic:
+        return hwboot.say("WARNING: cannot tell whether the rescue system would start")
+    if int(year[1]) > 2018 and int(magic[1], 16) == ZIMAGE:
+        hwboot.say("WARNING: the rescue system in SPI NOR is an old one, which this U-Boot cannot start. "
+                   "If no system starts any more, only the serial console is left. See docs/install.md")
 
 
 def install(con, disk):
@@ -135,6 +151,7 @@ def main():
             hwboot.reboot(con, ask=600)
             hwboot.stop_autoboot(con)
         hwboot.check_unit(con, args.unit_file)
+        look_at_rescue(Card(con))
         install(con, disk)
         con.mark()
         con.line("reset")
