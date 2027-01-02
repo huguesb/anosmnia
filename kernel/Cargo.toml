@@ -38,6 +38,7 @@ heapless = { version = "0.9", default-features = false }
 noise = { path = "../crates/noise" }
 image = { path = "../crates/image" }
 lists = { path = "../crates/lists" }
+logs = { path = "../crates/logs" }
 plat-mt7622 = { path = "../crates/plat-mt7622", optional = true }
 ubi = { path = "../crates/ubi", optional = true }
 plat-omnia = { path = "../crates/plat-omnia", optional = true }

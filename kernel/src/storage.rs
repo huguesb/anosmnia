@@ -133,14 +133,14 @@ impl Keeper {
         // SAFETY: promised by the caller.
         let (previous, disk, buffers) =
             unsafe { (restart::open(), platform::disk(), BUFFERS.take()) };
-        log!("last start: {previous}");
+        crate::log::kernel_line(format_args!("last start: {previous}"), previous.is_fault());
         let started = Started::decode(r1 as u32);
         #[cfg(feature = "dev")]
         let disk = disk.filter(|_| !test::no_disk(started.is_some_and(|s| s.trial)));
         let mut storage = disk.and_then(|disk| {
             let writable = platform::CAN_WRITE;
             Storage::open(disk, writable, started, buffers, platform::now_us)
-                .inspect_err(|e| log!("storage: {e:?}"))
+                .inspect_err(|e| warn!("storage: {e:?}"))
                 .ok()
         });
         // The loader has just read this system from there. Without its config the router is
@@ -149,7 +149,7 @@ impl Keeper {
             if previous.kind != restart::Kind::Planned || previous.text() != NO_DISK {
                 restart::restart(format_args!("{NO_DISK}"));
             }
-            log!("storage: NONE, also after another start");
+            warn!("storage: NONE, also after another start");
         }
         // The loader counts starts that did not last. If the power was off, that says nothing
         // about this system, or a few short failures of the power would bring back the one
@@ -161,7 +161,7 @@ impl Keeper {
         }
         if let Some(storage) = &storage {
             if storage.ran_out_of_time() {
-                log!("storage: NOT EVERYTHING COULD BE READ IN TIME");
+                warn!("storage: NOT EVERYTHING COULD BE READ IN TIME");
             }
             let status = storage.status();
             match (started, status.version) {
@@ -169,7 +169,7 @@ impl Keeper {
                     let trial = if s.trial { ", on trial" } else { "" };
                     log!("version {version} in slot {:?}{trial}", s.slot);
                 }
-                (Some(s), None) => log!("slot {:?}, but its version cannot be read", s.slot),
+                (Some(s), None) => warn!("slot {:?}, but its version cannot be read", s.slot),
                 (None, _) => log!("not started from a slot"),
             }
             if let (Some(version), Some(other)) = (status.version, status.other)
@@ -178,7 +178,7 @@ impl Keeper {
                 && matches!(status.boot.get(s.slot.other()), SlotState::Confirmed { .. })
                 && other > version
             {
-                log!(
+                warn!(
                     "THIS IS THE OLDER SYSTEM: {other} was confirmed. Unless somebody went back, it failed to start"
                 );
             }
@@ -197,7 +197,7 @@ impl Keeper {
                 Area::Secrets,
             ] {
                 if storage.is_outdated(area) {
-                    log!("storage: {area:?}: the newest copy may be damaged, using the older one");
+                    warn!("storage: {area:?}: the newest copy may be damaged, using the older one");
                 }
             }
             if !status.writable {
@@ -211,7 +211,7 @@ impl Keeper {
         }
         let blocks = match storage.as_ref().and_then(|s| s.read(Area::Blocks)) {
             Some(stored) => Blocks::decode(stored).unwrap_or_else(|| {
-                log!("blocked hosts: the list cannot be read, NOBODY is blocked");
+                warn!("blocked hosts: the list cannot be read, NOBODY is blocked");
                 Blocks::default()
             }),
             None => Blocks::default(),
@@ -238,7 +238,7 @@ impl Keeper {
             test: test::Test::default(),
         };
         if keeper.secrets() == Some(Secrets::Damaged) {
-            log!("keys: DAMAGED. They stay as they are; see docs/install.md");
+            warn!("keys: DAMAGED. They stay as they are; see docs/install.md");
         }
         for kind in Kind::ALL {
             let name = match kind {
@@ -248,7 +248,7 @@ impl Keeper {
                 Kind::Router => "router keys",
             };
             if keeper.secret_names(kind).damaged {
-                log!("{name}: DAMAGED. They stay as they are; see docs/install.md");
+                warn!("{name}: DAMAGED. They stay as they are; see docs/install.md");
             }
         }
         keeper
@@ -488,7 +488,7 @@ impl Keeper {
         if random::fill(&mut keys[1..]) {
             log!("keys: this is the first start, making new ones");
             if let Err(e) = storage.create_secrets(&keys) {
-                log!("keys: {e:?}");
+                warn!("keys: {e:?}");
             }
         }
     }

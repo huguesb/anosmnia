@@ -165,6 +165,7 @@ impl Secrets {
             (Kind::Tunnel, tunnel),
             (Kind::Router, router),
             (Kind::Login, config.login()),
+            (Kind::Login, config.log_login()),
         ];
         let named = preshared.map(|name| (Kind::Preshared, name)).chain(others);
         let named = named.filter_map(|(kind, name)| Some((kind, name?.to_string())));

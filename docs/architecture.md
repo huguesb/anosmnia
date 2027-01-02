@@ -83,7 +83,7 @@ flowchart TB
 ### 2.4 Memory protection
 
 - **W^X.** Text is read-only and executable, rodata read-only, everything else non-executable. Mappings are fixed at boot and the kernel has no path to change them afterwards.
-- **Memory.** Nothing is ever allocated from a common pool: kernel and services have fixed amounts, which the build decides, so no flood and no long uptime can use up what others need. Only `admin`, `telemetry` and `time` allocate at all, inside their own. All of it together is about 113 MiB, of which 32 are the log, 22 the blocklists, 16 the buffers for packets and 16 the tables of connections. There is far more on every router, so a size is rather chosen by what it costs in time. One limit is not ours to choose: on the Omnia, the boot script on the disk puts the device tree 16 MiB behind the start of the kernel, and no update changes that. What the kernel zeroes at its start must end before that, or it would erase what it is about to read. `kernel/link.ld` refuses anything else. Large things are therefore not zeroed, and say themselves what is valid.
+- **Memory.** Nothing is ever allocated from a common pool: kernel and services have fixed amounts, which the build decides, so no flood and no long uptime can use up what others need. Only `admin`, `telemetry`, `log` and `time` allocate at all, inside their own. All of it together is about 113 MiB, of which 32 are the log, 22 the blocklists, 16 the buffers for packets and 16 the tables of connections. There is far more on every router, so a size is rather chosen by what it costs in time. One limit is not ours to choose: on the Omnia, the boot script on the disk puts the device tree 16 MiB behind the start of the kernel, and no update changes that. What the kernel zeroes at its start must end before that, or it would erase what it is about to read. `kernel/link.ld` refuses anything else. Large things are therefore not zeroed, and say themselves what is valid.
 - **The log** keeps the last 32 MiB in memory until the next start, every line of it. The serial line is slower than what can be said, so it has a buffer of 32 KiB of its own. If that is full, it leaves lines out and says how many. `omniactl logs` shows the last 32 KiB so far.
 - **Limits of the CPU.** The Cortex-A9 has no privileged-execute-never bit: Linux enables it only when `ID_MMFR0` reports 4 or more ([mmu.c](https://github.com/torvalds/linux/blob/v6.12/arch/arm/mm/mmu.c)), and QEMU's A9 model reports 3 ([cpu32.c](https://github.com/qemu/qemu/blob/v9.2.0/target/arm/tcg/cpu32.c)). This matters only once user mode exists. Ordinary execute-never is available.
 - **64-bit CPUs.** The kernel also builds for ARMv8-A, for QEMU's `virt` machine (`tools/build virt64`) and the Linksys E8450 (`tools/build e8450`). On the E8450 it starts from the flash ([install-e8450.md](install-e8450.md)), and has no driver yet for the radios. Its firmware keeps memory at 48 MiB from the start of the RAM, so the kernel is behind that. For want of a serial cable, it also writes its console to the memory that OpenWrt reserves for the messages of a crash. What differs is in the crate `arch`, in `kernel/src/armv7.s` and `kernel/src/armv8.s`, and in the runtime of the services. Processes have the same 32 MiB of addresses on both, so their system calls are the same too. The kernel is in the top 4 GiB. The Cortex-A53 has no way to forbid the kernel all access to user memory, so on each entry the kernel takes away the whole page table of the process. Floating point and NEON are for the kernel alone, and `SCTLR.WXN` makes the CPU itself refuse to execute what can be written. Encryption has assembly of its own there (`crates/aead/src/neon64.s`): on one core of the E8450 at 1.35 GHz, a packet of 1,420 bytes takes 9 us, where the portable code takes 27.
@@ -626,7 +626,7 @@ A crash of the kernel or a power cut during the trial also returns to the old co
 - Soon after a config is stored, it is written over the older record of its area too, so it is there twice. The next start makes up for a second record that is missing or damaged.
 - Only if both records are damaged, a copy with a higher generation is used: that config was confirmed, or may have been. Then, and when a system cannot read the config, both stay as they are until an administrator applies a new one.
 - An older system that starts right after such a power cut may use a config whose confirmation was not answered. The administrator had asked for it, and it had passed its trial.
-- The tests use a build (`NEXT_SCHEMA=1`) that pretends to have schema 4, with one more field, `next.quiet_hub`, which closes DNS and administration to the hub. Its copy for the schema before has no tunnels. `tools/test-router older_system` goes back to a system with the schema before that way, and crate `config` tests both builds.
+- The tests use a build (`NEXT_SCHEMA=1`) that pretends to have schema 5, with one more field, `next.quiet_hub`, which closes DNS and administration to the hub. Its copy for the schema before has no tunnels. `tools/test-router older_system` goes back to a system with the schema before that way, and crate `config` tests both builds.
 
 **First setup.** The image is the same for all routers. The disk written at installation also has a first config, which contains the admin's public key and nothing secret. The disk can also have the secrets that the config names, and is secret itself then ([install.md](install.md), "On the disk from the start"). The router makes its keys at its first start and prints the public ones on the serial console, which the installer has connected anyway. That is how the admin learns them, so neither side trusts the network. See [install.md](install.md), "The first start".
 
@@ -1115,7 +1115,7 @@ login = "metrics-1"
 | About | Series |
 |---|---|
 | CPU | Seconds of core 0 for each service, for the tunnels' cipher and idle; of core 1 idle. The rest of core 0 is the kernel, the rest of core 1 the packet path |
-| Memory | What each service has; heap in use of `admin`, `time` and `telemetry`, the only ones with a heap; free packet buffers |
+| Memory | What each service has; heap in use of `admin`, `time`, `telemetry` and `log`, the only ones with a heap; free packet buffers |
 | Disk | Blocks read and written, flushes, errors, state |
 | Ports | For WAN and LAN: bytes, frames, errors, frames dropped for want of room, and received frames for others that the port refused, which are no loss; link speed of each socket |
 | Packet path | Connections in the table, and dropped packets for each reason |
@@ -1137,6 +1137,43 @@ login = "metrics-1"
 - **Tested** by `tools/test-router telemetry_https` with a VictoriaMetrics 1.158.0 behind an nginx 1.30.9 with TLS and a password, which `tools/get-telemetry-server` fetches without installing them: every name of `GET /metrics` arrives. Certificates of another authority, for another name or expired, TLS 1.2, a wrong key and a wrong password are refused, and none of them gets a login; servers that send nonsense, too slowly or without end do no harm. The case `telemetry` does the rest with a small server of our own. VictoriaMetrics answers 204 even to lines that it cannot read, so "sent" means that the server took the sample, not that it understood it.
 
 **LAN hosts** (`hosts = N`) are off because they cost space on the server, four series for each, and show who is at home and when. The labels are the MAC and the name. Hosts with a name in the config come first, then the others in the order of the router's table, and what is left over is not sent. The number of series the server ever sees can still grow, as phones change their MAC.
+
+### 9.7 The log on a server
+
+The log is only in memory, so a restart ends it. With a section `log`, the service `log` sends it to a [VictoriaLogs](https://docs.victoriametrics.com/victorialogs/) server:
+
+```toml
+[log]
+server = "10.1.0.40:9428"
+# path = "/insert/jsonline"
+# interval_secs = 5           # 1 to 3600
+# devices = false             # whether lines may have addresses of devices on the LAN
+
+[log.tls]                     # without it: plain HTTP, and no login
+name = "logs.example.org"
+trust = { authority = "isrg" }
+login = "logs-1"
+```
+
+It is the program of the telemetry service, started a second time with memory, CPU time, ports and a login of its own, so what section 9.6 says about HTTPS, logins and where the server may be holds here too. It can read the whole log and talk to that one server, and nothing else.
+
+**Each line** is a JSON object, as `POST` bodies of at most 192 KB:
+
+```json
+{"time":"1798864561.123456000","host":"a-ingress","service":"tunnel","level":"warn","msg":"session with the hub"}
+```
+
+- `host` and `service` are meant as the fields of a stream: the router's name, and the service or `kernel`. The server has to be told, as by a proxy in front of it or with `VL-*` headers, that `time` is the time and `msg` the message.
+- Lines of the same microsecond differ in the last three digits of their time, as the server knows no other order.
+- `level` is `warn` if somebody should look at it, otherwise `info`.
+- Lines from before the clock was set get their time afterwards, so the start is complete. Without a clock the service waits for 3 minutes, and then sends lines without `time`, with the time since the start as `up`, such as "12.000345 s". With a certificate to check it cannot do that, and keeps waiting.
+- **Devices.** Unless `devices = true`, MAC addresses, IPv4 addresses in the LAN and all IPv6 addresses are replaced with `(device)`. Names stay that administrators have given to keys, tunnels and the like.
+
+**Nothing is lost by an outage.** The service keeps the place up to which the server has answered with a status of 2xx, and sends from there again, after a pause that grows to a minute. The kernel keeps that place if the service fails. If more than the 32 MiB of the log went by meanwhile, a line says how much is missing. If an answer gets lost, lines can arrive twice. Only what the server refuses five times with 400, 413 or 422 is left out, as nothing could ever come after it.
+
+**Sending is no news.** The service says when the server first takes the log, and each reason for a failure once in an outage. Nothing is sent if there is nothing new.
+
+**What is not there:** the last lines before a crash, if they were not sent yet. The log of the next start begins with the reason.
 
 ## 10. Storage, boot and rollback
 

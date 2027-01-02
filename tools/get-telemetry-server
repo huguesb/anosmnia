@@ -1,11 +1,11 @@
 #!/bin/bash
-# Bring what the case telemetry_https of tools/test-router needs into a folder, without
+# Bring what the cases telemetry_https and log_server of tools/test-router need into a folder, without
 # installing anything:
 #
 #   tools/get-telemetry-server FOLDER
 #
 # nginx comes from the packages of Arch Linux, whose signature is checked, and VictoriaMetrics
-# from the release of its authors, with a fixed checksum.
+# and VictoriaLogs from the releases of their authors, with fixed checksums.
 set -euo pipefail
 [ $# = 1 ] || { sed -n '2,8s/^# \?//p' "$0"; exit 2; }
 mkdir -p "$1"/{dl,nginx,victoria}
@@ -25,4 +25,10 @@ file=dl/victoria-metrics-linux-amd64-$version.tar.gz
 curl -sSfL -o "$file" "https://github.com/VictoriaMetrics/VictoriaMetrics/releases/download/$version/$(basename "$file")"
 echo "$sum  $file" | sha256sum -c
 bsdtar -xf "$file" -C victoria victoria-metrics-prod
+
+version=v1.57.0 sum=f4f6b09eb65ce29570ab80db615c324192069be4eeed80f5db5077bd9ac4273c
+file=dl/victoria-logs-linux-amd64-$version.tar.gz
+curl -sSfL -o "$file" "https://github.com/VictoriaMetrics/VictoriaLogs/releases/download/$version/$(basename "$file")"
+echo "$sum  $file" | sha256sum -c
+bsdtar -xf "$file" -C victoria victoria-logs-prod
 echo "now set TELEMETRY_SERVER=$PWD"

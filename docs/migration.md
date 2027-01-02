@@ -236,6 +236,7 @@ Do not change the new router after that. It can be examined on the bench, **with
 | The hub loses the old router while the new one is on the bench | The new one has the key and is connected to the internet | Unplug its WAN cable |
 | `status` shows "IS NOT STORED", or "CANNOT BE READ" | A key was never stored, or the disk is damaged | From the LAN: `omniactl tunnel-key add`, `psk add`; [install.md](install.md), "The first start" |
 | No numbers arrive | `omniactl logs` says why: the login is not stored or not accepted, the certificate does not fit, no answer | Architecture, section 9.6 |
+| The log does not arrive on its server | `omniactl logs` says why, as for the numbers. `omnia_log_send_failures_total` counts the tries | Architecture, section 9.7 |
 | `status` shows the right names, but the hub or the site never answers a handshake | The preshared keys differ. WireGuard does not say so | `omniactl psk add` under a new name, and a config with that name |
 | Hub up, site down | `hubd` does not run, or names differ; between the moves: `address` in its config is wrong | Log of `hubd`; correct `address` and restart it |
 | Hub up, but `status` shows "PUBLIC RESOLVERS" | The hub's DNS does not answer through the tunnel | Check its DNS and firewall. Until then names of the hub do not resolve |

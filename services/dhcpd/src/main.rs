@@ -168,7 +168,7 @@ fn receive(own: HwAddr, wan: HwAddr, server: &mut Leases, out: &mut [u8; MAX_MES
         if let Some(address) = ethernet::probe_answer(frame)
             && let Some(action) = server.address_in_use(abi::now_ms(), address)
         {
-            abi::log!("{address} is in use by a host that did not ask for it");
+            abi::warn!("{address} is in use by a host that did not ask for it");
             perform(own, action, out);
         }
     }

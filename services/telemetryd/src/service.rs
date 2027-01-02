@@ -1,6 +1,7 @@
 //! Sends numbers about the router to a server now and then. Nobody waits for this
 //! service, and what the server does not take is lost. The kernel lets it talk to the
-//! server in the config only, and read the login for that one only.
+//! server in the config only, and read the login for that one only. The same goes for its
+//! second life, which sends the log (`crate::log`).
 
 use abi::telemetry::{HEAP_MOST, HEAP_USED, LOST, SENT};
 use abi::{COUNTS, Env, Error, LOGIN_LEN, PACKET_HEADER, Port};
@@ -29,7 +30,7 @@ const LOGIN_MS: u64 = 5000;
 /// Segments taken per round.
 const BATCH: usize = 16;
 
-struct Segments;
+pub struct Segments;
 
 impl tcp::Io for Segments {
     fn send(&mut self, packet: &[u8]) {
@@ -41,52 +42,100 @@ impl tcp::Io for Segments {
     }
 }
 
-pub fn main(mut env: Env) -> ! {
+/// The kernel starts this program twice: for the numbers, and with this argument for the log.
+const LOG: u32 = 1;
+
+pub fn main(env: Env) -> ! {
+    match env.arg {
+        LOG => crate::log::main(env),
+        _ => samples(env),
+    }
+}
+
+/// Gives the rest of the memory to the connection.
+pub fn init_heap(memory: &'static mut [u8]) {
+    assert!(memory.len() >= LEAST_HEAP, "too little memory");
+    // SAFETY: nobody else has this memory, now or later, and `main` comes here once.
+    unsafe {
+        ALLOCATOR
+            .inner
+            .0
+            .lock()
+            .init(memory.as_mut_ptr(), memory.len())
+    };
+}
+
+/// How much of it is in use now, and was at most.
+pub fn heap_use() -> [u32; 2] {
+    [
+        ALLOCATOR.inner.0.lock().used() as u32,
+        ALLOCATOR.most() as u32,
+    ]
+}
+
+/// The login with this name. Waits until it is there, as the server would refuse us without.
+pub fn login<'a>(name: Option<&config::Name>, room: &'a mut [u8; LOGIN_LEN]) -> &'a str {
+    if let Some(name) = name {
+        let mut said = false;
+        while let Err(why) = abi::login(room) {
+            let why = match why {
+                Error::Empty => "is not stored",
+                _ => "cannot be read",
+            };
+            if !said {
+                abi::warn!("login {name} {why}: nothing is sent until it is");
+            }
+            said = true;
+            abi::sleep_ms(LOGIN_MS);
+        }
+    }
+    let end = room.iter().position(|b| *b == 0).unwrap_or(LOGIN_LEN);
+    core::str::from_utf8(&room[..end]).expect("login")
+}
+
+/// What is needed to speak TLS with the server.
+pub fn tls<'a>(tls: &'a TelemetryTls, login: &'a str) -> Tls<'a> {
+    Tls {
+        provider: webtls::provider(common::random),
+        name: &tls.name,
+        trust: trust(tls),
+        login,
+    }
+}
+
+/// Waits for packets until something is due, and takes some.
+pub fn receive(push: &mut Push, io: &mut Segments) {
+    abi::wait(SEGMENTS_IN.mask(), push.deadline());
+    let mut buffer = [0; PACKET_HEADER + common::MAX_PACKET];
+    for _ in 0..BATCH {
+        let Ok(message) = abi::recv(SEGMENTS_IN, &mut buffer) else {
+            break;
+        };
+        if let Some(packet) = message.get(PACKET_HEADER..) {
+            push.receive(abi::now_ms(), packet, io);
+        }
+    }
+}
+
+fn samples(mut env: Env) -> ! {
     let Some(document) = common::config(&mut env.heap) else {
         common::idle("no config");
     };
     let Some(config) = &document.config.telemetry else {
         common::idle("not configured");
     };
-    let tls = document.config.telemetry_tls.as_ref();
     let text = env.heap.split_off_mut(..TEXT).expect("too little memory");
-    assert!(env.heap.len() >= LEAST_HEAP, "too little memory");
-    // SAFETY: nobody else has this memory, now or later, and this happens once.
-    unsafe {
-        ALLOCATOR
-            .inner
-            .0
-            .lock()
-            .init(env.heap.as_mut_ptr(), env.heap.len())
-    };
-    let mut login = [0; LOGIN_LEN];
-    if let Some(name) = tls.and_then(|t| t.login.as_ref()) {
-        // Without it, the server would only refuse us.
-        let mut said = false;
-        while let Err(why) = abi::login(&mut login) {
-            let why = match why {
-                Error::Empty => "is not stored",
-                _ => "cannot be read",
-            };
-            if !said {
-                abi::log!("login {name} {why}: no samples until it is");
-            }
-            said = true;
-            abi::sleep_ms(LOGIN_MS);
-        }
-    }
-    let end = login.iter().position(|b| *b == 0).unwrap_or(LOGIN_LEN);
-    let login = core::str::from_utf8(&login[..end]).expect("login");
+    init_heap(env.heap);
+    let mut room = [0; LOGIN_LEN];
+    let login = login(document.config.login(), &mut room);
+    let with = document.config.telemetry_tls.as_ref();
     let server = Server {
         address: config.server,
         path: &config.path,
         interval_ms: u64::from(config.interval_secs) * 1000,
-        tls: tls.map(|tls| Tls {
-            provider: webtls::provider(common::random),
-            name: &tls.name,
-            trust: trust(tls),
-            login,
-        }),
+        content: "text/plain; charset=utf-8",
+        patient: false,
+        tls: with.map(|with| tls(with, login)),
     };
     let mut io = Segments;
     let ports = abi::telemetry::PORTS;
@@ -100,27 +149,17 @@ pub fn main(mut env: Env) -> ! {
         if let Some(event) = push.poll(now / 1000, time_s, make, &mut io) {
             let count = &mut counts[if event.is_ok() { SENT } else { LOST }];
             *count = count.wrapping_add(1);
-            counts[HEAP_USED] = ALLOCATOR.inner.0.lock().used() as u32;
-            counts[HEAP_MOST] = ALLOCATOR.most() as u32;
+            [counts[HEAP_USED], counts[HEAP_MOST]] = heap_use();
             abi::count(&counts);
             // Not each time, or an outage would fill the log.
             if last.replace(event) != Some(event) {
                 match event {
                     Ok(()) => abi::log!("{} takes the samples", config.server),
-                    Err(why) => abi::log!("samples for {} are lost: {why}", config.server),
+                    Err(why) => abi::warn!("samples for {} are lost: {why}", config.server),
                 }
             }
         }
-        abi::wait(SEGMENTS_IN.mask(), push.deadline());
-        let mut buffer = [0; PACKET_HEADER + common::MAX_PACKET];
-        for _ in 0..BATCH {
-            let Ok(message) = abi::recv(SEGMENTS_IN, &mut buffer) else {
-                break;
-            };
-            if let Some(packet) = message.get(PACKET_HEADER..) {
-                push.receive(abi::now_ms(), packet, &mut io);
-            }
-        }
+        receive(&mut push, &mut io);
     }
 }
 

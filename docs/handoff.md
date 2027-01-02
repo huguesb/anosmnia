@@ -44,7 +44,7 @@ matters most: it carries the backups between two NAS.
   other site, a CA or a key for time servers, the admin port (default 443). The playbook
   works without the site key, the metrics login, or with another WireGuard interface.
 - Three config schemas; the second adds IPv6, the third tunnels over it. The two-record copy for an older system after a rollback
-  stays, and is tested with a build that pretends to have schema 4 (`NEXT_SCHEMA=1`).
+  stays, and is tested with a build that pretends to have schema 5 (`NEXT_SCHEMA=1`).
 
 ## Decisions that are not in the code
 

@@ -31,6 +31,8 @@ const LOGIN: &str = "Bearer secret";
 /// The time of day at the start.
 const DAY: u64 = 1_797_750_000;
 const GOOD: &[u8] = b"HTTP/1.1 204 No Content\r\n\r\n";
+/// Another one that says it has no body, as VictoriaLogs does.
+const EMPTY: &[u8] = b"HTTP/1.1 200 OK\r\ncontent-length: 0";
 /// The service gives up after this time.
 const PATIENCE: u64 = 10_000;
 
@@ -230,6 +232,9 @@ impl Bench<'_> {
             let before = self.made.len();
             let (made, now) = (&mut self.made, self.now);
             let make = |out: &mut [u8]| {
+                if len == 0 {
+                    return 0; // then nothing is sent
+                }
                 made.push((len, now));
                 let to = out.iter_mut().zip(content(made.len() - 1, len));
                 to.for_each(|(o, b)| *o = b);
@@ -285,7 +290,8 @@ impl Bench<'_> {
                 .filter(|(text, sent)| *sent == text.len());
             let last = early.map_or(&session.last, |(text, _)| text);
             assert!(
-                last.starts_with(b"HTTP/1.1 204") && last.ends_with(b"\r\n\r\n"),
+                (last.starts_with(b"HTTP/1.1 204") || last.starts_with(EMPTY))
+                    && last.ends_with(b"\r\n\r\n"),
                 "nobody knows where the next answer begins"
             );
         }
@@ -434,6 +440,8 @@ fn answer(i: &mut Input) -> Vec<u8> {
             GOOD,
             GOOD,
             b"HTTP/1.0 200 OK\r\nServer: x\r\n\r\nhello",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n",
+            b"HTTP/1.1 200 OK\r\ncontent-length: 05\r\n\r\nhello",
             b"HTTP/1.1 401 Unauthorized\r\n\r\n",
             b"HTTP/1.1 302\r\n",
             b"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 204 No Content\r\n\r\n",
@@ -476,6 +484,8 @@ pub fn run(data: &[u8]) {
         address: SocketAddrV4::new(SERVER.into(), PORT),
         path: PATH,
         interval_ms: interval,
+        content: "text/plain; charset=utf-8",
+        patient: mode & 24 == 24,
         tls: is_secure.then(|| Tls {
             provider: ::webtls::provider(noise),
             name: HOST,

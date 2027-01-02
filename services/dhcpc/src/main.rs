@@ -56,7 +56,7 @@ fn main(_env: Env) -> ! {
                     ethernet::probe(FRAMES_OUT, own, lease.address);
                 }
                 Action::Deconfigure => {
-                    abi::log!("no lease any more");
+                    abi::warn!("no lease any more");
                     configure(None);
                     abi::save(&[]);
                 }
@@ -90,7 +90,7 @@ fn receive(client: &mut Client) {
         if let Some(address) = ethernet::probe_answer(frame)
             && client.lease().is_some_and(|l| l.address == address)
         {
-            abi::log!("{address} is in use by another host");
+            abi::warn!("{address} is in use by another host");
             client.conflict(abi::now_ms());
         }
     }
@@ -115,7 +115,7 @@ fn configure(lease: Option<&Lease>) -> bool {
     }
     let result = abi::set_lease(new.as_ref());
     if let Err(e) = result {
-        abi::log!("the kernel cannot use this lease: {e:?}");
+        abi::warn!("the kernel cannot use this lease: {e:?}");
     }
     result.is_ok()
 }

@@ -182,6 +182,7 @@ fn foresee(target: &Target, status: &Status, config: &Config, without_me: bool) 
         (SecretKind::Tunnel, tunnel_key),
         (SecretKind::Router, router_key),
         (SecretKind::Login, config.login()),
+        (SecretKind::Login, config.log_login()),
     ];
     let others = others
         .into_iter()

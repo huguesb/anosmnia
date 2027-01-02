@@ -10,6 +10,7 @@ use crate::platform;
 use crate::sync::Lock;
 use core::cell::UnsafeCell;
 use core::fmt::{self, Write};
+use logs::Mark;
 
 /// What waits for the UART.
 const SIZE: usize = 32 << 10;
@@ -27,6 +28,8 @@ struct Ring {
     lost: u32,
     /// Whether the line that is being written goes to the UART, too.
     printed: bool,
+    /// Ends it in the history, in place of a carriage return.
+    mark: u8,
     /// How many bytes the history has ever had.
     written: u64,
 }
@@ -45,12 +48,13 @@ static RING: Lock<Ring> = Lock::new(Ring {
     len: 0,
     lost: 0,
     printed: false,
+    mark: 0,
     written: 0,
 });
 
 impl Ring {
     fn push(&mut self, b: u8) {
-        self.keep(b);
+        self.keep(if b == b'\r' { self.mark } else { b });
         if self.printed && self.len < SIZE {
             self.buf[(self.head + self.len) % SIZE] = b;
             self.len += 1;
@@ -65,7 +69,9 @@ impl Ring {
     }
 
     /// Starts a line. It only goes to the UART if there is space for a whole one.
-    fn begin(&mut self, reserve: usize) {
+    fn begin(&mut self, mark: Mark) {
+        let reserve = if mark.service { KERNEL_RESERVE } else { 0 };
+        self.mark = mark.byte();
         self.printed = SIZE - self.len >= reserve + 2 * LINE;
         if !self.printed {
             self.lost += 1;
@@ -98,19 +104,25 @@ impl Write for Ring {
     }
 }
 
-/// Used by `log!`.
-pub fn kernel_line(args: fmt::Arguments) {
+/// Used by `log!` and `warn!`.
+pub fn kernel_line(args: fmt::Arguments, warning: bool) {
     let mut ring = RING.lock();
-    ring.begin(0);
+    ring.begin(Mark {
+        service: false,
+        warning,
+    });
     let _ = ring.write_fmt(args);
     let _ = ring.write_str("\r\n");
 }
 
 /// Log a line from a service. Anything but printable ASCII is replaced, so that
 /// a service cannot forge lines or send control sequences to a terminal.
-pub fn service_line(name: &str, text: &[u8]) {
+pub fn service_line(name: &str, text: &[u8], warning: bool) {
     let mut ring = RING.lock();
-    ring.begin(KERNEL_RESERVE);
+    ring.begin(Mark {
+        service: true,
+        warning,
+    });
     let _ = write!(ring, "{name}: ");
     for &b in text {
         ring.push(match b {
@@ -127,11 +139,17 @@ pub fn service_line(name: &str, text: &[u8]) {
 pub fn copy(out: &mut [u8]) -> usize {
     let most = out.len() as u64;
     let written = RING.lock().written;
-    read(written.saturating_sub(most), out).1
+    let len = read(written.saturating_sub(most), out).1;
+    for b in &mut out[..len] {
+        if Mark::from_byte(*b).is_some() {
+            *b = b'\r';
+        }
+    }
+    len
 }
 
 /// Copies what was written from byte `from` on, or from the oldest one that is still there.
-/// Returns where that is, and how many bytes.
+/// Returns where that is, and how many bytes. Lines end with their marks.
 pub fn read(from: u64, out: &mut [u8]) -> (u64, usize) {
     let ring = RING.lock();
     let oldest = ring.written.saturating_sub(HISTORY as u64);
@@ -210,5 +228,11 @@ pub fn emergency(args: fmt::Arguments) {
 
 #[macro_export]
 macro_rules! log {
-    ($($arg:tt)*) => { $crate::log::kernel_line(format_args!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::log::kernel_line(format_args!($($arg)*), false) };
+}
+
+/// For what somebody should look at.
+#[macro_export]
+macro_rules! warn {
+    ($($arg:tt)*) => { $crate::log::kernel_line(format_args!($($arg)*), true) };
 }

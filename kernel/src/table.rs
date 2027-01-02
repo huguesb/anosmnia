@@ -52,6 +52,8 @@ const LAN_SETUP6_IN: usize = 41;
 const LAST_NETWORK: usize = 42;
 const PEER_HANDSHAKES_IN: usize = 43;
 const HANDSHAKE_ANSWERS: usize = 44;
+const LOG_IN: usize = 45;
+const LOG_OUT: usize = 46;
 
 /// In seconds since 1970.
 const BUILD_TIME: u32 = match u32::from_str_radix(env!("BUILD_TIME"), 10) {
@@ -201,7 +203,12 @@ pub const QUEUES: &[QueueSpec] = &[
     between(1, 17),
     receive(16, SMALL, Endpoint::TunnelPeers, WAN_SIDE),
     receive(8, SMALL, Endpoint::TunnelAnswers, WAN_SIDE),
+    receive(16, PACKET, Endpoint::Log, INSIDE),
+    send(32, PACKET, Endpoint::Log, INSIDE, 2_000),
 ];
+
+/// The program that sends the numbers, and started a second time, the log.
+const SENDER: &[u8] = service_image!("telemetryd");
 
 pub const SERVICES: &[Service] = &[
     Service {
@@ -220,6 +227,7 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: false,
         login: false,
+        follows: false,
         key: None,
         configured: false,
         saved: dhcp::client::SAVED_LEN,
@@ -247,6 +255,7 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: false,
         login: false,
+        follows: false,
         key: None,
         configured: false,
         saved: dhcp6::client::Delegation::LEN,
@@ -262,8 +271,8 @@ pub const SERVICES: &[Service] = &[
         image: service_image!("dhcpd"),
         arg: 0,
         ram: 192 << 10,
-        stack: 448 << 10,
-        cpu_us: 10_000,
+        stack: 576 << 10,
+        cpu_us: 8_000,
         reboot: false,
         lease: false,
         uplink: false,
@@ -273,6 +282,7 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: false,
         login: false,
+        follows: false,
         key: None,
         configured: true,
         saved: SAVED_LEASES,
@@ -308,6 +318,7 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: true,
         login: false,
+        follows: false,
         key: None,
         configured: true,
         saved: 0,
@@ -343,6 +354,7 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: false,
         login: false,
+        follows: false,
         key: Some(Key::Tunnel),
         configured: true,
         saved: 8,
@@ -376,6 +388,7 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: false,
         login: false,
+        follows: false,
         key: Some(Key::Admin),
         configured: false,
         saved: abi::admin::SAVED,
@@ -393,11 +406,11 @@ pub const SERVICES: &[Service] = &[
     },
     Service {
         name: "telemetry",
-        image: service_image!("telemetryd"),
+        image: SENDER,
         arg: 0,
         // The config, the text of one sample, and a heap for TLS.
         ram: 336 << 10,
-        stack: 448 << 10,
+        stack: 576 << 10,
         cpu_us: 2_000,
         reboot: false,
         lease: false,
@@ -408,11 +421,36 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: false,
         login: true,
+        follows: false,
         key: None,
         configured: true,
         saved: 0,
         stored: None,
         ports: &[Port::Recv(TELEMETRY_IN), Port::Send(TELEMETRY_OUT)],
+    },
+    Service {
+        name: "log",
+        image: SENDER,
+        arg: 1,
+        // The config, a part of the log, the same as JSON, and a heap for TLS.
+        ram: 768 << 10,
+        stack: 576 << 10,
+        cpu_us: 2_000,
+        reboot: false,
+        lease: false,
+        uplink: false,
+        tunnel: false,
+        admin: false,
+        watch: false,
+        clock: false,
+        names: false,
+        login: true,
+        follows: true,
+        key: None,
+        configured: true,
+        saved: 8,
+        stored: None,
+        ports: &[Port::Recv(LOG_IN), Port::Send(LOG_OUT)],
     },
     Service {
         name: "time",
@@ -431,6 +469,7 @@ pub const SERVICES: &[Service] = &[
         clock: true,
         names: false,
         login: false,
+        follows: false,
         key: None,
         configured: true,
         saved: 0,
@@ -463,6 +502,7 @@ pub const SERVICES: &[Service] = &[
         clock: false,
         names: false,
         login: false,
+        follows: false,
         key: None,
         configured: true,
         saved: 0,

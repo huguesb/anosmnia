@@ -52,6 +52,8 @@ pub struct Service {
     pub names: bool,
     /// May fetch the login that the config names.
     pub login: bool,
+    /// It may read the whole log, from any place on.
+    pub follows: bool,
     /// The private key of the router that it may read.
     pub key: Option<Key>,
     /// Whether it starts again when the configuration changes.
@@ -124,6 +126,8 @@ pub enum Endpoint {
     /// Where the telemetry service connects from. It only gets to the server that the
     /// configuration names.
     Telemetry,
+    /// The same for the log.
+    Log,
     /// Where the time service asks from. It only gets to servers for the time.
     Time,
     /// The TCP port that the configuration gives to the admin service.
@@ -144,18 +148,20 @@ pub struct Configured {
     tunnel_port: u16,
     admin_port: u16,
     telemetry: SocketAddrV4,
+    log: SocketAddrV4,
 }
 
 impl Configured {
     pub fn new(settings: Option<&Settings>) -> Self {
-        let telemetry = settings.and_then(|s| s.telemetry);
+        // Nobody has this one.
+        let nobody = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0);
         Self {
             tunnel_port: settings
                 .and_then(|s| s.tunnel.as_ref())
                 .map_or(0, |t| t.port),
             admin_port: settings.map_or(config::ADMIN_PORT, |s| s.admin_port),
-            // Nobody has this one.
-            telemetry: telemetry.unwrap_or(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0)),
+            telemetry: settings.and_then(|s| s.telemetry).unwrap_or(nobody),
+            log: settings.and_then(|s| s.log).unwrap_or(nobody),
         }
     }
 }
@@ -172,6 +178,11 @@ impl Endpoint {
                 proto == wire::proto::TCP
                     && other == configured.telemetry.into()
                     && abi::telemetry::PORTS.contains(&port)
+            }
+            Endpoint::Log => {
+                proto == wire::proto::TCP
+                    && other == configured.log.into()
+                    && abi::telemetry::LOG_PORTS.contains(&port)
             }
             Endpoint::Time => {
                 let server = (proto, other.port());

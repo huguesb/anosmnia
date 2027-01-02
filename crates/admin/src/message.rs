@@ -437,6 +437,9 @@ pub struct Status {
     /// The login that the config names.
     #[serde(default)]
     pub login: Option<Name>,
+    /// The one for the server that gets the log.
+    #[serde(default)]
+    pub log_login: Option<Name>,
     #[serde(default)]
     pub tunnel_keys: SecretNames,
     #[serde(default)]

@@ -71,6 +71,13 @@ impl Previous {
     }
 }
 
+impl Previous {
+    /// Somebody should look at why it ended.
+    pub fn is_fault(&self) -> bool {
+        matches!(self.kind, Kind::Silent | Kind::Failed)
+    }
+}
+
 impl fmt::Display for Previous {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         let what = match self.kind {

@@ -122,7 +122,7 @@ unsafe fn start() -> Option<Shared> {
     };
     // SAFETY: the registers are part of DEVICES, and only this uses them.
     if let Err(e) = unsafe { power::on(places, now_us) } {
-        crate::log!("net: no power: {e:?}");
+        crate::warn!("net: no power: {e:?}");
         return None;
     }
     let (memory, _) = pool_memory();
@@ -135,18 +135,18 @@ unsafe fn start() -> Option<Shared> {
     // distance, cached and shareable. This runs once.
     let ethernet =
         unsafe { Ethernet::new(bases, &RINGS, &POOL, RESERVE, memory - phys(memory), now_us) };
-    let ethernet = ethernet.inspect_err(|e| crate::log!("net: {e:?}")).ok()?;
+    let ethernet = ethernet.inspect_err(|e| crate::warn!("net: {e:?}")).ok()?;
     // SAFETY: this runs once.
     let ethernet = unsafe { PLACE.take() }.write(ethernet);
     // SAFETY: as above.
     let mut mdio = unsafe { Mdio::new(ETHERNET, now_us) };
     let switch = Switch::new(&mut mdio, macs)
-        .inspect_err(|e| crate::log!("net: switch: {e:?}"))
+        .inspect_err(|e| crate::warn!("net: switch: {e:?}"))
         .ok()?;
     match ethernet.connect(now_us) {
         Some(1) => {}
         Some(n) => crate::log!("net: the switch was heard after {n} tries"),
-        None => crate::log!("net: THE SWITCH IS NOT HEARD"),
+        None => crate::warn!("net: THE SWITCH IS NOT HEARD"),
     }
     ethernet.set_link(true);
     Some(Shared {

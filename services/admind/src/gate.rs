@@ -42,6 +42,8 @@ pub struct Gate {
     preshared: [Option<Name>; 2],
     /// The login for the server that gets the numbers.
     login: Option<Name>,
+    /// And for the one that gets the log.
+    log_login: Option<Name>,
     own_keys: OwnKeys,
     /// Who is asked for the time, and how many must agree.
     time_servers: Vec<String<63>, SERVERS>,
@@ -79,6 +81,7 @@ impl Gate {
             pins: None,
             preshared: [None, None],
             login: None,
+            log_login: None,
             own_keys: OwnKeys::default(),
             time_servers: Vec::new(),
             time_needed: 0,
@@ -107,6 +110,7 @@ impl Gate {
         let tunnel = document.config.tunnel.as_ref();
         self.preshared = tunnel.map_or([None, None], |t| t.preshared_keys().map(|n| n.cloned()));
         self.login = document.config.login().cloned();
+        self.log_login = document.config.log_login().cloned();
         self.own_keys = document.config.keys.clone().unwrap_or_default();
         let time = document.config.time.clone().unwrap_or_default();
         self.time_needed = time.needed() as u8;
@@ -359,6 +363,7 @@ impl Router for Gate {
             preshared: self.secrets(SecretKind::Preshared),
             logins: self.secrets(SecretKind::Login),
             login: self.login.clone(),
+            log_login: self.log_login.clone(),
             tunnel_keys: self.secrets(SecretKind::Tunnel),
             router_keys: self.secrets(SecretKind::Router),
             own_keys: self.own_keys.clone(),

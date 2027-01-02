@@ -201,7 +201,7 @@ pub unsafe fn disk() -> Option<Disk> {
         match Emmc::new(unsafe { emmc::Omnia::new() }) {
             Ok(disk) => return Some(disk),
             Err(e) => {
-                crate::log!("eMMC: {e:?}");
+                crate::warn!("eMMC: {e:?}");
                 if matches!(e, emmc::Error::Unsupported(_)) || now_us() - start > LIMIT_US {
                     return None;
                 }
@@ -256,7 +256,7 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
         mbus::stop_unused_devices();
     }
     let Some(mac) = MACS.lock()[index] else {
-        crate::log!("net{index}: no MAC address in the device tree");
+        crate::warn!("net{index}: no MAC address in the device tree");
         return None;
     };
     // All memory of the kernel is mapped at one distance.
@@ -266,7 +266,7 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
     let rings = &RINGS[index];
     let ranges = [pool, rings.range(offset)];
     let Some(windows) = DmaWindows::new(&ranges, true, &mbus::dram_banks()) else {
-        crate::log!("net{index}: no DMA windows for this memory layout");
+        crate::warn!("net{index}: no DMA windows for this memory layout");
         return None;
     };
     mbus::enable_sync_barrier();
@@ -282,7 +282,7 @@ pub unsafe fn net_device(index: usize) -> Option<(NetDevice, Option<u32>)> {
         // SAFETY: as above.
         Ok(port) => unsafe { ETHERNETS[index].take() }.write(port),
         Err(e) => {
-            crate::log!("net{index}: {e:?}");
+            crate::warn!("net{index}: {e:?}");
             return None;
         }
     };
@@ -308,12 +308,12 @@ impl NetDevice {
     fn set_up(&mut self, mdio: &mut Mdio) -> bool {
         if self.is_wan {
             phy::init(mdio)
-                .inspect_err(|e| crate::log!("net0: PHY: {e:?}"))
+                .inspect_err(|e| crate::warn!("net0: PHY: {e:?}"))
                 .is_ok()
         } else {
             let switch = Switch::new(mdio);
             self.switch = switch
-                .inspect_err(|e| crate::log!("net1: switch: {e:?}"))
+                .inspect_err(|e| crate::warn!("net1: switch: {e:?}"))
                 .ok();
             if self.switch.is_some() {
                 // That to the switch itself is fixed.

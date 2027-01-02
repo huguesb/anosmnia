@@ -2,7 +2,7 @@
 //! the admin's machine and again on the router.
 
 use core::fmt;
-use core::net::{Ipv4Addr, Ipv6Addr};
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
 
 use lists::{DEAD_ENDS, is_dead_end};
 
@@ -110,6 +110,16 @@ fn is_private6(network: &Net6) -> bool {
 /// So many hosts can have numbers of their own.
 pub const METRICS_HOSTS: usize = 64;
 
+/// It goes into the request as it is.
+fn check_path(path: &str, field: &'static str) -> Check {
+    let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._~-?=&%".contains(&b);
+    need(
+        path.starts_with('/') && path.bytes().all(plain),
+        field,
+        "must begin with / and have only letters, digits and ._~-?=&%",
+    )
+}
+
 /// The labels that the crate `telemetry` gives to its numbers.
 pub const METRIC_LABELS: [&str; 17] = [
     "name",
@@ -164,6 +174,9 @@ impl Config {
         }
         if let Some(tls) = &self.telemetry_tls {
             self.check_telemetry_tls(tls)?;
+        }
+        if let Some(log) = &self.log {
+            self.check_log(log)?;
         }
         if let Some(time) = &self.time {
             check_time(time)?;
@@ -866,23 +879,59 @@ impl Config {
             .any(|p| ports.contains(p))
     }
 
-    fn check_telemetry_tls(&self, tls: &TelemetryTls) -> Check {
-        let used = self.telemetry.is_some();
-        need(used, "telemetry_tls", "there is no section telemetry")?;
-        need(is_domain(&tls.name), "telemetry_tls.name", DOMAIN)?;
+    /// For a server that gets something from the router. `fields` are the name of the section
+    /// and those in it.
+    fn check_tls(&self, tls: &TelemetryTls, fields: [&'static str; 3]) -> Check {
+        let [name, trust, login] = fields;
+        need(is_domain(&tls.name), name, DOMAIN)?;
         // Without the section, there is a list of servers.
         let has_time = self.time.as_ref().is_none_or(|t| !t.server.is_empty());
         need(
             has_time || matches!(tls.trust, Trust::Key(_)),
-            "telemetry_tls.trust",
+            trust,
             "a certificate has dates, so the router must know the time: name servers in time.server, or trust a key",
         )?;
-        let login = tls.login.as_ref();
-        need(
-            login.is_none_or(|n| is_label(n)),
+        need(tls.login.as_ref().is_none_or(|n| is_label(n)), login, LABEL)
+    }
+
+    fn check_telemetry_tls(&self, tls: &TelemetryTls) -> Check {
+        let used = self.telemetry.is_some();
+        need(used, "telemetry_tls", "there is no section telemetry")?;
+        let fields = [
+            "telemetry_tls.name",
+            "telemetry_tls.trust",
             "telemetry_tls.login",
-            LABEL,
-        )
+        ];
+        self.check_tls(tls, fields)
+    }
+
+    /// The log must never leave through the WAN.
+    fn check_log(&self, log: &LogServer) -> Check {
+        self.check_receiver(log.server, "log.server")?;
+        check_path(&log.path, "log.path")?;
+        let interval_ok = (1..=3600).contains(&log.interval_secs);
+        need(interval_ok, "log.interval_secs", "must be from 1 to 3600")?;
+        match &log.tls {
+            Some(tls) => self.check_tls(tls, ["log.tls.name", "log.tls.trust", "log.tls.login"]),
+            None => Ok(()),
+        }
+    }
+
+    /// A server that gets something from the router: never on the WAN.
+    fn check_receiver(&self, server: SocketAddrV4, field: &'static str) -> Check {
+        let address = *server.ip();
+        let tunnel = self.tunnel.as_ref();
+        let hub = tunnel.map_or(&[][..], |t| t.hub_networks());
+        let site = tunnel.and_then(|t| t.site.as_ref());
+        let site = site.map_or(&[][..], |s| &s.networks);
+        let behind_tunnel = hub.iter().chain(site).any(|n| n.contains(address))
+            && tunnel.is_none_or(|t| t.address != address);
+        need(
+            self.is_device(address) || behind_tunnel,
+            field,
+            "must be in the LAN or in a network of a tunnel, and not the router itself",
+        )?;
+        need(server.port() != 0, field, "the port must not be 0")
     }
 
     /// It passes on what the time servers say, and only inside.
@@ -947,32 +996,9 @@ impl Config {
 
     /// The numbers must never leave through the WAN.
     fn check_telemetry(&self, telemetry: &Telemetry) -> Check {
-        let server = *telemetry.server.ip();
-        let tunnel = self.tunnel.as_ref();
-        let hub = tunnel.map_or(&[][..], |t| t.hub_networks());
-        let site = tunnel.and_then(|t| t.site.as_ref());
-        let site = site.map_or(&[][..], |s| &s.networks);
-        let behind_tunnel = hub.iter().chain(site).any(|n| n.contains(server))
-            && tunnel.is_none_or(|t| t.address != server);
-        let field = "telemetry.server";
-        need(
-            self.is_device(server) || behind_tunnel,
-            field,
-            "must be in the LAN or in a network of a tunnel, and not the router itself",
-        )?;
-        need(
-            telemetry.server.port() != 0,
-            field,
-            "the port must not be 0",
-        )?;
-        // It goes into the request as it is.
-        let plain = |b: u8| b.is_ascii_alphanumeric() || b"/._~-?=&%".contains(&b);
+        self.check_receiver(telemetry.server, "telemetry.server")?;
         let path = &telemetry.path;
-        need(
-            path.starts_with('/') && path.bytes().all(plain),
-            "telemetry.path",
-            "must begin with / and have only letters, digits and ._~-?=&%",
-        )?;
+        check_path(path, "telemetry.path")?;
         need(
             !path.contains("/import/prometheus"),
             "telemetry.path",

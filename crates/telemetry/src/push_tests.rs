@@ -161,12 +161,14 @@ struct Setup {
     interval_ms: u64,
     loss: u32,
     secure: Option<Secure>,
+    patient: bool,
 }
 
 const PLAIN: Setup = Setup {
     interval_ms: INTERVAL,
     loss: 0,
     secure: None,
+    patient: false,
 };
 
 #[derive(Default)]
@@ -236,6 +238,8 @@ fn run(until: u64, setup: &Setup, behave: impl Fn(u64) -> Behaviour) -> Seen {
         address,
         path: "/write",
         interval_ms: setup.interval_ms,
+        content: "text/plain; charset=utf-8",
+        patient: setup.patient,
         tls: secure.map(|s| Tls {
             provider: webtls::provider(random),
             name: HOST,
@@ -372,7 +376,7 @@ fn run(until: u64, setup: &Setup, behave: impl Fn(u64) -> Behaviour) -> Seen {
     }
     // One for each interval, whatever happens.
     assert!(
-        u64::from(made).abs_diff(until / setup.interval_ms) <= 1,
+        setup.patient || u64::from(made).abs_diff(until / setup.interval_ms) <= 1,
         "{made}"
     );
     seen.connections = sessions.len();
@@ -419,13 +423,58 @@ fn a_bad_line_loses_few() {
 #[test]
 fn a_server_that_never_closes_has_two_connections_at_most() {
     // This one could have a body, so its connection is not used again.
-    let how = AnswerAndStay("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+    let how = AnswerAndStay("HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok");
     let setup = Setup {
         interval_ms: 5_000,
         ..PLAIN
     };
     let seen = run(100_000, &setup, |_| how);
     assert!(seen.all_good(19) && seen.connections >= 19);
+}
+
+/// The log must not be lost: a part that takes long is not given up for the next one, and its
+/// end is always told.
+#[test]
+fn a_patient_sender_waits_for_the_answer() {
+    for setup in both() {
+        let setup = Setup {
+            interval_ms: 50,
+            patient: true,
+            loss: 2,
+            ..setup
+        };
+        let seen = run(60_000, &setup, |_| STAY);
+        let good = seen.events.iter().filter(|(_, e)| e.is_ok()).count();
+        assert!(good >= 50 && seen.bodies.len() >= good, "{good}");
+        // What counts as taken has arrived.
+        let whole: HashSet<_> = seen.bodies.iter().collect();
+        assert!(whole.len() >= good);
+        let silent = run(60_000, &setup, |_| Silent);
+        assert!(silent.all_fail(Failure::Silent));
+    }
+}
+
+/// VictoriaLogs answers with 200 and no body.
+#[test]
+fn an_answer_without_a_body_keeps_the_connection() {
+    for setup in both() {
+        for (text, connections) in [
+            ("HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n", 1),
+            (
+                "HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n0123456789",
+                10,
+            ),
+            ("HTTP/1.1 200 OK\r\nX-Content-Length: 0\r\n\r\n", 10),
+        ] {
+            let seen = run(10 * INTERVAL, &setup, |_| AnswerAndStay(text));
+            assert!(seen.all_good(9), "{:?}", seen.events);
+            assert!(
+                seen.connections.abs_diff(connections) <= 1,
+                "{text}: {}",
+                seen.connections
+            );
+        }
+    }
 }
 
 /// A server ends a connection that is not used for a while, or restarts. That must not

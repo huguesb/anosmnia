@@ -162,16 +162,18 @@ pub fn status(s: &Status) -> String {
     if s.logins.damaged {
         line("login", "THE LOGINS CANNOT BE READ".into());
     }
-    if let Some(name) = &s.login {
+    let uses = [("telemetry", &s.login), ("the log", &s.log_login)];
+    for (what, name) in uses {
+        let Some(name) = name else { continue };
         let there = s.logins.stored.contains(name);
         let note = if there { "" } else { " IS NOT STORED" };
-        line("login", format!("telemetry uses {name}{note}"));
+        line("login", format!("{what} uses {name}{note}"));
     }
     for name in s
         .logins
         .stored
         .iter()
-        .filter(|n| s.login.as_ref() != Some(n))
+        .filter(|n| s.login.as_ref() != Some(n) && s.log_login.as_ref() != Some(n))
     {
         line("login", format!("{name} is not used"));
     }

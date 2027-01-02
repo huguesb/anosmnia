@@ -72,7 +72,7 @@ fn main(_env: Env) -> ! {
                 }
                 Action::Send(_) => {}
                 Action::Use(d) => abi::log!("network: {}/{}", d.network, d.len),
-                Action::Lost => abi::log!("no network any more"),
+                Action::Lost => abi::warn!("no network any more"),
             }
             match client.save() {
                 Some(bytes) => abi::save(&bytes),
@@ -148,10 +148,10 @@ fn tell(new: &Uplink) {
     if new.gateway != old.gateway {
         match new.gateway {
             Some(g) => abi::log!("the way to the internet: {g}"),
-            None => abi::log!("no way to the internet"),
+            None => abi::warn!("no way to the internet"),
         }
     }
     if let Err(e) = abi::set_uplink(new) {
-        abi::log!("the kernel cannot use this: {e:?}");
+        abi::warn!("the kernel cannot use this: {e:?}");
     }
 }

@@ -103,10 +103,13 @@ pub fn document(generation: u32) -> (Vec<u8>, HashText) {
 }
 
 pub fn document_with(generation: u32, keys: &[(u8, &str, &str)]) -> (Vec<u8>, HashText) {
-    let text = example_with(keys);
-    let config = toml::from_str(&text).unwrap();
+    written(generation, &example_with(keys))
+}
+
+pub fn written(generation: u32, text: &str) -> (Vec<u8>, HashText) {
+    let config = toml::from_str(text).unwrap();
     let mut out = vec![0; config::MAX_DOCUMENT];
-    let len = Document::write(generation, &config, &text, &mut out).unwrap();
+    let len = Document::write(generation, &config, text, &mut out).unwrap();
     out.truncate(len);
     let hash = HashText(*out.last_chunk().unwrap());
     (out, hash)
@@ -243,6 +246,7 @@ impl Router for Fake {
             preshared: SecretNames::default(),
             logins: SecretNames::default(),
             login: None,
+            log_login: None,
             tunnel_keys: SecretNames::default(),
             router_keys: SecretNames::default(),
             own_keys: config::OwnKeys::default(),

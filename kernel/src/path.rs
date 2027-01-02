@@ -56,7 +56,7 @@ pub unsafe fn make_tunnels(tunnel: &Tunnel, place: usize) -> Option<&'static Tun
     // preempted. Its stacks are large.
     let cipher = unsafe { Cipher::new() };
     let made = Tunnels::new(cipher, tunnel.mtu, &peers)
-        .inspect_err(|e| log!("config: tunnels: {e:?}"))
+        .inspect_err(|e| warn!("config: tunnels: {e:?}"))
         .ok()?;
     // SAFETY: the caller promises that this is the only reference.
     Some(unsafe { (*TUNNELS[place].0.get()).write(made) })
@@ -110,11 +110,11 @@ pub unsafe fn make(
         queues,
         hosts::Watch::new(hosts, key),
     ) else {
-        log!("config: the router cannot use it");
+        warn!("config: the router cannot use it");
         return None;
     };
     if !router.set_path6(path6.write(Path6::new(table6, key, macs)), settings) {
-        log!("config: the router cannot use its part for IPv6");
+        warn!("config: the router cannot use its part for IPv6");
     }
     Some(path.write(router))
 }

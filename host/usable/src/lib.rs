@@ -10,10 +10,16 @@ pub fn check(config: &Config) -> Result<(), String> {
     let mut settings = Box::new(router::Settings::NONE);
     settings.translate(config).map_err(|e| e.to_string())?;
     // The router has no room for this in its own check, and would blame the server.
-    if let Some(config::Trust::Ca(ca)) = config.telemetry_tls.as_ref().map(|t| &t.trust)
-        && !webtls::is_certificate(ca.der())
-    {
-        return Err("telemetry_tls.trust: \"ca\" is not a certificate".into());
+    let log = config.log.as_ref().and_then(|l| l.tls.as_ref());
+    for (tls, name) in [
+        (config.telemetry_tls.as_ref(), "telemetry_tls"),
+        (log, "log.tls"),
+    ] {
+        if let Some(config::Trust::Ca(ca)) = tls.map(|t| &t.trust)
+            && !webtls::is_certificate(ca.der())
+        {
+            return Err(format!("{name}.trust: \"ca\" is not a certificate"));
+        }
     }
     Ok(())
 }

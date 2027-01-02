@@ -111,7 +111,7 @@ impl Store {
                 store.replacing = !store.untouched;
                 store.older_form = area == Area::OlderConfig;
                 if store.older_form {
-                    log!(
+                    warn!(
                         "config: THIS IS THE COPY FOR OLDER SYSTEMS. What they do not know is not in use. Apply the config again"
                     );
                 }
@@ -164,7 +164,7 @@ impl Store {
                     let mut names = t.preshared_keys().into_iter().flatten();
                     names.any(|n| n.as_bytes() == name)
                 }),
-                Kind::Login => d.config.login().is_some_and(|n| n.as_bytes() == name),
+                Kind::Login => d.config.logins().any(|n| n.as_bytes() == name),
                 Kind::Tunnel | Kind::Router => {
                     let [tunnel, router] = d.config.own_keys();
                     let named = if kind == Kind::Tunnel { tunnel } else { router };
@@ -174,14 +174,15 @@ impl Store {
         })
     }
 
-    /// The name of the login that the running config needs.
+    /// The name of the login that the running config needs for the server with the numbers, or
+    /// for that with the log.
     #[inline(never)] // it needs much of the stack
-    pub fn login(&self) -> Option<Name> {
-        Document::parse(self.running())
-            .ok()?
-            .config
-            .login()
-            .cloned()
+    pub fn login(&self, for_log: bool) -> Option<Name> {
+        let config = Document::parse(self.running()).ok()?.config;
+        match for_log {
+            true => config.log_login().cloned(),
+            false => config.login().cloned(),
+        }
     }
 
     /// The name that the running config has for this key of the router.
@@ -247,7 +248,7 @@ impl Store {
         }
         self.lengths[spare] = len;
         if self.has_peer_key(spare, keeper) {
-            log!("config: the router's tunnel key is also that of the hub or of the other site");
+            warn!("config: the router's tunnel key is also that of the hub or of the other site");
             return Err(Error::PeerKey);
         }
         self.until = now + u64::from(secs + GRACE_SECS) * 1_000_000;
@@ -314,12 +315,12 @@ impl Store {
                 // Only what is new in our schema is left out.
                 if let Ok(d) = &document {
                     for lost in d.config.lost_in_previous() {
-                        log!("config: an older system would not know {lost}");
+                        warn!("config: an older system would not know {lost}");
                     }
                 }
                 document
                     .and_then(|d| d.write_previous(out))
-                    .inspect_err(|e| log!("config for older systems: {e}"))
+                    .inspect_err(|e| warn!("config for older systems: {e}"))
                     .map_err(|_| Error::Refused)?
             }
         };
@@ -349,7 +350,7 @@ impl Store {
     fn switch(&mut self, to: usize, net: &mut Host) -> Result<(), Error> {
         let same_tunnels = self.translate(to, "").ok_or(Error::Refused)?;
         if let Err(e) = net.configure(self.settings, same_tunnels) {
-            log!("config: the packet path refused it: {e:?}");
+            warn!("config: the packet path refused it: {e:?}");
             // It may have taken parts of it.
             if self.translate(self.running, "").is_some() {
                 let _ = net.configure(self.settings, true);
@@ -367,11 +368,11 @@ impl Store {
     fn translate(&mut self, which: usize, origin: &str) -> Option<bool> {
         let read = |i: usize| Document::parse(&self.documents[i][..self.lengths[i]]);
         let document = read(which)
-            .inspect_err(|e| log!("config{origin}: {e}"))
+            .inspect_err(|e| warn!("config{origin}: {e}"))
             .ok()?;
         self.settings
             .translate(&document.config)
-            .inspect_err(|e| log!("config{origin}: {e:?}"))
+            .inspect_err(|e| warn!("config{origin}: {e:?}"))
             .ok()?;
         log!(
             "config{origin}: router {}, generation {}",

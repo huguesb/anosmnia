@@ -237,7 +237,7 @@ pub unsafe fn start_second_core() {
     // SAFETY: promised by the caller.
     let result = unsafe { psci::call(psci::CPU_ON, [1, super::second_core_entry(), 0]) };
     if result != 0 {
-        crate::log!("the firmware does not start core 1: {result}");
+        crate::warn!("the firmware does not start core 1: {result}");
     }
 }
 

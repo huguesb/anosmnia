@@ -159,7 +159,7 @@ impl Process {
             stored.len()
         });
         if let Err(reason) = space {
-            log!("service {} cannot run: {reason}", service.name);
+            warn!("service {} cannot run: {reason}", service.name);
         }
         let space = space.ok();
         Self {
@@ -303,8 +303,8 @@ impl Process {
         self.reason = Reason([0; REASON_LEN], 0);
         let _ = match failure {
             Failure::Exit(reason) => {
-                crate::log::service_line(name, reason);
-                log!("service {name} failed: exit");
+                crate::log::service_line(name, reason, true);
+                warn!("service {name} failed: exit");
                 let text = str::from_utf8(reason).unwrap_or("exit");
                 self.reason.write_str(text)
             }
@@ -317,7 +317,7 @@ impl Process {
             }
         };
         if !matches!(failure, Failure::Exit(_)) {
-            log!("service {name} failed: {}", self.reason.as_str());
+            warn!("service {name} failed: {}", self.reason.as_str());
         }
         log!(
             "service {name} restarts in {delay} ms (failure {})",
@@ -416,7 +416,7 @@ impl Kernel {
             Trap::Undefined | Trap::Fetch | Trap::Data => {
                 let fault = Fault::current(trap, frame.pc());
                 if fault.is_asynchronous() {
-                    log!("asynchronous external abort, status {:#x}", fault.status);
+                    warn!("asynchronous external abort, status {:#x}", fault.status);
                 } else {
                     let now = platform::now_us();
                     self.processes[current].fail(Failure::Fault(trap), now);
@@ -584,7 +584,7 @@ impl Kernel {
         };
         let on_trial = self.store.is_on_trial();
         if on_trial && (self.store.is_overdue(now) || self.processes.iter().any(gone)) {
-            log!("config: nobody has ended the trial");
+            warn!("config: nobody has ended the trial");
             self.store.restore(&mut self.net, &mut self.keeper);
         }
         if self.store.take_changed() {
@@ -716,7 +716,7 @@ impl Kernel {
         for p in &mut self.processes {
             let dropped = core::mem::take(&mut p.log_dropped);
             if dropped > 0 {
-                log!("service {}: {dropped} log lines dropped", p.service.name);
+                warn!("service {}: {dropped} log lines dropped", p.service.name);
             }
         }
         for (i, q) in self.queues.iter_mut().enumerate() {
@@ -724,7 +724,7 @@ impl Kernel {
             if q.refused > 0 && now >= q.complain_us {
                 let refused = core::mem::take(&mut q.refused);
                 q.complain_us = now + 60_000_000;
-                log!("queue {i}: full, refused {refused} messages");
+                warn!("queue {i}: full, refused {refused} messages");
             }
         }
         let starved = self
@@ -732,12 +732,12 @@ impl Kernel {
             .iter()
             .find(|p| matches!(p.state, State::Ready) && now - p.last_ran > STARVED_US);
         if let Some(p) = starved {
-            log!(
+            warn!(
                 "service {} gets no CPU time, watchdog not serviced",
                 p.service.name
             );
         } else if !self.net.is_alive() {
-            log!("second core is stuck, watchdog not serviced");
+            warn!("second core is stuck, watchdog not serviced");
         } else {
             platform::watchdog_service();
         }
@@ -831,7 +831,7 @@ fn system_call(
             let cost = len + 32;
             if p.log_credit >= cost {
                 p.log_credit -= cost;
-                crate::log::service_line(p.service.name, text);
+                crate::log::service_line(p.service.name, text, a2 != 0);
             } else {
                 p.log_dropped += 1;
             }
@@ -1061,7 +1061,7 @@ fn system_call(
         }
         // The service has no say in which one it gets.
         sys::LOGIN if p.service.login => {
-            let name = store.login().ok_or(Error::Empty);
+            let name = store.login(p.service.follows).ok_or(Error::Empty);
             let login = name.and_then(|name| keeper.secret(Kind::Login, name.as_bytes()));
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             (out.len() == Kind::Login.secret())
@@ -1154,6 +1154,15 @@ fn system_call(
         sys::READ_LOG if p.service.admin => {
             let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
             Ok(Outcome::Return(crate::log::copy(out) as u32))
+        }
+        sys::FOLLOW_LOG if p.service.follows => {
+            let from = u64::from(a3) << 32 | u64::from(a2);
+            let out = space.writable(a0, a1).ok_or(BAD_POINTER)?;
+            // The start of what is copied comes first, and tells what was overwritten.
+            let (place, text) = out.split_first_chunk_mut::<8>().ok_or("length")?;
+            let (at, len) = crate::log::read(from, text);
+            *place = at.to_le_bytes();
+            Ok(Outcome::Return(len as u32))
         }
         _ => Err("system call"),
     }

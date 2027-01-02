@@ -19,12 +19,15 @@ import base64
 import binascii
 import concurrent.futures
 import contextlib
+import datetime
+import difflib
 import fcntl
 import hashlib
 import importlib.machinery
 import importlib.util
 import ipaddress
 import json
+import operator
 import os
 import re
 import shutil
@@ -66,7 +69,7 @@ OMNIACTL = f"{ROOT}/target/release/omniactl"
 ROUTER_KEYS = {}
 CURL_KEYS = {}  # what curl wants for the router that omniactl knows by this key
 ROUTERS = {}
-SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "ntp", "telemetry", "time", "tunnel", "wan6")
+SERVICES = ("admin", "dhcpc", "dhcpd", "dns", "log", "ntp", "telemetry", "time", "tunnel", "wan6")
 SITES = {
     "a": {"lan": "10.1.0", "wan": "198.51.100", "tunnel": "10.99.0.2"},
     "b": {"lan": "10.2.0", "wan": "203.0.113", "tunnel": "10.99.0.3"},
@@ -1095,8 +1098,8 @@ def attack():
     for n in range(200, 220):
         on("a-pc", "ip", "addr", "add", f"10.1.0.{n}/32", "dev", dev, root=True)
     # Nothing helps the LAN against a flood of packets, but the hub has its own queues.
-    # A handshake with one of its connections may be in the way, but not many.
-    for node, address, how, least, longest in (("hub", hub, "flood", 10, 1), ("a-nas", lan, "connections", 9, 5), ("a-nas", lan, "invented", 9, 5)):
+    # In the LAN, about one login in a hundred loses its place to the flood of connections.
+    for node, address, how, least, longest in (("hub", hub, "flood", 20, 1), ("a-nas", lan, "connections", 17, 5), ("a-nas", lan, "invented", 17, 5)):
         session = subprocess.Popen([*LAB, "exec", node, sys.executable, "-c", SESSION, f"{OUT}/curl/omnia.crt", f"{OUT}/curl/omnia.key", address],
                                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         check(session.stdout.readline() == "in\n", f"{node}: an administrator is logged in")
@@ -1107,7 +1110,7 @@ def attack():
                                 stdin=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
         time.sleep(3)
         times = []
-        for _ in range(10):
+        for _ in range(20):
             start = time.monotonic()
             ok, out = admin(node, address, "status", wait=5)
             if ok:
@@ -1121,7 +1124,7 @@ def attack():
         open(stop, "w").close()
         host.wait()
         check(len(times) >= least and max(times) < longest,
-              f"{node}: against {how}, the administrator gets in {len(times)} of 10 times, {max(times, default=0):.2f} s at most")
+              f"{node}: against {how}, the administrator gets in {len(times)} of 20 times, {max(times, default=0):.2f} s at most")
         check(session.returncode == 0 and int(slowest) < 200,
               f"who was in already waits for an answer {slowest.strip()} ms at most{problem[-300:]}")
     for n in range(200, 220):
@@ -1608,7 +1611,7 @@ def older_system():
     with open(f"{OUT}/a.disk", "rb") as disk:
         disk.seek((262144 + 4096) * 512)
         found = re.findall(rb"OMCF(.)\0", disk.read(4 << 20))
-    check(found == [b"\4", b"\4"], f"both copies are in the new schema: {found}")
+    check(found == [b"\5", b"\5"], f"both copies are in the new schema: {found}")
     sh("cp", "--sparse=always", f"{OUT}/a.disk", f"{OUT}/newer.disk")
 
     # Its image is damaged.
@@ -4189,10 +4192,203 @@ def scenario(name):
     return run
 
 
+NGINX_LOGS = """
+daemon off; master_process off; pid {0}/pid; error_log {0}/error.log;
+events {{ }}
+http {{
+  log_format line '$ssl_protocol $status $connection_requests $remote_user $content_type $request_length';
+  access_log {0}/access.log line;
+  client_body_temp_path {0}/body; proxy_temp_path {0}/proxy; fastcgi_temp_path {0}/f; uwsgi_temp_path {0}/u; scgi_temp_path {0}/s;
+  client_max_body_size 4m;
+  server {{
+    listen 9428 ssl; ssl_certificate {0}/chain.crt; ssl_certificate_key {0}/leaf.key; ssl_protocols TLSv1.3;
+    auth_basic "logs"; auth_basic_user_file {0}/users;
+    location = /insert/jsonline {{
+      {1}
+      proxy_pass http://127.0.0.1:19428/insert/jsonline?_time_field=time&_msg_field=msg&_stream_fields=host,service;
+    }}
+  }}
+}}
+"""
+
+
+def log_server():
+    """Router a sends its log to the real VictoriaLogs behind the real nginx, as on the NAS:
+    with an authority of its own that may only sign some names. Every line arrives once and in
+    its order, whatever happens on the way. tools/get-telemetry-server brings both servers."""
+    tools = os.environ.get("TELEMETRY_SERVER", "")
+    if not os.path.exists(f"{tools}/victoria/victoria-logs-prod"):
+        return print("  NOT RUN: TELEMETRY_SERVER is not the folder of tools/get-telemetry-server")
+    lan, log, folder = "10.1.0.1", f"{OUT}/a.log", f"{OUT}/logs"
+    shutil.rmtree(folder, ignore_errors=True)
+    os.makedirs(folder)
+    curl_key("curl", "laptop")
+    running, name, password = {}, "nas01.alx", "another secret of this test"
+
+    def openssl(*args):
+        done = sh("openssl", *args, cwd=folder)
+        if done.returncode:
+            raise Failed(f"openssl {args}: {done.stderr}")
+        return done.stdout
+
+    def write(file, text):
+        with open(f"{folder}/{file}", "w") as f:
+            os.fchmod(f.fileno(), 0o600)
+            f.write(text)
+        return f"{folder}/{file}"
+
+    def certificate(file, subject, extensions, by):
+        write(f"{file}.ext", extensions)
+        openssl("req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-384", "-nodes", "-keyout", f"{file}.key", "-out", f"{file}.csr", "-subj", f"/CN={subject}")
+        sign = ("-signkey", f"{file}.key") if by is None else ("-CA", f"{by}.crt", "-CAkey", f"{by}.key")
+        openssl("x509", "-req", "-sha384", "-in", f"{file}.csr", *sign, "-extfile", f"{file}.ext", "-days", "30", "-out", f"{file}.crt")
+
+    def start_server(what, *command):
+        stop_server(what)
+        with open(f"{folder}/{what}.log", "a") as f:
+            running[what] = subprocess.Popen([*LAB, "exec", "a-nas", *command], stdout=f, stderr=f)
+
+    def stop_server(what):
+        if server := running.pop(what, None):
+            server.terminate()
+            server.wait()
+
+    def nginx(more=""):
+        write("nginx.conf", NGINX_LOGS.format(folder, more))
+        start_server("server", f"{tools}/nginx/usr/bin/nginx", "-p", folder, "-e", f"{folder}/error.log", "-c", f"{folder}/nginx.conf")
+        until(f"nginx listens {more}", 5, lambda: tcp("a-nas", "127.0.0.1", 9428) == "open")
+
+    def victoria(path, *more):
+        return on("a-nas", "curl", "-sS", "-m", 5, *more, f"http://127.0.0.1:19428{path}") or ""
+
+    def stored():
+        """All lines that the server has, in the order of their time."""
+        victoria("/internal/force_flush")
+        found = victoria("/select/logsql/query", "-d", "query=*", "-d", "limit=100000").splitlines()
+        # It leaves out zeros at the end.
+        when = lambda line: (lambda whole, _, rest: (whole, rest.ljust(9, "0")))(*line["_time"].rstrip("Z").partition("."))
+        return sorted(map(json.loads, found), key=when)
+
+    def visits():
+        path = f"{folder}/access.log"
+        return [l.split(" ") for l in open(path).read().splitlines() if l] if os.path.exists(path) else []
+
+    def said():
+        """The lines on the serial console, without the time: who, and what."""
+        lines = re.findall(r"^\[ *\d+\.\d{6}\] (.*?)\r?$", open(log, errors="replace").read(), re.M)
+        return [l for l in lines if "log lines lost here" not in l]
+
+    def whole(line):
+        return line["_msg"] if line["service"] == "kernel" else f"{line['service']}: {line['_msg']}"
+
+    def same(what, limit=40):
+        """Waits until the server has what the console had, each line once, in this order."""
+        both = lambda: ([whole(l) for l in stored()], [hidden(l) for l in said()])
+        try:
+            until(f"{what}: the server has the whole log", limit, lambda: operator.eq(*both()))
+        except Failed:
+            print(*list(difflib.unified_diff(*both(), "server", "console", n=2))[:30], sep="\n")
+            raise
+
+    def hidden(line):
+        line = re.sub(r"\[[0-9a-f]{2}(, [0-9a-f]{2}){5}\]|\b[0-9a-f]{2}(:[0-9a-f]{2}){5}\b", "(device)", line)
+        return re.sub(r"\b10\.1\.0\.\d+(:\d+)?", "(device)", line)
+
+    def config(more="", server="10.1.0.10"):
+        section = (f'[log]\nserver = "{server}:9428"\ninterval_secs = 2\n{more}\n[log.tls]\nname = "{name}"\n'
+                   f'trust = {{ ca = """\n{open(f"{folder}/root.crt").read()}""" }}\nlogin = "logs-1"\n\n[tunnel]')
+        return changed("logs", ("[tunnel]", section))
+
+    constraints = "basicConstraints = critical,CA:TRUE\nkeyUsage = critical,keyCertSign,cRLSign\nnameConstraints = critical,permitted;DNS:bkp,permitted;DNS:alx,permitted;DNS:wg\n"
+    certificate("root", "test root", constraints, None)
+    certificate("middle", "test issuer", "basicConstraints = critical,CA:TRUE,pathlen:0\nkeyUsage = critical,keyCertSign\n", "root")
+    certificate("leaf", name, f"subjectAltName = DNS:{name}\nextendedKeyUsage = serverAuth\n", "middle")
+    write("chain.crt", open(f"{folder}/leaf.crt").read() + open(f"{folder}/middle.crt").read())
+    write("users", f"router:{openssl('passwd', '-apr1', password)}")
+
+    try:
+        check("log: idle: not configured" in open(log).read(), "nothing is sent without a section in the config")
+        start_server("victoria", f"{tools}/victoria/victoria-logs-prod", "-httpListenAddr=127.0.0.1:19428", f"-storageDataPath={folder}/data", "-memory.allowedBytes=200MB")
+        until("VictoriaLogs listens", 20, lambda: "OK" in victoria("/health"))
+        nginx()
+        ok, out = admin("a-pc", lan, "login", "add", "logs-1", "--user", "router", write("password", password + "\n"))
+        check(ok, f"the login is stored{'' if ok else ': ' + out}")
+        ok, out = admin("a-pc", lan, "config", "apply", config())
+        check(ok, f"a config with a server for the log{'' if ok else ': ' + out}")
+        same("from the start on")
+
+        lines = stored()
+        check(whole(lines[0]).startswith("kernel ") and abs(time.time() - datetime.datetime.fromisoformat(lines[0]["_time"]).timestamp()) < 600,
+              f"the first line has its time, from before the clock was set: {lines[0]['_time']}")
+        streams = {(l["host"], l["service"]) for l in lines}
+        check({h for h, _ in streams} == {"a-ingress"} and {s for _, s in streams} <= {"kernel", *SERVICES}, f"{len(streams)} streams: {sorted(s for _, s in streams)}")
+        check({l["level"] for l in lines} <= {"info", "warn"}, "each has a level")
+        check(all(v[0] == "TLSv1.3" and v[1] == "200" and v[3] == "router" for v in visits()), f"in {len(visits())} requests from the user router with TLS 1.3")
+        ok, status = admin("a-pc", lan, "status")
+        check("the log uses logs-1\n" in status and "logs-1 is not used" not in status, "status shows the login")
+        ok, out = admin("a-pc", lan, "login", "remove", "logs-1")
+        check(not ok and "needs this login" in out, "which cannot be removed")
+
+        time.sleep(3)
+        before = len(visits())
+        time.sleep(12)
+        check(len(visits()) - before <= 1, f"{len(visits()) - before} requests in 12 s without news: sending is no news")
+
+        stop_service("a", "ntp")
+        same("after a failure of another service")
+        check(any(l["level"] == "warn" and "service ntp failed" in l["_msg"] for l in stored()), "the failure is a warning")
+        check(int(visits()[-1][2]) > 1, f"over a kept connection: request {visits()[-1][2]}")
+
+        # The server has trouble, and the router has more to say meanwhile.
+        for how, why in (("return 502;", "status 502"), ("return 401;", "status 401")):
+            nginx(how)
+            stop_service("a", "ntp")
+            until(f"{how} the log says why", 20, lambda: why in open(log).read())
+        stop_server("server")
+        stop_service("a", "wan6")
+        time.sleep(8)
+        check(open(log).read().count("does not take the log") <= 4, "an outage is said once for each reason, not with each try")
+        nginx()
+        same("after an outage", 90)
+        stop_service("a", "log")
+        stop_service("a", "ntp")
+        same("after a failure of the service itself", 60)
+        stop_service("a", "log", "busy")
+        same("and after it has used all the time that it could get", 60)
+        check(ping("a-pc", WEB) and ping("a-pc", pc("b")) and dns("a-pc", lan), "everything else works")
+
+        # A request that the server never understands does not hold up the rest for ever.
+        nginx("return 400;")
+        stop_service("a", "ntp")
+        until("a part that is refused again and again is left out", 90, lambda: "that it refuses are left out" in open(log).read())
+        nginx()
+        count = len(stored())
+        stop_service("a", "ntp")
+        until("and later lines arrive", 60, lambda: len(stored()) > count)
+
+        text = curl("a-pc", lan, "/metrics")[2]
+        sent = re.search(r"^omnia_log_lines_sent_total\{.*\} (\d+)", text, re.M)
+        check(sent and int(sent[1]) > 5, f"GET /metrics counts {sent and sent[1]} lines since the service started again")
+        ok, text = admin("a-pc", lan, "config", "apply", config(server=WEB))
+        check(not ok and "log.server" in text, f"a server on the internet is refused: {text.strip().splitlines()[-1]}")
+        check(tcp("a-pc", lan, 15700) != "open", "nobody can connect to the service")
+        ok, _ = admin("a-pc", lan, "config", "apply", f"{OUT}/a.toml")
+        time.sleep(3)
+        seen = len(visits())
+        stop_service("a", "ntp")
+        time.sleep(5)
+        check(ok and len(visits()) == seen, "without the section, nothing is sent any more")
+        everything = open(log, errors="replace").read()
+        check(password not in everything and base64.b64encode(f"router:{password}".encode()).decode() not in everything, "the log never had the password")
+    finally:
+        for what in list(running):
+            stop_server(what)
+
+
 SCENARIOS = ("baseline", "one_address", "both_addresses", "both_addresses_without_hub", "hub_down", "hub_dns_down",
              "hub_moves", "forged_dns", "dhcp_silent", "dhcp_refuse", "wan_link", "bad_line", "small_mtu")
 CASES = {f.__name__: f for f in
-         (internet, monitoring, dns_connections, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, without_ipv4, handshake_flood, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
+         (internet, monitoring, dns_connections, policy, throughput, lossy_tunnel, tunnel_load, shaping, services_fail, administration, from_hub, admin_port, https, attack, trial_and_lease, cables, reboot, ipv6, without_ipv4, handshake_flood, updates, older_system, config_cuts, first_start, preshared_keys, brought_keys, damaged_keys, key_memory, playbook, foreseen, remember, keep_address, new_addresses, hosts, telemetry, telemetry_https, log_server, blocklists, time_of_day, own_time_authority, time_server, wan_closed, sites_without_hub, site_endpoint)}
 CASES |= {name: scenario(name) for name in SCENARIOS}
 PRIVATE_WAN = {"wan_closed", "trial_and_lease"}
 # Together these are all cases. Every group has its own network and routers.
@@ -4222,6 +4418,7 @@ GROUPS = (
     ("hosts",),
     ("telemetry",),
     ("telemetry_https",),
+    ("log_server",),
     ("time_of_day", "own_time_authority"),
     ("sites_without_hub", "site_endpoint"),
     ("time_server",),
@@ -4239,7 +4436,7 @@ if IS_64_BIT:
 # omniactl is a tool for nearly all cases, but these are about what it does. A change of it alone
 # does not need the others.
 ABOUT_OMNIACTL = {"administration", "from_hub", "admin_port", "updates", "hosts", "blocklists", "preshared_keys",
-                  "brought_keys", "playbook", "telemetry_https"}
+                  "brought_keys", "playbook", "telemetry_https", "log_server"}
 
 
 def depends_on(group):

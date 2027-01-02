@@ -171,7 +171,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
     let mut key = Zeroizing::new([0; 32]);
     let [name, _] = document.config.own_keys();
     if !own_key(&mut key, name) {
-        abi::log!("no key, no tunnels");
+        abi::warn!("no key, no tunnels");
         return None;
     }
     let built = BUILD_TIME.parse().expect("build time");
@@ -219,7 +219,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
                 Err(e) => {
                     let why = missing(e);
                     let who = PEERS[usize::from(peer)];
-                    abi::log!("the tunnel to {who} STAYS DOWN: its preshared key {name} {why}");
+                    abi::warn!("the tunnel to {who} STAYS DOWN: its preshared key {name} {why}");
                     return Some(Waiting {
                         public_key: public_key.0,
                         preshared_key: name.clone(),
@@ -283,7 +283,7 @@ fn start(memory: &mut &'static mut [u8]) -> Option<Tunnel> {
 fn add_peer(handshaker: &mut Handshaker<2>, peer: u8, identity: PeerIdentity) {
     if handshaker.add(peer.into(), identity).is_err() {
         let who = PEERS[usize::from(peer)];
-        abi::log!("the tunnel to {who} STAYS DOWN: its public key is also ours, or not a key");
+        abi::warn!("the tunnel to {who} STAYS DOWN: its public key is also ours, or not a key");
     }
 }
 
@@ -295,7 +295,7 @@ fn own_key(out: &mut [u8; 32], name: Option<&KeyName>) -> bool {
     };
     if let Err(e) = abi::key(out) {
         let why = missing(e);
-        abi::log!("all tunnels STAY DOWN: the tunnel key {name} {why}");
+        abi::warn!("all tunnels STAY DOWN: the tunnel key {name} {why}");
         while abi::key(out).is_err() {
             abi::sleep_ms(CHECK_MS);
         }
@@ -490,7 +490,7 @@ impl Tunnel {
         };
         let Some(address) = address else {
             // Every 30 seconds at most, and only while the peer is lost.
-            abi::log!("nobody knows the address of {}", PEERS[n]);
+            abi::warn!("nobody knows the address of {}", PEERS[n]);
             return;
         };
         abi::log!("the name of {} stands for {address}", PEERS[n]);

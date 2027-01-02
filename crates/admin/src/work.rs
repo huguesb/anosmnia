@@ -613,9 +613,8 @@ impl Work {
         if let Some(name) = needed.find_map(|n| n.filter(|n| !stored.contains(n))) {
             return Err(Refusal::MissingSecret(SecretKind::Preshared, name.clone()));
         }
-        if let Some(name) = document.config.login()
-            && !router.secrets(SecretKind::Login).stored.contains(name)
-        {
+        let stored = router.secrets(SecretKind::Login).stored;
+        if let Some(name) = document.config.logins().find(|n| !stored.contains(n)) {
             return Err(Refusal::MissingSecret(SecretKind::Login, name.clone()));
         }
         let baseline = router.health();

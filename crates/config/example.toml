@@ -216,6 +216,18 @@ trust = { authority = "isrg" }
 # server wants none.
 login = "metrics-1"
 
+# Sends the log to a VictoriaLogs server, which must be in the LAN or behind a tunnel, too.
+# Without this section it stays in the router, until its next start.
+# [log]
+# server = "10.1.0.10:9428"
+# Without it, addresses of devices on the LAN are left out. They show who is at home.
+# devices = true
+# As in telemetry_tls, with a login of its own.
+# [log.tls]
+# name = "logs.example.org"
+# trust = { authority = "isrg" }
+# login = "logs-1"
+
 # Who says what time it is: servers with NTS, each with the authority that signs its
 # certificate. More than half of them must agree. Without this section it is the list in
 # docs/architecture.md, section 8.4. With "server = []" nobody is asked. Instead of

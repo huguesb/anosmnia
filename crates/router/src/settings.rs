@@ -91,6 +91,8 @@ pub struct Settings {
     pub fixed_hosts: Vec<[u8; 6], { hosts::FIXED }>,
     /// The only place that the telemetry service may talk to.
     pub telemetry: Option<SocketAddrV4>,
+    /// The same for the one that sends the log.
+    pub log: Option<SocketAddrV4>,
     /// The TCP port of the admin service.
     pub admin_port: u16,
     /// The categories of the blocklists that are blocked.
@@ -110,6 +112,7 @@ impl Settings {
         shape: None,
         fixed_hosts: Vec::new(),
         telemetry: None,
+        log: None,
         admin_port: config::ADMIN_PORT,
         categories: Vec::new(),
     };
@@ -143,6 +146,7 @@ impl Settings {
         self.shape = config.shaping.as_ref().map(shape);
         self.fixed_hosts = config.dhcp.fixed.iter().map(|f| f.mac.0).collect();
         self.telemetry = config.telemetry.as_ref().map(|t| t.server);
+        self.log = config.log.as_ref().map(|l| l.server);
         self.admin_port = config.admin.port;
         // What is for the other site must not leave in the clear, whatever is
         // wrong with its tunnel or missing in the config.

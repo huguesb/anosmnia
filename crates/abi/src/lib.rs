@@ -93,7 +93,7 @@
 //!
 //! | Number | Arguments | Result |
 //! |---|---|---|
-//! | [`sys::LOG`] | text, length | 0 |
+//! | [`sys::LOG`] | text, length, whether it is a warning | 0 |
 //! | [`sys::NOW`] | | microseconds since boot, 64 bits |
 //! | [`sys::WAIT`] | port mask, unused, deadline in microseconds (64 bits) | mask of ready ports |
 //! | [`sys::SEND`] | port, message, length | 0, `Full` or `TooLong` |
@@ -116,6 +116,7 @@
 //! | [`sys::STAGE_CONFIG`] | offset, part, length | 0 or `TooLong`; needs permission |
 //! | [`sys::CHANGE_CONFIG`] | [`ConfigChange`], length of the document | 0, `Refused`, `PeerKey`, `Unavailable` or `Pending`; needs permission |
 //! | [`sys::READ_LOG`] | buffer, capacity | length; needs permission |
+//! | [`sys::FOLLOW_LOG`] | buffer, capacity, low and high half of a position | length of the text; the buffer begins with its position, 8 bytes; needs permission |
 //! | [`sys::SYSTEM`] | buffer of [`SYSTEM_LEN`] bytes, length | 0 |
 //! | [`sys::UPDATE`] | [`UpdateStep`], data, length | [`UpdateAnswer`] and the number of bytes taken; needs permission |
 //! | [`sys::KEY`] | buffer of 32 bytes, length | 0, `Pending` or `Unavailable`; needs permission |
@@ -235,6 +236,7 @@ pub mod sys {
     pub const ROUTER_KEY_NAMES: u32 = 45;
     pub const CHANGE_ROUTER_KEY: u32 = 46;
     pub const SET_UPLINK: u32 = 47;
+    pub const FOLLOW_LOG: u32 = 48;
 }
 
 /// Why a call did not succeed. None of these is a fault of the caller.
@@ -362,7 +364,9 @@ pub const COUNTS: usize = 12;
 pub mod telemetry {
     /// The TCP ports it connects from. The kernel passes its packets on only if they are
     /// for the server in the config.
-    pub const PORTS: core::ops::RangeInclusive<u16> = 15_000..=15_999;
+    pub const PORTS: core::ops::RangeInclusive<u16> = 15_000..=15_499;
+    /// Those from which the log goes to its server.
+    pub const LOG_PORTS: core::ops::RangeInclusive<u16> = 15_500..=15_999;
     /// What the service counts: samples that a server has taken, those that were lost, and
     /// how many bytes of its heap are in use.
     pub const SENT: usize = 0;

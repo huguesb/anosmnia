@@ -17,6 +17,9 @@ use crate::schema::Config;
 pub(crate) fn needed(c: &Config) -> u16 {
     #[cfg(next_schema)]
     if c.next.is_some() {
+        return 5;
+    }
+    if c.log.is_some() {
         return 4;
     }
     if c.tunnel_ipv6.is_some() {
@@ -48,7 +51,7 @@ pub(crate) fn write(schema: u16, c: &Config, out: &mut [u8]) -> postcard::Result
 fn older(schema: u16, c: &Config) -> Config {
     let mut older = c.clone();
     #[cfg(next_schema)]
-    if schema < 4 {
+    if schema < 5 {
         if c.next.as_ref().is_some_and(|n| n.quiet_hub) {
             // An older system answers whoever comes through the hub. Without the tunnels,
             // nobody can; nor can the NAS's flow, which needs the site's networks.
@@ -61,6 +64,10 @@ fn older(schema: u16, c: &Config) -> Config {
             }
         }
         older.next = None;
+    }
+    if schema < 4 {
+        // Such a system keeps its log to itself.
+        older.log = None;
     }
     if schema < 3 {
         // Such a system only makes tunnels over IPv4.
@@ -87,6 +94,7 @@ impl Config {
                 quiet,
                 "next.quiet_hub, and would answer through the hub, so it gets no tunnels",
             ),
+            (needed == 4, "log, so it sends its log to nobody"),
             (
                 needed == 3,
                 "tunnel_ipv6, so its tunnels need IPv4 on the WAN",

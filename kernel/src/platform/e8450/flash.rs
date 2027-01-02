@@ -34,19 +34,19 @@ pub fn addresses() -> Option<[[u8; 6]; 2]> {
 pub unsafe fn disk() -> Option<Disk> {
     // SAFETY: passed on.
     let Some(mut nand) = (unsafe { open() }) else {
-        crate::log!("flash: no answer, or an unknown chip");
+        crate::warn!("flash: no answer, or an unknown chip");
         return None;
     };
     *FOUND.lock() = read_addresses(&mut nand);
     let Ok(volume) = flash_disk::volume(&mut nand) else {
-        crate::log!("flash: it has no volume {:?}", flash_disk::VOLUME);
+        crate::warn!("flash: it has no volume {:?}", flash_disk::VOLUME);
         return None;
     };
     // SAFETY: called once, as the caller promises.
     let place = unsafe { DISK.take() };
     let disk = place.write(FlashDisk::new(nand, AREA, volume, flash_disk::PIECES));
     disk.open()
-        .inspect_err(|e| crate::log!("flash: our volume cannot be used: {e:?}"))
+        .inspect_err(|e| crate::warn!("flash: our volume cannot be used: {e:?}"))
         .ok()?;
     Some(disk)
 }
@@ -83,13 +83,13 @@ fn read_addresses(nand: &mut Nand) -> Option<[[u8; 6]; 2]> {
     });
     let (corrected, lost) = nand.errors();
     if corrected + lost > 0 {
-        crate::log!("flash: {corrected} bits corrected, {lost} pages lost");
+        crate::warn!("flash: {corrected} bits corrected, {lost} pages lost");
     }
     let [lan, wan] = found;
     let is_good = |a: [u8; 6]| a[0] & 1 == 0 && a != [0; 6];
     let good = done.is_some() && is_good(lan) && is_good(wan) && lan != wan;
     if !good {
-        crate::log!("flash: the addresses of this router are not there");
+        crate::warn!("flash: the addresses of this router are not there");
     }
     good.then_some([wan, lan])
 }

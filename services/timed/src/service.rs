@@ -193,7 +193,7 @@ impl<'a> Service<'a> {
             }
             self.said[who] = Some(status.problem);
             match status.problem {
-                Some(problem) => abi::log!("{}: {problem}", server.host),
+                Some(problem) => abi::warn!("{}: {problem}", server.host),
                 None => abi::log!("{} answers", server.host),
             }
         }
@@ -217,7 +217,7 @@ impl<'a> Service<'a> {
                 match enough {
                     true => abi::log!("it is {date} UTC, say {agreeing} of {of} servers"),
                     false => {
-                        abi::log!("fewer than {needed} of {of} servers agree, so the time stays")
+                        abi::warn!("fewer than {needed} of {of} servers agree, so the time stays")
                     }
                 }
             }

@@ -252,7 +252,7 @@ impl<'c> Six<'c> {
                 // Whoever says so again and again would leave no room for anything else.
                 if now >= self.complain {
                     self.complain = now + 60_000;
-                    abi::log!("another device has the IPv6 address for {:02x?}", mac);
+                    abi::warn!("another device has the IPv6 address for {:02x?}", mac);
                 }
             }
             _ => {}
@@ -353,7 +353,7 @@ fn send(advert: &Advert, to: &Ends) {
         Some(len) => {
             let _ = abi::send(FRAMES_OUT, &frame[..len]);
         }
-        None => abi::log!("too many networks for an advertisement"),
+        None => abi::warn!("too many networks for an advertisement"),
     }
 }
 

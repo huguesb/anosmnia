@@ -52,7 +52,7 @@ const MAX_IDLE_INTERRUPTS: u32 = 1000;
 /// line that is stuck brings at most some 350.
 const MAX_IDLE_FIRST_CORE: u32 = 200;
 
-const RING: usize = 256;
+const RING: usize = 512;
 /// A message, with the number of the queue it is for.
 type Incoming = (usize, Buf);
 
@@ -65,18 +65,19 @@ enum Outgoing {
     Sealed(Buf, SocketAddr),
 }
 
-/// The place of each queue's share of the ring to the first core, so that a
-/// flood for one service cannot push out frames for another.
-const SHARE: usize = {
+/// Each queue's share of the ring to the first core, so that a flood for one service cannot
+/// push out frames for another. It does not depend on how many services there are.
+const SHARE: usize = 16;
+const _: () = {
     let (mut n, mut i) = (0, 0);
     while i < QUEUES.len() {
         n += matches!(QUEUES[i].net, Some(Net::From { .. } | Net::Receive { .. })) as usize;
         i += 1;
     }
-    match RING.checked_div(n) {
-        Some(share) => share,
-        None => RING,
-    }
+    assert!(
+        n * SHARE <= RING,
+        "the ring is too small for so many queues"
+    );
 };
 /// Where the tunnel service gets its reports.
 const REPORTS: Option<usize> = {
@@ -728,7 +729,7 @@ impl Monitor {
         self.idle += 1;
         let stuck = self.idle == most;
         if stuck {
-            crate::log!("network interrupt is stuck, polling instead");
+            crate::warn!("network interrupt is stuck, polling instead");
         }
         stuck
     }
@@ -1109,7 +1110,7 @@ impl Host {
             return Err(Error::Unavailable);
         }
         if LEASE.lock().is_some_and(|l| !settings.allows(&l)) {
-            crate::log!("config: a network overlaps with that of the WAN");
+            crate::warn!("config: a network overlaps with that of the WAN");
             return Err(Error::Refused);
         }
         let place = 1 - self.tunnels_place;

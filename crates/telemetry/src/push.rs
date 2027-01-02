@@ -42,6 +42,9 @@ pub struct Server<'a> {
     pub address: SocketAddrV4,
     pub path: &'a str,
     pub interval_ms: u64,
+    pub content: &'a str,
+    /// A sample that is on its way is not given up for the next one.
+    pub patient: bool,
     /// Without it, everybody on the way can read and change the samples.
     pub tls: Option<Tls<'a>>,
 }
@@ -269,15 +272,21 @@ impl<'a> Push<'a> {
     /// When to call `poll` at the latest.
     pub fn deadline(&self) -> u64 {
         let own = match &self.sample {
+            Some(s) if self.server.patient => s.deadline_ms,
             Some(s) => s.deadline_ms.min(self.next_ms),
             None => self.next_ms,
         };
         self.stack.deadline().map_or(own, |at| at.min(own))
     }
 
+    /// There is more, which need not wait for its time.
+    pub fn hurry(&mut self, now_ms: u64) {
+        self.next_ms = now_ms;
+    }
+
     /// Does what is due. `time_s` is the time of day, in seconds since 1970, if it is
     /// known. `make` writes a new sample and returns its length. Says when a sample has
-    /// come to its end.
+    /// come to its end. Nothing is sent if `make` has written nothing.
     pub fn poll(
         &mut self,
         now_ms: u64,
@@ -287,7 +296,8 @@ impl<'a> Push<'a> {
     ) -> Option<Event> {
         self.stack.poll(now_ms, io);
         let mut event = self.look(now_ms, time_s, io);
-        if now_ms < self.next_ms {
+        let waits = self.sample.is_some() || event.is_some();
+        if now_ms < self.next_ms || (self.server.patient && waits) {
             return event;
         }
         // The last one has had its time.
@@ -301,6 +311,9 @@ impl<'a> Push<'a> {
             self.next_ms = now_ms.saturating_add(self.server.interval_ms);
         }
         let len = make(self.text).min(self.text.len());
+        if len == 0 {
+            return event;
+        }
         self.sample = Some(Sample {
             deadline_ms: now_ms.saturating_add(PATIENCE_MS),
             head: self.head(len),
@@ -316,7 +329,12 @@ impl<'a> Push<'a> {
     }
 
     fn head(&self, len: usize) -> Vec<u8> {
-        let Server { address, path, .. } = &self.server;
+        let Server {
+            address,
+            path,
+            content,
+            ..
+        } = &self.server;
         let host = match &self.server.tls {
             Some(tls) if address.port() == 443 => tls.name.into(),
             Some(tls) => format!("{}:{}", tls.name, address.port()),
@@ -333,7 +351,7 @@ impl<'a> Push<'a> {
         };
         format!(
             "POST {path} HTTP/1.1\r\nHost: {host}\r\n{name}{login}{end}\
-             Content-Type: text/plain; charset=utf-8\r\nContent-Length: {len}\r\n{end_after}\r\n"
+             Content-Type: {content}\r\nContent-Length: {len}\r\n{end_after}\r\n"
         )
         .into_bytes()
     }
@@ -428,8 +446,8 @@ impl<'a> Push<'a> {
                 Ok(()) => return None,
             },
         };
-        // This one has no body, so the next answer begins behind its head.
-        let is_whole = answer.starts_with(b"HTTP/1.1 204") && has_ended(answer);
+        // Without a body, the next answer begins behind its head.
+        let is_whole = has_no_body(answer) && has_ended(answer);
         let stays = event.is_ok()
             && is_whole
             && all_sent
@@ -472,6 +490,20 @@ impl<'a> Push<'a> {
             self.stack.abort(link.id, io);
         }
     }
+}
+
+/// Whether the answer says so, by its status or its length.
+fn has_no_body(answer: &[u8]) -> bool {
+    const LENGTH: &[u8] = b"content-length:";
+    if answer.starts_with(b"HTTP/1.1 204") {
+        return true;
+    }
+    let mut lines = answer.split(|b| *b == b'\n');
+    answer.starts_with(b"HTTP/1.1 ")
+        && lines.any(|line| {
+            let (name, value) = line.split_at_checked(LENGTH.len()).unwrap_or_default();
+            name.eq_ignore_ascii_case(LENGTH) && value.trim_ascii() == b"0"
+        })
 }
 
 /// Whether the head of the answer is there, and nothing behind it.

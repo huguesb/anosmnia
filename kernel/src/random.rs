@@ -50,7 +50,7 @@ impl Seeder {
         }
         self.tries += 1;
         if self.tries == PATIENCE {
-            log!("random numbers: NO SOURCE, no new tunnel sessions");
+            warn!("random numbers: NO SOURCE, no new tunnel sessions");
         }
         let seconds = if self.tries < PATIENCE { 1 } else { 60 };
         self.next = now + seconds * 1_000_000;

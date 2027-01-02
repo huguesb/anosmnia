@@ -283,6 +283,7 @@ fn all(t: &mut Text, n: &Numbers) -> fmt::Result {
     network(t, n)?;
     dns(t, n)?;
     lists(t, n)?;
+    log(t, n)?;
     pushes(t, n)?;
     time(t, n)?;
     served(t, n)?;
@@ -371,13 +372,15 @@ fn services(t: &mut Text, n: &Numbers) -> fmt::Result {
     let time = service(n, "time").and_then(|s| Some(("time", *s.counts.get(HEAP_USED)?)));
     let own = service(n, "telemetry");
     let own = own.and_then(|s| Some(("telemetry", *s.counts.get(telemetry::HEAP_USED)?)));
-    if admin.is_some() || time.is_some() || own.is_some() {
+    let log = service(n, "log");
+    let log = log.and_then(|s| Some(("log", *s.counts.get(telemetry::HEAP_USED)?)));
+    if admin.is_some() || time.is_some() || own.is_some() || log.is_some() {
         t.gauge(
             "omnia_service_heap_used_bytes",
             "Heap in use, for the services with a heap.",
         )?;
     }
-    for (name, used) in admin.into_iter().chain(time).chain(own) {
+    for (name, used) in admin.into_iter().chain(time).chain(own).chain(log) {
         t.value(&[("service", &name)], used)?;
     }
     Ok(())
@@ -629,6 +632,23 @@ fn lists(t: &mut Text, n: &Numbers) -> fmt::Result {
         t.value(&[("category", &Name(&c.name))], u8::from(blocked))?;
     }
     Ok(())
+}
+
+/// What the service for the log counts.
+fn log(t: &mut Text, n: &Numbers) -> fmt::Result {
+    let Some([lines, failures, ..]) = service(n, "log").map(|s| s.counts) else {
+        return Ok(());
+    };
+    t.counter(
+        "omnia_log_lines_sent_total",
+        "Lines of the log that the server has taken.",
+    )?;
+    t.value(&[], lines)?;
+    t.counter(
+        "omnia_log_send_failures_total",
+        "Parts of the log that the server did not take. They are sent again.",
+    )?;
+    t.value(&[], failures)
 }
 
 fn pushes(t: &mut Text, n: &Numbers) -> fmt::Result {

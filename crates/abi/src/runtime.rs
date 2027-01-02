@@ -535,6 +535,19 @@ pub fn read_log(out: &mut [u8]) -> &[u8] {
     &out[..len]
 }
 
+/// Copies the log from byte `from` on, or from the oldest one that is still there, behind the
+/// 8 bytes with that place, which is returned with the text. Only for the service that sends it.
+pub fn follow_log(from: u64, out: &mut [u8]) -> (u64, &[u8]) {
+    let (low, high) = (from as u32, (from >> 32) as u32);
+    let args = [out.as_mut_ptr() as u32, out.len() as u32, low, high];
+    // SAFETY: the kernel writes at most `out.len()` bytes into `out`.
+    let len = result(unsafe { call(sys::FOLLOW_LOG, args) }.0).unwrap_or(0);
+    let Some((at, text)) = out.split_first_chunk::<8>() else {
+        return (from, &[]);
+    };
+    (u64::from_le_bytes(*at), text.get(..len).unwrap_or_default())
+}
+
 /// Carry out an encoded `wg::Command`. Only for the tunnel service.
 pub fn tunnel_command(command: &[u8]) -> Result<(), Error> {
     let args = [command.as_ptr() as u32, command.len() as u32, 0, 0];
@@ -579,12 +592,17 @@ impl Write for Line {
     }
 }
 
-/// Used by [`log!`](crate::log).
+/// Used by [`log!`](crate::log) and [`warn!`](crate::warn).
 #[doc(hidden)]
-pub fn log_args(args: fmt::Arguments) {
+pub fn log_args(args: fmt::Arguments, warning: bool) {
     let line = Line::new(args);
     // SAFETY: the kernel only reads the text.
-    unsafe { call(sys::LOG, [line.buf.as_ptr() as u32, line.len as u32, 0, 0]) };
+    unsafe {
+        call(
+            sys::LOG,
+            [line.buf.as_ptr() as u32, line.len as u32, warning.into(), 0],
+        )
+    };
 }
 
 /// Write one line to the kernel log, prefixed with the time and the service's
@@ -592,7 +610,13 @@ pub fn log_args(args: fmt::Arguments) {
 /// lines beyond that are dropped and counted.
 #[macro_export]
 macro_rules! log {
-    ($($arg:tt)*) => { $crate::log_args(format_args!($($arg)*)) };
+    ($($arg:tt)*) => { $crate::log_args(format_args!($($arg)*), false) };
+}
+
+/// The same for what somebody should look at.
+#[macro_export]
+macro_rules! warn {
+    ($($arg:tt)*) => { $crate::log_args(format_args!($($arg)*), true) };
 }
 
 #[panic_handler]

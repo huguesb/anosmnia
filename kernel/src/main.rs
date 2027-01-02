@@ -58,7 +58,7 @@ unsafe fn kernel() -> &'static mut Kernel {
 /// What we take from the device tree, treated as untrusted input.
 fn read_device_tree(phys: usize) {
     if phys == 0 || !phys.is_multiple_of(4) {
-        log!("no device tree");
+        warn!("no device tree");
         return;
     }
     // SAFETY: called once during boot. The boot protocol puts a device tree at
@@ -72,7 +72,7 @@ fn read_device_tree(phys: usize) {
             .map(|size| core::slice::from_raw_parts(ptr, size))
     };
     let Some((blob, tree)) = blob.and_then(|b| Some((b, fdt::Fdt::new(b)?))) else {
-        log!("no valid device tree at {phys:#x}");
+        warn!("no valid device tree at {phys:#x}");
         return;
     };
     platform::read_device_tree(blob);

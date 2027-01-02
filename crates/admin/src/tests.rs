@@ -545,6 +545,16 @@ fn a_login_is_stored_and_never_repeated() {
         b.ask(&mut c, "PUT /login/m-3", &long.as_bytes()[..192]).0,
         200
     );
+    // The server for the log has one of its own.
+    let text = format!(
+        "{}\n[log]\nserver = \"10.1.0.10:9428\"\n[log.tls]\nname = \"logs.example.org\"\n\
+         trust = {{ authority = \"isrg\" }}\nlogin = \"logs-1\"\n",
+        example_with(&KEYS)
+    );
+    let needs = written(2, &text).0;
+    let (code, why) = b.fails(&mut c, "PUT /config", &needs);
+    assert!(code == 409 && why.contains("login logs-1, which"), "{why}");
+    let mut c = b.connect(ADMIN).unwrap();
     assert_eq!(b.ask(&mut c, "DELETE /login/metrics-1", b"").0, 200);
     let (code, why) = b.fails(&mut c, "PUT /config", &document(2).0);
     assert!(

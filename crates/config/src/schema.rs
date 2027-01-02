@@ -160,6 +160,9 @@ pub struct Config {
     /// Since schema 3.
     #[serde(default)]
     pub tunnel_ipv6: Option<TunnelIpv6>,
+    /// Since schema 4.
+    #[serde(default)]
+    pub log: Option<LogServer>,
     /// Only in the test build that pretends to have the next schema.
     #[cfg(next_schema)]
     #[serde(default)]
@@ -248,10 +251,48 @@ pub struct Next {
     pub quiet_hub: bool,
 }
 
+/// Where the router sends its log (docs/architecture.md, section 9.7). Without this section
+/// it stays in the router.
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LogServer {
+    /// In the LAN, or behind a tunnel.
+    pub server: SocketAddrV4,
+    #[serde(default = "log_path", deserialize_with = "read_path")]
+    pub path: String<128>,
+    #[serde(default = "log_interval_secs")]
+    pub interval_secs: u16,
+    /// Whether the lines may have the addresses of devices on the LAN. They show who is at
+    /// home and when.
+    #[serde(default)]
+    pub devices: bool,
+    /// Without it: plain HTTP, and no login.
+    #[serde(default)]
+    pub tls: Option<TelemetryTls>,
+}
+
+fn log_path() -> String<128> {
+    String::try_from("/insert/jsonline").unwrap_or_default()
+}
+
+fn log_interval_secs() -> u16 {
+    5
+}
+
 impl Config {
     /// The name of the login for the server that gets the numbers.
     pub fn login(&self) -> Option<&Name> {
         self.telemetry_tls.as_ref()?.login.as_ref()
+    }
+
+    /// That of the login for the server that gets the log.
+    pub fn log_login(&self) -> Option<&Name> {
+        self.log.as_ref()?.tls.as_ref()?.login.as_ref()
+    }
+
+    /// Both.
+    pub fn logins(&self) -> impl Iterator<Item = &Name> {
+        self.login().into_iter().chain(self.log_login())
     }
 
     /// The names of the router's own private keys, for the tunnels and for administrators.

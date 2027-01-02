@@ -1,0 +1,13 @@
+[package]
+name = "logs"
+version.workspace = true
+edition.workspace = true
+description = "The marks in the router's log, and its lines as JSON for a log server"
+
+[lints]
+workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"

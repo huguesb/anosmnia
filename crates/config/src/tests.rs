@@ -174,7 +174,7 @@ fn keys_have_defaults() {
 #[test]
 fn a_config_without_ipv6_is_in_the_first_schema() {
     let bytes = document(&example());
-    assert_eq!((SCHEMA, u16::from_le_bytes([bytes[4], bytes[5]])), (3, 1));
+    assert_eq!((SCHEMA, u16::from_le_bytes([bytes[4], bytes[5]])), (4, 1));
     let mut out = vec![0; MAX_DOCUMENT];
     let len = Document::parse(&bytes)
         .unwrap()
@@ -222,6 +222,63 @@ fn tunnels_over_ipv6() {
     assert_eq!(c.lost_in_previous().count(), 1);
 }
 
+/// Where the log goes, and the copy for a system that cannot send it.
+#[test]
+fn the_log_server() {
+    let read = |section: &str| {
+        let text = format!("{EXAMPLE}\n[log]\n{section}\n");
+        toml::from_str::<Config>(&text).map_err(|e| e.to_string())
+    };
+    let c = read("server = \"10.1.0.10:9428\"").unwrap();
+    assert_eq!(c.check(), Ok(()));
+    let log = c.log.as_ref().unwrap();
+    let defaults = (&*log.path, log.interval_secs, log.devices);
+    assert_eq!(defaults, ("/insert/jsonline", 5, false));
+    assert!(log.tls.is_none() && c.log_login().is_none());
+
+    let tls = "server = \"10.1.0.10:9428\"\n[log.tls]\nname = \"nas.example.org\"\ntrust = { authority = \"isrg\" }\nlogin = \"logs-1\"";
+    let c = read(tls).unwrap();
+    assert_eq!(
+        (c.check(), c.log_login().map(|n| &**n)),
+        (Ok(()), Some("logs-1"))
+    );
+    assert_eq!(c.logins().count(), c.login().iter().len() + 1);
+
+    for (bad, field) in [
+        ("server = \"1.2.3.4:9428\"", "log.server"),
+        ("server = \"10.1.0.1:9428\"", "log.server"),
+        ("server = \"10.1.0.10:0\"", "log.server"),
+        ("server = \"10.1.0.10:1\"\npath = \"x\"", "log.path"),
+        (
+            "server = \"10.1.0.10:1\"\ninterval_secs = 0",
+            "log.interval_secs",
+        ),
+        (&tls.replace("nas.example.org", "no name"), "log.tls.name"),
+        (&tls.replace("logs-1", "No Label"), "log.tls.login"),
+    ] {
+        match read(bad) {
+            Ok(c) => assert_eq!(c.check().unwrap_err().field, field, "{bad}"),
+            Err(why) => assert!(field == "log.tls.name" || field == "log.path", "{why}"),
+        }
+    }
+
+    let bytes = document(&c);
+    let mut out = vec![0; MAX_DOCUMENT];
+    let new = Document::parse(&bytes).unwrap();
+    assert_eq!(new.config, c);
+    let len = new.write_previous(&mut out).unwrap();
+    assert_eq!((bytes[4], out[4]), (4, 3));
+    let old = Document::parse(&out[..len]).unwrap().config;
+    assert_eq!(
+        old,
+        Config {
+            log: None,
+            ..c.clone()
+        }
+    );
+    assert_eq!(c.lost_in_previous().count(), 1);
+}
+
 /// The binary part is the fields of the config in their order, with postcard.
 #[test]
 fn the_binary_form_is_the_fields_in_their_order() {
@@ -237,8 +294,8 @@ fn the_binary_form_is_the_fields_in_their_order() {
     assert_eq!(first, config.hostname);
 }
 
-/// The test build with `NEXT_SCHEMA=1` has a schema 4 with one more field. It shows how a
-/// new schema has to be written: the copy for a system with schema 3 does without the field,
+/// The test build with `NEXT_SCHEMA=1` has a schema 5 with one more field. It shows how a
+/// new schema has to be written: the copy for a system with schema 4 does without the field,
 /// and is at least as strict as the config.
 #[cfg(next_schema)]
 mod next_schema {
@@ -259,14 +316,14 @@ mod next_schema {
     fn a_config_is_in_the_oldest_schema_with_room_for_it() {
         let schema = |b: &[u8]| u16::from_le_bytes([b[4], b[5]]);
         let (plain, copy_of_plain) = copy(&example());
-        assert_eq!((SCHEMA, schema(&plain)), (4, 1));
+        assert_eq!((SCHEMA, schema(&plain)), (5, 1));
         assert!(copy_of_plain == plain);
         assert_eq!(Document::parse(&plain).unwrap().config.next, None);
 
         let mut quiet = example();
         quiet.next = Some(Next { quiet_hub: true });
         let (new, old) = copy(&quiet);
-        assert_eq!((schema(&new), schema(&old)), (4, 3));
+        assert_eq!((schema(&new), schema(&old)), (5, 4));
         assert_eq!(Document::parse(&new).unwrap().config, quiet);
         // The copy has the stricter config.
         let stricter = Config {
@@ -282,7 +339,7 @@ mod next_schema {
         // Without the field, nothing is lost.
         quiet.next = Some(Next::default());
         let (new, old) = copy(&quiet);
-        assert_eq!((schema(&new), schema(&old)), (4, 3));
+        assert_eq!((schema(&new), schema(&old)), (5, 4));
         assert_eq!(
             Document::parse(&old).unwrap().config.tunnel,
             example().tunnel

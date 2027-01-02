@@ -38,9 +38,10 @@ pub use value::{
 /// the other slot. A new schema may only add fields at the end of [`Config`] (`wire`), and
 /// must make that copy at least as strict as the config, with a test for each new field.
 ///
-/// Schema 2 adds [`Config::ipv6`], and schema 3 [`Config::tunnel_ipv6`]. The test build with
-/// `NEXT_SCHEMA=1` has schema 4, which adds [`Config::next`].
-pub const SCHEMA: u16 = if cfg!(next_schema) { 4 } else { 3 };
+/// Schema 2 adds [`Config::ipv6`], schema 3 [`Config::tunnel_ipv6`], and schema 4
+/// [`Config::log`]. The test build with `NEXT_SCHEMA=1` has schema 5, which adds
+/// [`Config::next`].
+pub const SCHEMA: u16 = if cfg!(next_schema) { 5 } else { 4 };
 /// Upper limit for a whole document. The binary part alone cannot exceed
 /// 44 KiB, whatever the config contains.
 pub const MAX_DOCUMENT: usize = 64 * 1024;

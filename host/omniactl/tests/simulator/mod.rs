@@ -339,6 +339,7 @@ impl Router for Kernel {
             preshared: self.secrets(SecretKind::Preshared),
             logins: self.secrets(SecretKind::Login),
             login: self.config.login().cloned(),
+            log_login: self.config.log_login().cloned(),
             tunnel_keys: self.secrets(SecretKind::Tunnel),
             router_keys: self.secrets(SecretKind::Router),
             own_keys: self.config.keys.clone().unwrap_or_default(),
